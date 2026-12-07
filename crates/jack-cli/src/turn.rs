@@ -2219,6 +2219,24 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #680 fix 2: the same once-per-session inventory as `-p`. Off by default.
     jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
 
+    // #855: inbound `say`/`interrupt` from the stream. The queue is the SAME entry the stdin loop
+    // uses below — one prompt path — and `inbound` is the only holder of the cancel token the
+    // driver trips, so an `interrupt` rides Ctrl-C's own cancellation path rather than a second one.
+    // One token per turn: Ctrl-C tripped it for the whole process before, and an `interrupt`
+    // must stop THIS turn only, so a fresh one is created per iteration and replaced after.
+    let mut cancel = jack_core::CancelToken::new();
+    #[cfg(feature = "live-transport")]
+    let mut inbound = {
+        let (say_tx, say_rx) = std::sync::mpsc::channel::<jack_herdr::server::SayRequest>();
+        let inbound = crate::herdr_launch::Inbound::new(say_tx, cancel.clone());
+        if let Some(stream) = herdr_stream {
+            stream.route_inbound(inbound.responder());
+        }
+        Some((inbound, say_rx))
+    };
+    #[cfg(not(feature = "live-transport"))]
+    let mut inbound: Option<()> = None;
+
     let stdin = std::io::stdin();
     // #306: set when a turn's background relay was abandoned (opt-in bound fired, or the relay turn
     // failed). The run must then end non-zero: exiting 0 would claim a report was delivered when
@@ -2241,11 +2259,32 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // and could never observe a park. Here the open is written, the read blocks, and the close is
     // written the instant it returns; an open `held-stdin-hold-start` with no close is then exactly
     // the signature of a process killed while parked.
-    let mut lines = stdin.lock().lines();
+    //
+    // #855: the read is on its OWN thread, because the loop now has a second wire and a blocking
+    // `lines.next()` here would park past every inbound `say` (a chat client speaks while the
+    // session is idle, which is exactly when stdin has nothing buffered and the read blocks
+    // forever). The park is the `recv` below — same state, same markers around it; only the thread
+    // that owns the blocking read moved. EOF and read errors are unchanged: both are the channel
+    // closing or carrying an `Err`, and the loop treats them as it did before.
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    std::thread::spawn(move || {
+        for line in stdin.lock().lines() {
+            if stdin_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     loop {
         jack_core::exit_stage::log_start("held-stdin-hold-start");
         let stdin_hold_start = Instant::now();
-        let next = lines.next();
+        // #855: an `interrupt` stops the turn it names and must not also start one, so the queue
+        // is drained BEFORE the blocking read and only a `say` becomes this iteration's prompt.
+        //
+        // Draining the queue must not starve the stdin wait, and must not spin either: the wait
+        // runs on `RecvTimeoutError`, so the park is a bounded poll (the cost of one prompt path
+        // and the only way one loop can be parked on two wires) while a queued prompt is taken at
+        // once. Typed input is unaffected — stdin usually has a line already buffered.
+        let next = wait_for_input(&mut inbound, &stdin_rx);
         jack_core::exit_stage::log_exit("held-stdin-hold", stdin_hold_start);
         // EOF is the held session's normal end: stdin closed, so the loop is done.
         let Some(line) = next else { break };
@@ -2395,7 +2434,23 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         held_result_written.store(false, Ordering::SeqCst);
         jack_core::exit_stage::log_start("held-run-with-return-start");
         let held_run_start = Instant::now();
-        match prep.agent.run_with(messages, Some(held_observer)).await {
+        // #855: `busy` is raised for exactly the model run, so an inbound `say` between turns is
+        // answered `busy` and an `interrupt` can tell "stopping" from "nothing to stop".
+        #[cfg(feature = "live-transport")]
+        if let Some((ib, _)) = &inbound {
+            ib.turn_started();
+        }
+        let outcome = prep
+            .agent
+            .run_with_cancel(messages, Some(held_observer), Some(cancel.clone()))
+            .await;
+        #[cfg(feature = "live-transport")]
+        if let Some((ib, _)) = &inbound {
+            ib.turn_finished();
+        }
+        // The token is per turn and trips once, so a tripped one must not carry into the next.
+        cancel = jack_core::CancelToken::new();
+        match outcome {
             Ok(result) => {
                 // #661 item 2: the held driver is the path the BENCHMARK takes
                 // (`--input-format stream-json` → `main.rs:1875` → `run_held`), so the exit stages
@@ -4629,6 +4684,71 @@ fn type_name(value: &Value) -> &'static str {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
+}
+
+/// #855: one inbound prompt, as the `stream-json` line the stdin path would have read.
+///
+/// Going through the same LINE rather than round the `user_text` reader is what keeps the two wires
+/// one path: a queued prompt is parsed, validated and echoed by exactly the code a typed one is, so
+/// neither can drift and the skip-a-bad-line rule applies to both.
+#[cfg(feature = "live-transport")]
+fn say_as_line(text: &str) -> String {
+    serde_json::json!({
+        "type": "user",
+        "message": { "role": "user", "content": [ { "type": "text", "text": text } ] },
+    })
+    .to_string()
+}
+
+/// #855: park until EITHER wire produces the next prompt: a typed stdin line, or an inbound `say`.
+///
+/// The queue is checked first on every pass, so a queued prompt is taken immediately and a typed
+/// line cannot starve it. The stdin wait carries the poll window — short enough that an idle
+/// session picks a `say` up promptly, long enough not to spin.
+///
+/// A `busy` is NOT consumed here: the responder already answered it without queueing, so this
+/// only ever sees a prompt the session agreed to run.
+#[cfg(feature = "live-transport")]
+fn wait_for_input(
+    inbound: &mut Option<(
+        crate::herdr_launch::Inbound,
+        std::sync::mpsc::Receiver<jack_herdr::server::SayRequest>,
+    )>,
+    stdin: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+) -> Option<std::io::Result<String>> {
+    loop {
+        if let Some((_, rx)) = inbound.as_ref() {
+            match rx.try_recv() {
+                Ok(say) => return Some(Ok(say_as_line(&say.text))),
+                // The responder thread is gone, so nothing can ever arrive again: leaving the arm
+                // bound would re-check a dead channel forever.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *inbound = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        match stdin.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(line) => return Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // EOF. A prompt queued just before it still deserves its turn; the next pass
+                // finds stdin closed again and ends the loop.
+                return match inbound.as_ref().map(|(_, rx)| rx.try_recv()) {
+                    Some(Ok(say)) => Some(Ok(say_as_line(&say.text))),
+                    _ => None,
+                };
+            }
+        }
+    }
+}
+
+/// #855 without the live transport: no inbound wire, so this is the plain blocking read the loop
+/// always had.
+#[cfg(not(feature = "live-transport"))]
+fn wait_for_input(
+    _inbound: &mut Option<()>,
+    stdin: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+) -> Option<std::io::Result<String>> {
+    stdin.recv().ok()
 }
 
 /// Extract the user text from one observed `stream-json` input frame:
@@ -9266,5 +9386,130 @@ mod lessons_root_tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), 3, "the three words are distinct: {words:?}");
+    }
+}
+
+#[cfg(all(test, feature = "live-transport"))]
+mod inbound_tests {
+    use super::*;
+
+    /// #855: an inbound prompt becomes the SAME line a typed stdin frame is, down to the reader.
+    ///
+    /// The pin is `user_text`, not a literal: the point of the line round-trip is that the queued
+    /// path cannot drift from the typed one, so the assertion reads it back through the very
+    /// function the loop uses.
+    #[test]
+    fn a_queued_say_becomes_the_line_a_typed_frame_would_have_been() {
+        let line = say_as_line("summarise the diff");
+        let value: Value = serde_json::from_str(&line).expect("the line is valid json");
+        assert_eq!(
+            user_text(&value).as_deref(),
+            Some("summarise the diff"),
+            "the reader sees exactly the text: {line}"
+        );
+    }
+
+    /// A turn is claimed and stopped: an interrupt through `handle` trips the token, so a stop
+    /// takes the run's OWN cancellation path instead of inventing a second one.
+    #[test]
+    fn an_interrupt_during_a_turn_trips_the_run_token() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = jack_core::CancelToken::new();
+        let inbound = crate::herdr_launch::Inbound::new(tx, cancel.clone());
+        assert!(!cancel.is_cancelled());
+        inbound.turn_started();
+
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let outcome = inbound.handle(jack_herdr::server::InboundFrame {
+            frame: jack_herdr::ClientFrame::Interrupt {
+                author: "alice".into(),
+                id: None,
+            },
+            reply: rtx,
+        });
+        assert_eq!(outcome, jack_herdr::server::InterruptOutcome::Stopped);
+        assert!(cancel.is_cancelled(), "a busy session is signalled to stop");
+        assert!(
+            rrx.try_recv().is_err(),
+            "a claimed interrupt answers through the run's own terminal frame, not an ack"
+        );
+    }
+
+    /// With no turn in flight there is nothing to stop, so the client is told `busy` rather than
+    /// being left to infer a no-op.
+    #[test]
+    fn an_interrupt_with_nothing_running_answers_busy() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = jack_core::CancelToken::new();
+        let inbound = crate::herdr_launch::Inbound::new(tx, cancel.clone());
+
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let outcome = inbound.handle(jack_herdr::server::InboundFrame {
+            frame: jack_herdr::ClientFrame::Interrupt {
+                author: "alice".into(),
+                id: None,
+            },
+            reply: rtx,
+        });
+        assert_eq!(outcome, jack_herdr::server::InterruptOutcome::Idle);
+        match rrx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(jack_herdr::AgentFrame::Error { code, .. }) => assert_eq!(code, "busy"),
+            other => panic!("expected a busy error, got {other:?}"),
+        }
+        assert!(!cancel.is_cancelled(), "nothing was running to stop");
+    }
+
+    /// A `say` during a turn is refused `busy` and NOT queued — §5's code means "not now", and
+    /// queueing would start the turn later than the client was told.
+    #[test]
+    fn a_say_during_a_turn_is_refused_busy() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inbound = crate::herdr_launch::Inbound::new(tx, jack_core::CancelToken::new());
+        inbound.turn_started();
+
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        inbound.handle(jack_herdr::server::InboundFrame {
+            frame: jack_herdr::ClientFrame::Say {
+                author: "alice".into(),
+                text: "too soon".into(),
+                id: None,
+            },
+            reply: rtx,
+        });
+        match rrx.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(jack_herdr::AgentFrame::Error { code, .. }) => assert_eq!(code, "busy"),
+            other => panic!("expected a busy error, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused say is not also queued for later"
+        );
+    }
+
+    /// The normal path: an idle session QUEUES the prompt for the loop, and does not answer the
+    /// client itself (the turn's own frames are the answer).
+    #[test]
+    fn an_idle_say_is_queued_for_the_loop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inbound = crate::herdr_launch::Inbound::new(tx, jack_core::CancelToken::new());
+
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        inbound.handle(jack_herdr::server::InboundFrame {
+            frame: jack_herdr::ClientFrame::Say {
+                author: "alice".into(),
+                text: "run the tests".into(),
+                id: None,
+            },
+            reply: rtx,
+        });
+        let say = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the say is queued");
+        assert_eq!(say.text, "run the tests");
+        assert_eq!(say.author, "alice");
+        assert!(
+            rrx.try_recv().is_err(),
+            "a queued say answers with the turn's frames, not an ack"
+        );
     }
 }
