@@ -110,9 +110,11 @@ Then restart WSL: `wsl --shutdown`.
 Jack's memory node runs under a systemd user scope. Run this step only after systemd has finished booting (degraded returns). On slow hardware, for example a Linux disk
 on a spinning drive, WSL can log `/sbin/init failed to start within 10000ms`. The first command
 after a cold start then has no user session bus. Reduce boot work and keep the user session
-alive, as root inside Linux:
+alive, as root inside Linux. First wait until systemd has finished booting, or these commands fail
+with `Failed to connect to bus`:
 
 ```bash
+until systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'; do sleep 2; done
 systemctl mask snapd.service snapd.socket wsl-pro.service 2>/dev/null || true
 systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/<linux-user>
@@ -175,6 +177,16 @@ export JACK_RERANK_URL=https://<rerank-endpoint>        # base URL only
 export JACK_RERANK_KIND=tei
 export JACK_RERANK_MODEL=<rerank-model-id>
 
+# Or, to run without reranking, use this line instead of the three above:
+# export SAGE_RERANK_ENABLED=0
+
+# Memory judge: on a machine without a suitable GPU, turn the local judge off. Otherwise the
+# first turn downloads a local model runtime and runs the judge on the CPU.
+export JACK_SAGE_MEMORY_GATE=off
+
+# Recommended: semantic search over past conversations (uses the embeddings endpoint)
+export JACK_TRANSCRIPT_DENSE=1
+
 # If a cold start left no session bus, run the memory node without a systemd scope
 [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] || export JACK_SAGE_NODE_NO_SCOPE=1
 ```
@@ -196,17 +208,22 @@ Never put a key in a shared file, a command line or a script that others can rea
 ```bash
 mkdir -p ~/work && cd ~/work
 jack --trust-workspace
-jack vitals
 jack
 ```
 
+The first start is slower while the memory node initialises; later turns are faster. Jack starts
+its memory node with the session and stops it after the last session ends, so check its health
+**while a session is open**: in a second Ubuntu window, run `jack vitals`.
+
+Run Jack interactively for this first test. Driving it from PowerShell as `wsl ... jack -p "..."`
+can cut the prompt short (see Troubleshooting).
+
 **Check:**
-- `jack vitals` shows `node-reachable PASS`, and `embedder-dim PASS` if you configured
-  embeddings.
 - A first prompt that uses a tool works, for example: "List the files here and tell me the
   Linux kernel version."
-
-The first start takes longer while the memory node initialises. Later turns are faster.
+- `jack vitals` (with the session open) shows `node-reachable PASS`, and `embedder-dim PASS` if
+  you configured embeddings. A `transcript-vectors` warning right after install is normal; it
+  clears as you use Jack.
 
 ## 9. Daily use
 

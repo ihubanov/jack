@@ -94,8 +94,14 @@ export JACK_RERANK_URL=https://<rerank-endpoint>        # base URL only
 export JACK_RERANK_KIND=tei
 export JACK_RERANK_MODEL=<rerank-model-id>
 
+# Or, to run without reranking, use this line instead of the three above:
+# export SAGE_RERANK_ENABLED=0
+
 # Memory judge: the macOS bundle does not include the local judge (see below)
 export JACK_SAGE_MEMORY_GATE=off
+
+# Recommended: semantic search over past conversations (uses the embeddings endpoint)
+export JACK_TRANSCRIPT_DENSE=1
 ```
 
 Load it in every login shell:
