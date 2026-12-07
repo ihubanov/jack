@@ -231,8 +231,11 @@ fn a_run_parked_after_a_completed_turn_and_killed_writes_exactly_one_result_fram
     }
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
     }
+    // `wait()` on EVERY path, so the handle is never left a zombie (clippy::zombie_processes). A
+    // child `try_wait` already reaped answers from the cached status, so this costs nothing in the
+    // ordinary case and is the reaping call itself on the wedge path.
+    let status = status.or_else(|| child.wait().ok());
     drop(stdin);
 
     let seen = frames(&log);

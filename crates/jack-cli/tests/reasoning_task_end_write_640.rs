@@ -242,9 +242,7 @@ fn drive_in_env(home: &Path, gate: Option<&str>, extra: &[(&str, &str)]) -> (Vec
     }
     // Removed FIRST, then armed by `extra`: a switch this test does not name must never be inherited
     // from the shell running the suite, or a local export would silently change what it measures.
-    for key in ["JACK_REASONING_REWRITE_OUTCOME_GROUNDED"] {
-        command.env_remove(key);
-    }
+    command.env_remove("JACK_REASONING_REWRITE_OUTCOME_GROUNDED");
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -278,9 +276,8 @@ fn a_failed_task_writes_a_generation_the_next_run_reads() {
         "the run ended unproved with the switch on, so the rewrite must have been attempted. \
          stderr: {stderr1}"
     );
-    assert_eq!(
-        has_marker(&rows1, DECISION_MARKER),
-        false,
+    assert!(
+        !has_marker(&rows1, DECISION_MARKER),
         "a COLD scope has no live set, so the first run consults nothing and only writes"
     );
 

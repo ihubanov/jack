@@ -139,12 +139,9 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
-            let n = served;
-            served += 1;
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();

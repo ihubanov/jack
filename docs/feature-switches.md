@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-206 switches.
+207 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -100,6 +100,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_FIRST_SET_PROBE` | #153 | unset | # jack-config — the config & environment resolution seam This crate owns the *shape* of Jack's config-dir / settings-layer / env resolution — see doc… | none | run-ending or operator-only (never default) |
 | `JACK_FORWARD_INTENT_CONTINUE` | #596 | off | #596 a narrated plan is not a finished task. | none | experimental |
 | `JACK_FUNCTION_RESULT_CLEARING` | #187 | unset | JACK_FUNCTION_RESULT_CLEARING — the number of most-recent tool results always kept (P-18). | none | run-ending or operator-only (never default) |
+| `JACK_GATE_LOCAL_JUDGE` | #831 | on | The operator switch that stops the LOCAL judge deciding a write at all (#831). | #831 | experimental |
 | `JACK_GRAPH` | #609 | on | The graph pilot's one switch (#609): the planner split and the worker pool, together. | none | experimental |
 | `JACK_GRAPH_MAX_WORKERS` | #612 | 0 | #612 Stage 3 (RFC #609 §8) — N workers over one persisted graph. | none | run-ending or operator-only (never default) |
 | `JACK_GRAPH_PLANNER` | #609 | off | The pre-#609 planner knob. | none | experimental |
@@ -340,7 +341,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
 | `JACK_WEBSEARCH_HUNCH_PICK` | search picks judged correct, picker on vs off |
 
-### Experimental with a measurement recorded (5)
+### Experimental with a measurement recorded (6)
 
 The measurement exists but no promotion verdict does, so these stay opt-in.
 
@@ -348,6 +349,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | --- | --- |
 | `JACK_BASH_OBSERVE` | #696 |
 | `JACK_DYN_MEM_SUFFICIENCY_GATE` | conformance/ab/flag-gated/RESULTS.md |
+| `JACK_GATE_LOCAL_JUDGE` | #831 |
 | `JACK_POLL_BACKOFF` | #816 |
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |

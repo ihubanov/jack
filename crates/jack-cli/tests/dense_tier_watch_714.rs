@@ -71,20 +71,20 @@ fn text_provider() -> String {
             let Ok(mut sock) = stream else { break };
             let mut buf = [0u8; 65536];
             let _ = sock.read(&mut buf);
-            let sse = format!(
-                "event: message_start\n\
-                 data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+            // A plain literal: nothing in the body is interpolated, and single braces are what the
+            // JSON needs once `format!` stops collapsing `{{`.
+            let sse = "event: message_start\n\
+                 data: {\"type\":\"message_start\",\"message\":{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n\
                  event: content_block_start\n\
-                 data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+                 data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"index\":0}\n\n\
                  event: content_block_delta\n\
-                 data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"done\"}},\"index\":0}}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"},\"index\":0}\n\n\
                  event: content_block_stop\n\
-                 data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+                 data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
                  event: message_delta\n\
-                 data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n\
                  event: message_stop\n\
-                 data: {{\"type\":\"message_stop\"}}\n\n"
-            );
+                 data: {\"type\":\"message_stop\"}\n\n";
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n{}",

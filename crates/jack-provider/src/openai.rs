@@ -1023,6 +1023,24 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 }
             }
 
+            // #831: the hidden reasoning pass. This arm read `content` ONLY, so a reasoning model's
+            // scratchpad was dropped on this wire entirely — nothing downstream could see that the
+            // call had thought at all, and a call whose whole budget went into it arrived as a
+            // silent empty reply. Both spellings are read: `reasoning_content` is what the
+            // DeepSeek-shaped gateways send, `reasoning` is llama.cpp's (the `usage-requested.*`
+            // captures). Thinking stays display-only and is NOT folded into `blocks` (#T-24), but
+            // [`crate::AssistantTurn::thinking_chars`] counts it, which is what lets a caller name
+            // "the budget went to thinking" instead of reporting an empty answer as a verdict.
+            for key in ["reasoning_content", "reasoning"] {
+                if let Some(text) = payload[key].as_str() {
+                    if !text.is_empty() {
+                        self.pending.push_back(Ok(Event::ThinkingDelta {
+                            text: text.to_string(),
+                        }));
+                    }
+                }
+            }
+
             if let Some(calls) = payload["tool_calls"].as_array() {
                 for call in calls {
                     let index = call["index"].as_u64().unwrap_or(0);

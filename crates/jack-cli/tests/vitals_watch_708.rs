@@ -167,11 +167,8 @@ fn recall_gateway() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind model gateway");
     let addr = listener.local_addr().expect("model gateway addr");
     std::thread::spawn(move || {
-        let mut round = 0usize;
-        for stream in listener.incoming() {
+        for (n, stream) in listener.incoming().enumerate() {
             let Ok(mut sock) = stream else { break };
-            let n = round;
-            round += 1;
             std::thread::spawn(move || {
                 let _ = read_full_request(&mut sock);
                 let body = if n < RECALL_ROUNDS {

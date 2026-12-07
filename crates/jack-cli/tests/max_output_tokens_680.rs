@@ -82,12 +82,10 @@ impl Scripted {
         let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&bodies);
         std::thread::spawn(move || {
-            let mut n = 0usize;
-            for stream in listener.incoming() {
+            for (n, stream) in listener.incoming().enumerate() {
                 let Ok(mut sock) = stream else { break };
                 let seen = Arc::clone(&seen);
                 let body = script[n.min(script.len() - 1)].clone();
-                n += 1;
                 std::thread::spawn(move || {
                     let request = read_request_body(&mut sock);
                     if let Ok(text) = String::from_utf8(request) {

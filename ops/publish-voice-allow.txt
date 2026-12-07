@@ -25,6 +25,7 @@ crates/jack-provider/src/wire.rs	        ("anthropic-beta".into(), ANTHROPIC_BET
 crates/jack-sandbox/src/egress.rs	pub const DENYLIST: &[&str] = &["anthropic.com", "statsig.com", "sentry.io"];	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
 crates/jack-sandbox/src/egress.rs	pub const PURPOSE_INFERENCE: &str = "inference:anthropic-sdk-client";	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
 crates/jack-cli/src/main.rs	        .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2). Its position above the dispatch below is irrelevant to this pin (#431): the text is what is excused.
+crates/jack-cli/src/vitals.rs	            .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());	The SAME `ADAPTER_ANTHROPIC` default, one level deeper so the indent differs and the `main.rs` pin cannot cover it (#431). It is named only as the fallback for the vitals verdict-source row's provider read (#831); the value is still the wire adapter id, not prose (ruling 2).
 
 # ---------------------------------------------------------------------------------------------
 # jack-provider — the `AnthropicWire` adapter: protocol identifiers (#130 keep-list). Ruling 2

@@ -365,11 +365,8 @@ impl Gateway {
         let sink = Arc::clone(&requests);
         let gate = Arc::clone(&allowed);
         std::thread::spawn(move || {
-            let mut round = 0usize;
-            for stream in listener.incoming() {
+            for (n, stream) in listener.incoming().enumerate() {
                 let Ok(mut sock) = stream else { break };
-                let n = round;
-                round += 1;
                 let sink = Arc::clone(&sink);
                 let gate = Arc::clone(&gate);
                 std::thread::spawn(move || {

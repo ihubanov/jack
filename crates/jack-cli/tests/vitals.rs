@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 15] = [
+const CHECK_IDS: [&str; 17] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -64,6 +64,10 @@ const CHECK_IDS: [&str; 15] = [
     // #607: beside the judge rows, because a held backlog is what the gate leaves behind when the
     // judge cannot answer or scores a write under the accept threshold.
     "held-backlog",
+    // #831: the two rows that explain the backlog above — WHO settled the verdict, and HOW OFTEN
+    // it held. They sit beside it because they are the same subject at two distances.
+    "gate-verdict-source",
+    "gate-verdict-rate",
     "binary-not-replaced",
     "lesson-store-loads",
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
@@ -779,7 +783,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Thirteen SKIPs of fifteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Fifteen SKIPs of seventeen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `ceilings-clear-route` (#825)
@@ -793,7 +797,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // reason: a fresh `jack vitals` process runs no session, so it has no empty-stream counters.
     // `held-backlog` (#607) skips because there is no node to ask — and it must NEVER pass on that,
     // since a backlog nobody could read is exactly the silence #607 was filed about.
-    assert_eq!(report["skipped"], json!(13));
+    // `gate-verdict-source` and `gate-verdict-rate` (#831) skip with it: both read the same node, so
+    // with no node there is no arm to name and no window to count.
+    assert_eq!(report["skipped"], json!(15));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

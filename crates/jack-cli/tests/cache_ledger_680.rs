@@ -267,9 +267,11 @@ fn the_result_frame_carries_the_cache_breakdown() {
     // The result frame is the LAST `result` object on the stream.
     let result = stdout
         .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
-        .next_back()
+        .rfind(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+        })
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .unwrap_or_else(|| {
             panic!(
                 "no `result` frame on stdout, so the run's usage cannot be read.\nstatus: {:?}\n\
