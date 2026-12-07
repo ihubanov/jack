@@ -5181,6 +5181,11 @@ enum ReviewQueueCmd {
         /// tasks score differently here, so they can be swept apart.
         #[arg(long = "types", value_name = "TYPE[,TYPE]")]
         types: Option<String>,
+        /// Score the rows under both gate rules, reporting what each would settle (#831). Implies
+        /// a dry run: a replay only ever SCORES, so it can never write. `old` is the shipped local
+        /// judge alone, `new` is the main route with the judge at most a pre-filter.
+        #[arg(long = "gate", value_name = "old|new")]
+        gate: Option<GateArm>,
     },
 }
 
@@ -5199,6 +5204,7 @@ pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
             second_opinion,
             accept_on_second,
             types,
+            gate,
         } => {
             // The flags are rebuilt into the slash-command string the parser reads, so a clap
             // invocation and its `/review-queue rejudge …` twin go through exactly one parser.
@@ -5217,6 +5223,15 @@ pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
             }
             if let Some(types) = types {
                 line.push_str(&format!(" --types={types}"));
+            }
+            // The replay arm round-trips to the LOWER-case word the parser accepts, never the
+            // report's uppercase name: one spelling for input and output would not survive here.
+            if let Some(gate) = gate {
+                let arm = match gate {
+                    GateArm::Old => "old",
+                    GateArm::New => "new",
+                };
+                line.push_str(&format!(" --gate {arm}"));
             }
             line
         }
