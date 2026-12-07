@@ -243,7 +243,7 @@ pub struct VerificationSettings {
     /// the #600 behaviour byte-for-byte.
     pub maintenance_paths: Vec<String>,
     /// **#833: a CI run's own output is admissible evidence, and a run still going is WAITING.**
-    /// `JACK_VERIFY_CI_WAITING`, **OFF by default**.
+    /// `"JACK_VERIFY_CI_WAITING"`, **OFF by default**.
     ///
     /// The defect: a lane that dispatched a real `gh run watch` got twelve — on jack-core, up to
     /// forty-one — `Not verified yet` rounds on TRUE results, then the refusal budget ended the
