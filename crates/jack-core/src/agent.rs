@@ -9895,6 +9895,29 @@ impl Agent {
         if turns == 0 {
             return;
         }
+        // #837: a STATUS QUESTION is a read of current state, and it must not become graph work.
+        // The measured defect is a bare "Where are we now?" in a long session decompressed into
+        // four subtasks, ~315 tool calls and 22 minutes while the operator waited for a sentence
+        // they could have had from the transcript. So this refuses BEFORE any planner is spent, and
+        // the lead answers directly with its own read-only calls. The classifier is a pure word
+        // test (`dispatch::is_status_question`), so the refusal costs no model call.
+        //
+        // Placed here rather than after the budget checks because it is a property of the TURN,
+        // not of the graph: whether a re-plan budget remains has no bearing on whether this turn
+        // was ever a planning job. #767's mid-task interjection is the same shape and is covered by
+        // the same test — a "hold on, what is going on" is not a new plan either.
+        let asked = latest_user_task(messages);
+        if crate::dispatch::is_status_question(&asked) {
+            // Logged with the reason on BOTH answers, so an A/B can tell a turn the veto held back
+            // from a turn it never saw. The request is redacted and clipped: a debug line carries no
+            // key, and a long task folded into it would be the whole transcript.
+            let why = crate::redact::redact_for_log(&asked);
+            jack_provider::debug::log(&format!(
+                "status-question: action=suppressed reason=status-question request={:?}",
+                why.chars().take(80).collect::<String>()
+            ));
+            return;
+        }
         // Bounded: at most `PLANNER_TURNS_MAX` planner turns per run. Without this a stagnating
         // graph could spend an inference on every loop iteration.
         if self.planner_turns_spent() >= PLANNER_TURNS_MAX {

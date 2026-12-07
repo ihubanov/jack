@@ -583,6 +583,119 @@ pub fn asks_for_team(text: &str) -> bool {
     words(text).any(|word| WORDS.contains(&word.as_str()))
 }
 
+/// Whether the turn is a **status question** — a read of current state, not a piece of work
+/// (#837).
+///
+/// The measured defect: "Where are we now?" in a long session was split into a four-subtask graph
+/// and took 22 minutes, when the operator wanted an answer from the conversation in seconds. A
+/// status question is answered by reading, so it must not buy a planner split, a worker pool, or a
+/// graph.
+///
+/// Two directions, both deliberate:
+///
+/// - **Whole-word, lowercased, and anchored on the status noun or the question shape.** A bare
+///   "where" or "how" matches half of all requests, so every arm below names something that can
+///   only be about progress: a status noun (`status`, `progress`, `state`) or an interrogative
+///   *about the run* (`where are we`, `what happened`, `how far`).
+/// - **A work verb still wins.** "Where are we on the flaky test — fix it" is work; the caller
+///   checks this AFTER the explicit self-doing and team arms, and [`STATUS_WORK_WORDS`] refuses the
+///   asks a reader would expect to change something.
+#[must_use]
+pub fn is_status_question(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // A slash command is its own thing, and a greeting is `is_ack`'s.
+    if trimmed.starts_with('/') {
+        return false;
+    }
+    // "where are we now", "what happened while I was out", "how far did it get", "any progress"
+    const SHAPES: &[&str] = &[
+        "where are we",
+        "where is this",
+        "where did we",
+        "where do we stand",
+        "what happened",
+        "whats happening",
+        "what's happening",
+        "what is happening",
+        "how far",
+        "how is it going",
+        "how's it going",
+        "how are we",
+        "status check",
+        "any update",
+        "any progress",
+        "what is the status",
+        "what's the status",
+        "whats the status",
+        "current status",
+    ];
+    if SHAPES.iter().any(|shape| trimmed.contains(shape)) {
+        return !has_work_verb(trimmed);
+    }
+    // A status noun on its own is enough when the turn is shaped like a question — otherwise
+    // "update the status command" (work) would match its own noun.
+    const NOUNS: &[&str] = &["status", "progress", "state", "update"];
+    if !NOUNS.iter().any(|noun| words(trimmed).any(|w| w == *noun)) {
+        return false;
+    }
+    let asks = trimmed.ends_with('?')
+        || trimmed.split_whitespace().next().is_some_and(|first| {
+            matches!(
+                first.trim_end_matches(|c: char| !c.is_alphanumeric()),
+                "where" | "what" | "how" | "when" | "any" | "is" | "are" | "did" | "does"
+            )
+        });
+    asks && !has_work_verb(trimmed)
+}
+
+/// The verbs that make a status-shaped turn **work** rather than a read (#837): a reader saying
+/// "status" but asking for something to change. Word-bounded, so "restarted" does not match
+/// "start".
+fn has_work_verb(lower: &str) -> bool {
+    const WORK: &[&str] = &[
+        "fix",
+        "fixes",
+        "fixed",
+        "build",
+        "rebuild",
+        "implement",
+        "add",
+        "create",
+        "write",
+        "refactor",
+        "migrate",
+        "bump",
+        "remove",
+        "delete",
+        "drop",
+        "rename",
+        "deploy",
+        "ship",
+        "merge",
+        "rebase",
+        "start",
+        "restart",
+        "run",
+        "rerun",
+        "install",
+        "upgrade",
+        // `update` is deliberately ABSENT: it is the status NOUN in "any update", so listing it as
+        // a work verb made that shape cancel itself and the test caught it. "Update the status
+        // command to take a flag" still stays work — it is neither shape-matched nor question-
+        // shaped, so it never reaches this list.
+    ];
+    let tokens: Vec<String> = words(lower).collect();
+    WORK.iter().any(|verb| tokens.iter().any(|t| t == verb))
+        // An imperative "go on then" continues an announced step; it is not a status read.
+        || lower.contains("go ahead")
+        || lower.contains("carry on")
+        || lower.contains("continue")
+}
+
 /// Whether the user asked for the work to stay local. Such a turn still buys one judge call
 /// (spec :424) — the model's phrasing is not the decision.
 ///
@@ -921,12 +1034,21 @@ const WRITE_MARKERS: &[&str] = &[
     "switch",
 ];
 
+/// The `git` subcommands that only *report* state (#837). `checkout`, `switch`, `push` and `reset`
+/// are absent, and a write flag on a read subcommand (`git branch -d`) is caught by
+/// [`WRITE_MARKERS`], so the read is narrow in both directions.
+const GIT_STATUS_VERBS: &[&str] = &["status", "log", "diff", "branch", "show", "rev-parse"];
+
 /// Whether a shell call is a **read-only status check** — reading a CI job, a pipeline or an MR's
 /// state (#383). Exempting it keeps §11.5's purpose intact: looking at a job is not the work, so it
 /// is not a hand-off. The set is deliberately narrow: one command, a named `(program, area, verb)`
 /// triple or a status-shaped `curl`, and no write marker anywhere. A POST, a merge or a push
 /// through the same tool therefore still reaches the refusal.
-fn is_status_check(name: &str, input: &serde_json::Value) -> bool {
+///
+/// `pub(crate)` because the route miss guard asks the *same* question (#837): a read-only probe is
+/// looking at state, not re-implementing a skill's action, so the two sites must agree on what
+/// "read-only status" means rather than keeping two lists that can drift apart.
+pub(crate) fn is_status_check(name: &str, input: &serde_json::Value) -> bool {
     if !STATUS_SHELL_TOOLS.contains(&name) {
         return false;
     }
@@ -972,6 +1094,18 @@ fn status_segment(segment: &str) -> bool {
     }
     if program.eq_ignore_ascii_case("curl") {
         return is_status_curl(&tokens[1..]);
+    }
+    // #837: `git status|log|diff|branch` is looking at state, the same fact the CI/MR triples
+    // below encode. Checked as its own arm because `git` takes no `area` token, so the
+    // `(program, area, verb)` shape would read `status` as the area and the first option as the
+    // verb. `git switch`/`checkout`/`push` still refuse — they are in [`WRITE_MARKERS`].
+    if program.eq_ignore_ascii_case("git") {
+        let [_, verb, ..] = tokens.as_slice() else {
+            return false;
+        };
+        return GIT_STATUS_VERBS
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(verb));
     }
     let [_, area, verb, ..] = tokens.as_slice() else {
         return false;
@@ -1951,5 +2085,66 @@ mod tests {
             (key == "JACK_AUTODISPATCH").then(|| "off".to_string())
         });
         assert_eq!(off.mode, DispatchMode::Off);
+    }
+
+    // ---- #837: a status question is a read, not graph work ---------------------------------------
+
+    #[test]
+    fn every_status_question_shape_is_recognised() {
+        for text in [
+            "Where are we now?",
+            "where are we on this",
+            "what happened while I was out",
+            "What's happening with the fleet?",
+            "How far did it get?",
+            "how is it going",
+            "any progress?",
+            "Any update",
+            "what is the status",
+            "status check",
+            "Where do we stand on the runner",
+            "The status?",
+        ] {
+            assert!(is_status_question(text), "must read as status: {text}");
+        }
+    }
+
+    #[test]
+    fn work_does_not_become_a_status_read() {
+        // Each of these has a status noun but asks for something to CHANGE, so it stays work.
+        for text in [
+            "Where are we on the flaky test — fix it",
+            "Update the status command to take a flag",
+            "Implement a progress bar",
+            "Bump the version and rebuild",
+            "Restart the runner and rerun the suite",
+            "Go ahead and merge it",
+            "Where are we, then add a test for it",
+        ] {
+            assert!(!is_status_question(text), "must stay work: {text}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_request_is_not_a_status_question() {
+        for text in [
+            "Add a retry to the fetch path",
+            "The build is red",
+            "",
+            "/status",
+            "cool",
+        ] {
+            assert!(!is_status_question(text), "must not match: {text}");
+        }
+    }
+
+    #[test]
+    fn the_status_noun_alone_is_not_enough() {
+        // The noun only counts when the turn is question-shaped, so a statement carrying "status"
+        // does not slip through.
+        assert!(is_status_question("status?"));
+        assert!(!is_status_question("the status field is a string"));
+        // ... whereas an interrogative opener plus the noun does.
+        assert!(is_status_question("what is the current status"));
     }
 }
