@@ -1020,6 +1020,7 @@ dependencies = [
  "icu_properties",
  "icu_properties_data",
  "icu_provider",
+ "jack-herdr",
  "jack-tools",
  "reqwest",
  "serde",

@@ -30,6 +30,9 @@ remote-transport = [
 
 [dependencies]
 jack-tools.workspace = true
+# #853: the shared-view co-drive seam is hosted by jack-herdr (beside the pane bridge); this
+# crate calls it once per bridged tool call, so it is a plain, non-optional edge.
+jack-herdr = { path = "../jack-herdr" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

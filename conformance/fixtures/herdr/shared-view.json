@@ -1,0 +1,82 @@
+{
+  "_": "herdr-web shared-view routes, for #853. The reply shapes are the bridge's own; the transcript replays one co-drive attach and one exclusive attach against a stub that answers the same bytes.",
+  "captured_against": "herdr-web bridge over loopback, routes /api/share, /api/input-lock and the pane file it writes",
+  "pane_file": {
+    "path": "<XDG_RUNTIME_DIR|/run/user/<uid>|/tmp>/herdr-web/panes/<encodeURIComponent(pane_id)>.json",
+    "mode": "0600",
+    "body": { "pane_id": "w1:p2", "token": "PASTE-FREE-TOKEN", "url": "http://127.0.0.1:7878" },
+    "note": "A delivery path, not a protocol: the token stays off a command line because a pane's scrollback is a leak. An absent or unparseable file, or a dead url, is 'no shared view', never an error."
+  },
+  "routes": {
+    "GET /api/share?pane_id=": {
+      "closed": { "running": false, "cdp_gate_port": null },
+      "open_co_drive": { "running": true, "display": 52, "cdp_gate_port": 9452, "cdp_mode": "co-drive", "iframe_url": "/view/52" },
+      "open_exclusive": { "running": true, "display": 52, "cdp_gate_port": 9452, "cdp_mode": "exclusive", "iframe_url": "/view/52" },
+      "note": "Read-only. cdp_gate_port is the input-lock GATE, never the browser's raw debug port."
+    },
+    "POST /api/share": {
+      "request": { "pane_id": "w1:p2", "action": "browser" },
+      "reply": { "ok": true, "display": 52, "cdp_gate_port": 9452, "cdp_mode": "co-drive" },
+      "note": "action=browser starts a View. pane_id travels in the BODY: the route is pane-scoped."
+    },
+    "GET /api/input-lock?pane_id=": {
+      "free": { "owner": null, "label": null, "since": null, "expires": null },
+      "held_by_user": { "owner": "user", "label": "alice", "since": 1764300000000, "expires": 1764300030000 }
+    },
+    "POST /api/input-lock": {
+      "claim": { "request": { "action": "claim", "owner": "agent", "label": "jack", "ttl_ms": 30000 }, "reply": { "ok": true, "state": { "owner": "agent", "label": "jack" } } },
+      "claim_refused": { "status": 409, "reply": { "ok": false, "state": { "owner": "user", "label": "alice" } } },
+      "heartbeat": { "request": { "action": "heartbeat", "owner": "agent", "ttl_ms": 30000 }, "reply": { "ok": true } },
+      "release": { "request": { "action": "release", "owner": "agent" }, "reply": { "ok": true } }
+    }
+  },
+  "transcript": [
+    {
+      "case": "co-drive, View already up, user holds the lock",
+      "exchanges": [
+        { "method": "GET", "path": "/api/share?pane_id=w1%3Ap2&token=…", "reply": "open_co_drive" },
+        { "method": "GET", "path": "/api/input-lock?pane_id=w1%3Ap2&token=…", "reply": "held_by_user" }
+      ],
+      "injected": { "cdpEndpoint": "http://127.0.0.1:9452" },
+      "posts": 0,
+      "note": "No claim and no heartbeat: the user's own renewals are the only ones that matter."
+    },
+    {
+      "case": "co-drive, View closed, the call asked to share",
+      "exchanges": [
+        { "method": "GET", "path": "/api/share?pane_id=w1%3Ap2&token=…", "reply": "closed" },
+        { "method": "POST", "path": "/api/share?token=…", "body": { "pane_id": "w1%3Ap2", "action": "browser" }, "reply": "POST /api/share" }
+      ],
+      "injected": { "cdpEndpoint": "http://127.0.0.1:9452" }
+    },
+    {
+      "case": "exclusive, View up, lock free",
+      "exchanges": [
+        { "method": "GET", "path": "/api/share?pane_id=w1%3Ap2&token=…", "reply": "open_exclusive" },
+        { "method": "POST", "path": "/api/input-lock?pane_id=w1%3Ap2&token=…", "body": "claim", "reply": "claim" },
+        { "method": "POST", "path": "/api/input-lock?pane_id=w1%3Ap2&token=…", "body": "heartbeat", "reply": "heartbeat" }
+      ],
+      "injected": { "cdpEndpoint": "http://127.0.0.1:9452" },
+      "at_session_end": [
+        { "method": "POST", "path": "/api/input-lock?pane_id=w1%3Ap2&token=…", "body": "release", "reply": "release" }
+      ]
+    },
+    {
+      "case": "exclusive, lock held by the user — attach anyway",
+      "exchanges": [
+        { "method": "GET", "path": "/api/share?pane_id=w1%3Ap2&token=…", "reply": "open_exclusive" },
+        { "method": "POST", "path": "/api/input-lock?pane_id=w1%3Ap2&token=…", "body": "claim", "reply": "claim_refused" }
+      ],
+      "injected": { "cdpEndpoint": "http://127.0.0.1:9452" },
+      "note": "409 is not a failure to attach: the gate answers 423 until the lock frees, and the note says so."
+    }
+  ],
+  "no_ops": [
+    "no $HERDR_PANE_ID",
+    "JACK_HERDR_SHARED_VIEW=0|false|no|off",
+    "no pane file for the pane",
+    "a pane file whose url is not listening",
+    "platform android or ios",
+    "any tool not ending __create_session"
+  ]
+}
