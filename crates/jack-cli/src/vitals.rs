@@ -1374,6 +1374,16 @@ pub(crate) fn record_managed_judge_url(node_addr: &str, url: &str) {
 /// that passed, and it is not a failure either.
 pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::ManagedJudgeAnswers;
+    // An operator who took the local judge away (`JACK_GATE_LOCAL_JUDGE=off`, #831/#864) does not
+    // want this probe to start one: probing has to load the model to answer, and on a host with no
+    // GPU that is a CPU load the operator has already said they do not want. SKIP rather than PASS,
+    // because nothing was measured — #217's rule again.
+    if crate::sage::GateLocalJudge::from_env() == crate::sage::GateLocalJudge::Off {
+        return Check::skip(
+            expectation,
+            "the local judge is off for this install (JACK_GATE_LOCAL_JUDGE=off), so it was not              probed and nothing was loaded",
+        );
+    }
     // An operator-named judge is `check_judge`'s to measure. Measuring it here too would report the
     // same fault twice under a name that promises an engine it is not.
     if jack_dynmem::judge_config().configured {
@@ -2791,6 +2801,47 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #864: with the local judge switched off this check must not probe. Probing loads the model
+    /// to answer, so on a GPU-less host it is a CPU load the operator has already declined.
+    ///
+    /// The proof it did not probe is that it returns BEFORE resolving a config home: the arm is
+    /// driven with `None` and still SKIPs with this reason, where the unswitched arm with the same
+    /// `None` skips about the missing home. SKIP in both cases, never PASS — nothing was measured.
+    #[test]
+    fn the_managed_judge_is_not_probed_when_the_local_judge_is_off() {
+        // The variable is process-wide, so arms that touch it serialise here.
+        static ENV_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _slot = ENV_SLOT.lock().unwrap_or_else(|poison| poison.into_inner());
+
+        std::env::set_var(crate::sage::GATE_LOCAL_JUDGE_ENV, "off");
+        let off = check_managed_judge(None);
+        std::env::remove_var(crate::sage::GATE_LOCAL_JUDGE_ENV);
+        let on = check_managed_judge(None);
+
+        // Off: a SKIP that says why, and says nothing was loaded.
+        assert_eq!(off.level, Level::Skip, "{}", off.evidence);
+        assert_eq!(off.expectation, Expectation::ManagedJudgeAnswers);
+        assert!(
+            off.evidence.contains("JACK_GATE_LOCAL_JUDGE=off"),
+            "{}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains("nothing was loaded"),
+            "{}",
+            off.evidence
+        );
+
+        // The control: switched back on, the same call gets past the switch and as far as the
+        // config home, so the arm above really short-circuited rather than both being SKIPs.
+        assert!(on.evidence.contains("no config home"), "{}", on.evidence);
+        assert!(
+            !on.evidence.contains("JACK_GATE_LOCAL_JUDGE"),
+            "{}",
+            on.evidence
+        );
+    }
 
     #[test]
     fn parse_url_reads_host_port_and_target() {
