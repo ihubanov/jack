@@ -390,6 +390,13 @@ pub enum ConsentSignal {
     Classifier,
     /// Hunch answered, but in the unsure band: doubtful, so the turn stops.
     LowConfidence,
+    /// No judge is armed at all — not a doubt, a CONFIGURATION. The classifier cannot be consulted,
+    /// so the reply falls through to the phrase rule and [`decide`]: an announcement is still
+    /// nudged, and the phrase list above has already answered where it can. Distinguishing this
+    /// from [`Self::ClassifierFailed`] is #863's second half — treating a missing judge as doubt
+    /// stopped every narration-only turn on a plain interactive lane, which is the very defect
+    /// #767 exists for.
+    Unarmed,
     /// Hunch was armed and did not answer — an outage. Doubtful, so the turn stops.
     ClassifierFailed,
     /// Nothing asked the user: the announced step is still owed.
@@ -404,17 +411,19 @@ impl ConsentSignal {
             Self::Phrase => "phrase",
             Self::Classifier => "classifier",
             Self::LowConfidence => "low-confidence",
+            Self::Unarmed => "unarmed",
             Self::ClassifierFailed => "classifier-failed",
             Self::None => "none",
         }
     }
 
-    /// Whether this signal stops the turn. Everything but [`Self::None`] does, which is #863's
-    /// doubt rule in one place: a misclassification toward stopping costs the user one message,
-    /// one toward continuing bypasses consent.
+    /// Whether this signal stops the turn. Everything but [`Self::None`] does, **except
+    /// [`Self::Unarmed`]**: with no judge armed there is nothing to doubt, so the phrase/announce
+    /// rule decides. Where a judge WAS armed, doubt still stops — a misclassification toward
+    /// stopping costs the user one message, one toward continuing bypasses consent.
     #[must_use]
     pub fn stops(self) -> bool {
-        self != Self::None
+        !matches!(self, Self::None | Self::Unarmed)
     }
 }
 
@@ -488,8 +497,11 @@ pub fn decide_interactive(text: &str, open_objectives: bool) -> Decision {
 /// The phrase list answers for free when it can. Otherwise one small low-effort call decides, and
 /// every way that call can go wrong lands on a stop:
 ///
-/// - no transport armed → [`ConsentSignal::ClassifierFailed`], a stop. Doubt does not nudge;
-/// - the call returned nothing (unreachable, non-2xx, timeout) → [`ConsentSignal::ClassifierFailed`];
+/// - no transport armed → [`ConsentSignal::Unarmed`], which does NOT stop: nothing is in doubt, so
+///   the phrase rule and [`decide`] answer and a plain announcement is still nudged (see
+///   [`ConsentSignal::Unarmed`] for why a missing judge is not a doubt);
+/// - the call returned nothing (unreachable, non-2xx, timeout) → [`ConsentSignal::ClassifierFailed`],
+///   a stop — here a judge WAS armed, so silence is a fault;
 /// - an answer inside [`jack_dynmem::is_unsure`]'s band → [`ConsentSignal::LowConfidence`];
 /// - below [`crate::dispatch::JUDGE_BAR`] but outside the band → [`ConsentSignal::None`] — the one
 ///   case that nudges, and it took a committed model answer to get there.
@@ -501,7 +513,7 @@ pub async fn classify_consent(
         return ConsentSignal::Phrase;
     }
     let Some(judge) = judge else {
-        return ConsentSignal::ClassifierFailed;
+        return ConsentSignal::Unarmed;
     };
     // Only the final paragraph: the older part of a long report is already settled, and giving the
     // judge the whole reply lets a question higher up outweigh the clause that ends the turn.
@@ -1115,11 +1127,10 @@ mod tests {
         // #863 item 2: a wrong nudge acts without consent; a missed one costs a message. So each
         // doubt below must STOP.
         let text = "The runner is thrashing and the cost doubled.";
-        // No transport armed at all.
-        assert_eq!(
-            classify_consent(text, None).await,
-            ConsentSignal::ClassifierFailed
-        );
+        // No transport armed at all: NOT a doubt, a configuration — nothing was asked, so nothing
+        // can have failed. This is what keeps a plain narration-only turn nudged (#767).
+        assert_eq!(classify_consent(text, None).await, ConsentSignal::Unarmed);
+        assert!(!ConsentSignal::Unarmed.stops());
         // Armed and unreachable.
         assert_eq!(
             classify_consent(text, Some(dyn_judge(&FakeJudge(None)))).await,
@@ -1136,9 +1147,9 @@ mod tests {
             classify_consent(text, Some(dyn_judge(&FakeJudge(Some(unsure))))).await,
             ConsentSignal::LowConfidence
         );
-        // And each of those really ends the turn.
+        // Every ARMED doubt really ends the turn. `None` is excluded on purpose: unarmed is a
+        // configuration, not a doubt, and falls through to the phrase rule.
         for judge in [
-            None,
             Some(dyn_judge(&FakeJudge(None))),
             Some(dyn_judge(&FakeJudge(Some(unsure)))),
         ] {
@@ -1146,6 +1157,33 @@ mod tests {
             assert_eq!(intent.decision, Decision::End, "doubt must stop");
             assert!(intent.signal.stops());
         }
+    }
+
+    /// #863 second half: an UNARMED lane is a configuration, not a doubt.
+    ///
+    /// No judge armed must not stop a narration-only turn — that is the #767 defect the fix could
+    /// have re-introduced, and it is what a plain interactive lane looks like. The phrase rule
+    /// still answers first, so an actual offer is still a stop.
+    #[tokio::test]
+    async fn an_unarmed_lane_still_nudges_an_announcement() {
+        let intent = decide_interactive_asked("I'll now run the test suite.", true, None).await;
+        assert_eq!(intent.signal, ConsentSignal::Unarmed);
+        assert!(!intent.signal.stops());
+        assert_eq!(
+            intent.decision,
+            Decision::Continue,
+            "an announcement continues"
+        );
+
+        // The phrase rule still wins unarmed: an offer is a stop with no judge to ask.
+        let offer = decide_interactive_asked("Say the word and I'll dig in.", true, None).await;
+        assert_eq!(offer.signal, ConsentSignal::Phrase);
+        assert_eq!(offer.decision, Decision::End);
+
+        // And a completion still ends it.
+        let done =
+            decide_interactive_asked("The task is complete. I'll summarize.", true, None).await;
+        assert_eq!(done.decision, Decision::End);
     }
 
     #[tokio::test]
