@@ -14,8 +14,7 @@ own settings.
 
 - 64-bit Windows 10 22H2 (build 19045) or Windows 11, with virtualization enabled in firmware.
 - 16 GB RAM is comfortable; 8 GB works with a smaller WSL memory cap.
-- About 10 GB free per account on the drive that will hold the Linux disk (it can be a second
-  drive).
+- About 10 GB free per account on the system drive, or on another drive you choose in step 4.
 - An OpenAI-compatible **model endpoint** Jack can reach (a hosted API or your own server).
   Jack runs no language model locally in this setup.
 - Optional but recommended: an OpenAI-compatible **embeddings endpoint**, and a TEI-compatible
@@ -67,12 +66,15 @@ wsl --set-default-version 2
 
 ## 4. Create the Linux system for this account
 
-Sign in as the Windows user who will use Jack (or run as that user). Pick a folder on a drive
-with space:
+Sign in as the Windows user who will use Jack (or run as that user):
 
 ```powershell
-wsl --install -d Ubuntu-24.04 --location D:\WSL\<windows-user>\Ubuntu-24.04 --no-launch
+wsl --install -d Ubuntu-24.04 --no-launch
 ```
+
+This puts the Linux disk in your Windows profile on the system drive. If that drive is short of
+space, add `--location <folder>` to place it elsewhere, for example
+`--location E:\WSL\Ubuntu-24.04`.
 
 Create a Linux user and make it the default. Run these as root inside the new system
 (`wsl -d Ubuntu-24.04 -u root`):
@@ -97,8 +99,9 @@ Optional, to cap the VM's resources: create `%UserProfile%\.wslconfig` in Window
 memory=8GB
 processors=4
 swap=4GB
-swapFile=D:\\WSL\\<windows-user>\\swap.vhdx
 ```
+
+(Add `swapFile=<path>\\swap.vhdx` only if you want the swap file on another drive.)
 
 Then restart WSL: `wsl --shutdown`.
 
