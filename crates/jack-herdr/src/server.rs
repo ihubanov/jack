@@ -97,15 +97,15 @@ pub enum InterruptOutcome {
 ///
 /// The same type serves both kinds — a `say` answers its `result`, an `interrupt` answers `busy` or
 /// nothing — because a reply is always "one frame, this connection", whichever it is.
-#[cfg(unix)]
+///
+/// Ungated: [`Inner`] holds an `Option` of this unconditionally, so the name has to resolve on every
+/// target even though only the unix serving path ever binds one.
 pub type InboundSender = Sender<InboundFrame>;
 
 /// Where a single answer goes: back down the socket the frame arrived on.
-#[cfg(unix)]
 pub type ReplySender = Sender<AgentFrame>;
 
 /// An inbound frame plus the channel back to the connection it arrived on.
-#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct InboundFrame {
     /// The client frame, already decoded (only routed kinds are ever sent).
@@ -121,6 +121,10 @@ struct Inner {
     session: String,
     /// #855: the destination for routed inbound frames; `None` means read-only serving, which is
     /// what `Server::bind` gives a caller that never calls [`Producer::route_inbound`].
+    ///
+    /// Gated with [`Producer::route_inbound`] (its only writer) so the Windows build does not carry
+    /// a field nothing there can read.
+    #[cfg(unix)]
     inbound: Mutex<Option<InboundSender>>,
 }
 
@@ -132,6 +136,7 @@ impl Producer {
                 subs: Mutex::new(Vec::new()),
                 agent,
                 session,
+                #[cfg(unix)]
                 inbound: Mutex::new(None),
             }),
         }
