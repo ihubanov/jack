@@ -13262,6 +13262,7 @@ fn gate86_ctrl_u_clears_to_the_line_start_only() {
     // (b) The sharp half: the kill stops AT the caret, so the text after it survives.
     const GONE: &str = "GONE_530";
     const KEEP: &str = "KEEP_530";
+    let draft = format!("{GONE}{KEEP}");
     for b in GONE.bytes().chain(KEEP.bytes()) {
         sess.send(&[b]);
     }
@@ -13271,10 +13272,63 @@ fn gate86_ctrl_u_clears_to_the_line_start_only() {
         sess.composer_row()
     );
     // One Left per char of `KEEP` parks the caret between `GONE_530` and `KEEP_530`.
-    for _ in 0..KEEP.len() {
-        sess.send(b"\x1b[D");
-        std::thread::sleep(Duration::from_millis(20));
+    //
+    // The arrows go in ONE write, and the placement is CONFIRMED before the kill rather than
+    // assumed. A lone `ESC[D` followed by a sleep is the flaky shape: on a loaded runner the parser
+    // can take the `ESC` on its own and the sequence is lost, leaving the caret at the end of the
+    // buffer — and there Ctrl-U correctly kills the whole line, which the assertions below read as
+    // "Ctrl-U ate the text after the caret" with `composer row = ""`. Measured on a full CI run;
+    // the same test passes in isolation, so it was the pacing and not the kill. A sentinel tells us
+    // where the caret really is (it dies with the prefix, so it changes no assertion), and the
+    // caret is corrected by however many chars it is off before the kill runs.
+    const MARK: char = '|';
+    let mut parked = false;
+    sess.send(&b"\x1b[D".repeat(KEEP.len()));
+    for _ in 0..6 {
+        sess.send(&[MARK as u8]);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row().contains(MARK)),
+            "the caret-placement sentinel never reached the composer; composer row = {:?}",
+            sess.composer_row()
+        );
+        let row = sess.composer_row();
+        let Some(mark_at) = row.find(MARK) else {
+            continue;
+        };
+        // The sentinel lands INSIDE the draft, so it can split either word and `find("KEEP_530")`
+        // then misses. Removing it again rebuilds the exact row, the draft's start is located in
+        // that, and the two indices give the caret's column regardless of where the split fell.
+        let rebuilt = row.replacen(MARK, "", 1);
+        let Some(draft_at) = rebuilt.find(&draft) else {
+            sess.send(&[0x7f]);
+            continue;
+        };
+        let col = mark_at as isize - draft_at as isize;
+        if col == GONE.len() as isize {
+            parked = true;
+            break;
+        }
+        // Wrong place: back the sentinel out, then move the caret by the error — right when it
+        // stopped short of the boundary (the arrows were lost), left when it overshot.
+        sess.send(&[0x7f]); // Backspace over the sentinel
+        await_or_block!(
+            sess.wait_until(|s| !s.composer_row().contains(MARK)),
+            "the placement sentinel could not be backed out for a retry; composer row = {:?}",
+            sess.composer_row()
+        );
+        let err = GONE.len() as isize - col;
+        if err > 0 {
+            sess.send(&b"\x1b[C".repeat(err as usize));
+        } else {
+            sess.send(&b"\x1b[D".repeat((-err) as usize));
+        }
     }
+    assert!(
+        parked,
+        "the caret never parked between the two words, so the kill below would measure the wrong \
+         thing (#530); composer row = {:?}",
+        sess.composer_row()
+    );
     sess.send(&[0x15]); // Ctrl-U
     await_or_block!(
         sess.wait_until(|s| !s.composer_row().contains(GONE)),
