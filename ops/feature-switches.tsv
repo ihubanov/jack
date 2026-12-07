@@ -61,6 +61,7 @@ JACK_EVIDENCE_TAG	experimental	off	none	tagged vs untagged findings judged corre
 JACK_FIRST_SET_PROBE	never	unset	none		a test probe name, not a product knob
 JACK_FORWARD_INTENT_CONTINUE	experimental	off	none	turns lost to a missed intent, on vs off	
 JACK_FUNCTION_RESULT_CLEARING	never	unset	none		a numeric keep count
+JACK_GATE_LOCAL_JUDGE	experimental	on	#831	rejects and held rows per swept batch, judge on vs off	the operator switch that stops the local judge deciding a write at all; only an explicit `off` changes anything and an unreadable value stays ON
 JACK_GRAPH	experimental	on	none	subtasks per turn and total wall clock, pilot vs serial	
 JACK_GRAPH_MAX_WORKERS	never	0	none		the worker cap
 JACK_GRAPH_PLANNER	experimental	off	none	planner inferences spent against subtask throughput	
