@@ -2847,7 +2847,10 @@ pub(crate) fn finish_tool_run(surface: &SageSurface) -> Result<jack_sage::Staged
 /// time-scoped observation — the record was `proposed` when sampled and can be committed by
 /// consensus moments later (job 177498 at sha 03556093: held at read-back, committed 0.086 s
 /// later). So the fallback states pending consensus, not review-queue vocabulary.
-#[cfg(any(feature = "live-transport", test))]
+///
+/// Gated with its only caller, [`settle_held_items`], which is `live-transport`-only: no test
+/// reaches it, so a `test`-inclusive gate would leave it dead in a default-feature test build.
+#[cfg(feature = "live-transport")]
 fn held_verdict_text(item: &jack_sage::HeldItem) -> String {
     let reason = item.reason.trim();
     if !reason.is_empty() {
@@ -4487,6 +4490,11 @@ impl GateLocalJudge {
     }
 
     /// Whether the pre-filter may fire at all.
+    ///
+    /// Gated with its only callers, [`gate_verdict_reasoned`] and [`gate_route_note`]: a
+    /// default-feature build compiles neither, so an ungated `armed` is dead code there under
+    /// `-D warnings`.
+    #[cfg(any(feature = "live-transport", test))]
     fn armed(self) -> bool {
         self == Self::On
     }
@@ -4627,7 +4635,11 @@ fn gate_route_note(
 }
 
 /// How a batch of held rows settled (#831).
-#[cfg(any(feature = "live-transport", test))]
+///
+/// Gated with its only producer, [`settle_held_items`] (`live-transport`-only) and its only
+/// consumer, [`SageMemorySink::settle_holds`]. A `test`-inclusive gate left it compiling with
+/// nothing to build it in a default-feature test build, i.e. dead code under `-D warnings`.
+#[cfg(feature = "live-transport")]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct HeldSettle {
     /// One verdict line per input row, in queue order: what it was settled on, or why it is held.
@@ -4649,7 +4661,11 @@ pub(crate) struct HeldSettle {
 /// The `local` score is the node's own `p_yes`; a row it never scored (`p_yes` of zero, or the
 /// judge could not be asked) carries none, so it cannot short-circuit to accept and goes to the
 /// main route like any other non-accept.
-#[cfg(any(feature = "live-transport", test))]
+///
+/// Gated with its only caller, [`SageMemorySink::settle_holds`] — also `live-transport`-only. The
+/// doc above claims a stub drives it, which is true of the `live-transport` test build; a
+/// default-feature test build still has no caller, so the gate must not admit `test`.
+#[cfg(feature = "live-transport")]
 fn settle_held_items(
     items: &[jack_sage::HeldItem],
     main: Option<&dyn Fn(&str) -> SecondOpinion>,
