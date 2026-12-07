@@ -700,6 +700,13 @@ do_self_test() {
   #     The neutral rewrites ("an arm64 CI host", "the operator's rule") are the intended landing
   #     place, so the negative block below keeps them GREEN — a later widen that reds the cure is a
   #     gate nobody can satisfy.
+  #
+  #     THE NICK IS NOT EXCUSED (supervisor ruling on !2055, 2026-12-07). "Keep the IRC look" means
+  #     keep the FORMAT — `[nick] > `, `<nick>`, `nick(+jack)`, the timestamp column — not the
+  #     operator's personal name: the product renders whatever nick the user configures, so the
+  #     fixtures carry a neutral one (`bob`/`alice`) and the format assertions stay exactly as
+  #     strict. An allowlist pin would silently re-adopt the personal name, so the name is a DENY
+  #     term and the fixture-shaped case below proves it.
   local t6="$tmp/names"; mkdir -p "$t6"
   for t_case in \
     'a.rs|// Measured on jetson-agx-orin at `0ed5cb571`.|operator host (arm64 CI host)|jetson-agx-orin' \
@@ -710,7 +717,8 @@ do_self_test() {
     'f.rs|// The measured failure (issue #768, KAIv2 `pptp-fix`).|internal deployment name|kaiv2' \
     'g.rs|// (`bin/` in squire, demobaza and thedotmack).|internal project name|demobaza' \
     'h.rs|// https://gitlab.example.com/dreamteam/jack/-/merge_requests/1150|the GitLab group|dreamteam' \
-    'i.rs|pub const OBSERVED_PROVIDER: &str = "beast-sage";|the internal downstream name (wire VALUE)|beast-sage'
+    'i.rs|pub const OBSERVED_PROVIDER: &str = "beast-sage";|the internal downstream name (wire VALUE)|beast-sage' \
+    'j.rs|        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");|the operator nick in a TEST FIXTURE|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)'
   do
     local f6="${t_case%%|*}"; local rest6="${t_case#*|}"
     t_line="${rest6%%|*}"; rest6="${rest6#*|}"
@@ -734,6 +742,8 @@ do_self_test() {
     '// https://gitlab.example.com/example-org/example-repo/-/merge_requests/1150' \
     '// the divisor is recomputed' \
     '// a survivor row' \
+    '        assert_eq!(nick(Some("bob"), Some("alice")), "bob");' \
+    '        assert_eq!(prompt_label("bob"), "[bob] > ");' \
     '// the archive is pruned'
   do
     rm -f "$t6"/*; printf '%s\n' "$t_line" > "$t6/ok.rs"

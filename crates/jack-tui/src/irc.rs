@@ -488,22 +488,22 @@ mod tests {
 
     #[test]
     fn nick_prefers_the_setting_then_the_username_then_the_fallback() {
-        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");
-        assert_eq!(nick(None, Some("sniffski")), "sniffski");
-        assert_eq!(nick(Some("   "), Some("sniffski")), "sniffski");
+        assert_eq!(nick(Some("bob"), Some("alice")), "bob");
+        assert_eq!(nick(None, Some("alice")), "alice");
+        assert_eq!(nick(Some("   "), Some("alice")), "alice");
         assert_eq!(nick(None, None), FALLBACK_NICK);
         // A personal name is never hard-coded: with nothing configured and no username, the
         // neutral fallback is used.
-        assert_ne!(nick(None, None), "ivo");
+        assert_ne!(nick(None, None), "bob");
     }
 
     #[test]
     fn the_prompt_is_the_short_bracketed_form_the_operator_asked_for() {
-        assert_eq!(prompt_label("ivo"), "[ivo] > ");
+        assert_eq!(prompt_label("bob"), "[bob] > ");
         // The continuation indent is exactly the label's width, so a wrapped buffer aligns.
         assert_eq!(
-            prompt_cont("ivo").chars().count(),
-            prompt_label("ivo").chars().count()
+            prompt_cont("bob").chars().count(),
+            prompt_label("bob").chars().count()
         );
     }
 
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn transcript_lines_match_the_mockup() {
-        assert_eq!(user_line("07:52:00Z", "ivo", "hey"), "[07:52] <ivo> hey");
+        assert_eq!(user_line("07:52:00Z", "bob", "hey"), "[07:52] <bob> hey");
         assert_eq!(
             assistant_line("07:52:00Z", "Hey! What are we working on?"),
             "[07:52] <jack> Hey! What are we working on?"
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn status_bar_fields_carry_the_session_name_and_id() {
-        assert_eq!(members_field("ivo"), "ivo(+jack)");
+        assert_eq!(members_field("bob"), "bob(+jack)");
         assert_eq!(
             session_field(Some("lane-738"), "5611b955"),
             "lane-738\u{b7}5611b955"

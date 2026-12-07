@@ -14248,7 +14248,7 @@ mod tests {
     async fn a_toxic_user_turn_keeps_its_band() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
         ui.set_theme(Theme::irc());
-        ui.set_nick("ivo");
+        ui.set_nick("bob");
         ui.emit(UiEvent::UserTurn {
             turn: 1,
             text: "fix the failing test".into(),
@@ -14258,7 +14258,7 @@ mod tests {
         let rows: Vec<&str> = screen.lines().collect();
         let user = rows
             .iter()
-            .position(|r| r.contains("<@ivo>") || r.contains("<ivo>"))
+            .position(|r| r.contains("<@bob>") || r.contains("<bob>"))
             .unwrap_or_else(|| panic!("the nick row is missing: \n{screen}"));
         let term = ui.terminal.lock().unwrap();
         let buf = term.backend().buffer();
@@ -17087,7 +17087,7 @@ mod tests {
     async fn a_set_status_survives_a_bar_whose_fields_fill_the_row() {
         let ui = TuiUi::new(TestBackend::new(52, 10));
         ui.set_theme(Theme::irc());
-        ui.set_nick("ivo");
+        ui.set_nick("bob");
         ui.set_session_label("a-session-label-long-enough-to-fill-the-barrow-771");
         ui.set_model("a-long-model-id/provider-name");
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
@@ -17108,7 +17108,7 @@ mod tests {
         let text = frame(&ui);
         let bar = text
             .lines()
-            .find(|line| line.contains("ivo(+jack)"))
+            .find(|line| line.contains("bob(+jack)"))
             .unwrap_or_else(|| panic!("the irc bar is not on screen:\n{text}"))
             .to_string();
         // The row still fits the frame.
@@ -17132,7 +17132,7 @@ mod tests {
         );
         // The identity fields the rule protects are intact — no field was cut mid-way.
         assert!(
-            bar.starts_with('[') && bar.contains("[ivo(+jack)]"),
+            bar.starts_with('[') && bar.contains("[bob(+jack)]"),
             "an identity field gave way before the status did (#771):\n{bar:?}"
         );
     }
@@ -17160,7 +17160,7 @@ mod tests {
     async fn irc_act_field_names_every_running_kind_and_drops_the_idle_ones() {
         let ui = TuiUi::new(TestBackend::new(140, 12));
         ui.set_theme(Theme::irc());
-        ui.set_nick("ivo");
+        ui.set_nick("bob");
         // A quiet session draws no `Act` field at all (#738's silence rule).
         assert!(
             !frame(&ui).contains("run:"),
@@ -17194,7 +17194,7 @@ mod tests {
         let busy = frame(&ui);
         let bar = busy
             .lines()
-            .find(|line| line.contains("ivo(+jack)"))
+            .find(|line| line.contains("bob(+jack)"))
             .unwrap_or_else(|| panic!("irc bar missing:\n{busy}"))
             .to_string();
         assert!(
@@ -17217,7 +17217,7 @@ mod tests {
         let quiet = frame(&ui);
         let bar = quiet
             .lines()
-            .find(|line| line.contains("ivo(+jack)"))
+            .find(|line| line.contains("bob(+jack)"))
             .unwrap_or_else(|| panic!("irc bar missing:\n{quiet}"))
             .to_string();
         assert!(
@@ -17252,17 +17252,17 @@ mod tests {
     fn irc_lead_width_offsets_both_the_click_and_the_parked_cursor() {
         let ui = TuiUi::new(TestBackend::new(60, 10));
         ui.set_theme(Theme::irc());
-        ui.set_nick("ivo");
+        ui.set_nick("bob");
         ui.set_composer("hello");
-        let lead = crate::irc::prompt_label("ivo").chars().count() as u16;
-        assert_eq!(lead, 8, "`[ivo] > ` is eight cells");
+        let lead = crate::irc::prompt_label("bob").chars().count() as u16;
+        assert_eq!(lead, 8, "`[bob] > ` is eight cells");
 
         // A click on the third character lands on index 3, not on whatever 2-cells would give.
         ui.click_composer(lead + 3);
         assert_eq!(
             ui.composer_cursor_col(),
             3,
-            "the click must step over the whole `[ivo] > ` label"
+            "the click must step over the whole `[bob] > ` label"
         );
 
         // A click INSIDE the label clamps to the start instead of going past the text's head.
