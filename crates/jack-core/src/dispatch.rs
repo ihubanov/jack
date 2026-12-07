@@ -921,12 +921,21 @@ const WRITE_MARKERS: &[&str] = &[
     "switch",
 ];
 
+/// The `git` subcommands that only *report* state (#837). `checkout`, `switch`, `push` and `reset`
+/// are absent, and a write flag on a read subcommand (`git branch -d`) is caught by
+/// [`WRITE_MARKERS`], so the read is narrow in both directions.
+const GIT_STATUS_VERBS: &[&str] = &["status", "log", "diff", "branch", "show", "rev-parse"];
+
 /// Whether a shell call is a **read-only status check** — reading a CI job, a pipeline or an MR's
 /// state (#383). Exempting it keeps §11.5's purpose intact: looking at a job is not the work, so it
 /// is not a hand-off. The set is deliberately narrow: one command, a named `(program, area, verb)`
 /// triple or a status-shaped `curl`, and no write marker anywhere. A POST, a merge or a push
 /// through the same tool therefore still reaches the refusal.
-fn is_status_check(name: &str, input: &serde_json::Value) -> bool {
+///
+/// `pub(crate)` because the route miss guard asks the *same* question (#837): a read-only probe is
+/// looking at state, not re-implementing a skill's action, so the two sites must agree on what
+/// "read-only status" means rather than keeping two lists that can drift apart.
+pub(crate) fn is_status_check(name: &str, input: &serde_json::Value) -> bool {
     if !STATUS_SHELL_TOOLS.contains(&name) {
         return false;
     }
@@ -972,6 +981,18 @@ fn status_segment(segment: &str) -> bool {
     }
     if program.eq_ignore_ascii_case("curl") {
         return is_status_curl(&tokens[1..]);
+    }
+    // #837: `git status|log|diff|branch` is looking at state, the same fact the CI/MR triples
+    // below encode. Checked as its own arm because `git` takes no `area` token, so the
+    // `(program, area, verb)` shape would read `status` as the area and the first option as the
+    // verb. `git switch`/`checkout`/`push` still refuse — they are in [`WRITE_MARKERS`].
+    if program.eq_ignore_ascii_case("git") {
+        let [_, verb, ..] = tokens.as_slice() else {
+            return false;
+        };
+        return GIT_STATUS_VERBS
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(verb));
     }
     let [_, area, verb, ..] = tokens.as_slice() else {
         return false;

@@ -475,6 +475,15 @@ pub fn should_guard(
     if command.is_empty() || command.contains(jack_perm_marker()) {
         return None;
     }
+    // #837: a read-only probe is looking at STATE, not re-implementing the skill's action. The
+    // miss guard exists for "you wrote the skill's recipe by hand again"; `glab mr view` or
+    // `git status` is the thing an operator asking "where are we?" needs answered in seconds, and
+    // refusing it was the measured defect. Deliberately the SAME predicate the #383 dispatch guard
+    // uses rather than a second list beside it — two lists would drift, and the two sites are
+    // asking one question.
+    if crate::dispatch::is_status_check(tool, input) {
+        return None;
+    }
     Some(command)
 }
 
