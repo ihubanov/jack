@@ -3149,124 +3149,458 @@ pub(crate) fn review_decide(
 /// As [`review_list`] / [`review_decide`], plus an unknown subcommand.
 pub(crate) fn review_report(args: &str) -> Result<String, String> {
     match parse_review_args(args)? {
-        ReviewAction::List => review_list(jack_sage::REVIEW_DEFAULT_LIMIT),
+        ReviewAction::List { limit } => review_list(limit),
         ReviewAction::Decide {
             decision,
             memory_id,
             note,
         } => review_decide(decision, &memory_id, &note),
-        ReviewAction::Rejudge { dry_run, limit } => review_rejudge(dry_run, limit),
+        ReviewAction::Rejudge {
+            dry_run,
+            limit,
+            batch,
+            pause_ms,
+        } => review_rejudge(dry_run, limit, batch, pause_ms),
     }
 }
 
-/// #798 item 4: settle the **unjudged** holds by replaying them through the operator decide path.
+/// #798 item 4: **re-ask the current judge** for every held row and settle each one on its answer.
 ///
-/// A hold whose reason is [`jack_sage::is_unjudged_hold`] was never judged: the judge was loading
-/// or absent when it arrived, and the node does not re-ask by itself. Those rows are the backlog.
-/// The sweep therefore ACCEPTS each one, which is the decision a judge would have had to reach for
-/// the record to commit, and which the node re-checks with its own built-in checks before applying.
+/// SAGE never re-judges a held row by itself. A row held while the judge was loading, or while it
+/// was throttled past the gate's deadline, therefore stays held for as long as nobody decides it —
+/// 1,400+ rows and 31 days on the operator's store. This sweep is the drain: it puts each row back
+/// in front of the judge that answers NOW and settles it the way that judge would have.
 ///
-/// Deliberately the decide path and never a resubmit: a resubmit re-enters the store's write path
-/// and would mint a second record for a memory that already exists, so the backlog would grow as it
-/// was drained. Scored holds (`p=…`) are left alone — a judge DID answer those, so "settle the
-/// unjudged" says nothing about them.
+/// The question is SAGE's own `lasting` question, quoted from its `internal/hunch/checks.go`
+/// (`sage-lasting/1`), because a re-judge answered against different wording settles the row on a
+/// standard the gate never applied. The verdict is read as a **probability**, from the same
+/// `logprobs` SAGE's own judge client reads, so the gate's thresholds apply unchanged:
+/// [`REJUDGE_ACCEPT_AT`] commits, [`REJUDGE_REJECT_BELOW`] rejects, and the band between them —
+/// where the gate itself would hold — stays held.
+///
+/// Rows are settled through the **operator decide path**, never a resubmit: a resubmit re-enters
+/// the store's write path and would mint a second record for a memory that already exists, so the
+/// backlog would grow as it was drained. The node re-runs its own built-in checks when it applies
+/// the decision, so a wrong accept is still caught there.
+///
+/// Three properties the sweep keeps:
+///
+/// * **Never floods the judge.** The judge serves one verdict at a time
+///   (`OLLAMA_NUM_PARALLEL=1`), so rows are judged one by one, a [`REJUDGE_PAUSE_MS`] pause follows
+///   each judgement, and rows go out in waves of `batch` with a blank line between them.
+/// * **Idempotent and resumable.** Nothing is held in memory between runs and a settled row leaves
+///   the queue, so re-running simply continues where this one stopped; `--limit` is how an operator
+///   stops early. A row the judge cannot answer is left exactly as it was, so a re-run retries it.
+/// * **A judge that is down is not an accept.** Where the judge does not answer — unreachable,
+///   timed out, or a reply carrying no verdict — the row stays held and says why. That is the
+///   fail-safe direction: the gate holds on doubt, and so does the drain.
 ///
 /// # Errors
 ///
-/// An unreadable queue, or a first-page read failure. A row whose own decision fails is reported in
-/// the summary rather than aborting the sweep, so one wedged id cannot strand the rest.
-pub(crate) fn review_rejudge(dry_run: bool, limit: usize) -> Result<String, String> {
+/// An unreadable queue, or a first-page read failure. A row whose own judge or decision call fails
+/// is reported in the summary rather than aborting the sweep, so one wedged row cannot strand the
+/// rest.
+pub(crate) fn review_rejudge(
+    dry_run: bool,
+    limit: usize,
+    batch: usize,
+    pause_ms: u64,
+) -> Result<String, String> {
     let client = review_client()?;
-    // `limit` bounds what is ACTED ON, not what is read: pages are fetched at the node's own size so
-    // a `--limit 5` over a queue of scored holds still finds five unjudged rows instead of scanning
-    // one page of five and giving up.
     let mut queue = client
         .queue(jack_sage::REVIEW_MAX_VISIBLE)
         .map_err(|err| err.to_string())?;
     let mut pages = 1;
+    // `limit` bounds what is ACTED ON, not what is read: pages are fetched at the node's own size so
+    // pages are walked until `limit` rows are in hand. The whole backlog can be read now, because
+    // only the first `limit` of it is judged.
     loop {
-        let gathered = queue
-            .items
-            .iter()
-            .filter(|item| jack_sage::is_unjudged_hold(&item.reason))
-            .count();
-        if gathered >= limit || !queue.has_more() || pages >= MAX_REVIEW_QUEUE_PAGES {
+        if queue.items.len() >= limit || pages >= MAX_REVIEW_QUEUE_PAGES {
             break;
         }
         let Some(cursor) = queue.next_cursor.clone().filter(|c| !c.is_empty()) else {
             break;
         };
-        let page = client
-            .queue_page(jack_sage::REVIEW_MAX_VISIBLE, Some(&cursor))
-            .map_err(|err| err.to_string())?;
+        let page = if dry_run {
+            client.queue_page(jack_sage::REVIEW_MAX_VISIBLE, Some(&cursor))
+        } else {
+            // A dry run only PRINTS, so pages past the first are only read from the node.
+            client.queue_page(jack_sage::REVIEW_MAX_VISIBLE, Some(&cursor))
+        }
+        .map_err(|err| err.to_string())?;
         queue.items.extend(page.items);
         queue.next_cursor = page.next_cursor;
         pages += 1;
     }
-    let unjudged: Vec<&jack_sage::HeldItem> = queue
-        .items
-        .iter()
-        .filter(|item| jack_sage::is_unjudged_hold(&item.reason))
-        .take(limit)
-        .collect();
-    if unjudged.is_empty() {
-        return Ok(format!(
-            "review-queue rejudge: nothing to settle — no unjudged hold among the {} held row(s) \
-             read",
+    let target = judge_target();
+    let mut out = match &target {
+        Ok(judge) => format!(
+            "review-queue rejudge{}: judge {}, accept at p>={REJUDGE_ACCEPT_AT}, reject below \
+             {REJUDGE_REJECT_BELOW}, hold between",
+            if dry_run { " (dry run)" } else { "" },
+            judge.url
+        ),
+        Err(err) => format!(
+            "review-queue rejudge{}: no judge — every row stays held ({err})",
+            if dry_run { " (dry run)" } else { "" }
+        ),
+    };
+    if let Ok(judge) = &target {
+        // The node reports no backlog TOTAL, only a page `count`, so this says what was READ off the
+        // pages walked — never `queue.count`, which is one page's size and would understate a large
+        // store as if that were all there is. Unread rows are named when a cursor remains.
+        let more = if queue.next_cursor.is_some() {
+            ", more remain unread"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n  judge model {} · {} row(s) read{more}, judging at most {limit} · batches of \
+             {batch}, {pause_ms} ms apart",
+            judge.model,
             queue.items.len()
         ));
     }
-    if dry_run {
-        let mut out = format!(
-            "review-queue rejudge (dry run): {} unjudged hold(s) would be accepted, {} left alone",
-            unjudged.len(),
-            queue.items.len() - unjudged.len()
-        );
-        for item in &unjudged {
-            out.push_str(&format!("\n  {}  {}", item.memory_id, item.reason.trim()));
-        }
-        out.push_str("\nno decision was written (drop --dry-run to apply)");
+
+    let mut tally = RejudgeTally::default();
+    let rows: Vec<&jack_sage::HeldItem> = queue.items.iter().take(limit).collect();
+    if rows.is_empty() {
+        out.push_str("\n  nothing is held — there is nothing to re-judge");
         return Ok(out);
     }
-    let mut accepted = 0usize;
-    let mut failed: Vec<String> = Vec::new();
-    for item in &unjudged {
-        match client.decide(
-            &item.memory_id,
-            jack_sage::ReviewDecision::Accept,
-            REJUDGE_NOTE,
-        ) {
-            Ok(_) => accepted += 1,
-            Err(err) => failed.push(format!("{}: {err}", item.memory_id)),
-        }
-    }
-    let mut out = format!(
-        "review-queue rejudge: accepted {accepted} of {} unjudged hold(s)",
-        unjudged.len()
+    settle_rows(
+        &rows,
+        target.as_ref().ok(),
+        dry_run,
+        batch,
+        pause_ms,
+        REJUDGE_JUDGE_TIMEOUT,
+        &mut out,
+        &mut tally,
+        &|id, decision, note| {
+            client
+                .decide(id, decision, note)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
     );
-    if !failed.is_empty() {
-        out.push_str(&format!(", {} failed:", failed.len()));
-        for line in &failed {
-            out.push_str(&format!("\n  {line}"));
-        }
+
+    out.push_str(&format!("\n{}", tally.summary(dry_run, rows.len())));
+    if !dry_run {
+        // The node applies a decision on its next voter tick, so the queue is not expected to shrink
+        // during the sweep; say so rather than letting an unchanged re-list look like a no-op.
+        out.push_str(
+            "\nthe node applies these on its next voter tick — re-list shortly to confirm",
+        );
+    } else {
+        out.push_str("\nno decision was written (drop --dry-run to apply)");
     }
-    // The node applies a decision on its next voter tick, so the queue is not expected to shrink
-    // during the sweep; say so rather than letting an unchanged re-list look like a no-op.
-    out.push_str("\nthe node applies these on its next voter tick — re-list shortly to confirm");
     Ok(out)
 }
 
-/// The note written on every `rejudge` acceptance, so a settled row says why it was settled.
-const REJUDGE_NOTE: &str =
-    "settled by `jack --sage-review rejudge`: held while the judge could not \
-                             answer, never judged";
+/// Settle the rows, in waves, one at a time, writing the log as it goes.
+///
+/// Split from [`review_rejudge`] so a stub judge and a recording decision callback can drive it
+/// without a node or a process-wide environment. Everything load-bearing is here: the per-row
+/// verdict handling, the "unjudgeable stays held" rule, the wave/pause pacing, and the counting.
+#[allow(clippy::too_many_arguments)]
+fn settle_rows(
+    rows: &[&jack_sage::HeldItem],
+    target: Option<&JudgeTarget>,
+    dry_run: bool,
+    batch: usize,
+    pause_ms: u64,
+    timeout: std::time::Duration,
+    out: &mut String,
+    tally: &mut RejudgeTally,
+    decide: &dyn Fn(&str, jack_sage::ReviewDecision, &str) -> Result<(), String>,
+) {
+    for (wave, chunk) in rows.chunks(batch.max(1)).enumerate() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let first = wave * batch.max(1);
+        out.push_str(&format!(
+            "  wave {}: rows {}-{} of {}",
+            wave + 1,
+            first + 1,
+            first + chunk.len(),
+            rows.len()
+        ));
+        for item in chunk {
+            let label = row_label(item);
+            let Some(judge) = target else {
+                tally.still_held += 1;
+                out.push_str(&format!("\n    HELD    {label} — no judge"));
+                continue;
+            };
+            // The judge is asked about the row's own text; a row the node cannot decrypt has
+            // nothing to ask about, so it is left alone rather than judged on its metadata.
+            let Some(content) = judgeable_text(item) else {
+                tally.still_held += 1;
+                out.push_str(&format!(
+                    "\n    HELD    {label} — the content is unavailable"
+                ));
+                continue;
+            };
+            match ask_judge(judge, &content, timeout) {
+                RejudgeVerdict::Unjudged(why) => {
+                    tally.still_held += 1;
+                    out.push_str(&format!("\n    HELD    {label} — {why}"));
+                }
+                RejudgeVerdict::Scored(p) => {
+                    let Some(decision) = settle_for(p) else {
+                        tally.still_held += 1;
+                        out.push_str(&format!(
+                            "\n    HELD    {label} — p={p:.2} is in the gate's hold band"
+                        ));
+                        continue;
+                    };
+                    if dry_run {
+                        count(tally, decision);
+                        out.push_str(&format!(
+                            "\n    would-{:<7} {label} — p={p:.2}",
+                            decision.as_str()
+                        ));
+                    } else {
+                        match decide(&item.memory_id, decision, &settle_note(decision, p)) {
+                            Ok(()) => {
+                                count(tally, decision);
+                                out.push_str(&format!(
+                                    "\n    {:<7} {label} — p={p:.2}",
+                                    decision.as_str().to_uppercase()
+                                ));
+                            }
+                            Err(err) => {
+                                tally.failed += 1;
+                                out.push_str(&format!(
+                                    "\n    FAILED  {label} — {}: {err}",
+                                    decision.as_str()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if pause_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            }
+        }
+    }
+}
+
+/// What one sweep did, so the summary is counted once and worded in one place.
+#[derive(Debug, Default)]
+struct RejudgeTally {
+    /// Rows the judge accepted (or would accept, on a dry run).
+    accepted: usize,
+    /// Rows the judge rejected (or would reject, on a dry run).
+    rejected: usize,
+    /// Rows left held: the judge could not answer, or its score was in the gate's hold band.
+    still_held: usize,
+    /// Rows whose own decision call failed.
+    failed: usize,
+}
+
+impl RejudgeTally {
+    /// The summary line. A dry run says so, or the counts would read as already applied.
+    fn summary(&self, dry_run: bool, considered: usize) -> String {
+        let mark = if dry_run { " (dry run)" } else { "" };
+        format!(
+            "summary{mark}: {} accepted, {} rejected, {} still held, {} failed — of {considered} \
+             considered",
+            self.accepted, self.rejected, self.still_held, self.failed
+        )
+    }
+}
+
+/// Count one settled row.
+fn count(tally: &mut RejudgeTally, decision: jack_sage::ReviewDecision) {
+    match decision {
+        jack_sage::ReviewDecision::Accept => tally.accepted += 1,
+        jack_sage::ReviewDecision::Reject => tally.rejected += 1,
+    }
+}
+
+/// The decision a probability settles on, or `None` for the gate's hold band.
+///
+/// These are the gate's own bounds (accept at `p >= 0.9`, reject below `0.5`), so a re-judged row
+/// lands where the gate itself would have put it. A score in between is left held rather than
+/// rounded away — that is the one thing a re-judge must not do, because a REJECT is irreversible.
+fn settle_for(p: f64) -> Option<jack_sage::ReviewDecision> {
+    if p >= REJUDGE_ACCEPT_AT {
+        Some(jack_sage::ReviewDecision::Accept)
+    } else if p < REJUDGE_REJECT_BELOW {
+        Some(jack_sage::ReviewDecision::Reject)
+    } else {
+        None
+    }
+}
+
+/// What a `rejudge` verdict was.
+enum RejudgeVerdict {
+    /// The judge answered: its probability that the row is lasting.
+    Scored(f64),
+    /// The judge was asked and did not answer. The string is why, for the row's log line.
+    Unjudged(String),
+}
+
+/// Where the current judge is and what model to ask (#798).
+struct JudgeTarget {
+    /// The engine's OpenAI-compatible base URL.
+    url: String,
+    /// The judge model SAGE pinned.
+    model: String,
+}
+
+/// Resolve the judge the node is running NOW.
+///
+/// Read from the node's own sentinel (`sage/jack-node.json`), not from an assumption: the pinned
+/// node builds the gate from its managed Ollama and records it there, so that record is the live
+/// answer. `JACK_JUDGE_URL`, when the operator set it, wins — it is the same judge `jack vitals`
+/// probes, and honouring a second source here would re-judge rows against an engine the gate does
+/// not use.
+///
+/// # Errors
+///
+/// No sentinel, a sentinel without a usable judge block, or a judge the node reports disabled.
+fn judge_target() -> Result<JudgeTarget, String> {
+    let configured = jack_dynmem::judge_config();
+    if configured.configured {
+        return Ok(JudgeTarget {
+            url: configured.url,
+            model: configured
+                .model
+                .unwrap_or_else(|| jack_sage::judge_server::JUDGE_MODEL.to_string()),
+        });
+    }
+    let sentinel = crate::config_home().join("sage").join("jack-node.json");
+    let raw = std::fs::read_to_string(&sentinel).map_err(|err| {
+        format!(
+            "no managed node is recorded at {} ({err})",
+            sentinel.display()
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("{} is unreadable ({err})", sentinel.display()))?;
+    let judge = value
+        .get("judge")
+        .ok_or_else(|| format!("{} records no judge block", sentinel.display()))?;
+    if judge.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err("the node reports its memory gate off, so it runs no judge".to_string());
+    }
+    let url = judge
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| format!("{} records no judge URL", sentinel.display()))?;
+    let model = judge
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(jack_sage::judge_server::JUDGE_MODEL);
+    Ok(JudgeTarget {
+        url: url.to_string(),
+        model: model.to_string(),
+    })
+}
+
+/// Re-ask the judge about one row: its answer's probability, or why it gave none.
+///
+/// The call itself lives in `jack_sage::judge_server` with the gate's own probe and verdict
+/// alphabet, so a re-judge is the request SAGE makes rather than a second copy of it.
+fn ask_judge(judge: &JudgeTarget, content: &str, timeout: std::time::Duration) -> RejudgeVerdict {
+    match jack_sage::judge_server::ask_judge_probability(
+        &judge.url,
+        &judge.model,
+        &rejudge_prompt(content),
+        timeout,
+    ) {
+        jack_sage::judge_server::RejudgeAnswer::Scored(p) => RejudgeVerdict::Scored(p),
+        jack_sage::judge_server::RejudgeAnswer::Unjudged(why) => RejudgeVerdict::Unjudged(why),
+    }
+}
+
+/// The prompt for one re-judged row: SAGE's own `lasting` question, then the row.
+///
+/// The question, `yes_if` and `no_if` are quoted from the node (`internal/hunch/checks.go`,
+/// `sage-lasting/1`) because the gate settled these rows against exactly this wording. Only the
+/// delivery differs — SAGE asks a constrained token, this asks for the letter — so a re-judge is
+/// the same question rather than a second opinion on a different one.
+fn rejudge_prompt(content: &str) -> String {
+    format!(
+        "Should this be stored as lasting memory: does it state something about the world, or a \
+         standing rule or method, that stays true outside the conversation it came from?\n\
+         Answer Y if: a fact about people, places, systems or events, or a standing rule, \
+         convention or method a later reader should follow.\n\
+         Answer N if: a statement about the current conversation or session itself: a lost or \
+         unreadable message or attachment, truncated context, something that could not be done \
+         just now, a request to re-send.\n\
+         Answer with the single letter Y or N and nothing else.\n\n\
+         Memory:\n{content}"
+    )
+}
+
+/// The row's text as it may be shown and judged: the content, else the evidence.
+///
+/// `None` when the node could not produce either in plaintext — a locked or undecryptable row has
+/// nothing to ask about, and the node refuses a decision on it until it can be read.
+fn judgeable_text(item: &jack_sage::HeldItem) -> Option<String> {
+    if item.content_unavailable {
+        return None;
+    }
+    let content = item.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    // The managed judge runs a 4,096-token context and the prompt above spends some of it, so a
+    // very long record is clipped. The opening of a memory is what carries its claim.
+    Some(if content.chars().count() > REJUDGE_MAX_CHARS {
+        content.chars().take(REJUDGE_MAX_CHARS).collect::<String>() + " …"
+    } else {
+        content.to_string()
+    })
+}
+
+/// How the row is named in a log line.
+fn row_label(item: &jack_sage::HeldItem) -> String {
+    let id = if item.memory_id.is_empty() {
+        "<no id>".to_string()
+    } else {
+        item.memory_id.clone()
+    };
+    let domain = item.domain_tag.trim();
+    if domain.is_empty() {
+        id
+    } else {
+        format!("{id} [{domain}]")
+    }
+}
+
+/// The note written on a settled row, so it says which judge settled it and on what score.
+fn settle_note(decision: jack_sage::ReviewDecision, p: f64) -> String {
+    let band = if decision == jack_sage::ReviewDecision::Accept {
+        "at or above"
+    } else {
+        "below"
+    };
+    format!(
+        "re-judged by `jack --sage-review rejudge` with the current judge: p_yes {p:.2} is {band} \
+         the gate's own bar"
+    )
+}
 
 /// One parsed `/review-queue` invocation, split from the I/O so the wording is testable without a
 /// node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReviewAction {
     /// Show the queue.
-    List,
+    List {
+        /// How many rows to show.
+        limit: usize,
+    },
     /// Decide one memory; `note` is the remaining free text (may be empty).
     Decide {
         /// Accept or reject.
@@ -3276,12 +3610,16 @@ enum ReviewAction {
         /// The operator's note, forwarded unchanged.
         note: String,
     },
-    /// #798 item 4: settle every UNJUDGED hold through the decide path.
+    /// #798 item 4: re-ask the current judge for each held row and settle it on the answer.
     Rejudge {
         /// List what would be settled without writing anything.
         dry_run: bool,
         /// How many rows to consider at most.
         limit: usize,
+        /// How many rows per wave (a wave is closed by the blank line that ends it).
+        batch: usize,
+        /// The pause after each judgement, so the judge is not flooded.
+        pause_ms: u64,
     },
 }
 
@@ -3289,11 +3627,32 @@ enum ReviewAction {
 fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
     let mut words = args.split_whitespace();
     match words.next() {
-        None | Some("list" | "queue") => Ok(ReviewAction::List),
+        // `list` takes an optional `--limit N`, so the headless command can page without the TUI.
+        None => Ok(ReviewAction::List {
+            limit: jack_sage::REVIEW_DEFAULT_LIMIT,
+        }),
+        Some("list" | "queue") => {
+            let mut limit = jack_sage::REVIEW_DEFAULT_LIMIT;
+            let mut words = words.peekable();
+            while let Some(word) = words.next() {
+                if word == "--limit" || word == "-n" {
+                    let value = words.next().ok_or_else(|| {
+                        "review-queue: use `--limit N` — the value must follow the flag".to_string()
+                    })?;
+                    limit = parse_rejudge_limit(value)?;
+                } else if let Some(n) = word.strip_prefix("--limit=") {
+                    limit = parse_rejudge_limit(n)?;
+                } else {
+                    return Err(format!("review-queue: unknown list flag `{word}`"));
+                }
+            }
+            Ok(ReviewAction::List { limit })
+        }
         // #798 item 4: the settlement sweep. Its own subcommand rather than a flag on `list`,
         // because it WRITES decisions and `list` is the read-only surface.
         Some("rejudge") => {
             let (mut dry_run, mut limit) = (false, REJUDGE_DEFAULT_LIMIT);
+            let (mut batch, mut pause_ms) = (REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS);
             // Peekable because `--limit` takes its value as the NEXT word, so the flag has to
             // consume two tokens. Both spellings (`--limit 10` and `--limit=10`) are accepted:
             // the issue writes the spaced one, and a flag that only worked `=`-joined would look
@@ -3302,6 +3661,20 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
             while let Some(word) = words.next() {
                 match word {
                     "--dry-run" | "dry-run" => dry_run = true,
+                    "--batch" | "-b" => {
+                        let value = words.next().ok_or_else(|| {
+                            "review-queue: use `--batch N` — the value must follow the flag"
+                                .to_string()
+                        })?;
+                        batch = parse_rejudge_batch(value)?;
+                    }
+                    "--pause-ms" | "--pause" => {
+                        let value = words.next().ok_or_else(|| {
+                            "review-queue: use `--pause-ms N` — the value must follow the flag"
+                                .to_string()
+                        })?;
+                        pause_ms = parse_rejudge_pause(value)?;
+                    }
                     "--limit" | "-n" => {
                         let value = words.next().ok_or_else(|| {
                             "review-queue: use `--limit N` — the value must follow the flag"
@@ -3309,15 +3682,25 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
                         })?;
                         limit = parse_rejudge_limit(value)?;
                     }
-                    other => match other.strip_prefix("--limit=") {
-                        Some(n) => limit = parse_rejudge_limit(n)?,
-                        None => {
-                            return Err(format!("review-queue: unknown rejudge flag `{other}`"))
+                    other => {
+                        if let Some(n) = other.strip_prefix("--limit=") {
+                            limit = parse_rejudge_limit(n)?;
+                        } else if let Some(n) = other.strip_prefix("--batch=") {
+                            batch = parse_rejudge_batch(n)?;
+                        } else if let Some(n) = other.strip_prefix("--pause-ms=") {
+                            pause_ms = parse_rejudge_pause(n)?;
+                        } else {
+                            return Err(format!("review-queue: unknown rejudge flag `{other}`"));
                         }
-                    },
+                    }
                 }
             }
-            Ok(ReviewAction::Rejudge { dry_run, limit })
+            Ok(ReviewAction::Rejudge {
+                dry_run,
+                limit,
+                batch,
+                pause_ms,
+            })
         }
         Some(word @ ("accept" | "reject")) => {
             let decision = if word == "accept" {
@@ -3344,11 +3727,45 @@ fn parse_review_args(args: &str) -> Result<ReviewAction, String> {
     }
 }
 
-/// How many unjudged holds one `rejudge` settles unless `--limit` says otherwise.
+/// How many held rows one `rejudge` considers unless `--limit` says otherwise.
 ///
-/// Bounded on purpose: each row is a `POST` on the operator route's 3 s deadline, so an unbounded
-/// sweep over the 1,451-row backlog would look like a hang even while it worked.
+/// Bounded on purpose: every row is a judge round trip plus a `POST`, so an unbounded sweep over
+/// the 1,469-row backlog would look like a hang even while it worked. The sweep is resumable, so
+/// the default is only where one invocation stops.
 const REJUDGE_DEFAULT_LIMIT: usize = 25;
+
+/// How many rows a wave holds unless `--batch` says otherwise.
+///
+/// A wave exists so a long sweep is scannable in the log and can be stopped between groups. Judging
+/// is strictly serial inside a wave, so the batch size changes presentation and the break points,
+/// never the load on the judge.
+const REJUDGE_DEFAULT_BATCH: usize = 10;
+
+/// The pause after each judgement unless `--pause-ms` says otherwise (400 ms).
+///
+/// The judge serves ONE verdict at a time (`OLLAMA_NUM_PARALLEL=1`) and SAGE holds its gate to a
+/// 30 s deadline. A pause is cheaper than a queue: it keeps a large sweep from banking work behind a
+/// single slow inference, so the judge is asked again only once it has answered.
+const REJUDGE_PAUSE_MS: u64 = 400;
+
+/// Budget for one re-judge call. The gate's own deadline is 30 s
+/// ([`JUDGE_GATE_DEADLINE`](jack_sage::judge_server::JUDGE_GATE_DEADLINE)), but a cold CPU load
+/// alone is 11-13 s, so a sweep that may be the first caller after an unload gets double that and
+/// still reports a timeout as "still held" rather than guessing.
+const REJUDGE_JUDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The gate's accept bar, and the bar a re-judge settles on. SAGE accepts at or above it.
+const REJUDGE_ACCEPT_AT: f64 = 0.9;
+
+/// The gate's reject bar: below it a row is rejected, and a REJECT is irreversible.
+const REJUDGE_REJECT_BELOW: f64 = 0.5;
+
+/// How much of a held record is sent to the judge.
+///
+/// The managed judge runs a 4,096-token context and the question above spends part of it, so a very
+/// long record is clipped: the opening of a memory carries the claim, and the whole row is what the
+/// node still settles — this only bounds what the judge is shown.
+const REJUDGE_MAX_CHARS: usize = 6_000;
 
 /// Parse `rejudge`'s `--limit`. The node clamps one page to
 /// [`REVIEW_MAX_VISIBLE`](jack_sage::REVIEW_MAX_VISIBLE), so a larger limit is accepted and simply
@@ -3359,6 +3776,103 @@ fn parse_rejudge_limit(value: &str) -> Result<usize, String> {
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| format!("review-queue: `--limit` wants a positive number, not `{value}`"))
+}
+
+/// Parse `rejudge`'s `--batch`. A wave must hold at least one row.
+fn parse_rejudge_batch(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("review-queue: `--batch` wants a positive number, not `{value}`"))
+}
+
+/// Parse `rejudge`'s `--pause-ms`. Zero is allowed — it means no pause at all.
+fn parse_rejudge_pause(value: &str) -> Result<u64, String> {
+    value.parse::<u64>().map_err(|_| {
+        format!("review-queue: `--pause-ms` wants a whole number of milliseconds, not `{value}`")
+    })
+}
+
+/// `jack review-queue …` (#798 item 4): the operator surface over the held queue.
+///
+/// The same actions the TUI's `/review-queue` drives, as a real command so a headless lane can
+/// drain the backlog without a session. Parsed into the SAME string the slash command takes and
+/// handed to [`review_report`], so the two entry points cannot drift apart.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ReviewQueueArgs {
+    #[command(subcommand)]
+    cmd: ReviewQueueCmd,
+}
+
+/// The `review-queue` subcommands.
+#[derive(Debug, clap::Subcommand)]
+enum ReviewQueueCmd {
+    /// List the memories held for review.
+    List {
+        /// How many rows to show.
+        #[arg(long, default_value_t = jack_sage::REVIEW_DEFAULT_LIMIT)]
+        limit: usize,
+    },
+    /// Accept one held memory (it commits).
+    Accept {
+        /// The memory id, copied from `review-queue list`.
+        id: String,
+        /// An operator note to record with the decision.
+        #[arg(num_args = 0..)]
+        note: Vec<String>,
+    },
+    /// Reject one held memory (irreversible).
+    Reject {
+        /// The memory id, copied from `review-queue list`.
+        id: String,
+        /// An operator note to record with the decision.
+        #[arg(num_args = 0..)]
+        note: Vec<String>,
+    },
+    /// Re-ask the current judge for each held row and settle it on the answer.
+    Rejudge {
+        /// Show what would be settled without writing a decision.
+        #[arg(long)]
+        dry_run: bool,
+        /// How many rows to consider at most.
+        #[arg(long, default_value_t = REJUDGE_DEFAULT_LIMIT)]
+        limit: usize,
+        /// How many rows per wave.
+        #[arg(long, default_value_t = REJUDGE_DEFAULT_BATCH)]
+        batch: usize,
+        /// Milliseconds to pause after each judgement, so the judge is not flooded.
+        #[arg(long = "pause-ms", default_value_t = REJUDGE_PAUSE_MS)]
+        pause_ms: u64,
+    },
+}
+
+/// Run one `review-queue` invocation, printing its report; `1` when it failed.
+pub(crate) fn run_review_queue(args: &ReviewQueueArgs) -> u8 {
+    let action = match &args.cmd {
+        ReviewQueueCmd::List { limit } => format!("list --limit {limit}"),
+        ReviewQueueCmd::Accept { id, note } => format!("accept {id} {}", note.join(" ")),
+        ReviewQueueCmd::Reject { id, note } => format!("reject {id} {}", note.join(" ")),
+        ReviewQueueCmd::Rejudge {
+            dry_run,
+            limit,
+            batch,
+            pause_ms,
+        } => format!(
+            "rejudge{} --limit {limit} --batch {batch} --pause-ms {pause_ms}",
+            if *dry_run { " --dry-run" } else { "" }
+        ),
+    };
+    match review_report(&action) {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            1
+        }
+    }
 }
 
 /// The startup line for held memories (#436 S2): the count when the node answered, and a **loud**
@@ -4834,9 +5348,34 @@ mod tests {
     /// free-text note, and the refusals (#436 S2).
     #[test]
     fn review_arguments_parse_into_the_three_shapes() {
-        assert_eq!(parse_review_args("").unwrap(), ReviewAction::List);
-        assert_eq!(parse_review_args("list").unwrap(), ReviewAction::List);
-        assert_eq!(parse_review_args("queue").unwrap(), ReviewAction::List);
+        assert_eq!(
+            parse_review_args("").unwrap(),
+            ReviewAction::List {
+                limit: jack_sage::REVIEW_DEFAULT_LIMIT,
+            }
+        );
+        assert_eq!(
+            parse_review_args("list").unwrap(),
+            ReviewAction::List {
+                limit: jack_sage::REVIEW_DEFAULT_LIMIT,
+            }
+        );
+        assert_eq!(
+            parse_review_args("queue").unwrap(),
+            ReviewAction::List {
+                limit: jack_sage::REVIEW_DEFAULT_LIMIT,
+            }
+        );
+        // The headless command passes its own limit through; both spellings, as for `rejudge`.
+        for spelled in ["list --limit 5", "list --limit=5"] {
+            assert_eq!(
+                parse_review_args(spelled).unwrap(),
+                ReviewAction::List { limit: 5 },
+                "{spelled}"
+            );
+        }
+        let err = parse_review_args("list --wat").unwrap_err();
+        assert!(err.contains("unknown list flag"), "{err}");
         assert_eq!(
             parse_review_args("accept mem-1 looks right to me").unwrap(),
             ReviewAction::Decide {
@@ -4862,41 +5401,61 @@ mod tests {
         assert!(err.contains("rejudge"), "{err}");
     }
 
-    /// #798 item 4: `rejudge` parses with its two flags, in either order, and refuses a bad limit
+    /// #798 item 4: `rejudge` parses with its flags, in either spelling, and refuses a bad value
     /// rather than silently defaulting.
     #[test]
     fn rejudge_parses_its_flags_and_refuses_a_bad_limit() {
-        assert_eq!(
-            parse_review_args("rejudge").unwrap(),
-            ReviewAction::Rejudge {
-                dry_run: false,
-                limit: REJUDGE_DEFAULT_LIMIT,
-            }
+        // `Rejudge` is an enum VARIANT, so functional-record-update does not apply to `defaults`
+        // (which is a `ReviewAction`); this builder spells the defaults out once instead.
+        let mk = |dry_run: bool, limit: usize, batch: usize, pause_ms: u64| ReviewAction::Rejudge {
+            dry_run,
+            limit,
+            batch,
+            pause_ms,
+        };
+        let defaults = mk(
+            false,
+            REJUDGE_DEFAULT_LIMIT,
+            REJUDGE_DEFAULT_BATCH,
+            REJUDGE_PAUSE_MS,
         );
+        assert_eq!(parse_review_args("rejudge").unwrap(), defaults);
         assert_eq!(
             parse_review_args("rejudge --dry-run --limit=10").unwrap(),
-            ReviewAction::Rejudge {
-                dry_run: true,
-                limit: 10,
-            }
+            mk(true, 10, REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS)
         );
         assert_eq!(
             parse_review_args("rejudge dry-run").unwrap(),
-            ReviewAction::Rejudge {
-                dry_run: true,
-                limit: REJUDGE_DEFAULT_LIMIT,
-            },
+            mk(
+                true,
+                REJUDGE_DEFAULT_LIMIT,
+                REJUDGE_DEFAULT_BATCH,
+                REJUDGE_PAUSE_MS
+            ),
             "the bare spelling is accepted too"
         );
         // Both `--limit` spellings: the issue writes the SPACED one, and a flag that only worked
         // `=`-joined would look broken against its own help text.
         assert_eq!(
             parse_review_args("rejudge --limit 10").unwrap(),
-            ReviewAction::Rejudge {
-                dry_run: false,
-                limit: 10,
-            },
+            mk(false, 10, REJUDGE_DEFAULT_BATCH, REJUDGE_PAUSE_MS),
             "the spaced form takes the next word"
+        );
+        // The rate limit is settable in both spellings, including a zero pause.
+        for spelled in [
+            "rejudge --batch 5 --pause-ms 100",
+            "rejudge --batch=5 --pause-ms=100",
+        ] {
+            assert_eq!(
+                parse_review_args(spelled).unwrap(),
+                mk(false, REJUDGE_DEFAULT_LIMIT, 5, 100),
+                "{spelled}"
+            );
+        }
+        assert_eq!(
+            parse_review_args("rejudge --pause-ms=0").unwrap(),
+            mk(false, REJUDGE_DEFAULT_LIMIT, REJUDGE_DEFAULT_BATCH, 0),
+            "no pause at all is a legal rate limit"
         );
         assert_eq!(
             parse_review_args("--limit").ok(),
@@ -4908,11 +5467,155 @@ mod tests {
         assert!(err.contains("positive number"), "{err}");
         let err = parse_review_args("rejudge --limit=abc").unwrap_err();
         assert!(err.contains("positive number"), "{err}");
+        let err = parse_review_args("rejudge --batch=0").unwrap_err();
+        assert!(err.contains("positive number"), "{err}");
+        let err = parse_review_args("rejudge --pause-ms=soon").unwrap_err();
+        assert!(err.contains("milliseconds"), "{err}");
         // A dangling flag is named, not read as an unknown one.
         let err = parse_review_args("rejudge --limit").unwrap_err();
         assert!(err.contains("must follow the flag"), "{err}");
         let err = parse_review_args("rejudge --wat").unwrap_err();
         assert!(err.contains("unknown rejudge flag"), "{err}");
+    }
+
+    /// #798 item 4, end to end against a stub judge: a confident accept COMMITS, a confident
+    /// reject REJECTS, a dead judge leaves the row HELD, and the summary counts all three. The
+    /// judge is a real loopback stub, so the verdict really travels the wire.
+    #[test]
+    fn a_sweep_commits_accepts_rejects_and_leaves_the_unjudged_held() {
+        use std::io::{Read, Write};
+
+        // One stub that answers a ready row with a strong Y, a hopeless row with a strong N, then
+        // dies — so the third row's call finds nothing listening.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        let verdict = |letter: &str, yes: f64, no: f64| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body_len(letter, yes, no),
+                body(letter, yes, no)
+            )
+        };
+        std::thread::spawn(move || {
+            for answer in [verdict("Y", -0.01, -4.6), verdict("N", -4.6, -0.01)] {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(answer.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let row = |id: &str, content: &str| jack_sage::HeldItem {
+            memory_id: id.to_string(),
+            domain_tag: "jack-core".to_string(),
+            content: content.to_string(),
+            ..Default::default()
+        };
+        let rows = [
+            row("mem-yes", "the child settle leaves the row on screen"),
+            row("mem-no", "please re-send the attachment"),
+            row("mem-locked", "this one is fine"),
+        ];
+        // The locked row is unjudgeable, so it must stay held without the judge being asked.
+        let mut locked = rows[2].clone();
+        locked.content_unavailable = true;
+        let rows: Vec<&jack_sage::HeldItem> = vec![&rows[0], &rows[1], &locked];
+
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+        let committed = std::cell::RefCell::new(Vec::new());
+        {
+            let decide = |id: &str, decision: jack_sage::ReviewDecision, note: &str| {
+                committed
+                    .borrow_mut()
+                    .push((id.to_string(), decision, note.to_string()));
+                Ok(())
+            };
+            let mut out = String::new();
+            let mut tally = RejudgeTally::default();
+            settle_rows(
+                &rows,
+                Some(&judge),
+                false,
+                2,
+                0,
+                std::time::Duration::from_secs(5),
+                &mut out,
+                &mut tally,
+                &decide,
+            );
+
+            // Two rows settled, the locked one never asked about and left held.
+            assert_eq!(
+                (tally.accepted, tally.rejected, tally.still_held),
+                (1, 1, 1)
+            );
+            assert!(
+                out.contains("HELD    mem-locked [jack-core] — the content is unavailable"),
+                "{out}"
+            );
+            assert!(
+                out.contains("wave 1: rows 1-2 of 3"),
+                "the log is batched: {out}"
+            );
+            assert!(
+                out.contains("wave 2: rows 3-3 of 3"),
+                "and continues: {out}"
+            );
+
+            let committed = committed.borrow();
+            assert_eq!(committed.len(), 2, "only the two judged rows settle");
+            assert_eq!(committed[0].0, "mem-yes");
+            assert_eq!(committed[0].1, jack_sage::ReviewDecision::Accept);
+            assert!(
+                committed[0].2.contains("p_yes 0.99"),
+                "the note carries the score: {}",
+                committed[0].2
+            );
+            assert_eq!(committed[1].0, "mem-no");
+            assert_eq!(committed[1].1, jack_sage::ReviewDecision::Reject);
+        }
+
+        // A dry run writes nothing but still counts what it WOULD do.
+        let none = |_: &str, _: jack_sage::ReviewDecision, _: &str| Ok(());
+        let mut dry_out = String::new();
+        let mut dry = RejudgeTally::default();
+        settle_rows(
+            &rows[..2],
+            Some(&judge),
+            true,
+            10,
+            0,
+            std::time::Duration::from_secs(5),
+            &mut dry_out,
+            &mut dry,
+            &none,
+        );
+        // The stub only had two answers, so this pair is unjudged rather than scored.
+        assert_eq!(dry_out.matches("HELD").count(), 2, "{}", dry_out);
+        assert!(dry_out.contains("unreachable"), "{dry_out}");
+    }
+
+    /// The JSON body a stub judge answers with, and its length, for the test above.
+    fn body(letter: &str, yes: f64, no: f64) -> String {
+        let top = if letter == "Y" {
+            format!(r#"{{"token":"Y","logprob":{yes}}},{{"token":"N","logprob":{no}}}"#)
+        } else {
+            format!(r#"{{"token":"N","logprob":{no}}},{{"token":"Y","logprob":{yes}}}"#)
+        };
+        format!(
+            r#"{{"choices":[{{"message":{{"content":"{letter}"}},"logprobs":{{"content":[{{"token":"{letter}","logprob":-0.01,"top_logprobs":[{top}]}}]}}}}]}}"#
+        )
+    }
+
+    fn body_len(letter: &str, yes: f64, no: f64) -> usize {
+        body(letter, yes, no).len()
     }
 
     /// A held memory is never rendered as an empty queue: the row carries the id to act on, what
