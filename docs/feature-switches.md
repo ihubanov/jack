@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-207 switches.
+208 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -105,6 +105,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_GRAPH_MAX_WORKERS` | #612 | 0 | #612 Stage 3 (RFC #609 §8) — N workers over one persisted graph. | none | run-ending or operator-only (never default) |
 | `JACK_GRAPH_PLANNER` | #609 | off | The pre-#609 planner knob. | none | experimental |
 | `JACK_GRAPH_WORKERS` | #609 | off | The pre-#609 worker-pool knob. | none | experimental |
+| `JACK_HERDR_SHARED_VIEW` | #853 | on | The one switch that turns shared-view co-drive off (#853). | none | experimental |
 | `JACK_JUDGE_API_KEY` | #153 | unset | The env name for the judge API key: JACK_JUDGE_API_KEY. | none | run-ending or operator-only (never default) |
 | `JACK_JUDGE_CAPTURE` | #455 | unset | The env name for the debug-only judge request capture path (#455): JACK_JUDGE_CAPTURE. | none | run-ending or operator-only (never default) |
 | `JACK_JUDGE_CHILD` | #224 | unset | The env name for the library judge child entry point (#224): JACK_JUDGE_CHILD. | none | run-ending or operator-only (never default) |
@@ -265,7 +266,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_CWD_SNAPSHOT` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 
-### Experimental with no evidence yet (68) — each needs ONE measurement
+### Experimental with no evidence yet (69) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -295,6 +296,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_GRAPH` | subtasks per turn and total wall clock, pilot vs serial |
 | `JACK_GRAPH_PLANNER` | planner inferences spent against subtask throughput |
 | `JACK_GRAPH_WORKERS` | wall clock at pool size 1 vs 2, same task set |
+| `JACK_HERDR_SHARED_VIEW` | page actions that need one browser (a login, a click-through) finished beside the user vs in a headless browser of the agent's own |
 | `JACK_JUDGE_PROVIDER_AUTO` | judge availability with auto selection vs pinned |
 | `JACK_LANGUAGE_DRIFT_REDO` | drifted turns corrected vs left, same corpus |
 | `JACK_MALFORMED_TOOL_CALL_ROUNDS` | malformed calls recovered by retry vs the run ending |

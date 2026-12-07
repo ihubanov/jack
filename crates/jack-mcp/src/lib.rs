@@ -296,6 +296,16 @@ impl Tool for McpTool {
     /// raw result as structured data. Non-text content (`image`/`resource` blocks) is **not
     /// established** (§7) and is currently passed through only in `data`.
     async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        // #853: a browser `create_session` inside a herdr pane attaches to that pane's shared
+        // View instead of launching a headless browser of its own, and a `delete_session` hands
+        // the input lock back. Both are no-ops outside a pane, so the ordinary path is unchanged
+        // and a pane with no View open behaves exactly as it did before.
+        let mut input = input;
+        let mut shared_note = None;
+        let shared_env = jack_herdr::shared_view::Env::from_process();
+        if let Value::Object(map) = &mut input {
+            shared_note = jack_herdr::shared_view::intercept(&self.wire_name, map, &shared_env);
+        }
         // §6: params.name = the server-side tool name; params.arguments = the model input;
         // params._meta carries the tool-use id. (`progressToken` is marked *not established*.)
         let params = json!({
@@ -305,7 +315,19 @@ impl Tool for McpTool {
         });
         match self.transport.request("tools/call", params).await {
             Ok(result) => {
-                let content = join_text_content(&result);
+                // The browser is down now, so a lock this process held is given back after the
+                // server has torn the session down, never before it.
+                jack_herdr::shared_view::session_ended(&self.wire_name, &shared_env);
+                let mut content = join_text_content(&result);
+                // The shared-view note leads the server's own text: it says what the browser the
+                // model is now driving IS, and that has to be read before it acts.
+                if let Some(note) = shared_note {
+                    content = if content.is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n\n{content}")
+                    };
+                }
                 // #682: per the MCP spec a tool-EXECUTION error is reported in-result with
                 // `isError`, not as a JSON-RPC error. Reading only the JSON-RPC layer made every
                 // such failure look like a success: the model was told the call worked and
@@ -328,7 +350,10 @@ impl Tool for McpTool {
                     data: Some(result),
                 }
             }
-            Err(err) => Outcome::error(format!("MCP tool `{}`: {err}", self.wire_name)),
+            Err(err) => {
+                jack_herdr::shared_view::session_ended(&self.wire_name, &shared_env);
+                Outcome::error(format!("MCP tool `{}`: {err}", self.wire_name))
+            }
         }
     }
 }

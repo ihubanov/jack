@@ -416,6 +416,10 @@
           "path": "crates/jack-core/src/planner.rs"
         },
         {
+          "name": "JACK_HERDR_SHARED_VIEW",
+          "path": "crates/jack-herdr/src/shared_view.rs"
+        },
+        {
           "name": "JACK_JUDGE_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -1133,7 +1137,9 @@
             "remote-transport"
           ],
           "name": "jack-mcp",
-          "path_deps": []
+          "path_deps": [
+            "../jack-herdr"
+          ]
         },
         {
           "description": "Jack's peer transport: wire-compatible unix-socket messaging (plan §5; spec docs/spec/peer/peer-message-frame.md).",

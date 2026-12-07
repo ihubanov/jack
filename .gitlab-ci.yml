@@ -2611,8 +2611,8 @@ feature-mcp-remote:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-mcp/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-mcp/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then

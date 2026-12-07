@@ -66,6 +66,7 @@ JACK_GRAPH	experimental	on	none	subtasks per turn and total wall clock, pilot vs
 JACK_GRAPH_MAX_WORKERS	never	0	none		the worker cap
 JACK_GRAPH_PLANNER	experimental	off	none	planner inferences spent against subtask throughput	
 JACK_GRAPH_WORKERS	experimental	off	none	wall clock at pool size 1 vs 2, same task set	
+JACK_HERDR_SHARED_VIEW	experimental	on	none	page actions that need one browser (a login, a click-through) finished beside the user vs in a headless browser of the agent's own	
 JACK_JUDGE_API_KEY	never	unset	none		value knob: unset means no override
 JACK_JUDGE_CAPTURE	never	unset	none		value knob: unset means no override
 JACK_JUDGE_CHILD	never	unset	none		value knob: unset means no override
