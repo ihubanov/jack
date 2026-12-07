@@ -2259,24 +2259,48 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
+        // #856: a line that is not a usable user frame is REPORTED and SKIPPED, never a reason
+        // to end the session. Before this, both arms below `return ExitCode::from(1)`, so a
+        // single line of plain text killed a working agent mid-work. Both of herdr's write paths
+        // — `/api/reply` and `herdr pane send-text` — put plain text on this stream, so one stray
+        // keystroke in a pane was enough: a session with a whole transcript behind it died on the
+        // word `hello`.
+        //
+        // BOTH arms skip, not only the parse failure. A line that parses but is not a user frame
+        // — a replayed `assistant`/`result` echo, a herdr control object, a bare `{}` — is the
+        // same class of stray input, and the line is dropped either way. Tolerating one shape
+        // while refusing the other would leave half the hazard in place for no gain: the report
+        // is equally informative in both cases, so the only question is whether it is also fatal.
+        //
+        // Control then falls to `continue`, so the loop re-enters the blocking read and reopens
+        // the `held-stdin-hold-start`/`held-stdin-hold` pair at the top: a skipped line is a park
+        // like any other and never leaves an unpaired marker.
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!(
-                    "error: --input-format stream-json expects one JSON object per line: {err}"
+                skip_stdin_line(
+                    &format!("{STDIN_NOT_JSON}: {err}"),
+                    &line,
+                    &prep.session_id,
+                    &mut seq,
+                    &stream_seq,
+                    herdr_stream,
                 );
-                return ExitCode::from(1);
+                continue;
             }
         };
         let text = match user_text(&value) {
             Some(text) => text,
             None => {
-                eprintln!(
-                    "error: --input-format stream-json expects a user frame: \
-                     {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\
-                     [{{\"type\":\"text\",\"text\":\"…\"}}]}}}}"
+                skip_stdin_line(
+                    STDIN_NOT_A_USER_FRAME,
+                    &line,
+                    &prep.session_id,
+                    &mut seq,
+                    &stream_seq,
+                    herdr_stream,
                 );
-                return ExitCode::from(1);
+                continue;
             }
         };
 
@@ -4621,6 +4645,102 @@ fn user_text(value: &Value) -> Option<String> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// #856: the stderr wording for a line that is not JSON, minus the parser's own message.
+///
+/// Fixed prefix, so the report is greppable and the same on every run; the `serde_json` error is
+/// appended by the caller because it says WHERE in the line the parse died, which is the half a
+/// sender needs to fix it.
+const STDIN_NOT_JSON: &str = "error: --input-format stream-json expects one JSON object per line";
+
+/// The second kind — a line that IS JSON but is not a user frame.
+///
+/// It carries the expected shape because a plain-text sender has no other way of learning it, and
+/// the message is the only documentation a stray keystroke is going to reach.
+const STDIN_NOT_A_USER_FRAME: &str = "error: --input-format stream-json expects a user frame: \
+     {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"…\"}]}}";
+
+/// The `code` every skipped-line event carries. An OPEN string in an existing taxonomy, not a new
+/// one: `error.code` is already defined as an open string with `busy` as its one v1 member
+/// (`docs/spec/herdr/pane-protocol.md` §5, `jack_herdr::AgentFrame::Error`), so a second code is
+/// the vocabulary's own way of saying "this is a different error".
+///
+/// This is the whole answer to "how does a consumer tell a skipped line from a real failure": a
+/// real failure ends the run and arrives as `result` with `subtype`/`is_error` set; a skip arrives
+/// as `type: "error"` with THIS code and the session carries on to its next turn.
+const STDIN_SKIPPED_CODE: &str = "stdin_skipped";
+
+/// How much of the offending line the event echoes back. A skip report is a diagnostic, not a
+/// replay: the whole line is the caller's own input, and it is already on the stderr side of a
+/// local reader.
+const SKIP_INPUT_MAX_BYTES: usize = 512;
+
+/// The stream-json event for a skipped stdin line: `{"type":"error","code":…,"message":…}`.
+///
+/// The shape is the codebase's EXISTING error frame — `jack_herdr::AgentFrame::Error`, pinned by
+/// `docs/spec/herdr/pane-protocol.md` §5 and by `conformance/fixtures/herdr/renderer-contract.md`
+/// ("`f.type === \"error\"` → shows `f.code` / `f.message`") — rather than a new one. `stream_json`
+/// has no error event of its own (`is_error` is a flag on `result` and `tool_result`, not a frame
+/// kind), so this is the nearest pinned shape and the one a herdr renderer already knows how to
+/// draw.
+///
+/// It is deliberately NOT a `result` frame: a skipped line ran no turn and owes no terminal
+/// answer, so emitting one would break "one `result` per turn" for a turn that never happened, and
+/// every adapter that reads the LAST `result` (`bench/tbench2-adapter/jack_agent.py`) would take a
+/// skip for the turn's answer.
+///
+/// Unlike the herdr frame this carries `session_id` and `uuid`, like every other line on this
+/// stream, so a local consumer can attribute the skip to a session and order it. `input` is the
+/// offending line cut to [`SKIP_INPUT_MAX_BYTES`]; `message` is the stderr wording, character for
+/// character, so both surfaces say the same thing.
+///
+/// Written once per skipped line, and never repeated.
+fn skipped_stdin_event(reason: &str, line: &str, session_id: &str, seq: &mut u64) -> Value {
+    let mut input = line.to_string();
+    if input.len() > SKIP_INPUT_MAX_BYTES {
+        // Walk BACK to a char boundary rather than assuming one: the cut is a display device, and
+        // a line of multi-byte text must not panic the skip path itself.
+        let mut cut = SKIP_INPUT_MAX_BYTES;
+        while !input.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        input.truncate(cut);
+        input.push('…');
+    }
+    serde_json::json!({
+        "type": "error",
+        "code": STDIN_SKIPPED_CODE,
+        "message": reason,
+        "input": input,
+        "session_id": session_id,
+        "uuid": next_event_id(seq),
+    })
+}
+
+/// #856: report one unusable stdin line ONCE — one stderr line and one stream event — and let the
+/// caller carry on with the session.
+///
+/// The event goes through [`emit_line`] (flush per line) and then [`publish`], so a local reader
+/// and an attached herdr client are told together and neither has to wait for a turn boundary to
+/// learn that its last line was dropped.
+fn skip_stdin_line(
+    reason: &str,
+    line: &str,
+    session_id: &str,
+    seq: &mut u64,
+    stream_seq: &std::sync::atomic::AtomicU64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
+    eprintln!("{reason}");
+    // The event takes an id from the shared counter, so the observer's next id cannot collide with
+    // it; the cursor is stored back for exactly the reason the per-turn `init` stores it.
+    let event = skipped_stdin_event(reason, line, session_id, seq);
+    stream_seq.store(*seq, Ordering::Relaxed);
+    if let Ok(line) = serde_json::to_string(&event) {
+        emit_line(&line);
+        publish(&line, herdr_stream);
+    }
 }
 
 /// A monotonic per-event id, so a consumer can distinguish frames (deterministic, like the
