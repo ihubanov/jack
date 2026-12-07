@@ -232,23 +232,24 @@ none are in this section's scope.
 
 ### 7.4 Acceptance cases
 
-Six **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, replayed by the
+Seven **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, replayed by the
 `conformance` CI job against the built binary:
 
 | Fixture | Asserts |
 |---|---|
 | `bundled-board.meta.json` | the delivered system prompt lists `- board — Track work on Jack's task board` (name + description, no body) |
+| `bundled-ci-watch.meta.json` | the delivered system prompt lists `- ci-watch — Watch a pushed branch's pipeline or CI run` |
 | `bundled-team.meta.json` | the delivered system prompt lists `- team — Work as one named session in a team` |
 | `bundled-peers.meta.json` | the delivered system prompt lists `- peers — Talk to the operator's other Jack sessions on this machine` |
 | `bundled-review.meta.json` | the delivered system prompt lists `- review — Review a change` |
 | `bundled-security-review.meta.json` | the delivered system prompt lists `- security-review — Security-review a change for secrets` |
-| `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","peers","review","security-review","team"]` |
+| `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","ci-watch","peers","review","security-review","team"]` |
 
 The catalog-only shape (#502) is additionally pinned by `crates/jack-cli/tests/skills_502.rs`,
 which asserts a skill body is **absent** from `--dump-system-prompt` and **present** in the result
 of `--invoke-tool Skill`, with a `--debug-file` line naming the invoked skill.
 
-All six run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
+All seven run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
 They are **Jack-surface smoke cases**, not reference parity (`source: jack-internal`,
 `captured_against_commit: n/a`). They verify **registration + delivery**; they do **not** verify that
 `sage_backlog` reaches a live SAGE node, that `SendMessage` delivers to a real teammate, that a
