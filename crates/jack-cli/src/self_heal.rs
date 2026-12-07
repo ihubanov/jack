@@ -561,6 +561,23 @@ pub fn heal_failures(checks: Vec<Check>, config_home: Option<&Path>) -> Vec<Chec
 mod tests {
     use super::*;
 
+    /// Serialises the tests that share the process-wide [`ATTEMPTED`] set.
+    ///
+    /// [`reset_attempts`] clears that set for the WHOLE process, but libtest runs these tests as
+    /// parallel threads in one process. `a_check_outside_the_allowlist_is_reported_not_acted_on`
+    /// resets it unconditionally, before its own `armed()` early return, so it can clear the set
+    /// between another test's first and second take and make the second look like a first — the
+    /// `a_cause_gets_one_attempt_per_session` panic. Poison is recovered rather than unwrapped,
+    /// matching `take_attempt`, so one panicking test cannot fail the others.
+    static ATTEMPT_SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Hold the attempt-set serial lock for the calling test's duration.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        ATTEMPT_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A key getter over a fixed list, so no test touches the process environment.
     ///
     /// The pairs are OWNED rather than `&'static`: the call sites build them from a loop variable,
@@ -624,6 +641,7 @@ mod tests {
 
     #[test]
     fn a_cause_gets_one_attempt_per_session() {
+        let _serial = serial();
         reset_attempts();
         assert!(
             take_attempt(Expectation::NodeReachable),
@@ -655,6 +673,7 @@ mod tests {
 
     #[test]
     fn a_check_outside_the_allowlist_is_reported_not_acted_on() {
+        let _serial = serial();
         reset_attempts();
         assert_eq!(
             Repair::for_check(Expectation::BinaryNotReplaced),

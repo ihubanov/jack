@@ -310,6 +310,17 @@ lint-gates:
     - python3 ops/gated-test-coverage.py --self-test
     - python3 ops/gated-test-coverage.py
     #
+    # #824 — EVERY `JACK_*` feature switch is born opt-in by house rule and nothing retired one
+    # after it proved itself, so "opt-in" became "off forever" and a fresh install got none of
+    # them. `docs/feature-switches.md` is generated (from the switches the code reads, joined to
+    # `ops/feature-switches.tsv`) and this gate fails while the two drift apart in EITHER
+    # direction: a new switch with no curated row, a row naming a switch nobody reads, or a
+    # hand-edited table. `--self-test` proves both REDs are reachable over a green baseline —
+    # the same vacuous-pass guard the neighbouring gates carry. Offline bash+python3, ~1 s.
+    - echo "=== feature-switches (#824) ==="
+    - bash ops/feature-switches-gate.sh --self-test
+    - bash ops/feature-switches-gate.sh
+    #
     # #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
     # claude-local still the default. The whole risk of that change sits in one property: a lane
     # that did NOT opt in must still resolve to exactly today's invocation. Nothing else in this
