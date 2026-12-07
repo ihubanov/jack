@@ -473,6 +473,17 @@ do_self_test() {
   ok()  { echo "  ok:   $1"; }
   bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
 
+  # out_has <ERE> : does the captured $out match? ALWAYS use this, NEVER `printf '%s' "$out" |
+  # grep -q`. `grep -q` exits at its FIRST match; the pipeline's `printf` then still has bytes to
+  # write, takes SIGPIPE, and under `set -o pipefail` the PIPELINE reports 141 — a FAILURE — for
+  # output that in fact matched. Under `set -e` inside an `if`/`elif` chain the branch is skipped
+  # and the case falls to `bad "… RED for the WRONG reason"`. That is a scheduler race, not a
+  # content answer: it scales with $out's size and the machine's load, which is exactly why the
+  # byte-identical tree passed on an MR pipeline and failed on main (#828). A here-string is a
+  # temp FILE, so there is no producer process left to SIGPIPE. `-E` because most call sites are
+  # EREs, and `--` so a pattern may start with `-`. (`<<<` is bash-only; this script is bash.)
+  out_has() { grep -qE -- "$1" <<<"$out"; }
+
   # the gate UNDER TEST, as a COPY under a new name with an observable marker after the shebang.
   mkdir -p "$tmp/ops"
   awk 'NR==1{ print; print "printf \"VOICE-COPY\\n\" >&2"; next } { print }' "$SELF" > "$tmp/ops/publish-voice-gate.sh"
@@ -490,7 +501,7 @@ do_self_test() {
   # 1. a clean tree -> GREEN, and the copy marker proves the copy ran.
   printf 'pub const X: &str = "ok";\n' > "$tmp/tree/src.rs"
   if out="$(run "$tmp/tree")"; then
-    printf '%s' "$out" | grep -q 'VOICE-COPY' \
+    out_has 'VOICE-COPY' \
       && ok "copy control: the run printed the COPY marker" || bad "copy control: marker absent"
     ok "clean -> GREEN"
   else
@@ -500,7 +511,7 @@ do_self_test() {
   # 2. a "the reference" prose hit -> RED
   printf 'Jack reimplements the reference CLI.\n' > "$tmp/tree/bad.md"
   if out="$(run "$tmp/tree")"; then bad "prose-hit: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'RED' && printf '%s' "$out" | grep -q 'bad.md:1'; then
+  elif out_has 'RED' && out_has 'bad.md:1'; then
     ok "prose 'the reference'/'reimplements' hit -> RED"
   else bad "prose-hit: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/bad.md"
@@ -508,7 +519,7 @@ do_self_test() {
   # 3. a vendor word at an UNLISTED line -> RED (the allowlist is not a blanket)
   printf 'let s = "anthropic.com";\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
   if out="$(run "$tmp/tree")"; then bad "unlisted-line: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "vendor at an UNLISTED line -> RED"
+  elif out_has 'wire.rs:1'; then ok "vendor at an UNLISTED line -> RED"
   else bad "unlisted-line: RED for the WRONG reason: $out"; fi
 
   # 4. the vendor line AT the pinned path with the pinned EXACT text -> excused (GREEN). The text
@@ -531,7 +542,7 @@ do_self_test() {
   #     This is the control that proves the exemption excuses an exact path+text, not the word.
   printf 'The beast fleet shares one memory node.\n' > "$tmp/tree/notes.md"
   if out="$(run "$tmp/tree")"; then bad "beast-prose: expected RED (unlisted), got GREEN — the allowlist is excusing the WORD"
-  elif printf '%s' "$out" | grep -q 'notes.md:1'; then ok "prose 'beast' at an UNPINNED path -> RED (exemption is narrow, not the word)"
+  elif out_has 'notes.md:1'; then ok "prose 'beast' at an UNPINNED path -> RED (exemption is narrow, not the word)"
   else bad "beast-prose: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/notes.md"
 
@@ -539,7 +550,7 @@ do_self_test() {
   #    the new line is an UNLISTED hit AND the old pin is ORPHANED (its text is gone).
   printf 'let v = "anthropic-version"; // edited\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
   if out="$(run "$tmp/tree")"; then bad "changed-line: expected RED (the pinned text was edited), got GREEN"
-  elif printf '%s' "$out" | grep -q 'wire.rs:1' && printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+  elif out_has 'wire.rs:1' && out_has 'ORPHANED allowlist pin'; then
     ok "a CHANGED line -> RED as an unlisted hit AND its old pin -> RED as ORPHANED"
   else bad "changed-line: RED for the WRONG reason (want the unlisted hit AND the orphan): $out"; fi
 
@@ -549,7 +560,7 @@ do_self_test() {
   { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; printf 'let w = "anthropic-beta";\n'; } \
      > "$tmp/tree/crates/jack-provider/src/wire.rs"
   if out="$(run "$tmp/tree")"; then bad "new-hit: expected RED (an unpinned denylisted line was added), got GREEN"
-  elif printf '%s' "$out" | grep -q 'wire.rs:8' && ! printf '%s' "$out" | grep -q 'ORPHANED'; then
+  elif out_has 'wire.rs:8' && ! out_has 'ORPHANED'; then
     ok "a NEW denylisted line in a pinned file -> RED at that line (the pin is live, not an orphan)"
   else bad "new-hit: RED for the WRONG reason: $out"; fi
 
@@ -559,7 +570,7 @@ do_self_test() {
   { for i in 1 2 3 4 5; do printf '// filler %d\n' "$i"; done; printf '%s\n' "$PIN"; printf '%s\n' "$PIN"; } \
      > "$tmp/tree/crates/jack-provider/src/wire.rs"
   if out="$(run "$tmp/tree")"; then bad "duplicate: expected RED (the same pinned text twice, ONE pin), got GREEN"
-  elif printf '%s' "$out" | grep -q 'wire.rs:7'; then
+  elif out_has 'wire.rs:7'; then
     ok "a DUPLICATE of the pinned text (one pin, two lines) -> RED at the unexcused copy"
   else bad "duplicate: RED for the WRONG reason: $out"; fi
   printf 'crates/jack-provider/src/wire.rs\t%s\tsecond copy of the same wire line (self-test)\n' "$PIN" \
@@ -588,7 +599,7 @@ do_self_test() {
     t_line="${rest%%|*}"; local why="${rest##*|}"
     rm -f "$t4"/*; printf '%s\n' "$t_line" > "$t4/$f"
     if out="$(run "$t4")"; then bad "term '$why': expected RED, got GREEN"
-    elif printf '%s' "$out" | grep -q "$f:1"; then ok "term '$why' -> RED ($f:1)"
+    elif out_has "$f:1"; then ok "term '$why' -> RED ($f:1)"
     else bad "term '$why': RED for the WRONG reason: $out"; fi
   done
   # the scoping controls: these are ordinary English / Rust idiom and MUST stay GREEN, or the term
@@ -617,13 +628,24 @@ do_self_test() {
   #     (`reference` + separator + the artefact it names). The negatives below carry three `vendor`
   #     GREEN controls: bare `vendor` is deliberately NOT a term (see the header), and those cases
   #     make a later lane's silent addition RED here rather than in the export.
+  #
+  #     EACH BRANCH NEEDS A CASE ONLY IT CAN SATISFY (#828). The shipped witness form — "against
+  #     the running reference CLI." — matches the WITNESS branch (`running` + separator +
+  #     `reference`) AND the NOUN branch (`reference` + separator + `cli`), and the witness branch
+  #     is listed EARLIER in DENY. So that line reds whether or not the noun branch exists at all:
+  #     as the only `cli` case it proved nothing about the noun rule, and a later edit deleting
+  #     `cli` from the noun list would have passed. e.rs is therefore the noun form with the `a`
+  #     ARTICLE and no witness word — only the noun branch can answer it — and the shipped real
+  #     export line is kept as its own e2.rs case for fidelity, labelled for the branch it actually
+  #     exercises.
   local t5="$tmp/bare"; mkdir -p "$t5"
   for t_case in \
     'a.rs|// event, against the observed reference.|observed reference' \
     'b.rs|// match is captured later, per tool, against the captured reference.|captured reference' \
     'c.rs|    fn the_default_output_cap_matches_the_pinned_reference_request() {}|pinned_reference_request' \
     'd.rs|/// Observed from a running-reference spawn (fixture hooks/subagent-start.json).|running-reference spawn' \
-    'e.rs|//! event, against the running reference CLI.|reference CLI' \
+    'e.rs|//! event, against a reference CLI.|reference CLI (noun branch only: an article, no witness word)' \
+    'e2.rs|//! event, against the running reference CLI.|reference CLI, real export line (the witness branch fires first)' \
     'f.rs|//! its reference implementation and **real captured frames**.|reference implementation' \
     'g.rs|//! reproduce a specific reference behaviour, so it carries no fixture.|reference behaviour' \
     'h.rs|/// The `input_schema` below mirrors the observed reference schema.|reference schema' \
@@ -640,7 +662,7 @@ do_self_test() {
     t_line="${rest5%%|*}"; local why5="${rest5##*|}"
     rm -f "$t5"/*; printf '%s\n' "$t_line" > "$t5/$f5"
     if out="$(run "$t5")"; then bad "bare noun '$why5': expected RED, got GREEN"
-    elif printf '%s' "$out" | grep -q "$f5:1"; then ok "bare noun '$why5' -> RED ($f5:1)"
+    elif out_has "$f5:1"; then ok "bare noun '$why5' -> RED ($f5:1)"
     else bad "bare noun '$why5': RED for the WRONG reason: $out"; fi
   done
   # THE NEGATIVES. These are the false-positive classes the noun list is closed against: ordinary
@@ -678,7 +700,7 @@ do_self_test() {
   # beast word appears in content:
   printf 'let beast = 1;\n' > "$tmp/tree/crates/jack-beast-marker.rs"
   if out="$(run "$tmp/tree")"; then bad "beast-content: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'jack-beast-marker.rs:1'; then ok "'beast' in content -> RED"
+  elif out_has 'jack-beast-marker.rs:1'; then ok "'beast' in content -> RED"
   else bad "beast-content: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/crates/jack-beast-marker.rs"
 
@@ -694,13 +716,13 @@ do_self_test() {
   git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
   git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm three
   if out="$("$GATE" --history "$h" 2>&1)"; then bad "history: expected RED (a MIDDLE commit leaks), got GREEN"
-  elif printf '%s' "$out" | grep -q 'a.txt:1'; then ok "--history -> RED (a commit that no longer exists in the tip still leaks)"
+  elif out_has 'a.txt:1'; then ok "--history -> RED (a commit that no longer exists in the tip still leaks)"
   else bad "history: RED for the WRONG reason: $out"; fi
 
   # 8. a denylisted token in a FILENAME (contents clean) -> RED (the content grep cannot see it)
   printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-anthropic-turn.rs"
   if out="$(run "$tmp/tree")"; then bad "path-name: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'jack-anthropic-turn.rs'; then ok "vendor token in a FILENAME -> RED"
+  elif out_has 'jack-anthropic-turn.rs'; then ok "vendor token in a FILENAME -> RED"
   else bad "path-name: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/crates/jack-anthropic-turn.rs"
 
@@ -717,7 +739,7 @@ do_self_test() {
   git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
   git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "port the beast judge"
   if out="$("$GATE" --history "$hm" 2>&1)"; then bad "history-msg: expected RED (a deny term in the commit SUBJECT), got GREEN"
-  elif printf '%s' "$out" | grep -q ':MSG:'; then ok "--history -> RED on a deny term in a commit MESSAGE (subject); every TREE is clean"
+  elif out_has ':MSG:'; then ok "--history -> RED on a deny term in a commit MESSAGE (subject); every TREE is clean"
   else bad "history-msg: RED for the WRONG reason: $out"; fi
   # the AUTHOR field on its own (message clean, tree clean) must also be caught.
   local ha="$tmp/histauthor"; mkdir -p "$ha"; git -C "$ha" init -q
@@ -725,7 +747,7 @@ do_self_test() {
   git -C "$ha" -c user.name='beast bot' -c user.email=b@t -c commit.gpgsign=false add -A >/dev/null
   git -C "$ha" -c user.name='beast bot' -c user.email=b@t -c commit.gpgsign=false commit -qm "compilerident"
   if out="$("$GATE" --history "$ha" 2>&1)"; then bad "history-author: expected RED (a deny term in the commit AUTHOR), got GREEN"
-  elif printf '%s' "$out" | grep -q ':MSG:'; then ok "--history -> RED on a deny term in a commit AUTHOR (name); message and tree clean"
+  elif out_has ':MSG:'; then ok "--history -> RED on a deny term in a commit AUTHOR (name); message and tree clean"
   else bad "history-author: RED for the WRONG reason: $out"; fi
 
   # 10. a deny term inside a BINARY file in the TREE -> RED. Pre-#245 the content grep used -I,
@@ -734,7 +756,7 @@ do_self_test() {
   local bt="$tmp/tree-bin"; mkdir -p "$bt"
   printf 'blob\0beast\0blob\n' > "$bt/blob.bin"
   if out="$("$GATE" "$bt" 2>&1)"; then bad "binary-content: expected RED, got GREEN (grep still skips binary)"
-  elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "deny term inside a BINARY file -> RED (content scan is -a, not -I)"
+  elif out_has 'blob.bin:'; then ok "deny term inside a BINARY file -> RED (content scan is -a, not -I)"
   else bad "binary-content: RED for the WRONG reason: $out"; fi
 
   # 11. a deny term inside a BINARY blob in a commit's TREE -> RED via --history (git grep --text).
@@ -746,7 +768,7 @@ do_self_test() {
   git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
   git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two
   if out="$("$GATE" --history "$hb" 2>&1)"; then bad "history-binary: expected RED (a binary blob in a commit tree leaks), got GREEN"
-  elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "--history -> RED on a deny term inside a BINARY blob in a commit TREE"
+  elif out_has 'blob.bin:'; then ok "--history -> RED on a deny term inside a BINARY blob in a commit TREE"
   else bad "history-binary: RED for the WRONG reason: $out"; fi
 
   # 12. a pinned path+text inside a commit's TREE must be EXCUSED in --history too — the same wire
@@ -779,9 +801,9 @@ do_self_test() {
   git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "edit the wire line"
   if out="$("$GATE" --history "$hk" 2>&1)"; then
     bad "history-changed-line: expected RED (the pinned text was edited in a later commit), got GREEN"
-  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:crates/jack-provider/src/wire\.rs:7:'; then
+  elif out_has '^  [0-9a-f]{40}:crates/jack-provider/src/wire\.rs:7:'; then
     ok "--history -> RED at the CHANGED line, reported as commit:path:line (ONE sha)"
-  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:[0-9a-f]{40}:'; then
+  elif out_has '^  [0-9a-f]{40}:[0-9a-f]{40}:'; then
     bad "history-key: a hit still carries the sha TWICE (sha:sha:path:line): $out"
   else bad "history-changed-line: RED for the WRONG reason: $out"; fi
 
@@ -812,7 +834,7 @@ do_self_test() {
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$fg")"; then
     bad "generated-key: expected RED (a /generated/ allowlist pin), got GREEN"
-  elif printf '%s' "$out" | grep -q 'never allowlist a generated file'; then
+  elif out_has 'never allowlist a generated file'; then
     ok "allowlist pin resolving into a /generated/ dir -> RED (PLANTED-GENERATED-KEY, mandated text)"
   else bad "generated-key: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
@@ -834,7 +856,7 @@ do_self_test() {
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$fg")"; then
     bad "generated-header: expected RED (the allowlisted file's header says generated), got GREEN"
-  elif printf '%s' "$out" | grep -q 'never allowlist a generated file'; then
+  elif out_has 'never allowlist a generated file'; then
     ok "allowlisted file whose HEADER says generated -> RED (PLANTED-HEADER-KEY, mandated text)"
   else bad "generated-header: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/crates/jack-cli/src/gen_table.rs"
@@ -861,7 +883,7 @@ do_self_test() {
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$or")"; then
     bad "orphan-pin: expected RED for a pin whose text carries no denylist token, got GREEN"
-  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+  elif out_has 'ORPHANED allowlist pin'; then
     ok "a pin whose PRESENT text carries NO denylist token -> RED (PLANTED-ORPHAN-KEY; the arm fires)"
   else bad "orphan-pin: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
@@ -871,7 +893,7 @@ do_self_test() {
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$or")"; then
     bad "orphan-gone: expected RED for a pin whose exact text is absent from the file, got GREEN"
-  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+  elif out_has 'ORPHANED allowlist pin'; then
     ok "a pin whose exact text is ABSENT from the file -> RED (PLANTED-GONE-KEY; an edited line orphans its pin)"
   else bad "orphan-gone: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
@@ -883,7 +905,7 @@ do_self_test() {
     >> "$tmp/ops/publish-voice-allow.txt"
   if out="$(run "$or")"; then
     bad "orphan-surplus: expected RED for two identical pins against one occurrence, got GREEN"
-  elif printf '%s' "$out" | grep -q 'ORPHANED allowlist pin'; then
+  elif out_has 'ORPHANED allowlist pin'; then
     ok "two pins for ONE occurrence of the same text -> RED (PLANTED-SURPLUS-KEY; the surplus pin is orphaned)"
   else bad "orphan-surplus: RED for the WRONG reason: $out"; fi
   cp "$fb" "$tmp/ops/publish-voice-allow.txt"
@@ -907,10 +929,12 @@ do_self_test() {
   # pre-fix, 8,824 kB after). It carries a deny token, so a content scan WOULD find it — the point
   # is that the file is never read at all.
   { head -c 3000000 /dev/zero 2>/dev/null | tr '\0' 'Q'; printf '\nbeast\0blob\n'; } > "$gh/target/blob.bin"
-  # Capture to a FILE, never a variable: the hit line of a no-newline blob is megabytes long, and
-  # `printf '%s' "$out" | grep -q` SIGPIPEs on it — under `set -o pipefail` that returns 141 and a
-  # correct RED would be scored as a wrong-reason failure. (A command substitution would also drop
-  # the NUL byte and warn.) Reading from a file has neither problem.
+  # Capture to a FILE, never a variable: the hit line of a no-newline blob is megabytes long, and a
+  # pipeline `grep -q` SIGPIPEs on it — under `set -o pipefail` that returns 141 and a correct RED
+  # would be scored as a wrong-reason failure. A command substitution would also drop the NUL byte
+  # and warn. Reading from a file has neither problem, so these two arms are deliberately NOT routed
+  # through `out_has` — they already have the property `out_has` buys (#828): no producer process to
+  # SIGPIPE. They are also the proof the helper's shape is right.
   local gout="$tmp/ghost.out"
   if "$GATE" "$gh" > "$gout" 2>&1; then
     ok "#588: an UNTRACKED blob under target/ is NOT scanned -> GREEN (tracked set only, no walk)"
@@ -935,14 +959,14 @@ do_self_test() {
   head -c 8500000 /dev/zero | tr '\0' 'x' > "$gl/big.bin"; printf '\nbeast\n' >> "$gl/big.bin"
   if out="$("$GATE" "$gl" 2>&1)"; then
     bad "#588: a file over VOICE_MAX_BYTES was SKIPPED and the gate went GREEN: $out"
-  elif printf '%s' "$out" | grep -q 'big.bin:'; then
+  elif out_has 'big.bin:'; then
     ok "#588: a file above VOICE_MAX_BYTES is still scanned (first match only) -> RED, never skipped"
   else bad "#588: large-file RED for the WRONG reason: $out"; fi
   rm -rf "$gl"
 
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls); #588: an UNTRACKED blob under target/ is NOT scanned (GREEN, the walk is the tracked set), the SAME blob once TRACKED is still RED, and a file above the size cap is still scanned rather than skipped."
-  echo "SELF-TEST PASS (+#242 bare noun): the ARTICLE-LESS reveal — 'observed reference', 'captured reference', 'pinned_reference_request', 'running-reference spawn', and 'reference <cli|implementation|behaviour|schema|mapping|contract|scaffold|definition|output|request|agent|client>' — all RED, which 'the reference' alone let through GREEN; and the false-positive classes stay GREEN: 'for reference only', 'cross-reference', 'Reference the issue', 'reference-counted', 'dereference', 'Arc<T>'/'Rc<T>'/'&T' references, the 'reference_' test-name identifiers (_bytes, _parser, _reports, _key_set, _shape, _probe), and vendor-neutral supplier prose (bare 'vendor' is deliberately NOT a term — the header records the three evidenced senses that keep it out)."
+  echo "SELF-TEST PASS: every assertion reads the captured output through out_has() (a here-string), never a \`printf | grep -q\` pipeline, so no case can lose its branch to a SIGPIPE/pipefail 141 race (#828); clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls); #588: an UNTRACKED blob under target/ is NOT scanned (GREEN, the walk is the tracked set), the SAME blob once TRACKED is still RED, and a file above the size cap is still scanned rather than skipped."
+  echo "SELF-TEST PASS (+#242 bare noun): the ARTICLE-LESS reveal — 'observed reference', 'captured reference', 'pinned_reference_request', 'running-reference spawn', and 'reference <cli|implementation|behaviour|schema|mapping|contract|scaffold|definition|output|request|agent|client>' — all RED, which 'the reference' alone let through GREEN. Each BRANCH carries a case only it can satisfy (#828): 'reference CLI' is asserted with the article and NO witness word, so the NOUN branch alone answers it, while the shipped export form 'the running reference CLI' is kept separately and is labelled for the WITNESS branch that actually fires on it — as the one \`cli\` case it proved nothing, because the witness branch precedes the noun branch in DENY. And the false-positive classes stay GREEN: 'for reference only', 'cross-reference', 'Reference the issue', 'reference-counted', 'dereference', 'Arc<T>'/'Rc<T>'/'&T' references, the 'reference_' test-name identifiers (_bytes, _parser, _reports, _key_set, _shape, _probe), and vendor-neutral supplier prose (bare 'vendor' is deliberately NOT a term — the header records the three evidenced senses that keep it out)."
   exit 0
 }
 
