@@ -3450,6 +3450,9 @@ fn settle_rows(
                                 concurred = true;
                                 decision
                             }
+                            // No route was compiled in: settle on the judge alone, and leave
+                            // `concurred` false so the note does not claim a second opinion.
+                            SecondOutcome::NoRoute => decision,
                             SecondOutcome::Disagreed(other) => {
                                 tally.still_held += 1;
                                 tally.disagreed += 1;
@@ -3606,6 +3609,9 @@ enum SecondOpinion {
 enum SecondOutcome {
     /// Both say reject, so the row may be rejected.
     Agreed,
+    /// No route was available at all, so there was no second opinion to agree with — the row
+    /// settles on the judge alone and must not be recorded as concurring.
+    NoRoute,
     /// The second opinion says accept; a disagreement stays held.
     Disagreed(String),
     /// The second opinion could not answer; the row stays held.
@@ -3621,9 +3627,11 @@ fn settled_by_second(
     content: &str,
 ) -> SecondOutcome {
     let Some(second) = second else {
-        // `--second-opinion` was asked for but the route could not be built. That was already
-        // reported on its own line; without an opinion the row is still judge-only.
-        return SecondOutcome::Agreed;
+        // `--second-opinion` was asked for but the live route was not compiled in, so there was
+        // never an opinion to agree with. That was already reported on its own line; the row is
+        // still judge-only, and saying AGREE here would both inflate the "both reject" count and
+        // write a concurrence into the row's note that no second opinion ever gave.
+        return SecondOutcome::NoRoute;
     };
     match second(content) {
         SecondOpinion::NotLasting => SecondOutcome::Agreed,
@@ -3739,9 +3747,11 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
             is_meta: false,
         }],
         tools: Vec::new(),
-        // The letter only. A reasoning model fills a scratchpad first, so a handful of tokens can
-        // observe nothing; 64 is still tiny next to the prompt.
-        max_tokens: 64,
+        // The letter only. A reasoning model fills a scratchpad first, and that scratchpad is NOT
+        // a text block, so too small a budget here yields a reply with no text at all (measured:
+        // 64 came back empty). 512 is still small next to the prompt but leaves room to finish
+        // reasoning and emit the letter.
+        max_tokens: 512,
         stream: true,
         effort: None,
         logprobs: false,
@@ -3776,6 +3786,11 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
     match first_letter(&reply) {
         Some('Y') => SecondOpinion::Lasting,
         Some('N') => SecondOpinion::NotLasting,
+        // An empty reply is the distinct case worth naming: it usually means the token budget was
+        // spent on reasoning, so `() ` alone sends a reader looking in the wrong place.
+        _ if reply.trim().is_empty() => {
+            SecondOpinion::Unavailable("it answered nothing at all".to_string())
+        }
         _ => SecondOpinion::Unavailable(format!("it answered no Y/N letter (`{reply}`)")),
     }
 }
@@ -6263,6 +6278,79 @@ mod tests {
         let written = written.borrow();
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].1, jack_sage::ReviewDecision::Reject);
+    }
+
+    /// With `--second-opinion` asked for on a build where the live route is not compiled in, there
+    /// is no callback at all. The row must still settle on the judge, and must NOT be counted as
+    /// concurred — otherwise "both reject" is claimed for a reject only one engine ever saw, and
+    /// the durable note records a second opinion that never happened.
+    #[test]
+    fn a_missing_route_settles_on_the_judge_without_claiming_concurrence() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub judge");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let payload = body("N", -4.6, -0.01);
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .as_bytes(),
+            );
+            let _ = sock.flush();
+        });
+
+        let row = jack_sage::HeldItem {
+            memory_id: "mem-noroute".to_string(),
+            content: "mem-noroute is a statement about this session".to_string(),
+            ..Default::default()
+        };
+        let judge = JudgeTarget {
+            url: format!("http://{addr}"),
+            model: jack_sage::judge_server::JUDGE_MODEL.to_string(),
+        };
+
+        let notes = std::cell::RefCell::new(Vec::new());
+        let decide = |_id: &str, decision: jack_sage::ReviewDecision, note: &str| {
+            notes.borrow_mut().push((decision, note.to_string()));
+            Ok(())
+        };
+        let mut out = String::new();
+        let mut tally = RejudgeTally::default();
+        settle_rows(
+            &[&row],
+            Some(&judge),
+            false,
+            10,
+            0,
+            false,
+            true,
+            std::time::Duration::from_secs(5),
+            &mut out,
+            &mut tally,
+            None,
+            &decide,
+        );
+
+        assert_eq!(tally.rejected, 1);
+        assert_eq!(tally.agreed, 0, "no second opinion ran: {out}");
+        let notes = notes.borrow();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, jack_sage::ReviewDecision::Reject);
+        assert!(
+            !notes[0].1.contains("second opinion"),
+            "the note must not claim one: {}",
+            notes[0].1
+        );
     }
 
     /// An ACCEPT is not re-checked by the second opinion: accepting is reversible, so the extra
