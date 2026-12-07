@@ -155,16 +155,25 @@ gate() {  # gate <artifact-root> <work-dir>
     fi
 
     # --- the shipped checker, against the tree the installer just wrote.
-    local chk_out chk_rc=0
-    chk_out="$(PREFIX="$prefix" bash "$root/ops/bundle-pin-check.sh" 2>&1)" || chk_rc=$?
+    #
+    # The checker's two streams go into ONE file rather than a `$( ... 2>&1)` substitution: the
+    # plain foreground call waits for the child, so by the next line it has exited and both streams
+    # are on disk — the capture is complete by construction, and the later reads are file reads,
+    # which cannot SIGPIPE (#828). See the helper notes in the self-test for why that matters.
+    local chk_log="$work/check.log" chk_rc=0
+    : > "$chk_log"
+    PREFIX="$prefix" bash "$root/ops/bundle-pin-check.sh" >"$chk_log" 2>&1 || chk_rc=$?
     if [ "$chk_rc" -ne 0 ]; then
-        printf '%s\n' "$chk_out" | sed 's/^/  check| /' >&2
+        sed 's/^/  check| /' "$chk_log" >&2
         fail check "the artifact's own ops/bundle-pin-check.sh rejected the installed tree (exit $chk_rc)"
     fi
 
     # --- non-vacuity: the hunch arm must have RUN, not merely been allowed to pass.
-    if ! printf '%s\n' "$chk_out" | grep -q '^ok:   hunch '; then
-        printf '%s\n' "$chk_out" | sed 's/^/  check| /' >&2
+    # A FILE read, never `printf ... | grep -q`: the pipeline's `printf` takes SIGPIPE once `grep -q`
+    # exits on its first match, and under `set -o pipefail` that makes the pipeline non-zero — so
+    # under `if !` the branch fires for output that DID match.
+    if ! grep -q '^ok:   hunch ' "$chk_log"; then
+        sed 's/^/  check| /' "$chk_log" >&2
         fail coverage "the pin check exited 0 without checking hunch — no 'ok:   hunch' line. An absent judge under HUNCH_REQUIRED=0 is INDETERMINATE, and an indeterminate install is not a passing one"
     fi
 
@@ -177,7 +186,7 @@ gate() {  # gate <artifact-root> <work-dir>
         fail compose "install.sh exited 0 but its output carries no bundle pin check verdict ('ok:   hunch') — the installer never verified the bundle it wrote. Shipping a judge is not composing one"
     fi
 
-    printf '%s\n' "$chk_out"
+    cat "$chk_log"
     say "PASS: install.sh wrote a tree the shipped pin check verifies, hunch included"
 }
 
@@ -262,19 +271,44 @@ CHK
         chmod +x "$d/install.sh" "$d/ops/bundle-pin-check.sh"
     }
 
-    expect() {  # expect <desc> <want-rc> <want-class|-> <artifact> [must-contain|-] [work]
+    # expect <desc> <want-rc> <want-class|-> <artifact> [must-contain|-] [work]
+    #
+    # How each case is RUN and each verdict READ. Two defects, both scheduler races, one family
+    # (#828), and both were live here:
+    #
+    # CAPTURE. `out="$(bash "$0" ... 2>&1)" || rc=$?` re-reads the child through a pipe and needs
+    # the `|| rc=$?` + `set -e` dance to get its status. Write stdout and stderr into ONE file
+    # instead and let the plain foreground call wait: by the next line the child has exited and both
+    # streams are in the file, complete by construction, and the reads that follow are file reads.
+    #
+    # MATCHING. NEVER `printf '%s' "$out" | grep -q`. `grep -q` exits at its FIRST match, the
+    # pipeline's `printf` still has bytes to write, takes SIGPIPE, and under `set -o pipefail` the
+    # PIPELINE reports 141 — a FAILURE — for output that in fact matched, so the case reds for the
+    # WRONG reason. It scales with the output's size and the load, which is why a byte-identical
+    # tree passes on an MR pipeline and fails on main. Same family as the CI row this MR answers.
+    # The remedy is the one ops/publish-voice-gate.sh took (`out_has`, #828).
+    #
+    # Semantics are PRESERVED per site: the class pattern keeps `grep -q` (a BRE — it contains the
+    # escaped brackets `\[`/`\]`), the must-contain pattern keeps `grep -qF` (a literal, since it
+    # is a copy of a real message with regex metacharacters in it). `--` so a pattern may start `-`.
+    local outf="$tmp/case.out"
+    out_has() { grep -q  -- "$2" "$1"; }  # out_has <file> <BRE>
+    out_has_f() { grep -qF -- "$2" "$1"; }  # out_has_f <file> <literal>
+
+    expect() {
         local desc="$1" want="$2" want_class="$3" art="$4" want_extra="${5:--}" wk="${6:-}"
-        local out rc=0
+        local rc=0
         [ -n "$wk" ] || wk="$(mktemp -d "$tmp/w.XXXX")"
-        out="$(bash "$0" "$art" --work "$wk" 2>&1)" || rc=$?
+        : > "$outf"
+        bash "$0" "$art" --work "$wk" >"$outf" 2>&1 || rc=$?
         if [ "$rc" -ne "$want" ]; then
-            echo "  FAIL: $desc -> rc=$rc (want $want)"; echo "$out" | sed 's/^/        /'
+            echo "  FAIL: $desc -> rc=$rc (want $want)"; sed 's/^/        /' "$outf"
             fails=$((fails+1))
-        elif [ "$want_class" != "-" ] && ! printf '%s' "$out" | grep -q "FAIL \[$want_class\]"; then
-            echo "  FAIL: $desc -> rc correct but no 'FAIL [$want_class]' line"; echo "$out" | sed 's/^/        /'
+        elif [ "$want_class" != "-" ] && ! out_has "$outf" "FAIL \[$want_class\]"; then
+            echo "  FAIL: $desc -> rc correct but no 'FAIL [$want_class]' line"; sed 's/^/        /' "$outf"
             fails=$((fails+1))
-        elif [ "$want_extra" != "-" ] && ! printf '%s' "$out" | grep -qF "$want_extra"; then
-            echo "  FAIL: $desc -> rc/class correct but output lacks: $want_extra"; echo "$out" | sed 's/^/        /'
+        elif [ "$want_extra" != "-" ] && ! out_has_f "$outf" "$want_extra"; then
+            echo "  FAIL: $desc -> rc/class correct but output lacks: $want_extra"; sed 's/^/        /' "$outf"
             fails=$((fails+1))
         else
             echo "  ok:   $desc"

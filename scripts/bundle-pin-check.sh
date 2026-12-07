@@ -161,13 +161,38 @@ LOCK
     chmod +x "$tmp/p/bin/jack" "$tmp/p/bin/sage-gui"
     local runner="$tmp/locks/ops/bundle-pin-check.sh"
 
-    expect() {  # expect <desc> <want-rc> <prefix> [grep-pattern]
-        local desc="$1" want="$2" pfx="$3" pat="${4:-}" out rc=0
-        out="$(PREFIX="$pfx" bash "$runner" 2>&1)" || rc=$?
+    # How each case is RUN and each verdict READ. Two defects, both scheduler races (#828).
+    #
+    # 1. CAPTURE. This used to be `out="$( ... 2>&1)"` in an assignment inside this helper. A command
+    #    substitution re-reads the child through a pipe, and the child's rc had to be recovered with
+    #    a `|| rc=$?` + `set -e` dance. Two readers of one child, in two places, where one would do.
+    #    Write stdout and stderr into ONE file instead and let the plain foreground `bash` call do
+    #    the waiting: by the next line the child has exited and BOTH streams are already in the
+    #    file, so the capture is complete by construction rather than by luck. Reading a FILE is also
+    #    deterministic — the same bytes on every run, whatever the scheduler did.
+    # 2. MATCHING. NEVER `printf '%s' "$out" | grep -q`. `grep -q` exits at its FIRST match; the
+    #    pipeline's `printf` then still has bytes to write, takes SIGPIPE, and under `set -o pipefail`
+    #    the PIPELINE reports 141 — a FAILURE — for output that in fact matched. Under `set -e` in
+    #    an `if`/`elif` the branch is skipped and a case that DID match falls to the wrong-reason
+    #    FAIL. It scales with the output's size and the machine's load, which is why the byte-
+    #    identical tree passed on the MR pipeline and failed on main: the reported row was
+    #    `FAIL: missing required sage-gui -> rc correct but output lacks 'required component
+    #    sage-gui is missing'` with that very sentence on the next trace line. The remedy is the one
+    #    ops/publish-voice-gate.sh already took (`out_has`, #828) — no producer left to SIGPIPE.
+    #    `expect()` is the ONLY matcher in this self-test, so fixing it here covers every case.
+    # The pattern stays BRE (`grep`, no -E/-F): all three call sites are plain BREs and widening them
+    # to ERE would change what they mean. `--` so a pattern may start with `-`.
+    local outf="$tmp/case.out"
+    out_has() { grep -q -- "$2" "$1"; }   # out_has <file> <BRE>
+
+    expect() {  # expect <desc> <want-rc> <prefix> [BRE]
+        local desc="$1" want="$2" pfx="$3" pat="${4:-}" rc=0
+        : > "$outf"
+        PREFIX="$pfx" bash "$runner" >"$outf" 2>&1 || rc=$?
         if [ "$rc" -ne "$want" ]; then
-            echo "  FAIL: $desc -> rc=$rc (want $want)"; echo "$out" | sed 's/^/        /'; fails=$((fails+1))
-        elif [ -n "$pat" ] && ! printf '%s' "$out" | grep -q "$pat"; then
-            echo "  FAIL: $desc -> rc correct but output lacks '$pat'"; echo "$out" | sed 's/^/        /'; fails=$((fails+1))
+            echo "  FAIL: $desc -> rc=$rc (want $want)"; sed 's/^/        /' "$outf"; fails=$((fails+1))
+        elif [ -n "$pat" ] && ! out_has "$outf" "$pat"; then
+            echo "  FAIL: $desc -> rc correct but output lacks '$pat'"; sed 's/^/        /' "$outf"; fails=$((fails+1))
         else
             echo "  ok:   $desc"
         fi

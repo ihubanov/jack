@@ -162,6 +162,33 @@ _self_test() {
         ( cd "$tmp/stage" && tar czf "$1" . )
     }
 
+    # --- how every self-test assertion is CAPTURED and READ (#828) ---------------------------
+    #
+    # TWO defects, both scheduler races, one family, and both were live in this file.
+    #
+    # CAPTURE. The cases used `xout="$(check_bundle ... 2>&1)" || xrc=$?`: a command substitution
+    # re-reads the child through a pipe and the rc has to be recovered with a `set -e` dance. Write
+    # stdout and stderr into ONE file instead and let the plain foreground call do the waiting — by
+    # the next line the child has exited and BOTH streams are in the file, so the capture is
+    # complete by construction. Reading a FILE is deterministic too: the same bytes every run.
+    #
+    # MATCHING. NEVER `printf '%s' "$xout" | grep -q`. `grep -q` exits at its FIRST match, the
+    # pipeline's `printf` still has bytes to write, takes SIGPIPE, and under `set -o pipefail` the
+    # PIPELINE reports 141 — a FAILURE — for output that in fact matched. Under `set -e` in an
+    # `if`/`elif` the branch is skipped and the case falls to `<case> red for the WRONG reason`, so
+    # a correct RED is scored as a broken gate. It scales with the output's size and the load, which
+    # is why the byte-identical tree passes on an MR pipeline and fails on main. This file already
+    # keeps the *productive* presence check pipe-free for exactly this reason (:39) — the assertions
+    # had simply not been converted. The remedy is the one ops/publish-voice-gate.sh took (`out_has`,
+    # #828): no producer process left to SIGPIPE.
+    #
+    # Every pattern here is a BRE and stays one (`grep`, no -E/-F): they are literal message
+    # fragments, and -E would quietly re-read `.` and `(` in them. `--` so a pattern may start `-`.
+    local outf="$tmp/case.out"
+    out_has() { grep -q -- "$2" "$1"; }   # out_has <file> <BRE>
+    capture() { : > "$outf"; }            # truncate before the child writes
+    slosh() { sed 's/^/        /' "$outf"; }  # the captured output, indented, for a FAIL message
+
     # (1) matching, executable -> PASS
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
     mksage "sage-gui $tag (commit $short, built today)" "$tmp/stage/sage-gui" 755
@@ -175,11 +202,12 @@ _self_test() {
     # before mktemp were unasserted (measured: PASS 3/3 with the block deleted). Assert the message.
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"; printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
     mkstage "$tmp/missing.tgz"
-    local msout msrc=0
-    msout="$(check_bundle "$tmp/missing.tgz" 2>&1)" || msrc=$?
+    local msrc=0
+    capture
+    check_bundle "$tmp/missing.tgz" >"$outf" 2>&1 || msrc=$?
     if [ "$msrc" -eq 0 ]; then echo "FAIL: bundle WITHOUT sage-gui NOT caught"; fails=$((fails + 1)); elif
-        ! printf '%s' "$msout" | grep -q 'contains no ./sage-gui'; then
-        echo "FAIL: missing sage-gui red for the WRONG reason (presence branch rotted): $msout"; fails=$((fails + 1)); else
+        ! out_has "$outf" 'contains no ./sage-gui'; then
+        echo "FAIL: missing sage-gui red for the WRONG reason (presence branch rotted):"; slosh; fails=$((fails + 1)); else
         echo "ok:   bundle without sage-gui rejected AS missing"; fi
 
     # (3) not executable -> RED, and for the RIGHT REASON. Exit code alone is not a control here:
@@ -189,12 +217,13 @@ _self_test() {
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
     mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 644
     mkstage "$tmp/noexec.tgz"
-    local nxout nxrc=0
-    nxout="$(check_bundle "$tmp/noexec.tgz" 2>&1)" || nxrc=$?
+    local nxrc=0
+    capture
+    check_bundle "$tmp/noexec.tgz" >"$outf" 2>&1 || nxrc=$?
     if [ "$nxrc" -eq 0 ]; then
         echo "FAIL: non-executable sage-gui NOT caught"; fails=$((fails + 1))
-    elif ! printf '%s' "$nxout" | grep -q 'is not executable'; then
-        echo "FAIL: non-executable sage-gui red for the WRONG reason (exec check rotted): $nxout"
+    elif ! out_has "$outf" 'is not executable'; then
+        echo "FAIL: non-executable sage-gui red for the WRONG reason (exec check rotted):"; slosh
         fails=$((fails + 1))
     else echo "ok:   non-executable sage-gui rejected AS non-executable"; fi
 
@@ -340,21 +369,23 @@ _self_test() {
     mkfull "$tmp/pin_absent.tgz" "hunch x+y" "-"
     grep -v '^HUNCH_\(TAG\|SHA\)=' "$tmp/stage/bundle.lock" >"$tmp/stage/bundle.lock.new"
     mv "$tmp/stage/bundle.lock.new" "$tmp/stage/bundle.lock"; mkstage "$tmp/pin_absent.tgz"
-    prc=0; pout="$(check_bundle "$tmp/pin_absent.tgz" 2>&1)" || prc=$?
+    prc=0; capture
+    check_bundle "$tmp/pin_absent.tgz" >"$outf" 2>&1 || prc=$?
     if [ "$prc" -eq 0 ]; then
         echo "FAIL: bundle.lock with the hunch pin ABSENT passed vacuously"; fails=$((fails + 1))
-    elif ! printf '%s' "$pout" | grep -q 'hunch pin is incomplete'; then
-        echo "FAIL: absent hunch pin red for the WRONG reason: $pout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'hunch pin is incomplete'; then
+        echo "FAIL: absent hunch pin red for the WRONG reason:"; slosh; fails=$((fails + 1))
     else echo "ok:   ABSENT hunch pin rejected as incomplete"; fi
 
     mkfull "$tmp/pin_empty.tgz" "hunch x+y" "-"
     printf 'HUNCH_TAG=\nHUNCH_SHA=\nHUNCH_REQUIRED=1\n' >"$tmp/stage/bundle.lock"
     mkstage "$tmp/pin_empty.tgz"
-    prc=0; pout="$(check_bundle "$tmp/pin_empty.tgz" 2>&1)" || prc=$?
+    prc=0; capture
+    check_bundle "$tmp/pin_empty.tgz" >"$outf" 2>&1 || prc=$?
     if [ "$prc" -eq 0 ]; then
         echo "FAIL: bundle.lock with EMPTY hunch pins passed vacuously"; fails=$((fails + 1))
-    elif ! printf '%s' "$pout" | grep -q 'hunch pin is incomplete'; then
-        echo "FAIL: empty hunch pin red for the WRONG reason: $pout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'hunch pin is incomplete'; then
+        echo "FAIL: empty hunch pin red for the WRONG reason:"; slosh; fails=$((fails + 1))
     else echo "ok:   EMPTY hunch pin rejected as incomplete"; fi
 
     # LEGACY artifact (no bundle.lock): exit 0 is right, but the terminal line must not CLAIM
@@ -363,13 +394,14 @@ _self_test() {
     printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
     mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
     mkstage "$tmp/legacy.tgz"
-    local lout lrc=0
-    lout="$(check_bundle "$tmp/legacy.tgz" 2>&1)" || lrc=$?
+    local lrc=0
+    capture
+    check_bundle "$tmp/legacy.tgz" >"$outf" 2>&1 || lrc=$?
     if [ "$lrc" -ne 0 ]; then
-        echo "FAIL: lockless (legacy) artifact rejected (rc=$lrc)"; printf '%s\n' "$lout" | sed 's/^/        /'; fails=$((fails + 1))
-    elif printf '%s' "$lout" | grep -q 'and its bundle members'; then
+        echo "FAIL: lockless (legacy) artifact rejected (rc=$lrc)"; slosh; fails=$((fails + 1))
+    elif out_has "$outf" 'and its bundle members'; then
         echo "FAIL: legacy artifact CLAIMS member checks it never performed"; fails=$((fails + 1))
-    elif ! printf '%s' "$lout" | grep -q 'OK (LEGACY)'; then
+    elif ! out_has "$outf" 'OK (LEGACY)'; then
         echo "FAIL: legacy artifact did not state that member checks were skipped"; fails=$((fails + 1))
     else echo "ok:   legacy artifact accepted AND states members were not checked"; fi
 
@@ -400,12 +432,13 @@ _self_test() {
         echo "FAIL: legacy baked fixture DISARMED — install.sh has $llines lines, so the baked line is near the top (a stub only proves the pattern matches)"; fails=$((fails + 1))
     fi
     mkstage "$tmp/legacy_baked.tgz"
-    local lbout lbrc=0
-    lbout="$(check_bundle "$tmp/legacy_baked.tgz" 2>&1)" || lbrc=$?
+    local lbrc=0
+    capture
+    check_bundle "$tmp/legacy_baked.tgz" >"$outf" 2>&1 || lbrc=$?
     if [ "$lbrc" -eq 0 ]; then
         echo "FAIL: LEGACY artifact with a baked endpoint NOT caught (scan is inside the else)"; fails=$((fails + 1))
-    elif ! printf '%s' "$lbout" | grep -q 'BAKES an embedding endpoint'; then
-        echo "FAIL: legacy baked endpoint red for the WRONG reason: $lbout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'BAKES an embedding endpoint'; then
+        echo "FAIL: legacy baked endpoint red for the WRONG reason:"; slosh; fails=$((fails + 1))
     else echo "ok:   baked endpoint rejected in a LOCKLESS artifact (SHIPPED install.sh shape)"; fi
 
     # --- #276: four branches the mutation audit proved UNASSERTED ---------------------------
@@ -416,12 +449,13 @@ _self_test() {
 
     # (a) :34 — the existence guard. Delete it and the call still reds one step later
     # ("contains no ./sage-gui"), so only the message proves THIS branch ran.
-    local ntout ntrc=0
-    ntout="$(check_bundle "$tmp/no-such-tarball.tgz" 2>&1)" || ntrc=$?
+    local ntrc=0
+    capture
+    check_bundle "$tmp/no-such-tarball.tgz" >"$outf" 2>&1 || ntrc=$?
     if [ "$ntrc" -eq 0 ]; then
         echo "FAIL: absent tarball NOT caught"; fails=$((fails + 1))
-    elif ! printf '%s' "$ntout" | grep -q 'no tarball at'; then
-        echo "FAIL: absent tarball red for the WRONG reason (existence guard rotted): $ntout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'no tarball at'; then
+        echo "FAIL: absent tarball red for the WRONG reason (existence guard rotted):"; slosh; fails=$((fails + 1))
     else echo "ok:   absent tarball rejected AS missing"; fi
 
     # (b) :50 — the member is LISTED but cannot be EXTRACTED. A hardlink entry to a missing
@@ -435,12 +469,13 @@ t = tarfile.open(sys.argv[1], "w:gz")
 ti = tarfile.TarInfo("./sage-gui"); ti.type = tarfile.LNKTYPE; ti.linkname = "./absent"; ti.size = 0
 t.addfile(ti); t.close()
 PY276
-    local uxout uxrc=0
-    uxout="$(check_bundle "$tmp/unlinkable.tgz" 2>&1)" || uxrc=$?
+    local uxrc=0
+    capture
+    check_bundle "$tmp/unlinkable.tgz" >"$outf" 2>&1 || uxrc=$?
     if [ "$uxrc" -eq 0 ]; then
         echo "FAIL: unextractable ./sage-gui NOT caught"; fails=$((fails + 1))
-    elif ! printf '%s' "$uxout" | grep -q 'could not extract ./sage-gui from'; then
-        echo "FAIL: unextractable member red for the WRONG reason (extract branch rotted): $uxout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'could not extract ./sage-gui from'; then
+        echo "FAIL: unextractable member red for the WRONG reason (extract branch rotted):"; slosh; fails=$((fails + 1))
     else echo "ok:   unextractable ./sage-gui rejected AS unextractable"; fi
 
     # (c) :75 — the FULL-archive extraction. ./sage-gui extracts fine on its own, so the member
@@ -456,26 +491,28 @@ t.addfile(ti, io.BytesIO(data))
 b = tarfile.TarInfo("./broken"); b.type = tarfile.LNKTYPE; b.linkname = "./absent"; b.size = 0
 t.addfile(b); t.close()
 PY276
-    local fxout fxrc=0
-    fxout="$(check_bundle "$tmp/broken_member.tgz" 2>&1)" || fxrc=$?
+    local fxrc=0
+    capture
+    check_bundle "$tmp/broken_member.tgz" >"$outf" 2>&1 || fxrc=$?
     if [ "$fxrc" -eq 0 ]; then
         echo "FAIL: archive whose FULL extract fails was accepted"; fails=$((fails + 1))
-    elif ! printf '%s' "$fxout" | grep -q 'could not extract'; then
-        echo "FAIL: full-extract failure red for the WRONG reason: $fxout"; fails=$((fails + 1))
-    elif printf '%s' "$fxout" | grep -q 'could not extract ./sage-gui from'; then
-        echo "FAIL: full-extract fixture red on the MEMBER branch, not the full-archive branch: $fxout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'could not extract'; then
+        echo "FAIL: full-extract failure red for the WRONG reason:"; slosh; fails=$((fails + 1))
+    elif out_has "$outf" 'could not extract ./sage-gui from'; then
+        echo "FAIL: full-extract fixture red on the MEMBER branch, not the full-archive branch:"; slosh; fails=$((fails + 1))
     else echo "ok:   failing FULL extract rejected AS full-extract failure"; fi
 
     # (d) :104 — HUNCH_REQUIRED=0 with no hunch.pyz is a NOTE and the gate must stay GREEN.
     # Both halves are asserted: rc 0 (kills a mutant that turns the note into a failure) AND the
     # note text (kills a mutant that drops the statement while staying green).
     mkfull "$tmp/hunch_optional.tgz" "hunch $tag+$sha" "hunch.pyz" "" 0
-    local orc=0 oout
-    oout="$(check_bundle "$tmp/hunch_optional.tgz" 2>&1)" || orc=$?
+    local orc=0
+    capture
+    check_bundle "$tmp/hunch_optional.tgz" >"$outf" 2>&1 || orc=$?
     if [ "$orc" -ne 0 ]; then
         echo "FAIL: HUNCH_REQUIRED=0 without hunch.pyz was rejected (rc=$orc)"; fails=$((fails + 1))
-    elif ! printf '%s' "$oout" | grep -q 'HUNCH_REQUIRED=0 and ./hunch.pyz absent'; then
-        echo "FAIL: optional-hunch artifact did not STATE that the judge was skipped: $oout"; fails=$((fails + 1))
+    elif ! out_has "$outf" 'HUNCH_REQUIRED=0 and ./hunch.pyz absent'; then
+        echo "FAIL: optional-hunch artifact did not STATE that the judge was skipped:"; slosh; fails=$((fails + 1))
     else echo "ok:   HUNCH_REQUIRED=0 without hunch.pyz accepted AND stated"; fi
 
     if [ "$fails" -eq 0 ]; then
