@@ -396,6 +396,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_GATE_LOCAL_JUDGE",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
           "name": "JACK_GRAPH",
           "path": "crates/jack-core/src/planner.rs"
         },
