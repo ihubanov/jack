@@ -477,8 +477,39 @@ fn encode_request_with_knobs(
 /// Build the OpenAI `messages` array: an optional leading `system` message, then each neutral
 /// message projected to the OpenAI shape (assistant `tool_calls`; `role:tool` results).
 fn encode_messages(request: &Request) -> Result<Vec<Value>, ProviderError> {
+    encode_messages_with(request, jack_config::system_placement())
+}
+
+/// The delimiter that opens the carried prefix. A fixed literal, never interpolated with anything
+/// that varies, so the prefix stays byte-identical across the turns of a session (#826).
+const SYSTEM_PREFIX_OPEN: &str = "# System instructions (binding for the whole session)";
+
+/// The delimiter that closes it, so the model can tell the prefix from the human's own words.
+const SYSTEM_PREFIX_CLOSE: &str = "# End of system instructions";
+
+/// The prefix a `user` placement carries. A pure function of the system text alone: no counter, no
+/// timestamp, no tool list, so prompt caching still matches the same bytes every turn (#826).
+pub(crate) fn system_prefix(system: &str) -> String {
+    format!("{SYSTEM_PREFIX_OPEN}\n\n{system}\n\n{SYSTEM_PREFIX_CLOSE}")
+}
+
+/// Build the message array under an explicit `placement` (#826).
+///
+/// Under [`jack_config::SystemPlacement::System`] this is exactly the pre-#826 body: the system
+/// prompt is a leading `{"role":"system"}` MESSAGE. Under `User` it is not a message at all — the
+/// same text becomes a delimited prefix of the FIRST user message, because a backend can ignore a
+/// client system turn outright and no prompt wording fixes a message the server never reads.
+fn encode_messages_with(
+    request: &Request,
+    placement: jack_config::SystemPlacement,
+) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
-    if let Some(system) = &request.system {
+    // The prefix is `take`n by the first user message, so it is carried exactly once.
+    let mut prefix = match (placement, &request.system) {
+        (jack_config::SystemPlacement::User, Some(system)) => Some(system_prefix(system)),
+        _ => None,
+    };
+    if let (jack_config::SystemPlacement::System, Some(system)) = (placement, &request.system) {
         // The observed tool captures send the system prompt as a `{"role":"system"}` MESSAGE, not
         // a top-level `system` field (the Messages shape).
         out.push(json!({ "role": "system", "content": system }));
@@ -486,8 +517,13 @@ fn encode_messages(request: &Request) -> Result<Vec<Value>, ProviderError> {
     for message in &request.messages {
         match message.role {
             Role::Assistant => out.push(assistant_message(message)),
-            Role::User => encode_user_message(message, &mut out)?,
+            Role::User => encode_user_message(message, &mut out, prefix.take())?,
         }
+    }
+    // A request with no user turn at all (a bare system prompt) still carries it, as its own turn —
+    // otherwise a `user` placement would silently send no system text whatsoever.
+    if let Some(prefix) = prefix {
+        out.push(json!({ "role": "user", "content": prefix }));
     }
     Ok(out)
 }
@@ -542,8 +578,18 @@ fn assistant_message(message: &Message) -> Value {
 /// OpenAI **parts** array — a `text` part plus one `image_url` part per image, the wire's spelling
 /// for inline bytes (a `data:` URL). A message with no image keeps the plain-string `content` the
 /// observed requests use, so ordinary turns are byte-identical.
-fn encode_user_message(message: &Message, out: &mut Vec<Value>) -> Result<(), ProviderError> {
-    let text = text_of(message);
+fn encode_user_message(
+    message: &Message,
+    out: &mut Vec<Value>,
+    prefix: Option<String>,
+) -> Result<(), ProviderError> {
+    // #826: under a `user` placement the first user message carries the system prompt as a prefix,
+    // so the text is the prefix plus the human's own words. `None` leaves the text untouched.
+    let text = match prefix {
+        Some(prefix) if text_of(message).is_empty() => prefix,
+        Some(prefix) => format!("{prefix}\n\n{}", text_of(message)),
+        None => text_of(message),
+    };
     let mut tool_messages = Vec::new();
     let mut image_parts = Vec::new();
     for block in &message.content {
@@ -737,11 +783,29 @@ impl<R: BufRead> OpenAiDecoder<R> {
         }
     }
 
+    /// Read one line into `line`, decoding the body **lossily** instead of fatally (#826).
+    ///
+    /// `BufRead::read_line` fails with `InvalidData` on a body that is not valid UTF-8, and every
+    /// caller below treats that error as the end of the stream — so a single stray byte used to kill
+    /// the whole response, mid-conversation. Reading the raw bytes and replacing only the invalid
+    /// ones garbles one character instead of ending the turn.
+    ///
+    /// The split stays on `\n` alone: `read_until` accumulates across `fill_buf` chunks, so a
+    /// multibyte codepoint straddling a chunk boundary was never the problem, and a `0x85` payload
+    /// byte inside a frame is not a terminator.
+    fn read_text_line(&mut self, line: &mut String) -> std::io::Result<usize> {
+        let mut buf = Vec::new();
+        let read = self.reader.read_until(b'\n', &mut buf)?;
+        line.clear();
+        line.push_str(&String::from_utf8_lossy(&buf));
+        Ok(read)
+    }
+
     /// Decide the mode from the first non-empty line and consume accordingly.
     fn begin(&mut self) {
         let first = loop {
             let mut line = String::new();
-            match self.reader.read_line(&mut line) {
+            match self.read_text_line(&mut line) {
                 Ok(0) => {
                     self.done = true;
                     return;
@@ -770,7 +834,7 @@ impl<R: BufRead> OpenAiDecoder<R> {
         self.single.push_str(&first);
         loop {
             let mut line = String::new();
-            match self.reader.read_line(&mut line) {
+            match self.read_text_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
                     self.single.push('\n');
@@ -833,7 +897,7 @@ impl<R: BufRead> OpenAiDecoder<R> {
         }
         loop {
             let mut line = String::new();
-            match self.reader.read_line(&mut line) {
+            match self.read_text_line(&mut line) {
                 Ok(0) => {
                     self.done = true;
                     if !data.is_empty() {
@@ -1351,6 +1415,86 @@ mod tests {
         }
     }
 
+    /// #826 — a request with a system prompt and one user turn, for the placement tests.
+    fn placed_request() -> Request {
+        Request {
+            system: Some("SYS".into()),
+            messages: vec![Message {
+                role: crate::event::Role::User,
+                content: vec![crate::event::ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                is_meta: false,
+            }],
+            ..probe_request()
+        }
+    }
+
+    /// #826: the default placement is byte-identical to the pre-#826 body — the system prompt is a
+    /// leading `role:system` message and the user turn is untouched.
+    #[test]
+    fn default_placement_matches_todays_body() {
+        let bodies =
+            encode_messages_with(&placed_request(), jack_config::SystemPlacement::System).unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], json!({ "role": "system", "content": "SYS" }));
+        assert_eq!(bodies[1], json!({ "role": "user", "content": "hello" }));
+    }
+
+    /// #826: `user` placement emits NO system message at all, and the same text rides as a
+    /// delimited prefix of the first user message — the point being that a backend which ignores a
+    /// system turn still sees it.
+    #[test]
+    fn user_placement_carries_the_system_text_in_the_first_user_message() {
+        let bodies =
+            encode_messages_with(&placed_request(), jack_config::SystemPlacement::User).unwrap();
+        assert_eq!(bodies.len(), 1, "no system message may remain: {bodies:?}");
+        assert_eq!(bodies[0]["role"], json!("user"));
+        let text = bodies[0]["content"].as_str().unwrap();
+        assert!(
+            text.contains("SYS"),
+            "the system text must be carried: {text}"
+        );
+        assert!(
+            text.contains("hello"),
+            "the user's own words must survive: {text}"
+        );
+        assert!(
+            text.ends_with("hello"),
+            "the human's words come last, after the closing delimiter: {text}"
+        );
+        assert!(text.contains(SYSTEM_PREFIX_CLOSE));
+    }
+
+    /// #826: the prefix is a pure function of the system text, with no counter or timestamp, so a
+    /// server-side prompt cache keeps matching the same prefix bytes on every turn.
+    #[test]
+    fn the_carried_prefix_is_stable_across_requests() {
+        let first =
+            encode_messages_with(&placed_request(), jack_config::SystemPlacement::User).unwrap();
+        let second =
+            encode_messages_with(&placed_request(), jack_config::SystemPlacement::User).unwrap();
+        assert_eq!(first, second);
+    }
+
+    /// #826: a system prompt with no user turn still travels — it must not be silently dropped just
+    /// because nothing was there to carry it.
+    #[test]
+    fn user_placement_without_a_user_turn_still_sends_the_system_text() {
+        let request = Request {
+            messages: vec![],
+            ..placed_request()
+        };
+        let bodies = encode_messages_with(&request, jack_config::SystemPlacement::User).unwrap();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "the text must become a user turn: {bodies:?}"
+        );
+        assert_eq!(bodies[0]["role"], json!("user"));
+        assert!(bodies[0]["content"].as_str().unwrap().contains("SYS"));
+    }
+
     /// #808: the OpenAI-compatible wire writes every override, `top_k`/`min_p` included — this is
     /// the wire a vLLM gateway serves and the one the benchmark arm sends to.
     #[test]
@@ -1565,6 +1709,79 @@ mod tests {
     const WRAPPED_BACKEND_REJECTION: &str = r#"{"error":{"message":"Unexpected reasoning effort high. Supported: xhigh/medium/low","type":"invalid_request_error","code":400}}"#;
 
     /// Every frame a body decodes to, so a test can show what surfaced and that nothing else did.
+    /// #826: one invalid byte in the body must garble a character, not end the stream.
+    ///
+    /// `read_line` fails with `InvalidData` on a non-UTF-8 body and every caller below treats that
+    /// error as the end of the response, so a single stray byte used to kill the rest of the turn.
+    #[test]
+    fn a_stray_non_utf8_byte_does_not_end_the_stream() {
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"caf",
+        );
+        body.push(0xFF);
+        body.extend_from_slice(b"\"}}]}\n\n");
+        body.extend_from_slice(
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after\"}}]}\n\n",
+        );
+        let frames: Vec<_> = OpenAiDecoder::new(Cursor::new(body)).collect();
+        assert!(
+            !frames.iter().any(Result::is_err),
+            "a stray byte must not surface as an error: {frames:?}"
+        );
+        let text = super::tests::text_of_events(&frames);
+        assert!(
+            text.contains("caf"),
+            "the garbled chunk still arrives: {text}"
+        );
+        assert!(
+            text.contains("after"),
+            "the stream must continue past the bad byte: {text}"
+        );
+    }
+
+    /// #826: a valid U+0085 (NEL) inside the payload is content, not a line break — the split stays
+    /// on `0x0A` alone, so the surrounding text survives on both sides of it, undamaged.
+    #[test]
+    fn a_valid_nel_codepoint_does_not_split_a_frame() {
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a",
+        );
+        // U+0085 in UTF-8 is exactly these two bytes, and 0xC2 makes it VALID (a lone 0x85 would
+        // be a stray continuation byte and decode to U+FFFD, which the other test covers).
+        body.push(0xC2);
+        body.push(0x85);
+        body.extend_from_slice(b"b\"}}]}\n\n");
+        let frames: Vec<_> = OpenAiDecoder::new(Cursor::new(body)).collect();
+        assert!(
+            !frames.iter().any(Result::is_err),
+            "the NEL codepoint must not break the frame: {frames:?}"
+        );
+        let text = super::tests::text_of_events(&frames);
+        assert!(
+            text.contains('a') && text.contains('b'),
+            "both sides survive: {text}"
+        );
+        assert!(
+            text.contains('\u{85}'),
+            "the codepoint arrives intact: {text:?}"
+        );
+        assert!(!text.contains('\u{FFFD}'), "nothing was replaced: {text:?}");
+    }
+
+    /// Every text delta a decoded frame list carries, concatenated — what the model actually said,
+    /// so a test can assert on the words rather than on frame shapes.
+    fn text_of_events(frames: &[Result<Event, ProviderError>]) -> String {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Ok(Event::TextDelta { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn decode(body: &str) -> Vec<Result<Event, ProviderError>> {
         OpenAiDecoder::new(Cursor::new(body.as_bytes())).collect()
     }

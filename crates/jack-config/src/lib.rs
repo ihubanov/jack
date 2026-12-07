@@ -258,6 +258,54 @@ pub fn memory_mode_notice() -> Option<String> {
     resolve_memory_mode(env_first_set(MEMORY_KEYS).as_deref()).1
 }
 
+/// Where the system prompt rides the request (#826).
+///
+/// Two arms, and the ONLY reason the non-default one exists: a backend can ignore a client system
+/// turn outright, and no prompt wording fixes a message the server never reads. It is a *placement*
+/// switch — the system TEXT is untouched either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPlacement {
+    /// Default: a `{"role":"system"}` message, exactly as sent today (byte-identical).
+    System,
+    /// The system text becomes a delimited prefix of the request's FIRST user message instead.
+    User,
+}
+
+impl SystemPlacement {
+    /// The word this arm is selected by.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+        }
+    }
+}
+
+/// Resolve the placement from its raw env value.
+///
+/// Pure, so the rule is a test rather than only a launch. Only an explicit `user` moves the prompt;
+/// **unset, blank, `system`, and any unparsable value are all [`SystemPlacement::System`]**, which
+/// is today's body byte for byte. A typo therefore fails toward "unchanged", never toward a
+/// silently re-shaped prompt.
+#[must_use]
+pub fn resolve_system_placement(raw: Option<&str>) -> SystemPlacement {
+    match raw {
+        Some(value) if value.trim().eq_ignore_ascii_case("user") => SystemPlacement::User,
+        _ => SystemPlacement::System,
+    }
+}
+
+/// The placement as the current process resolves it (`JACK_SYSTEM_PLACEMENT`).
+///
+/// Read at request-build time rather than once per session: the request builder is a pure function
+/// of the [`crate::request`] it is handed plus the environment, and a byte-stable prefix (no
+/// counter, timestamp or tool list in it) makes a mid-session flip harmless.
+#[must_use]
+pub fn system_placement() -> SystemPlacement {
+    resolve_system_placement(env_first_set(SYSTEM_PLACEMENT_KEYS).as_deref())
+}
+
 /// The env name for the **embedding endpoint** used by the dynamic-memory transcript tier
 /// (`POST /v1/embeddings`): `JACK_EMBED_URL`. Jack's own name (#153 class 2) — never a
 /// vendor-shared or tool-shared one (#207 is what happens when we break that rule). **Absent is a
@@ -503,6 +551,19 @@ pub const JUDGE_MANIFEST_KEYS: &[&str] = &["JACK_JUDGE_MANIFEST"];
 /// turns it on. The flag gates a *selection*, not a behaviour: the judge stays fail-open on every
 /// path either way.
 pub const JUDGE_PROVIDER_AUTO_KEYS: &[&str] = &["JACK_JUDGE_PROVIDER_AUTO"];
+/// The env name for the **system-prompt placement** (#826): `JACK_SYSTEM_PLACEMENT`, one of
+/// `system` (the default) or `user`. Jack's own name (#153 class 2).
+///
+/// The switch exists because a backend can ignore the client's system turn outright — the reported
+/// Qwen4 behaviour — and no prompt wording fixes a message the server never reads. `user` moves the
+/// same text into a clearly delimited prefix of the request's **first user message** instead of a
+/// `{"role":"system"}` message; nothing else about the request moves with it.
+///
+/// **`system` is the default and is byte-identical to today**, so an install that never heard of
+/// this key sends the exact body it always did, and an absent, blank or unparsable value keeps it:
+/// the wrong direction here is "same as before", never a silently different prompt. There is
+/// deliberately **no** auto-Qwen4 rule — the A/B decides that, not a model-name guess.
+pub const SYSTEM_PLACEMENT_KEYS: &[&str] = &["JACK_SYSTEM_PLACEMENT"];
 /// The env name for the **debug-only judge request capture path** (#455):
 /// `JACK_JUDGE_CAPTURE`. A **path** only. When set, every request Jack sends to the judge is
 /// appended to that file as one JSON line (the payload the judge sees), so a no-regression replay
@@ -1922,6 +1983,39 @@ mod tests {
         assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
     }
 
+    /// #826: the placement rule, pinned as a value. The DEFAULT must be today's `system` for every
+    /// spelling except one readable `user`, because that is the only direction whose wrong answer is
+    /// "the body we already trust".
+    #[test]
+    fn resolve_system_placement_defaults_to_system_on_everything_but_user() {
+        assert_eq!(resolve_system_placement(None), SystemPlacement::System);
+        assert_eq!(resolve_system_placement(Some("")), SystemPlacement::System);
+        assert_eq!(
+            resolve_system_placement(Some("   ")),
+            SystemPlacement::System
+        );
+        assert_eq!(
+            resolve_system_placement(Some("system")),
+            SystemPlacement::System
+        );
+        // A typo or an arm from another switch keeps today's body.
+        for raw in ["usr", "user2", "prompt", "on", "1", "userr"] {
+            assert_eq!(
+                resolve_system_placement(Some(raw)),
+                SystemPlacement::System,
+                "{raw:?} must not move the prompt"
+            );
+        }
+        // The one arm that moves it, in the spellings an operator types.
+        for raw in ["user", "USER", " user ", "User"] {
+            assert_eq!(
+                resolve_system_placement(Some(raw)),
+                SystemPlacement::User,
+                "{raw:?}"
+            );
+        }
+    }
+
     /// #726: the arms' own spellings, so a log line or a vitals row cannot drift from the word the
     /// operator typed.
     #[test]
@@ -1965,6 +2059,8 @@ mod tests {
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,
             JUDGE_PROVIDER_AUTO_KEYS,
+            // #826: the system-prompt placement. Jack's own name like every other knob.
+            SYSTEM_PLACEMENT_KEYS,
             // #735: the cold judge window. Jack's own name like every other knob.
             JUDGE_COLD_TIMEOUT_MS_KEYS,
             DYNMEM_SCOPE_KEYS,

@@ -876,6 +876,10 @@
           "path": "crates/jack-core/src/stall_terminate.rs"
         },
         {
+          "name": "JACK_SYSTEM_PLACEMENT",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_TAKEOVER_AGENTIC",
           "path": "crates/jack-cli/src/takeover/merge.rs"
         },
