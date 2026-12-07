@@ -17897,6 +17897,40 @@ fn leave_stale_lock_765(home: &std::path::Path) {
     .expect("write the stale lock");
 }
 
+/// Wait (bounded) until `id`'s lock reads FREE, i.e. someone else could open the session.
+///
+/// A gate that quits one session and starts the next in the same home is racing the kernel. The
+/// old code called `quit()` and then opened the successor immediately, on the strength of the
+/// keystrokes alone — the launch could land while the first child was still running and holding the
+/// lock, and die on the refusal `"…" is open in pid N on /dev/pts/1 …; … continue in a copy`, which
+/// reads exactly like an unrelated regression in the leg under test (#828).
+///
+/// Two waits, and they are different questions. `wait_exit` is "the child is gone" — the flock is
+/// released by the kernel as it exits, so this closes most of the window. This one is "the lock
+/// actually reads free", which is the thing the next opener consults, so it covers whatever remains
+/// (a loaded runner, and the non-unix fallback where the lock is an in-process mutex rather than a
+/// kernel one). Waiting on the OBSERVED free lock, rather than on an exit code, is the discipline
+/// `gate139` (#784) already applies to the stale case; this is the same wait for the live one.
+///
+/// `holder_of` is the right probe rather than a convenient one: it answers `None` exactly when
+/// nothing holds the flock (`SessionStore::holder_of`), so this asks the question the next opener
+/// will ask instead of approximating it with a sleep. It takes the lock for an instant itself,
+/// which is harmless — nothing else opens in between.
+fn wait_lock_free(home: &std::path::Path, id: &str) -> bool {
+    let cwd = std::env::current_dir().expect("current dir, for the project slug");
+    let store = jack_core::session::SessionStore::new(home.to_path_buf(), cwd);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if store.holder_of(id).is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The last index of `needle` in `hay` — the ORDER assertions need the FINAL screen transition,
 /// not the first one (a resumed session can enter and leave the alternate screen more than once).
 fn rfind_bytes_765(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -18630,6 +18664,10 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home (gate147)");
     let base = serve_sse("PRIORREPLY_SPL");
+    // The id the later legs resume. Bound here, assigned in turn 1 once the turn is on disk: all
+    // three legs are the SAME session, which is what makes the replay (and so the lock handover)
+    // the subject of the gate.
+    let id: String;
     // Turn 1: create the session and let it persist.
     {
         let sess = Session::start(&base, &home);
@@ -18656,9 +18694,30 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
             sess.grid_text()
         );
         sess.quit();
+
+        // Before the next leg may open the SAME session in the SAME home, this child has to be
+        // gone AND its lock released (#828). Only `quit()` here ran the exit; on a loaded runner
+        // the successor could open while the lock still read held by a pid on its way out, and die
+        // on the "is open in pid N" refusal — a failure that names an untouched leg.
+        //
+        // Exit FIRST and only then the lock: while the child still runs, `holder_of` answers a
+        // live holder and the free-lock wait could pass on the instant before the reopen. Both
+        // are bounded, so a child that will not leave reports BLOCKED here, against the leg that
+        // caused it, instead of surfacing as a refusal in the next one.
+        assert!(
+            sess.wait_exit(15),
+            "turn 1's session did not exit on the Ctrl-C double-press; grid:\n{}",
+            sess.grid_text()
+        );
+        id = sole_session_id(&home);
+        assert!(
+            wait_lock_free(&home, &id),
+            "turn 1's session exited but never released {id}'s lock, so turn 2 could not resume \
+             it (#828); grid:\n{}",
+            sess.grid_text()
+        );
     }
     // Turn 2: resume the persisted id. The replayed turn must NOT take the mark down.
-    let id = sole_session_id(&home);
     let sess = Session::start_with(&base, &home, &["--resume", id.as_str()]);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -18677,6 +18736,19 @@ fn gate147_a_resumed_session_still_draws_the_startup_splash() {
         sess.grid_text()
     );
     sess.quit();
+    // Same handover as after turn 1: the `-c` leg re-opens the same session, so the lock must be
+    // free before it may. A `-c` that loses this race dies on the refusal instead of replaying.
+    assert!(
+        sess.wait_exit(15),
+        "turn 2's session did not exit on the Ctrl-C double-press; grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        wait_lock_free(&home, &id),
+        "turn 2's session exited but never released {id}'s lock, so the `-c` leg could not open \
+         it (#828); grid:\n{}",
+        sess.grid_text()
+    );
 
     // Turn 3: the REPORTED surface — `irc`, reached by `-c`. The block wordmark is that theme's
     // own art (`irc_banner_lines`), so this leg fails if only the default mark survived a replay.
