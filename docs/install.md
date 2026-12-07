@@ -69,3 +69,9 @@ Windows is a GitHub Actions **workflow artifact only**:
 artifact (retained 14 days, downloadable from the run). No release publishes it,
 so there is no published Windows installer; Windows support covers build and
 install only.
+
+To run Jack on a Windows PC today, use WSL2 and the Linux x86-64 release:
+[install-windows.md](install-windows.md) is a step-by-step guide.
+
+For a step-by-step macOS install (memory, embeddings and reranking included), see
+[install-macos.md](install-macos.md).
