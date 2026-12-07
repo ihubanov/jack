@@ -350,6 +350,15 @@ self_test() {
   tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
+  # Does <text> contain <substring>? A `printf '%s' "$text" | grep -q` under `pipefail` is not
+  # dependable for this: grep -q exits at the FIRST match, printf then takes EPIPE on whatever it
+  # had left to write, and the pipeline reports grep's 0 only while that write still had room. The
+  # arms below all read the verdict back out of `$out`, so a lost match surfaced as "wrong reason"
+  # — a check that reported the failure it did see, with the REASON of one that did not fire. The
+  # `case` form streams nothing and cannot be truncated; CI proved the flake, a local repro did not.
+  has() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
+  # The first `FAIL:` line of <text>, for quoting into an ok() as the reason actually given.
+  first_fail() { case "$1" in *"FAIL: "*) printf '%s' "${1#*FAIL: }" ;; esac | head -1; }
   mkroot() { # <dir> <manifest-version> <derive|literal|varshort|notag> <inherit|hardcode>
     mkdir -p "$1/crates/jack-x/ops" "$1/ops" "$1/scripts"
     printf '[workspace]\nmembers = ["crates/jack-x"]\n[workspace.package]\nversion = "%s"\n' "$2" > "$1/Cargo.toml"
@@ -364,17 +373,17 @@ self_test() {
 
   mkroot "$tmp/hard" 0.1.0 derive hardcode
   if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/hard" ) 2>&1 )"; then bad "check 1 expected RED"; else
-    printf '%s' "$out" | grep -q 'hardcode a version' && ok "hardcoded-crate RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 1 wrong reason: $out"
+    has "$out" 'hardcode a version' && ok "hardcoded-crate RED — $(first_fail "$out")" || bad "check 1 wrong reason: $out"
   fi
 
   mkroot "$tmp/lit" 0.1.0 literal inherit
   if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/lit" ) 2>&1 )"; then bad "check 2 expected RED"; else
-    printf '%s' "$out" | grep -q 'does not derive' && ok "literal-release RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 2 wrong reason: $out"
+    has "$out" 'does not derive' && ok "literal-release RED — $(first_fail "$out")" || bad "check 2 wrong reason: $out"
   fi
 
   mkroot "$tmp/var" 0.1.0 varshort inherit
   if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/var" ) 2>&1 )"; then bad "check 3 expected RED"; else
-    printf '%s' "$out" | grep -q 'not a fixed width' && ok "clone-dependent sha RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 3 wrong reason: $out"
+    has "$out" 'not a fixed width' && ok "clone-dependent sha RED — $(first_fail "$out")" || bad "check 3 wrong reason: $out"
   fi
 
   # Negative control for check 5 (#687): a release.sh whose dirty predicate counts UNTRACKED files
@@ -383,8 +392,8 @@ self_test() {
   if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/stampdirty" ) 2>&1 )"; then
     bad "check 5 expected RED (untracked build inputs reported as -dirty)"
   else
-    printf '%s' "$out" | grep -q 'CLEAN tree reports' \
-      && ok "dirty-stamp RED — $(printf '%s' "$out" | grep -m1 FAIL)" \
+    has "$out" 'CLEAN tree reports' \
+      && ok "dirty-stamp RED — $(first_fail "$out")" \
       || bad "check 5 wrong reason: $out"
   fi
 
@@ -406,8 +415,8 @@ self_test() {
   if out="$( ( unset CI_COMMIT_TAG; check_tree "$tmp/dsilent" ) 2>&1 )"; then
     bad "check 6 expected RED (release.sh falls back to 0.2.0 with no tag)"
   else
-    printf '%s' "$out" | grep -q 'does not follow git describe' \
-      && ok "silent 0.2.0 fallback RED — $(printf '%s' "$out" | grep -m1 'does not follow git describe')" \
+    has "$out" 'does not follow git describe' \
+      && ok "silent 0.2.0 fallback RED — $(first_fail "$out")" \
       || bad "check 6 wrong reason: $out"
   fi
 
@@ -426,7 +435,7 @@ self_test() {
   if out="$( ( export CI_COMMIT_TAG=v0.1.0; check_tree "$tmp/tagignore" ) 2>&1 )"; then
     bad "tag --print-version arm expected RED"
   else
-    printf '%s' "$out" | grep -q 'must equal the tag' && ok "tag print-version RED (release.sh ignores the tag) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "tag print-version wrong reason: $out"
+    has "$out" 'must equal the tag' && ok "tag print-version RED (release.sh ignores the tag) — $(first_fail "$out")" || bad "tag print-version wrong reason: $out"
   fi
 
   # Negative control for assertion 4b: a PLANTED tag that is not a milestone `vX.Y.0`. PATCH is
@@ -435,7 +444,7 @@ self_test() {
   if out="$( ( export CI_COMMIT_TAG=v0.2.1; check_tree "$tmp/tagmismatch" ) 2>&1 )"; then
     bad "planted non-milestone tag expected RED"
   else
-    printf '%s' "$out" | grep -q 'not a milestone tag' && ok "non-milestone tag RED (v0.2.1 is not vX.Y.0) — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "milestone tag wrong reason: $out"
+    has "$out" 'not a milestone tag' && ok "non-milestone tag RED (v0.2.1 is not vX.Y.0) — $(first_fail "$out")" || bad "milestone tag wrong reason: $out"
   fi
 
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
