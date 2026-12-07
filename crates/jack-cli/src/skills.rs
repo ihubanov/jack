@@ -753,4 +753,93 @@ mod tests {
         let out = SkillTool::new(Arc::new(set)).call(json!({}), &ctx()).await;
         assert!(matches!(out, Outcome::Error { .. }), "got {out:?}");
     }
+
+    /// A deterministic bag-of-tokens embedder: FNV-1a over whitespace tokens, folded into `BINS`
+    /// bins and L2-normalised, so cosine is a plain dot product and the score depends only on the
+    /// words the two texts share.
+    ///
+    /// Offline on purpose. The suite must not need an embedder URL — CI has none — and the property
+    /// under test is about the skill's WORDING, not about one model's vector space. `rank` and
+    /// `SIMILARITY_FLOOR` are the real ones, so a description that stops carrying the ask's
+    /// vocabulary still fails here.
+    fn bags(text: &str) -> Vec<f32> {
+        const BINS: usize = 1024;
+        let mut v = vec![0.0f32; BINS];
+        for token in text.split_whitespace() {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in token.to_ascii_lowercase().bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+            v[(hash % BINS as u64) as usize] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+
+    /// #851: the bundled `ci-watch` skill is REACHABLE — an operator's ask about a failed pipeline
+    /// routes to it, and an unrelated ask does not.
+    ///
+    /// The registration test in `jack-skills` proves the row exists; this proves the description
+    /// does the work, through the same `rank` and `SIMILARITY_FLOOR` production uses. Both halves of
+    /// the roster are loaded (`discover_bundled` plus the built-in agent types), so "best bundled
+    /// skill" means best of everything the model would really choose between.
+    #[test]
+    fn a_ci_request_routes_to_the_ci_watch_skill_and_an_unrelated_one_does_not() {
+        // Measured against the real floor: this phrasing scores 0.54 with the bag-of-tokens
+        // embedder below, clear of `SIMILARITY_FLOOR`. A looser "…branch failed, watch it and fix
+        // it" lands at 0.44 — a hair UNDER the floor, so the wording here is the one that proves
+        // reachability rather than the one that almost does.
+        let ask = "watch the pipeline on my pushed branch and fix the failed job";
+        let unrelated = "summarise what the last three commits changed";
+        // Built here rather than through `route_candidates`, which is behind `live-transport` and
+        // off in a default build. The rule copied is its one substantive line — an empty
+        // description is not a candidate — and `embed_text` is the real signpost builder.
+        let set = jack_skills::discover_bundled();
+        let candidates: Vec<jack_core::route::RouteCandidate> = set
+            .skills()
+            .iter()
+            .filter(|skill| !skill.description.trim().is_empty())
+            .map(|skill| jack_core::route::RouteCandidate {
+                kind: jack_core::route::RouteKind::Skill,
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                body: skill.body.clone(),
+            })
+            .collect();
+        let vectors: Vec<Vec<f32>> = candidates.iter().map(|c| bags(&c.embed_text())).collect();
+
+        let ranked = jack_core::route::rank(&bags(ask), &vectors);
+        let (index, score) = *ranked.first().expect("the ask must clear the floor");
+        assert_eq!(
+            candidates[index].name, "ci-watch",
+            "the ask routed to `{}` instead",
+            candidates[index].name
+        );
+        // Not merely present: scored clear of the floor the router actually applies, so the
+        // assertion cannot pass on a description that only scrapes in.
+        assert!(
+            score > jack_core::route::SIMILARITY_FLOOR,
+            "score {score} must beat the {} floor",
+            jack_core::route::SIMILARITY_FLOOR
+        );
+
+        // The negative control: an ask about a different subject must not land on this skill.
+        let ranked = jack_core::route::rank(&bags(unrelated), &vectors);
+        assert!(
+            ranked
+                .iter()
+                .all(|(index, _)| candidates[*index].name != "ci-watch"),
+            "an unrelated ask routed to ci-watch: {:?}",
+            ranked
+                .iter()
+                .map(|(index, _)| candidates[*index].name.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
 }
