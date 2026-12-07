@@ -1,23 +1,32 @@
 # Jack
 
-**Jack** is a local-first agentic coding CLI. It runs a self-hosted assistant that drives **local
-LLM endpoints** — a vLLM server or any OpenAI-compatible gateway. Your model runs where you run,
-and no hosted API key is required. It is written in **Rust** and ships as a single native
-binary — statically linked on Linux, and linked against the system C library on macOS.
+Most coding agents forget everything the second you close the terminal. Jack doesn't.
 
-Three ideas define Jack's design:
+It runs on whatever model you point it at... your own vLLM box, a gateway you control,
+anything OpenAI-compatible. No hosted API key. One static binary, written in Rust.
 
-- **Local-first.** Your model runs where you run: a local server, or a gateway you control. Jack
-  does not need a hosted API key to work.
-- **A harness that remembers.** Jack pairs the terminal session with a built-in **memory and
-  learning layer** backed by [SAGE](https://github.com/l33tdawg/sage) — recall, record, and
-  per-task reflection. A recorded fact is **staged**: it becomes durable recall only once the node
-  accepts it, and until then it is `proposed`, not durable. The **task board** is Jack's own local
-  store (one JSON document under `<config-home>/tasks/`), served by `jack-tasks` rather than SAGE
-  memory, so it keeps working when the node does; it moves by status only and has no delete path.
-  Jack recalls earlier work instead of starting cold every session.
-- **A complete agentic surface.** Tools, skills, sub-agents, teams, hooks, MCP servers, a
-  scriptable headless mode, and an interactive TUI — the whole harness, in one binary.
+What it does that the others don't:
+
+- **Tiny requests. No /compact. Ever.** Jack doesn't resend your whole history every turn.
+  It sends what the turn needs, orders of magnitude less context per request, and folds the
+  rest on the wire instead of throwing it away. Sessions with thousands of messages just keep going.
+- **It remembers.** Every session feeds a memory layer ([SAGE](https://github.com/l33tdawg/sage)).
+  Open the project tomorrow and Jack already knows what you tried, what broke and what worked.
+- **Hunch.** The quick calls (which search result, which memory matters, is this goal actually
+  met) get made by Hunch, off the main loop, so the model spends its tokens on the work.
+- **Squire built in.** Drives a real browser or an Android device (Playwright + Appium) out of
+  the box. It can even co-drive the browser you're looking at.
+- **Done means done.** Jack checks its own work before it says it's finished: the tests, the CI
+  run, the thing you actually asked for.
+- **A second pair of eyes.** A background companion watches the session and steps in when the
+  main loop drifts or starts going in circles.
+- **Moves in with your setup.** `jack takeover` pulls in the agents, skills and hooks you already
+  have from other CLIs.
+- **Your terminal, with attitude.** Dense, fast, colour-coded... built by someone who never really
+  left the command line. Open it once and you'll get it.
+
+Install: [Linux](docs/install.md) · [macOS](docs/install-macos.md) · [Windows](docs/install-windows.md) ·
+[the settings we actually run with](docs/recommended-settings.md)
 
 > **Status.** Specs, the crates under `crates/`, and the end-to-end gate suite are in place, and a
 > static release builds. See the issue tracker for the live state.
