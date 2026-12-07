@@ -2000,6 +2000,16 @@ pub async fn run_interactive(
     // `policy.local_build`), where a build is refused with the remote path named instead.
     let local_build_forbidden = crate::turn::local_build_forbidden_from(&settings_layers);
     let local_build_allow = crate::turn::local_build_allow_from();
+    // #827: arm the exec-time half of the floor — a `PATH` shim dir of wrapper scripts — and put
+    // it on every child's `PATH`. Without it the floor only sees the command TEXT, and `sh
+    // build.sh` walks straight past it (the reported incident). Armed by the same resolved bool the
+    // engine below is armed with, so the two halves can never disagree about whether this session
+    // may build; parented on the session scratch dir when there is one, so it is removed with it.
+    let _shim_armed = jack_perm::apply_if_armed(
+        local_build_forbidden,
+        jack_core::scratch::session_scratch().as_deref(),
+        local_build_allow.as_deref(),
+    );
     let engine: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
             Arc::new(CredentialStoreEngine::new(gated)),
@@ -7965,6 +7975,7 @@ impl ToolRunner for SessionRunner {
             // `jack_core::scratch::start_session_from_process` and read here — not re-resolved, so a
             // built-in MCP call and a `Bash` call in the same session cannot disagree.
             scratch_tmpdir: jack_core::scratch::session_scratch(),
+            shim_path: jack_perm::session_shim(),
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {

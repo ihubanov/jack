@@ -168,6 +168,10 @@
           "path": "crates/jack-tools/src/bash.rs"
         },
         {
+          "name": "JACK_BASH_SHIM_PATH",
+          "path": "crates/jack-tools/src/bash.rs"
+        },
+        {
           "name": "JACK_BASH_TMPDIR",
           "path": "crates/jack-tools/src/bash.rs"
         },

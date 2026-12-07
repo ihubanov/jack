@@ -532,6 +532,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 
@@ -866,6 +867,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         let tool = NotebookEdit::new(ledger::new_ledger());
         ledger::record(&tool.ledger, &outside);

@@ -371,6 +371,7 @@ mod tests {
                     interviewer: None,
                     cancelled: None,
                     scratch_tmpdir: None,
+                    shim_path: None,
                 },
             )
             .await;
@@ -472,6 +473,7 @@ mod tests {
                     interviewer: None,
                     cancelled: None,
                     scratch_tmpdir: None,
+                    shim_path: None,
                 },
             )
             .await

@@ -59,6 +59,7 @@ fn ctx(root: &Path) -> ToolContext {
         interviewer: None,
         cancelled: None,
         scratch_tmpdir: None,
+        shim_path: None,
     }
 }
 

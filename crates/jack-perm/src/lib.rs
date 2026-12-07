@@ -37,6 +37,7 @@ mod builtin_redirect;
 mod credentials;
 mod no_local_build;
 mod readonly;
+mod remote_shim;
 mod rules;
 mod ssh_guard;
 mod verification;
@@ -52,11 +53,16 @@ pub use no_local_build::{
     local_build_allow_listed, local_build_denial_reason, local_build_forbidden, local_build_hit,
     local_build_hit_with_allow, LocalBuildEngine, LOCAL_BUILD_ALLOW_ENV,
     LOCAL_BUILD_ALLOW_ENV_KEYS, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV, LOCAL_BUILD_ENV_KEYS,
-    LOCAL_BUILD_REMOTE_PATH,
+    LOCAL_BUILD_POLICY, LOCAL_BUILD_REMOTE_PATH,
 };
 pub use readonly::{
     is_read_only_command, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,
+};
+pub use remote_shim::{
+    apply_if_armed, local_build_evasion_note, local_build_evasion_probe, session_shim,
+    EvasionProbe, EVASION_NOTE_PREFIX, GUARDED_TOOLS, NO_REAL_BINARY_EXIT, REFUSED_EXIT,
+    SHIM_DIR_NAME,
 };
 pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;

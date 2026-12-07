@@ -2900,6 +2900,7 @@ async fn invoke_tool(
         // A one-shot `invoke-tool` has no turn and no cancellation token.
         cancelled: None,
         scratch_tmpdir: None,
+        shim_path: None,
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {
@@ -2997,6 +2998,7 @@ async fn invoke_tool_script(script: &std::path::Path, add_dir: &[PathBuf]) -> Ex
         interviewer: None,
         cancelled: None,
         scratch_tmpdir: None,
+        shim_path: None,
     };
     // `run` is ALREADY inside the process runtime (#396 builds it by hand), so this drives the
     // tools directly instead of nesting a second `block_on` — which panics outright.

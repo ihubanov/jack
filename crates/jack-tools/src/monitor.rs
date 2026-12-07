@@ -477,7 +477,12 @@ impl Tool for MonitorTool {
         // runner whose rc exports `TMPDIR` hands the script the operator's home instead.
         command_builder
             .arg("-c")
-            .arg(format!("{}; {}", crate::bash::tmpdir_reassert(), command))
+            .arg(format!(
+                "{}; {}; {}",
+                crate::bash::tmpdir_reassert(),
+                crate::bash::shim_path_reassert(),
+                command
+            ))
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -495,6 +500,8 @@ impl Tool for MonitorTool {
         // Same helper `Bash` uses, for the same reason `confinement_from_process` above is shared:
         // the two must never be able to disagree about what this session runs under.
         crate::bash::apply_scratch_tmpdir(&mut command_builder, ctx.scratch_tmpdir.as_deref());
+        // #827: the exec-time build floor, same helper and same reason as `Bash`.
+        crate::bash::apply_shim_path(&mut command_builder, ctx.shim_path.as_deref());
         if let Some(spec) = spec.as_ref() {
             if let Err(err) = crate::bash::apply_confinement(&mut command_builder, spec) {
                 return Outcome::error(err);
@@ -963,6 +970,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 

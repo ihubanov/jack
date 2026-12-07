@@ -217,6 +217,18 @@ pub struct ToolContext {
     /// in tests and in an embedder that never started a session, which keeps every pre-#604 spawn
     /// path byte-identical.
     pub scratch_tmpdir: Option<PathBuf>,
+    /// #827: the session's local-build shim directory, or `None` when the floor is disarmed.
+    ///
+    /// Same shape and same owner as [`Self::scratch_tmpdir`]: the floor's arming resolves it once
+    /// (`jack_perm::remote_shim::ensure`, called where `LocalBuildEngine` is wired), and a tool that
+    /// starts a process prepends it to the child's `PATH` (see `bash::apply_shim_path`), so every
+    /// route to a compiler — a script, a `-c` string, an `xargs` — meets a wrapper that refuses
+    /// before the real binary is reached.
+    ///
+    /// It is the child's `PATH` only: the parent's is never mutated, so the session can still print
+    /// its own. `None` is not an error — a disarmed floor, a test, an embedder that armed nothing —
+    /// and leaves every pre-#827 spawn path byte-identical.
+    pub shim_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -231,6 +243,7 @@ impl std::fmt::Debug for ToolContext {
             .field("background", &self.background.as_ref().map(|_| "<sink>"))
             .field("cancelled", &self.cancelled.as_ref().map(|_| "<signal>"))
             .field("scratch_tmpdir", &self.scratch_tmpdir)
+            .field("shim_path", &self.shim_path)
             .finish()
     }
 }
@@ -860,6 +873,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         }
     }
 
@@ -961,6 +975,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         assert!(ctx.permits_read(&f_ws), "the primary checkout is in scope");
         assert!(
@@ -1006,6 +1021,7 @@ mod tests {
             interviewer: None,
             cancelled: None,
             scratch_tmpdir: None,
+            shim_path: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(
