@@ -202,6 +202,10 @@ echo '[ -r ~/.config/jack/env ] && . ~/.config/jack/env' >> ~/.profile
 
 Never put a key in a shared file, a command line or a script that others can read.
 
+**For the fully wired setup** (memory with semantic recall, the background companion, and the
+verification and anti-loop checks), add the lines from
+[recommended-settings.md](recommended-settings.md) to the same env file.
+
 **Check:** in a new shell,
 `curl -s -o /dev/null -w '%{http_code}\n' "$JACK_BASE_URL/v1/models"` prints `200` (add
 `-H "Authorization: Bearer $JACK_API_KEY"` if your endpoint needs a key).
