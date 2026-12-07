@@ -20225,3 +20225,164 @@ fn gate156_a_peer_message_wakes_an_idle_session_and_holds_for_a_draft() {
     );
     sess2.quit();
 }
+
+/// GATE 159 (#832) — the running card SEPARATES its command from its live output with a labelled
+/// divider, so the operator can see where one ends and the other begins.
+///
+/// The defect (operator, 2026-12-07, after !2032): the line breaks render now, but "still the
+/// border is missing" — the command rows, the `… +N lines` / expand hint and the streaming output
+/// all sat as siblings in ONE frame, so the command ran straight into its own output with nothing
+/// between them. The fix draws an `── output ──` rule (a GLYPH label, so it survives a mono/
+/// NO_COLOR frame) whose `├`/`┤` ends sit ON the frame columns, and draws it only once output
+/// exists — a bar with nothing after it would divide nothing and re-introduce the blank row #832
+/// took out.
+///
+/// Driven under a real pty at 80 AND 160 cols on a live multi-line command that has already
+/// printed: the divider must be present, sit AFTER the `… shows the whole command` hint and BEFORE
+/// the first output row (which must still be on screen), and every row of the card must keep its
+/// left and right frame cell — the outer frame is continuous through the divider.
+///
+/// Fails pre-fix: without the divider row the `── output ──` anchor is absent, and the
+/// "hint < divider < output" ordering has nothing to point at.
+#[test]
+fn gate159_a_running_command_is_separated_from_its_output_by_a_labelled_divider() {
+    let _serial = pty_lock();
+    // The operator's own shape: an env head, a remote-ish line, a heredoc. The output marker is
+    // single-quoted in the command so the echoed header renders `OUT_'832_DISTINCT'` and a bare
+    // `contains("OUT_832_DISTINCT")` can only match the tool's own output.
+    // The trailing `sleep` is the headroom: the gate spends a flat 8s in its dump loop BEFORE it
+    // starts waiting, so the command has to outlive that plus the wait. At 15s a cold runner could
+    // tear the card down underneath the read and fail on a card that had actually been right.
+    let cmd = "H=FDEF-live-832\n\
+               echo OUT_'832_DISTINCT'\n\
+               rm -f state/stop\n\
+               cat > /tmp/n832 <<'EOF'\n\
+               deploy notes\n\
+               EOF\n\
+               sleep 40";
+    let input = serde_json::json!({ "command": cmd }).to_string();
+    for cols in [80u16, 160u16] {
+        // A base PER leg: `serve_seq` answers requests in arrival order, so one shared base would
+        // give the second session the plain-text body and no tool card at all.
+        let base = serve_seq(vec![
+            tool_use_turn_body("call_832", "Bash", &input),
+            text_turn_body("DIVIDER_DONE_832"),
+        ]);
+        let home = private_home(&format!("832-{cols}"));
+        let sess = Session::start_with_cols(&base, &home, &[], true, &[], true, None, cols, ROWS);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared at {cols} cols:\n{}",
+            sess.grid_text()
+        );
+        // Type-and-await-echo, then submit (#653) — a blind `send`+sleep can beat the reader.
+        sess.send(b"go");
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row().contains("go")),
+            "the typed text never echoed at {cols} cols:\n{}",
+            sess.grid_text()
+        );
+        sess.send(b"\r");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            eprintln!("---DUMP {cols}---\n{}", sess.grid_text());
+        }
+        // The card is live with output: the hint row (the command folded past one row) AND the
+        // tool's own output row are both up before anything is asserted.
+        await_or_block!(
+            sess.wait_until(|s| {
+                let g = s.grid_text();
+                g.contains("shows the whole command") && g.contains("OUT_832_DISTINCT")
+            }),
+            "the live card never showed the hint and its output together at {cols} cols:\n{}",
+            sess.grid_text()
+        );
+
+        let rows: Vec<String> = sess
+            .grid_rows()
+            .into_iter()
+            .map(|r| r.trim_end().to_string())
+            .collect();
+        let top = rows
+            .iter()
+            .position(|r| r.starts_with('\u{256d}'))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the card's top rule is missing at {cols} cols:\n{}",
+                    rows.join("\n")
+                )
+            });
+        let bottom = rows
+            .iter()
+            .position(|r| r.starts_with('\u{2570}'))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the card's bottom rule is missing at {cols} cols:\n{}",
+                    rows.join("\n")
+                )
+            });
+        assert!(
+            top < bottom,
+            "the card frame is inverted at {cols} cols:\n{}",
+            rows.join("\n")
+        );
+        let card = &rows[top..=bottom];
+
+        // Every row keeps the outer frame: the corners, the plain `│` sides, or the divider's own
+        // `├`/`┤` — all four sit ON the frame columns. A missing cell is a broken frame.
+        for (i, row) in card.iter().enumerate() {
+            let left = row.chars().next().unwrap_or(' ');
+            let right = row.chars().last().unwrap_or(' ');
+            assert!(
+                matches!(left, '\u{256d}' | '\u{2502}' | '\u{251c}' | '\u{2570}')
+                    && matches!(right, '\u{256e}' | '\u{2502}' | '\u{2524}' | '\u{256f}'),
+                "frame cell missing on card row {i} at {cols} cols (left {left:?}, right {right:?}):\n{}",
+                rows.join("\n")
+            );
+            assert_eq!(
+                row.chars().count(),
+                cols as usize,
+                "card row {i} does not reach the pane edge at {cols} cols:\n{}",
+                rows.join("\n")
+            );
+        }
+
+        let hint = card
+            .iter()
+            .position(|r| r.contains("shows the whole command"))
+            .unwrap_or_else(|| panic!("no expand hint row at {cols} cols:\n{}", rows.join("\n")));
+        let divider = card
+            .iter()
+            .position(|r| r.contains("\u{2500}\u{2500} output "))
+            .unwrap_or_else(|| panic!("no `\u{2500}\u{2500} output \u{2500}\u{2500}` divider at {cols} cols — the command and its output run together:\n{}", rows.join("\n")));
+        let output = card
+            .iter()
+            .position(|r| r.contains("OUT_832_DISTINCT"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the output row is not on screen at {cols} cols:\n{}",
+                    rows.join("\n")
+                )
+            });
+
+        assert!(
+            hint < divider,
+            "the divider must sit BELOW the whole command block, hint included, at {cols} cols \
+             (hint {hint}, divider {divider}):\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            divider < output,
+            "the divider must sit ABOVE the first output row at {cols} cols (divider {divider}, \
+             output {output}):\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            divider == output - 1,
+            "the divider is the row directly over the output at {cols} cols (divider {divider}, \
+             output {output}):\n{}",
+            rows.join("\n")
+        );
+        sess.quit();
+    }
+}

@@ -272,11 +272,7 @@ impl Session {
         if pid == 0 {
             // Post-fork: syscalls only — no allocation, no Rust lock (#442).
             unsafe {
-                libc::execve(
-                    argv_ptrs[0],
-                    argv_ptrs.as_ptr() as *const *const std::os::raw::c_char,
-                    envp_ptrs.as_ptr() as *const *const std::os::raw::c_char,
-                );
+                libc::execve(argv_ptrs[0], argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
