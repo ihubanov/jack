@@ -968,6 +968,10 @@
           "path": "crates/jack-cli/src/interactive.rs"
         },
         {
+          "name": "JACK_VERIFY_CI_WAITING",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-core/src/verify.rs"
         },
