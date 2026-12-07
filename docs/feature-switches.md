@@ -162,7 +162,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_REASONING_REWRITE_COUNT_FILL` | #752 | off | #752 candidate 2: the code-side count fill. | none | experimental |
 | `JACK_REASONING_REWRITE_EFFORT` | #640 | off | The fourth switch: the effort-hinted rewrite ladder ([REWRITE_LADDER_EFFORT]). | none | A/B arm (never default) |
 | `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` | #752 | off | #752 candidate 1: the outcome-grounded rewrite. | none | experimental |
-| `JACK_REASONING_SITUATION_MATCH` | #640 | off | The fifth switch (#640 §5): the situation-match rule on the AVOID-removal path. | none | experimental |
+| `JACK_REASONING_SITUATION_MATCH` | #640 | off | The fifth switch (#640 §5): the situation-match rule, which refuses a directive whose lesson names a different situation than this decision's. | none | experimental |
 | `JACK_REASONING_STEER` | #640 | unset | The sixth switch: how the recovery steer is worded when a consult produces a pick ([recovery_steer]). | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_TRAINING` | #788 | off | The switch that says this run is a genuine training run (#788), so exploration may steer it. | none | experimental |
 | `JACK_REPEAT_NUDGE` | #680 | off | The operator's switch: JACK_REPEAT_NUDGE. | none | experimental |

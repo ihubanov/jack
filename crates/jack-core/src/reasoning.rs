@@ -116,7 +116,8 @@ pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RUL
 /// Independent of the other three, for the same attribution reason: with the gate on and this off,
 /// the rewrite spends what it spent before.
 pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
-/// The fifth switch (#640 §5): the **situation-match rule** on the AVOID-removal path.
+/// The fifth switch (#640 §5): the **situation-match rule**, which refuses a directive whose lesson
+/// names a different situation than this decision's.
 ///
 /// Off by default and independent of the other four, for the attribution reason every arm here
 /// keeps: the recovery A/B varies the rule and nothing else, so with the gate on and this off the
@@ -127,6 +128,9 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// not merely rank badly — it empties the table. The rule restricts a **situation-named** lesson to
 /// the situation it names; a lesson that names **none** is unscoped and may still remove (§5.1,
 /// "the second clause is load-bearing and easy to drop").
+///
+/// It began as the AVOID-removal path only. Since #825 it refuses a `PREFER` too — the verb the
+/// measured harm used — and **withholds** when it is armed and cannot decide at all.
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
 /// The sixth switch: **how the recovery steer is worded** when a consult produces a pick
@@ -319,12 +323,14 @@ pub struct ReasoningSettings {
     /// one-line code rule, `GAIN-IS-THE-FIXED-RULE` is the pre-registered conclusion — so the rule
     /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
     pub fixed_rule: bool,
-    /// #640 §5: the **situation-match rule** on the AVOID-removal path. Off by default and
-    /// independent of the other four, so the recovery A/B varies this rule and nothing else.
+    /// #640 §5: the **situation-match rule**, which refuses a directive whose lesson names a
+    /// different situation than this decision's. Off by default and independent of the other four,
+    /// so the recovery A/B varies this rule and nothing else.
     ///
     /// A **scope** check (parse-and-compare against a closed list), not a similarity threshold: it
     /// restricts a situation-named lesson to the situation it names, while a lesson that names no
-    /// situation remains free to remove an option.
+    /// situation remains free to remove an option. Refuses both verbs, and withholds when armed
+    /// without a placeable decision (#825).
     pub situation_match: bool,
     /// The register the recovery steer is worded in ([`ENV_REASONING_STEER`]).
     ///
@@ -996,32 +1002,53 @@ pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 ///
 /// ## The mapping, including the tags that have none
 ///
-/// One tag is the same event under two vocabularies and is mapped:
+/// Two tags are the same event under two vocabularies and are mapped:
 ///
 /// * `invalid-arguments` → [`SITUATION_INVALID_TOOL_CALL`]. Both mean the call could not start
 ///   because its arguments were missing or did not parse.
+/// * `timeout` → [`SITUATION_CUT_OFF`]. Both mean the attempt ended **incomplete for lack of
+///   time**: a call killed at its deadline is the call-shaped form of a reply truncated by a spent
+///   stream, and the lesson a cut-off teaches ("retry with more room") is the one a timeout wants.
+/// * `nonzero-exit:<n>` → [`SITUATION_CUT_OFF`], on its **stem**, not the whole tag: the code
+///   never changes which situation a failure is. A command that ran and exited non-zero stopped
+///   short of finishing its job, so it is the task-shaped form of the same event as `timeout` and
+///   wants the same lesson. This is also the commonest live failure, so leaving it unmapped would
+///   withhold on most real decisions — the inertness §5.5 exists to prevent.
 ///
-/// The remaining twelve are **deliberately unmapped**, and answering `""` for them is the honest
-/// answer rather than a gap to be closed by inventing a relation. They fall back to the #570
-/// ranking, which is what an unmapped failure did before this rule existed:
+/// ## What `""` means now
 ///
-/// * `timeout`, `cancelled`, `permission`, `confinement`, `file-not-found`, `dispatch-refused`,
-///   `hook-blocked`, `child-bound`, `read-budget`, `verification-budget`, `nonzero-exit:<n>`,
-///   `other` — a call that failed to run, or ran and exited nonzero. None of the ten situations
-///   describes that: the degenerate classes are about a *reply*, and the verify axes are about a
-///   *judged requirement*. `unavailable` is named here on purpose: it reads like
-///   [`SITUATION_VERIFY_UNAVAILABLE`] and is not it — that one means the judge could not be
-///   reached (a harness fault, excluded from teaching by §5.4), this one means the tool was not
-///   advertised.
+/// `""` used to be a silent fall-back to the #570 ranking. Since #825 it is **the rule's
+/// "cannot engage" signal**: with the switch armed, a candidate whose cue names a situation and a
+/// decision code could not place is **withheld** rather than applied (see [`SituationRule::vote`]).
+/// So mapping a tag has a cost — a wrong mapping applies a lesson in the wrong situation instead of
+/// withholding it — and the bar is therefore *the same event*, not "roughly similar".
 ///
-/// `nonzero-exit:<n>` shares the `nonzero-exit` stem, so the table matches the stem rather than the
-/// whole tag; the exit code never changes which situation a failure is.
+/// Eleven tags stay unmapped on that bar:
+///
+/// * `cancelled`, `permission`, `confinement`, `hook-blocked`, `dispatch-refused`, `unavailable`,
+///   `file-not-found` — the call was refused, named away, or never assigned. Something *else* was
+///   wrong (an operator decision, a fence, a missing tool, a missing path), and none of the ten
+///   situations names it. `cancelled` in particular looks like a cut-off but is not: the run was
+///   stopped deliberately, so "retry with more room" is only half right and a withhold is safer.
+/// * `child-bound`, `read-budget`, `verification-budget` — the call ran and stopped against an
+///   allowance. No situation describes a budget; a budget is not a cut-off, since retrying with
+///   more room does not lift it.
+/// * `other` — the classifier recognised nothing **and carries no text by design**
+///   (`tool_failure.rs`, `FailureClass::Other`). That is the failure vocabulary's own "cannot
+///   engage", so it maps to `""` for the same reason `""` exists.
+///
+/// `unavailable` is worth naming: it reads like [`SITUATION_VERIFY_UNAVAILABLE`] and is not it —
+/// that one means the judge could not be reached (a harness fault, excluded from teaching by §5.4),
+/// this one means the tool was not advertised.
 #[must_use]
 pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
     let tag = failure_tag.trim();
     match tag {
         crate::tool_failure::TAG_INVALID_ARGUMENTS => SITUATION_INVALID_TOOL_CALL,
-        // The other twelve tags have no situation — see the table above. Listed as a catch-all so
+        crate::tool_failure::TAG_TIMEOUT => SITUATION_CUT_OFF,
+        // The stem, not the tag: `nonzero-exit:2` and `nonzero-exit:127` are the same event.
+        t if t.starts_with(crate::tool_failure::TAG_NONZERO_EXIT_PREFIX) => SITUATION_CUT_OFF,
+        // The other eleven tags have no situation — see the table above. Listed as a catch-all so
         // a FOURTEENTH tag added later also answers `""` rather than panicking or guessing.
         _ => "",
     }
@@ -1031,6 +1058,11 @@ pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
 /// because [`recovery_situation_for`] and its test both refer to the same member, so a literal
 /// could drift from [`crate::degenerate::DegenerateClass::situation_phrase`] silently.
 pub const SITUATION_INVALID_TOOL_CALL: &str = "invalid tool call";
+
+/// The closed list's spelling of "the attempt stopped mid-way and never finished". Kept for the same
+/// reason as [`SITUATION_INVALID_TOOL_CALL`], and it is the `DegenerateClass::CutOff` phrase: a call
+/// killed at its deadline is the call-shaped form of a truncated reply (#825).
+pub const SITUATION_CUT_OFF: &str = "cut off";
 
 /// The steer one recovery verdict becomes, or `None` when the verdict picks nothing.
 ///
@@ -1195,11 +1227,21 @@ pub struct SituationTally {
     /// one case in which the rule is actually doing its job.
     pub fired: u32,
     /// Candidates whose cue named **another** situation, so the rule refused the removal and the
-    /// option stayed on the table (§5.1).
+    /// option stayed on the table (§5.1). Also counted for a `PREFER`, whose refusal means the
+    /// directive is dropped rather than shown.
     pub overridden: u32,
+    /// #825: candidates **withheld because the rule could not decide**. The rule was armed, the
+    /// cue named a situation, and code could not place this decision in the closed list (`current`
+    /// empty), so there was no comparison to make. Applying the directive on an unknown match is
+    /// what let lessons from other situations steer live runs (176 wrong against 45 right), so the
+    /// unknown case is now refused exactly like a known mismatch — counted apart from
+    /// [`Self::overridden`] because the remedy differs: an override is the rule working, a withhold
+    /// is the classifier failing to place a failure and is the number to drive down.
+    pub withheld: u32,
     /// Whether the rule was armed but **could not engage** on this decision (§5.5): the domain has no
     /// closed list, or code proved no current situation. Recorded because an inert arm and a null
-    /// result are different findings, and only this flag tells them apart.
+    /// result are different findings, and only this flag tells them apart. Since #825 it is no
+    /// longer a no-op: an inert armed rule **withholds** (see [`Self::withheld`]).
     pub inert: bool,
 }
 
@@ -1207,14 +1249,55 @@ impl SituationTally {
     /// Whether the rule was consulted at all on this decision.
     #[must_use]
     pub fn consulted(self) -> bool {
-        self.fired + self.overridden > 0
+        self.fired + self.overridden + self.withheld > 0
     }
 
     /// Whether this decision proves the rule is live in this domain — the precondition for reading
-    /// any score from the arm.
+    /// any score from the arm. False for a decision that only withheld: there the rule acted, but on
+    /// an absent comparison rather than a performed one.
     #[must_use]
     pub fn live(self) -> bool {
-        self.consulted() && !self.inert
+        (self.fired + self.overridden > 0) && !self.inert
+    }
+}
+
+/// What the rule says about ONE candidate (§5.1, §5.5) — the three-way answer the removal loop and
+/// the PREFER filter both consume, so the two cannot disagree about one lesson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SituationVote {
+    /// The directive stands: the rule is off, the cue names this situation, or the cue names no
+    /// situation at all (an unscoped lesson is always allowed — §5.1 does not require every lesson
+    /// to name one).
+    Allow,
+    /// The directive is **refused because the cue names another situation** — a comparison that
+    /// happened and disagreed. An `AVOID` then removes nothing and a `PREFER` is dropped rather than
+    /// shown; the drop records [`DropCheck::SituationMismatch`], the rule working.
+    RefuseMismatch,
+    /// The directive is **withheld**: the rule is armed and the cue names a situation, but code
+    /// could not decide. The same consequence as [`Self::RefuseMismatch`] and a different finding,
+    /// so it drops under its own word ([`DropCheck::SituationWithheld`]) — that count is the
+    /// classifier failing and the number to drive down.
+    RefuseUnknown,
+}
+
+impl SituationVote {
+    /// Whether the directive is dropped. Both refusals drop it: an `AVOID` that only skipped its
+    /// removal would stay in `directives` and still be shown to the decision call, which is the harm
+    /// these variants exist for.
+    #[must_use]
+    fn refuses(self) -> bool {
+        matches!(self, Self::RefuseMismatch | Self::RefuseUnknown)
+    }
+
+    /// The `check` a refusal is DROPPED under — one per refusal, so the journal can tell the rule
+    /// working from the classifier failing. `None` for [`Self::Allow`], which is never dropped.
+    #[must_use]
+    fn refusal(self) -> Option<DropCheck> {
+        match self {
+            Self::Allow => None,
+            Self::RefuseMismatch => Some(DropCheck::SituationMismatch),
+            Self::RefuseUnknown => Some(DropCheck::SituationWithheld),
+        }
     }
 }
 
@@ -1255,6 +1338,23 @@ pub enum SituationRule<'a> {
 }
 
 impl SituationRule<'_> {
+    /// Whether the rule is **armed** — `On` with a non-empty closed list — whether or not this
+    /// decision can be placed in that list.
+    ///
+    /// Distinct from [`Self::is_live`] on purpose. `is_live` keeps its §5.5 meaning (the rule can
+    /// *engage*: armed AND a known `current`), which is what the tally's `inert` flag and the guard's
+    /// inert case turn on. Arming is the weaker fact the **report** needs: with the switch on, the
+    /// directive line must say `rule=armed` even when `current` is empty, so `match=unknown` beside
+    /// `rule=armed` is exactly "armed but could not decide" — the supervisor's requirement, and the
+    /// state in which a directive is now withheld (#825).
+    #[must_use]
+    pub fn is_armed(self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On { situations, .. } => !situations.is_empty(),
+        }
+    }
+
     /// Whether the rule can engage at all on this decision (§5.5).
     #[must_use]
     pub fn is_live(self) -> bool {
@@ -1267,20 +1367,73 @@ impl SituationRule<'_> {
         }
     }
 
-    /// Classify one candidate by its cue. `None` only when the rule is not armed or cannot engage.
-    #[must_use]
-    fn scope(self, cue: &str) -> Option<CueScope> {
+    /// The vote on one candidate by its cue, counting what it did into `tally` (#825).
+    ///
+    /// This replaced an `Option<CueScope>` that the caller read as four arms, because the unknown
+    /// arm was the defect: `None` used to mean both "unarmed" and "cannot decide", and both fell
+    /// through to **apply** the directive. Applying on an unknown match is how lessons learned in
+    /// other situations steered live runs. Now the two are separate:
+    ///
+    /// * not armed → `Allow`, and nothing is counted (a `SituationRule::Off` run must behave exactly
+    ///   as the shipped path, including its tally);
+    /// * armed, cue names this situation → `Allow`, `fired`;
+    /// * armed, cue names no situation at all → `Allow` and **not** counted: an unscoped lesson makes
+    ///   no claim, so there is nothing to compare and nothing to withhold;
+    /// * armed, cue names another situation → `RefuseMismatch`, `overridden`;
+    /// * armed, cue names a situation but code cannot place this decision → `RefuseUnknown`,
+    ///   `withheld`.
+    ///
+    /// The last two are separated by the cue's own names, which is why they cannot both be read off
+    /// `classify_cue`'s `None`: that `None` covers both "unscoped" and "cannot decide". The cue is
+    /// the only side of the comparison that is present in the unknown case, so it is asked directly.
+    ///
+    /// Both refusals refuse **both** verbs, and each drops under its own check — a mismatch is the
+    /// rule working and a withhold is the classifier failing, so one shared drop word would lose the
+    /// number the #825 record exists to drive down. Refusing the PREFER is the point rather than a
+    /// widening: the measured harm was other-situation PREFERs (176 wrong against 45 right), and a
+    /// PREFER from another situation is the same defect as an AVOID from one. A **known** mismatch
+    /// used to be AVOID-only, so the AVOID half is unchanged and only the PREFER moves; that is
+    /// invisible to the #640 A/B, which runs with the rule OFF.
+    fn vote(self, cue: &str, tally: &mut SituationTally) -> SituationVote {
         let Self::On {
             situations,
             current,
         } = self
         else {
-            return None;
+            return SituationVote::Allow;
         };
-        if !self.is_live() {
-            return None;
+        // Gated on ARMING, not on `is_live`. A domain with no closed list has nothing to match
+        // against, so a withhold there would be a silent behaviour change for every FreeForm domain
+        // — the shipped fall-through is kept. Only an armed rule with an unplaceable decision
+        // withholds.
+        if situations.is_empty() {
+            return SituationVote::Allow;
         }
-        classify_cue(situations, current, cue)
+        let cue = cue.to_lowercase();
+        if !situations
+            .iter()
+            .any(|situation| cue.contains(&situation.to_lowercase()))
+        {
+            return SituationVote::Allow;
+        }
+        // The cue DOES name a member from here on, and only now is a withhold meaningful: an
+        // unscoped cue made no claim to check.
+        if current.trim().is_empty() {
+            tally.withheld += 1;
+            return SituationVote::RefuseUnknown;
+        }
+        // Both conditions `classify_cue` needs are now known to hold, so it cannot answer `None`.
+        match classify_cue(situations, current, &cue) {
+            Some(CueScope::Current) => {
+                tally.fired += 1;
+                SituationVote::Allow
+            }
+            Some(CueScope::Other) => {
+                tally.overridden += 1;
+                SituationVote::RefuseMismatch
+            }
+            Some(CueScope::Unscoped) | None => SituationVote::Allow,
+        }
     }
 }
 
@@ -2377,7 +2530,13 @@ impl ReasoningWindow {
             // in the whole of the #640 A/B — still splits directives by whether the lesson's `when`
             // names the situation this decision is in. `rule=` reports the guard's own arming
             // separately.
-            let rule_armed = situation.is_live();
+            //
+            // #825: `rule=` is ARMED, not live. `is_live()` keeps its §5.5 meaning (the rule can
+            // engage) for the tally's `inert` flag, but the report must say `armed` whenever the
+            // switch is on — otherwise a run with the switch on and an unplaceable failure prints
+            // `rule=off` and reads as unarmed. `match=unknown` beside `rule=armed` is precisely
+            // "armed, could not decide, so the directive was withheld".
+            let rule_armed = situation.is_armed();
             for directive in &consultation.verdict.directives {
                 // The cue lives on the lesson, not on the directive, so the live set is the
                 // authority. A directive whose lesson is not in the live set has no cue to compare
@@ -2396,6 +2555,41 @@ impl ReasoningWindow {
                     situation_match(&situations, state.current_situation, cue),
                     rule_armed,
                 ));
+            }
+            // #825: a REFUSED directive gets its line too, though it steered nothing.
+            //
+            // Without this the supervisor's requirement is unprovable: a refused directive is in
+            // `dropped`, not `directives`, so logging only the emitted set would leave the very
+            // case the issue is about — `match=unknown` under an armed rule — with no line at all,
+            // and `unknown` would keep looking like "applied anyway". ` shown=no` marks it, and it
+            // is appended rather than added to every line so a default-off run (which never
+            // refuses) keeps its bytes exactly for the #640 A/B.
+            //
+            // Both refusals are covered. `match=` already tells them apart (`no` is a mismatch,
+            // `unknown` a withhold), which is why the filter needs no check of its own beyond
+            // "this was a refusal": the refused set IS these two words.
+            for entry in consultation.verdict.dropped.iter().filter(|entry| {
+                matches!(
+                    entry.check,
+                    DropCheck::SituationMismatch | DropCheck::SituationWithheld
+                )
+            }) {
+                let cue = live
+                    .lessons()
+                    .iter()
+                    .find(|lesson| lesson.id == entry.directive.lesson_id)
+                    .map_or("", |lesson| lesson.cue.as_str());
+                let mut line = directive_situation_line(
+                    seq,
+                    entry.directive.verb,
+                    &entry.directive.lesson_id,
+                    cue,
+                    state.current_situation,
+                    situation_match(&situations, state.current_situation, cue),
+                    rule_armed,
+                );
+                line.push_str(" shown=no");
+                jack_provider::debug::log(&line);
             }
             // #825: the recovery seam's per-choice line, the same shape and the same reason as the
             // done-or-continue one — the outcome of the choice, not only of its decision call.
@@ -5588,41 +5782,51 @@ pub fn adjudicate_with(
         standing.push(proposal);
     }
 
+    // #825: the situation rule's vote on EVERY standing proposal, taken **once** here and read by
+    // both halves below (the removal loop and the standing/dropped split). One pass, so a candidate
+    // is never tallied twice and the AVOID guard and the PREFER filter cannot disagree about one
+    // lesson.
+    //
+    // This is where the rule stops being AVOID-only: a `PREFER` removes nothing, so the guard never
+    // examined it — and PREFER is exactly the verb the measured harm used (176 wrong against 45
+    // right). What "applied" means differs by verb: an `AVOID` is applied by removing an option, a
+    // `PREFER` by being shown to the decision call. Both are refused when the rule decides against
+    // them, and both sorts of refusal drop the directive below.
+    //
+    // Both refusals refuse **both** verbs. That is a deliberate change to the #640 half, which was
+    // AVOID-only: the measured harm was other-situation PREFERs, so exempting them from the refusal
+    // left the very sample the 176 was counted on. The **AVOID** half is unchanged — a mismatch
+    // still refuses its removal exactly as before — so the #640 A/B (which runs with the rule OFF)
+    // cannot see any of this. The two refusals stay distinguishable on the record: a mismatch drops
+    // under `SituationMismatch` (the rule working) and an unknown match under `SituationWithheld`
+    // (the classifier failing, the number to drive down).
+    let votes: Vec<SituationVote> = standing
+        .iter()
+        .map(|proposal| situation.vote(&proposal.lesson.cue, tally))
+        .collect();
+
     // --- §4 + §7.4.2: removal. Only ALTERNATIVE siblings, never the last option, never a
     // code-proved completion, and — when **every** option is avoided — none at all. That last rule
     // keeps a set of confident beliefs from emptying the table: an agent that avoids everything has
     // said nothing useful, and the decision call must still have a choice.
+    //
+    // A withhold only ever **prevents** a removal, so it can never empty the table and neither this
+    // guard nor the last-option guard needs a new clause for it: the survivor count can only grow.
+    // `every_option_avoided` stays keyed on standing AVOIDs rather than allowed ones, so an
+    // all-avoided table still removes nothing even when some of those AVOIDs fired.
     let every_option_avoided = options.iter().all(|option| {
         standing
             .iter()
             .any(|p| p.directive.verb == DirectiveVerb::Avoid && p.directive.label == option.label)
     });
     if !every_option_avoided {
-        for proposal in standing
-            .iter()
-            .copied()
-            .filter(|p| p.directive.verb == DirectiveVerb::Avoid)
-        {
+        for (proposal, vote) in standing.iter().zip(&votes) {
+            if proposal.directive.verb != DirectiveVerb::Avoid || vote.refuses() {
+                continue;
+            }
             let Some(option) = options.iter().find(|o| o.label == proposal.directive.label) else {
                 continue;
             };
-            // #640 §5.1/§5.4: the situation-match guard, **first** in the chain. It is a property
-            // of the LESSON, so testing it before the option-shaped guards costs nothing and keeps
-            // the chain's reading order "is this lesson allowed" then "is this option removable".
-            //
-            // `None` is the rule unarmed or unable to engage (§5.5's inert case, which the caller
-            // records separately); `Some(Other)` is a cue that names another situation, so this
-            // AVOID cannot remove and the option stays for the decision call. Classified on one
-            // call, so a candidate is never tallied twice.
-            match situation.scope(&proposal.lesson.cue) {
-                Some(CueScope::Current) => tally.fired += 1,
-                Some(CueScope::Unscoped) => {}
-                Some(CueScope::Other) => {
-                    tally.overridden += 1;
-                    continue;
-                }
-                None => {}
-            }
             // A PART is ranked later, never removed (§4).
             if option.relation != Relation::Alternative {
                 continue;
@@ -5656,8 +5860,21 @@ pub fn adjudicate_with(
     // verdict — the rewrite input prints it as "your memories said: AVOID B: ..." (item A). What
     // changes is only the list the DECISION CALL is shown, and that is [`shown`], derived below.
     // The invariant this preserves: a directive is in exactly one of `directives` and `dropped`.
-    for proposal in standing {
+    //
+    // #825: a REFUSED vote drops the directive here, before that precedence check and for both
+    // verbs. Dropping — rather than only skipping the removal — is what makes a refusal real: an
+    // AVOID that removes nothing stays in `directives` and is therefore still SHOWN to the decision
+    // call, so skipping only the removal would leave the harm in place. The check is the vote's own
+    // ([`SituationVote::refusal`]), so a mismatch and a withhold stay tellable apart on the record.
+    for (proposal, vote) in standing.iter().zip(&votes) {
         let directive = &proposal.directive;
+        if let Some(check) = vote.refusal() {
+            result.dropped.push(DroppedDirective {
+                directive: directive.clone(),
+                check,
+            });
+            continue;
+        }
         if directive.verb == DirectiveVerb::Prefer
             && result.removed.iter().any(|r| r.label == directive.label)
         {
@@ -8844,9 +9061,9 @@ fn malformed_directive_line(seq: u64, lesson_id: &str, raw: &str) -> String {
 /// The measured failure behind #640: every WRONG applied PREFER came from a lesson whose trigger
 /// names a **different** situation (176 other-situation vs 99 same-situation). Splitting an arm's
 /// directives by that fact needs it reported for **every** emitted directive — including PREFERs,
-/// which the guard does not even examine (the situation check sits inside the AVOID-only removal
-/// loop), and including runs where the guard is not armed at all, which is every default run and
-/// therefore the whole of the #640 A/B.
+/// which the guard did not examine at all when this field was added (the situation check then sat
+/// inside the AVOID-only removal loop), and including runs where the guard is not armed at all,
+/// which is every default run and therefore the whole of the #640 A/B.
 ///
 /// So `match=` never consults [`SituationRule`]'s arming. It compares the lesson's cue with the
 /// current situation directly, and reports the guard's own state in a **separate** field so the two
@@ -20905,23 +21122,33 @@ mod tests {
         );
     }
 
-    /// §5.4/§5.5: a failure is placed in the list or answers `""` — the inert case. The hyphen
-    /// normalisation is asserted because both spellings reach this function in the tree.
+    /// §5.4/§5.5: a failure is placed in the list or answers `""`. The two mappings are asserted by
+    /// name because each one is a claim about the two vocabularies, and the `""` set is asserted by
+    /// list so a later tag cannot be mapped by accident without a decision being recorded here.
     #[test]
     fn a_failure_is_placed_in_the_closed_list_or_answers_empty() {
-        // The ONE tag that maps: the same event under two vocabularies. Both were already in the
-        // tree — the failure side spelled it `invalid-arguments`, the situation side
-        // `invalid tool call` — and until #640 nothing joined them.
+        // The two tags that map: the same event under two vocabularies.
+        //
+        // `invalid-arguments` / `invalid tool call` were both already in the tree — the failure side
+        // spelled it one way, the situation side the other — and until #640 nothing joined them.
         assert_eq!(
             recovery_situation_for(crate::tool_failure::TAG_INVALID_ARGUMENTS),
-            "invalid tool call",
+            SITUATION_INVALID_TOOL_CALL,
+        );
+        // #825: `timeout` / `cut off`. Both are "the attempt ended incomplete for lack of time": a
+        // call killed at its deadline is the call-shaped form of a reply truncated by a spent
+        // stream, and "retry with more room" is the lesson either teaches. This is the mapping that
+        // lets the rule engage on the commonest live failure at all.
+        assert_eq!(
+            recovery_situation_for(crate::tool_failure::TAG_TIMEOUT),
+            SITUATION_CUT_OFF,
         );
 
-        // Every OTHER real tag answers `""`. This is the assertion the old substring rule could not
-        // have made, and the reason the situation switch was inert in production: the two closed
-        // vocabularies share no name, so searching one for the other always found nothing.
+        // The eleven tags that stay `""`. Every one names a CAUSE the ten situations do not describe:
+        // a refusal, a fence, a missing tool or path, an allowance, or nothing at all. `""` is no
+        // longer a quiet fall-back — under an armed rule it withholds the directive — so each of
+        // these is a decision, not a leftover.
         for tag in [
-            crate::tool_failure::TAG_TIMEOUT,
             "cancelled",
             "permission",
             "confinement",
@@ -20937,20 +21164,34 @@ mod tests {
             assert_eq!(
                 recovery_situation_for(tag),
                 "",
-                "`{tag}` names how a CALL failed, which no reply- or axis-situation describes; \
-                 it must fall through to the #570 ranking rather than be forced into the list"
+                "`{tag}` names a cause none of the ten situations describes, so it must withhold \
+                 rather than be forced into the list"
             );
         }
 
         // A nonzero exit carries its code; the stem is what decides, so the code never changes the
-        // answer.
-        assert_eq!(recovery_situation_for("nonzero-exit:2"), "");
-        assert_eq!(recovery_situation_for("nonzero-exit:127"), "");
+        // answer. It maps to the cut-off: the command ran and stopped short of finishing, which is
+        // the task-shaped form of a reply that ran out of room.
+        assert_eq!(recovery_situation_for("nonzero-exit:2"), SITUATION_CUT_OFF);
+        assert_eq!(
+            recovery_situation_for("nonzero-exit:127"),
+            SITUATION_CUT_OFF
+        );
+        // Built through the real constructor, so a change to the wire form (the separator, the
+        // padding) cannot silently stop matching while the literal above keeps passing.
+        assert_eq!(
+            recovery_situation_for(&crate::tool_failure::FailureClass::NonzeroExit(3).tag()),
+            SITUATION_CUT_OFF
+        );
 
         // Whatever the mapping answers must be a MEMBER of the closed list or empty — otherwise the
         // rule could be told a situation it could never then match.
         let situations = recovery_situations();
-        for tag in [crate::tool_failure::TAG_INVALID_ARGUMENTS, "timeout", ""] {
+        for tag in [
+            crate::tool_failure::TAG_INVALID_ARGUMENTS,
+            crate::tool_failure::TAG_TIMEOUT,
+            "",
+        ] {
             let situation = recovery_situation_for(tag);
             assert!(
                 situation.is_empty() || situations.contains(&situation),
@@ -21250,21 +21491,213 @@ mod tests {
 
     /// §5.5: no code-known situation means the rule cannot engage, and that is a DIFFERENT fact
     /// from "it engaged and changed nothing". The window records it as inert.
+    ///
+    /// #825 kept `is_live()`'s meaning and made the inert case *strict*: it still is not live (so
+    /// `inert` still reads true and the arm still cannot be scored), but it no longer APPLIES what it
+    /// cannot check. The assertions therefore come in pairs — the §5.5 reading is unchanged, and the
+    /// withhold is the new consequence.
     #[test]
     fn no_current_situation_makes_the_rule_inert() {
         let situations = ["repetition loop"];
+        let unplaceable = SituationRule::On {
+            situations: &situations,
+            current: "",
+        };
         assert!(
-            !SituationRule::On {
-                situations: &situations,
-                current: "",
-            }
-            .is_live(),
+            !unplaceable.is_live(),
             "an empty current is the inert case, not a permissive one"
+        );
+        assert!(
+            unplaceable.is_armed(),
+            "the closed list is there and the switch is on, so it is ARMED; `inert` and `off` must \
+             not collapse into one word in the report"
         );
         assert!(
             !SituationRule::Off.is_live(),
             "an unarmed rule is not live either"
         );
+        assert!(!SituationRule::Off.is_armed(), "and it is not armed");
+        // An empty closed list is not armed whatever `current` says: there is nothing to match
+        // against, so the shipped fall-through has to hold.
+        assert!(
+            !SituationRule::On {
+                situations: &[],
+                current: "repetition loop",
+            }
+            .is_armed(),
+            "no closed list, no arming"
+        );
+    }
+
+    /// #825, the arm the issue is about: armed, a cue that names a situation, and an **unplaceable**
+    /// decision. The lesson is withheld rather than applied — measured against 176 wrong PREFERs that
+    /// reached live runs this way.
+    ///
+    /// Both verbs are covered, and the AVOID half is the one that shows why dropping the directive
+    /// matters more than skipping the removal: an AVOID that removes nothing still STANDS, so it is
+    /// shown to the decision call. Skipping only the removal would leave the harm in place.
+    #[test]
+    fn an_armed_rule_with_an_unplaceable_decision_withholds_the_directive() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        let unplaceable = SituationRule::On {
+            situations: &situations,
+            current: "",
+        };
+
+        // AVOID: neither removes nor stands.
+        let avoid_lesson =
+            a_recovery_lesson("l1", "after a repetition loop", "narrow", Some("retry"));
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(avoid_lesson, "A", DirectiveVerb::Avoid)],
+            None,
+            unplaceable,
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.is_empty(),
+            "an unknown match must not remove: {verdict:?}"
+        );
+        assert!(
+            verdict.directives.is_empty(),
+            "and it must not be SHOWN either, or the decision call still takes the cue's advice"
+        );
+        assert_eq!(
+            verdict.dropped[0].check,
+            DropCheck::SituationWithheld,
+            "the drop names why, and it is not a mismatch"
+        );
+        assert_eq!(tally.withheld, 1, "the withhold is counted, not silent");
+        assert_eq!(tally.overridden, 0, "a withhold is not an override");
+        assert!(tally.consulted(), "the rule acted, so the arm is readable");
+        assert!(!tally.live(), "but not live: there was no comparison");
+
+        // PREFER: the same lesson as a PREFER, which is the verb the measured harm used.
+        let prefer_lesson = a_recovery_lesson("l2", "after a repetition loop", "retry", None);
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(prefer_lesson, "A", DirectiveVerb::Prefer)],
+            None,
+            unplaceable,
+            &mut tally,
+        );
+        assert!(
+            verdict.directives.is_empty(),
+            "a PREFER cannot remove, so withholding it is only meaningful as a drop: {verdict:?}"
+        );
+        assert_eq!(verdict.dropped[0].check, DropCheck::SituationWithheld);
+        assert_eq!(tally.withheld, 1);
+    }
+
+    /// The line between "unscoped" and "cannot decide", which is the whole reason the unknown arm can
+    /// withhold without silencing every lesson: a cue naming NO situation makes no claim, so an
+    /// unplaceable decision costs it nothing. Reading the two off one `None` would withhold here too.
+    #[test]
+    fn an_unscoped_cue_still_stands_when_the_decision_is_unplaceable() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        let lesson = a_recovery_lesson("l1", "the prompt is too long", "narrow", Some("retry"));
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(lesson, "A", DirectiveVerb::Avoid)],
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.iter().any(|r| r.label == "A"),
+            "an unscoped lesson named nothing to check, so it keeps its AVOID: {verdict:?}"
+        );
+        assert_eq!(tally.withheld, 0, "there was nothing to withhold");
+    }
+
+    /// #825: a known mismatch refuses **both** verbs, and drops each under its own check.
+    ///
+    /// The #640 half was AVOID-only, and the widening is the point rather than a side effect: the
+    /// measured harm was other-situation **PREFERs** (176 wrong against 45 right), so refusing only
+    /// the AVOID left the verb the 176 was counted on untouched — the PREFER was dropped from the
+    /// removal yet still SHOWN to the decision call, which is exactly the steer being corrected.
+    ///
+    /// The AVOID arm below is the #640 contract and must not move: a mismatch still refuses its
+    /// removal, so this is a widening and not a rewrite. The two refusals drop under different
+    /// checks — `SituationMismatch` here (the rule working), `SituationWithheld` for the unplaceable
+    /// case (the classifier failing) — so the journal can still count them apart.
+    #[test]
+    fn a_known_mismatch_refuses_both_verbs() {
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "narrow"),
+            alternative("C", "stop"),
+        ];
+        let situations = ["wrong language", "repetition loop", "cut off"];
+        // BOTH verbs are declared: an AVOID-only lesson would be dropped as `NoKindDeclared`
+        // before the vote was ever consulted, and the test would pass without touching the rule.
+        let lesson = a_recovery_lesson("l1", "after a repetition loop", "retry", Some("retry"));
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(lesson.clone(), "A", DirectiveVerb::Prefer)],
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "cut off",
+            },
+            &mut tally,
+        );
+        assert!(
+            !verdict.directives.iter().any(|d| d.label == "A"),
+            "a mismatched PREFER is dropped, not merely skipped — skipping would leave it shown to \
+             the decision call: {verdict:?}"
+        );
+        assert_eq!(verdict.dropped[0].check, DropCheck::SituationMismatch);
+        assert_eq!(tally.overridden, 1, "the refusal is counted as an override");
+        assert_eq!(tally.withheld, 0, "a mismatch is not a withhold");
+        assert!(
+            tally.live(),
+            "there was a comparison, so the arm is readable"
+        );
+
+        // The #640 half: the same cue, as an AVOID. The option stays and the AVOID is refused.
+        //
+        // A different lesson, because check 4 drops an AVOID whose lesson also declares a `prefer`
+        // kind with no OTHER option of that kind on the table — with prefer and avoid both `retry`
+        // the avoided option is the only `retry` there is, so the drop would land on
+        // `PreferredKindAbsent` and the vote would never be consulted. Here `A` is still on offer as
+        // the preferred kind, so check 4 passes and only the situation rule can refuse.
+        let avoid_lesson =
+            a_recovery_lesson("l2", "after a repetition loop", "retry", Some("stop"));
+        let mut tally = SituationTally::default();
+        let verdict = adjudicate_with(
+            &options,
+            &[proposal(avoid_lesson, "C", DirectiveVerb::Avoid)],
+            None,
+            SituationRule::On {
+                situations: &situations,
+                current: "cut off",
+            },
+            &mut tally,
+        );
+        assert!(
+            verdict.removed.is_empty(),
+            "a mismatched AVOID must not remove: {verdict:?}"
+        );
+        assert_eq!(verdict.dropped[0].check, DropCheck::SituationMismatch);
+        assert_eq!(tally.overridden, 1);
     }
 
     /// The switch itself: off by default, and `JACK_REASONING_SITUATION_MATCH` is the only thing
