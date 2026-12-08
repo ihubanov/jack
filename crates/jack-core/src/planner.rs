@@ -715,6 +715,17 @@ pub enum Trigger {
     Blocked,
     /// [`Stagnation::Repeating`] fired — the same normalised summary repeated with no new evidence.
     Stagnation,
+    /// A new user message arrived, so this is the one evaluation per arriving message that may
+    /// decompose an up-front plan (#877). Every other trigger is reactive — the loop has already
+    /// got into trouble before it fires — so a brief with independent parts was never decomposed
+    /// and no worker ever started. Measured: 8 planner inferences across four dogfood lanes in a
+    /// morning, all `stagnation`, zero decompositions.
+    ///
+    /// Fires at most once per ask, and only when **nothing is in flight** — a follow-up message
+    /// mid-plan therefore re-plans through the ordinary triggers instead of decomposing work that
+    /// already has subtasks running, which is #877's third acceptance point. The frontier is what
+    /// says so: a fresh brief has no in-flight subtask, and a plan already being worked has one.
+    Arrival,
 }
 
 impl Trigger {
@@ -728,6 +739,7 @@ impl Trigger {
             Self::FrontierBranch => "frontier_branch",
             Self::Blocked => "blocked",
             Self::Stagnation => "stagnation",
+            Self::Arrival => "arrival",
         }
     }
 }
@@ -778,7 +790,13 @@ impl Evaluation {
 ///
 /// `None` means the frontier did not branch and nothing stagnated, which is exactly the
 /// [`Decision::Collapse`] case: there is no inference to attribute.
-fn trigger_for(frontier: &Frontier, stagnation: Stagnation) -> Option<Trigger> {
+fn trigger_for(frontier: &Frontier, stagnation: Stagnation, arrival: bool) -> Option<Trigger> {
+    // Arrival first: it is the reason this evaluation was requested at all, so attributing the
+    // spend to a stagnation or a branch that happens to also hold would hide the one trigger a
+    // count of "did a fresh brief get planned" is looking for.
+    if arrival {
+        return Some(Trigger::Arrival);
+    }
     if stagnation == Stagnation::Repeating {
         return Some(Trigger::Stagnation);
     }
@@ -940,6 +958,11 @@ pub struct PlanGate {
     /// actually moved. Without this the debounce would restart on every loop iteration and never
     /// fall due.
     signature: Option<(usize, usize, usize, u64)>,
+    /// #877: a new user message is waiting to be planned for. Armed by the loop once per arriving
+    /// ask and consumed by the next evaluation, so it is a one-shot by construction and the loop
+    /// cannot re-fire it. Consuming it here rather than checking a flag the caller keeps is what
+    /// makes "at most once per arriving message" hold even if the seam is reached twice.
+    arrived: bool,
 }
 
 /// A cheap signature of what a graph says: node count, edge count, how many subtasks have left
@@ -984,6 +1007,7 @@ impl PlanGate {
             provider_answering: true,
             delivered: false,
             signature: None,
+            arrived: false,
         }
     }
 
@@ -1034,6 +1058,18 @@ impl PlanGate {
         let window = self.debounce.window();
         self.debounce
             .note_write(at.checked_sub(window).unwrap_or(at));
+    }
+
+    /// #877: a new user message arrived — plan for it on the next evaluation, once.
+    pub fn arm_arrival(&mut self) {
+        self.arrived = true;
+    }
+
+    /// Consume the arrival latch. One-shot, so an evaluation that is refused by a guard still
+    /// spends it: the message it was armed for has been evaluated, and re-arming it on the next
+    /// loop iteration would be the #611 loop with a new name.
+    fn take_arrival(&mut self) -> bool {
+        std::mem::take(&mut self.arrived)
     }
 
     /// Note a write **only if the graph actually changed** since the last evaluation, so the loop
@@ -1293,7 +1329,23 @@ impl PlanGate {
             };
         }
         let frontier = Frontier::of(graph);
+        let arrival = self.take_arrival();
         let decision = decide(self.settings.planner, guards, quiet, &frontier, signal);
+        // #877: an arriving message is planned for even when the frontier would COLLAPSE. That
+        // collapse is the whole defect: a fresh brief has no subtasks yet, so the frontier cannot
+        // branch and the split never happens. Upgrading only `Collapse` (not `Skip`) keeps every
+        // gate, guard and the quiet-check authoritative — a paused run or an armed-off planner
+        // still spends nothing.
+        //
+        // Nothing in flight is the other half. Work already `running` means a plan exists and this
+        // message is a follow-up, so the ordinary triggers own it: decomposing again would mint a
+        // second set of subtasks beside the ones being worked (#877 acceptance 3, and the
+        // `a_linear_frontier_spends_no_planner_turn` contract).
+        let fresh = frontier.ready_total() == 0;
+        let decision = match decision {
+            Decision::Collapse if arrival && fresh => Decision::Planner,
+            other => other,
+        };
         Evaluation {
             decision,
             // Only a committed inference has a trigger. `decide` returns `Skip` before consulting
@@ -1302,7 +1354,7 @@ impl PlanGate {
             // is what attributes the spend — naming `stagnation` here when the switch was off
             // would credit the frontier's branch to a signal that never reached the decision.
             trigger: (decision == Decision::Planner)
-                .then(|| trigger_for(&frontier, signal))
+                .then(|| trigger_for(&frontier, signal, arrival && fresh))
                 .flatten(),
             ready: frontier.ready_total(),
             stalled: frontier.stalled(),
@@ -1627,6 +1679,110 @@ mod tests {
             "no inference is committed, so there is nothing to attribute"
         );
         assert_eq!(evaluation.ready, 1);
+    }
+
+    /// #877: an arriving message plans even where the frontier collapses — that collapse is the
+    /// defect, since a fresh brief has no subtasks and so can never branch.
+    #[test]
+    fn an_arrival_plans_a_frontier_that_would_otherwise_collapse() {
+        // A fresh brief: the goal exists, nothing is running yet.
+        let graph = goal_with(&[], &[]);
+        let mut gate = armed_gate();
+        let now = Instant::now();
+        gate.request_evaluation(now);
+        gate.arm_arrival();
+        let evaluation = gate.evaluate_reporting(&graph, CheapGuards::default(), now);
+        assert_eq!(
+            evaluation.decision,
+            Decision::Planner,
+            "an arrival must spend the inference the linear frontier would have refused"
+        );
+        assert_eq!(
+            evaluation.trigger,
+            Some(Trigger::Arrival),
+            "the spend is attributed to the arrival, not to the silent frontier"
+        );
+    }
+
+    /// #877: at most once per arriving message — the latch is consumed by the evaluation, so a
+    /// later loop iteration cannot re-plan the same brief (#611's loop with a new name).
+    #[test]
+    fn an_arrival_fires_once_and_the_next_evaluation_collapses_again() {
+        let graph = goal_with(&[], &[]);
+        let mut gate = armed_gate();
+        let now = Instant::now();
+        gate.request_evaluation(now);
+        gate.arm_arrival();
+        assert_eq!(
+            gate.evaluate_reporting(&graph, CheapGuards::default(), now)
+                .decision,
+            Decision::Planner
+        );
+        // The debounce clears its write on a due call, so the second evaluation is requested
+        // again the way the loop's own drive requests one.
+        gate.request_evaluation(now);
+        let second = gate.evaluate_reporting(&graph, CheapGuards::default(), now);
+        assert_eq!(
+            second.decision,
+            Decision::Collapse,
+            "the arrival was spent; the frontier alone decides again"
+        );
+        assert_eq!(second.trigger, None);
+    }
+
+    /// The gates stay authoritative: an arrival on a planner that is off spends nothing.
+    #[test]
+    fn an_arrival_does_not_override_a_disabled_planner() {
+        let graph = goal_with(&[], &[]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: false });
+        let now = Instant::now();
+        gate.request_evaluation(now);
+        gate.arm_arrival();
+        let evaluation = gate.evaluate_reporting(&graph, CheapGuards::default(), now);
+        assert_eq!(evaluation.decision, Decision::Skip);
+        assert_eq!(evaluation.trigger, None);
+    }
+
+    /// #877 acceptance 3: a follow-up mid-plan must not decompose work already in flight — one
+    /// running subtask is a plan being worked, so the arrival leaves the collapse alone.
+    #[test]
+    fn an_arrival_does_not_re_decompose_work_already_in_flight() {
+        let graph = goal_with(&["only"], &[]);
+        let mut gate = armed_gate();
+        let now = Instant::now();
+        gate.request_evaluation(now);
+        gate.arm_arrival();
+        let evaluation = gate.evaluate_reporting(&graph, CheapGuards::default(), now);
+        assert_eq!(
+            evaluation.decision,
+            Decision::Collapse,
+            "a subtask is already running, so the plan exists and a follow-up only re-plans"
+        );
+        assert_eq!(evaluation.trigger, None);
+    }
+
+    /// Arrival wins the attribution outright: it is why the evaluation was requested, so naming a
+    /// branch or a stagnation that also happens to hold hides the trigger a fresh-brief count is
+    /// looking for.
+    #[test]
+    fn arrival_outranks_the_other_triggers() {
+        let branching = Frontier {
+            ready_by_goal: [("g".to_string(), 2)].into_iter().collect(),
+            settled: 0,
+        };
+        assert_eq!(
+            trigger_for(&branching, Stagnation::Repeating, true),
+            Some(Trigger::Arrival)
+        );
+        assert_eq!(
+            trigger_for(&branching, Stagnation::Progressing, true),
+            Some(Trigger::Arrival)
+        );
+        assert_eq!(
+            trigger_for(&branching, Stagnation::Repeating, false),
+            Some(Trigger::Stagnation),
+            "without an arrival the old precedence stands"
+        );
     }
 
     #[test]
