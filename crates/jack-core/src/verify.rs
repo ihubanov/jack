@@ -1671,6 +1671,9 @@ pub fn has_ci_assertion(criterion: &DerivedCriterion) -> bool {
 /// would close any goal. Each entry is something that answers a question rather than changing
 /// state — a test suite, a lint/type check, the task's own script, or a shell existence/equality
 /// test — so what comes back IS the answer to a criterion.
+///
+/// These are the **broad** shapes: a suite or lint run answers any check-shaped criterion about the
+/// thing it covers, so no subject test is needed.
 const CHECK_COMMANDS: &[&str] = &[
     "cargo test",
     "cargo nextest",
@@ -1683,16 +1686,25 @@ const CHECK_COMMANDS: &[&str] = &[
     "pytest",
     "go test",
     "make test",
-    "test -",
-    "[ -r ",
-    "[ -f ",
-    "[ -e ",
-    "[ -d ",
-    "[ -x ",
-    "wc -l",
-    "sha256sum",
-    "shasum",
-    "grep -",
+];
+
+/// The **narrow** shapes, each with the words a criterion must carry for that command to be the
+/// answer to it (review, medium): without this a cited `wc -l` or `grep -` closed *any* criterion,
+/// so "the parser tests pass" was settled by a line count. A subject match is only required of the
+/// narrow shapes — the order of the two lists is what keeps a broad `cargo test` free of one.
+///
+/// Matched as substrings, so "readable"/"exists" answer `read`/`exist`.
+const CHECK_SUBJECTS: &[(&str, &[&str])] = &[
+    ("[ -r ", &["read", "exist", "present"]),
+    ("[ -f ", &["file", "exist", "present"]),
+    ("[ -e ", &["exist", "present"]),
+    ("[ -d ", &["dir", "exist", "present"]),
+    ("[ -x ", &["exec", "exist", "present"]),
+    ("test -", &["exist", "present"]),
+    ("wc -l", &["line", "count", "size"]),
+    ("sha256sum", &["hash", "digest", "checksum", "sha"]),
+    ("shasum", &["hash", "digest", "checksum", "sha"]),
+    ("grep -", &["contain", "match", "mention", "grep", "line"]),
 ];
 
 /// Output markers that mean the check itself did NOT pass.
@@ -1722,11 +1734,16 @@ const CHECK_FAILURES: &[&str] = &[
 /// `Some(what)` means the call is an admitting one; `what` names what it rested on, for a refusal
 /// that has to distinguish it from an assertion.
 ///
-/// Fail-closed throughout: the call must have succeeded, a shell command must be check-shaped, and
-/// the output must carry no failure marker. A `Skill` needs no command test — loading the skill IS
-/// what a skill criterion asks for — but its failure is still refused.
-fn check_evidence_for(call: &ToolCall) -> Option<&'static str> {
+/// Fail-closed throughout: the call must have succeeded, and its output must carry no failure
+/// marker — that scan runs for **every** tool, `Skill` included, because a skill that loaded and
+/// then printed an error is a failed check. A `Skill` needs no command test beyond that (loading the
+/// skill IS what a skill criterion asks for), and a `Bash` must additionally be check-shaped.
+fn check_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<&'static str> {
     if call.failed {
+        return None;
+    }
+    let output = call.excerpt.to_ascii_lowercase();
+    if CHECK_FAILURES.iter().any(|failed| output.contains(failed)) {
         return None;
     }
     if call.name == "Skill" {
@@ -1736,14 +1753,21 @@ fn check_evidence_for(call: &ToolCall) -> Option<&'static str> {
         return None;
     }
     let command = call.input.to_ascii_lowercase();
-    if !CHECK_COMMANDS.iter().any(|shape| command.contains(shape)) {
-        return None;
+    if CHECK_COMMANDS.iter().any(|shape| command.contains(shape)) {
+        return Some("the check's own output");
     }
-    let output = call.excerpt.to_ascii_lowercase();
-    if CHECK_FAILURES.iter().any(|failed| output.contains(failed)) {
-        return None;
-    }
-    Some("the check's own output")
+    // A narrow shape has to be the answer to THIS criterion, not merely a check that ran: the
+    // criterion's own words must name the subject the command speaks to (review, medium).
+    let text = criterion.text.to_ascii_lowercase();
+    CHECK_SUBJECTS
+        .iter()
+        .find(|(shape, _)| command.contains(shape))
+        .and_then(|(_, words)| {
+            words
+                .iter()
+                .any(|word| text.contains(word))
+                .then_some("the check's own output")
+        })
 }
 
 /// Why `call` is CI evidence this criterion may close on, or `None` if it is not.
@@ -1868,7 +1892,7 @@ fn waive_check_assertion(criteria: &mut [DerivedCriterion], calls: &[ToolCall]) 
         let Some(call) = calls.iter().find(|call| call.id == id) else {
             continue;
         };
-        if check_evidence_for(call).is_none() {
+        if check_evidence_for(criterion, call).is_none() {
             continue;
         }
         let Some(Evidence::Observation { what, measured, .. }) = &criterion.claim else {
@@ -2886,22 +2910,28 @@ fn has_run_id_after(text: &str) -> bool {
 
 /// Concluded CI states, and whether each is green. Both CLIs' vocabularies, and the decorated
 /// glyphs a run prints in a terminal.
+///
+/// **Order is load-bearing** — every failure word is listed before every success word, because
+/// [`ci_observation`] takes the FIRST match. Real `gh`/`glab` output prints a per-job `passed` line
+/// beside `conclusion: failure`; with the greens on top that red run graded green, closed the
+/// criterion, and (with the waiting switch armed) ended the turn PASSED. Any red anywhere therefore
+/// wins over any green. `a_red_run_beats_a_passed_job_line` is the test that holds this.
 const CI_CONCLUSIONS: &[(&str, bool)] = &[
-    ("conclusion\t success", true),
-    ("conclusion: success", true),
-    ("completed\tsuccess", true),
-    ("✓ success", true),
-    ("passed", true),
     ("conclusion\t failure", false),
     ("conclusion: failure", false),
     ("completed\tfailure", false),
     ("✗ failure", false),
     ("× failure", false),
-    ("failed", false),
+    ("startup_failure", false),
+    ("timed out", false),
     ("cancelled", false),
     ("canceled", false),
-    ("timed out", false),
-    ("startup_failure", false),
+    ("failed", false),
+    ("conclusion\t success", true),
+    ("conclusion: success", true),
+    ("completed\tsuccess", true),
+    ("✓ success", true),
+    ("passed", true),
 ];
 
 /// CI states that mean "still going" — a WAITING run, not a refusal.
@@ -8891,6 +8921,71 @@ mod tests {
         assert!(
             prove_goal_in_waiting(&[asserted(WAIT, 0)], &task, &red).is_empty(),
             "a conclusion, red or green, is settled — a red run is a real answer"
+        );
+    }
+
+    #[test]
+    fn a_red_run_beats_a_passed_job_line() {
+        // Review, high. This is what a real runner prints: a job that DID pass, printed beside the
+        // run's conclusion. The scan takes the first match, so with the greens listed first this red
+        // run graded green and closed the criterion — the false pass the review is about.
+        let observed = ci_observation(
+            "run 12345\nbuild\tpassed\t1m0s\ntest\tpassed\t2m0s\nconclusion: failure",
+        )
+        .expect("a run id and a conclusion are present");
+        assert_eq!(observed.state, CiState::Completed);
+        assert_eq!(observed.green, Some(false), "the conclusion is the answer");
+
+        // ...and the decorated per-job `passed` line alone, with no conclusion yet, is not a red.
+        let jobs_only = ci_observation("run 12345 build\tpassed\ttest\tpassed").unwrap();
+        assert_eq!(jobs_only.green, Some(true));
+    }
+
+    #[test]
+    fn a_skill_that_errored_is_not_verification() {
+        // Review, medium. The Skill name was accepted before the failure scan, so a skill that
+        // loaded and printed an error admitted the criterion anyway. `failed` stayed false — which is
+        // exactly why the scan cannot be skipped for this tool.
+        let calls = vec![ToolCall::new(
+            "Skill",
+            false,
+            "error: the kai-prod-ops skill has no SKILL.md",
+        )
+        .with_effect(0, false)];
+        let unverified = prove_goal_in(
+            &[asserted("the kai-prod-ops skill loads", 0)],
+            &TaskStatement::from_text("what does the prod skill say"),
+            &calls,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "a skill result carrying an error is a refusal: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_check_must_name_its_subject() {
+        // Review, medium: without a subject gate a cited `wc -l` closed ANY criterion.
+        let unrelated = vec![check_call(0, "wc -l Cargo.toml", "42")];
+        let unverified = prove_goal_in(
+            &[asserted("the parser tests pass", 0)],
+            &TaskStatement::from_text("fix the parser"),
+            &unrelated,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "a line count does not answer a test criterion: {unverified:?}"
+        );
+        // ...but it does answer a size/line criterion.
+        let on_subject = vec![check_call(0, "wc -l Cargo.toml", "42")];
+        assert!(
+            prove_goal_in(
+                &[asserted("Cargo.toml has 42 lines", 0)],
+                &TaskStatement::from_text("count the lines"),
+                &on_subject
+            )
+            .is_empty(),
+            "the same call answers a line-count criterion"
         );
     }
 
