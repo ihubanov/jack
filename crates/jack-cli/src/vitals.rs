@@ -725,18 +725,29 @@ pub fn memory_health_line() -> Option<String> {
 /// and overwrites what the user is typing.
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn print_startup_line() {
-    // Once per process, so wiring this into several startup paths (the interactive host and the
-    // two non-interactive drivers) cannot print the same line twice in a run that reaches two.
-    static PRINTED: std::sync::Once = std::sync::Once::new();
-    PRINTED.call_once(|| {
-        let Some(line) = startup_line(&run_fast()) else {
-            return;
-        };
-        if !crate::sage_node::screen_owned() {
-            eprintln!("{line}");
-        }
-        jack_provider::debug::log(&line);
-    });
+    let Some(line) = startup_line_once() else {
+        return;
+    };
+    if !crate::sage_node::screen_owned() {
+        eprintln!("{line}");
+    }
+}
+
+/// The layer-2 line for this process, if the fast pass has one — run at most once.
+///
+/// Split out of [`print_startup_line`] by #870: the interactive host no longer prints at the point
+/// it computes, because that point is before the screen is taken and an `eprintln!` there is a raw
+/// terminal line above the TUI. It takes the value here and paints it as a transcript notice once
+/// the frame exists. The headless drivers keep the plain print — stderr IS their surface.
+///
+/// Once per process, so wiring this into several startup paths (the interactive host and the two
+/// non-interactive drivers) cannot report the same line twice in a run that reaches two.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn startup_line_once() -> Option<String> {
+    static LINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LINE.get_or_init(|| startup_line(&run_fast()))
+        .clone()
+        .inspect(|line| jack_provider::debug::log(line))
 }
 
 // ---- layer 3: the in-session watch -----------------------------------------------------------

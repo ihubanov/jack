@@ -987,6 +987,14 @@ _STATUSISH = re.compile(r"⏵|esc to interrupt|\? for shortcuts|❯")
 # `1 MCP server failed · /mcp` is the MCP supervisor's startup verdict for the CALLER's config,
 # not TUI behaviour; it appears on whichever side won the startup race (measured: one side only).
 _MCPFAIL = re.compile(r"\s*·?\s*\d+ MCP servers? failed · /mcp\s*")
+# #870 moved the startup vitals line from a raw `eprintln!` to a transcript NOTICE, so it is now a
+# row the reference (which runs no such pass) never draws — and the pane WRAPS a long one onto
+# further prefix-less rows, so masking the head alone would leave its tail compared as content.
+# The whole RUN is declared for the same reason `_MCPFAIL` above is: it reports the CALLER's
+# environment, not TUI behaviour. Anchored on the `vitals:` head so an ordinary `[note]` (a child
+# starting, a model retry) stays compared, and the run ends at the first structural row — a
+# composer/transcript rule or the wordmark art — so it can never eat the frame below it.
+_VITALS = re.compile(r"^\s*(?:\[note\]\s*|-!-\s*)?vitals: ")
 # Everything ABOVE the first TUI row is the reference wrapper's launcher preamble. It WRAPS (a
 # long `[beast-sage] …` line continues on the next row with no prefix), so dropping only the
 # `[tag]` rows leaves orphan continuation text that shifts the whole grid (measured: ref line 0 was
@@ -1111,6 +1119,13 @@ def _collapse_banner(lines: list[str]) -> list[str]:
             if _BANNER_REF_END.match(line):
                 in_box = False
             continue
+        # #870: the `irc` theme draws a notice as `-!- text`, which `_BANNER_JACK` matches too — so
+        # a vitals notice would be swallowed HERE as if it were the identity line. Let it through
+        # instead: `normalise`'s own `_VITALS` arm starts (and ends) that run, and the identity rows
+        # above it still collapse to the one `<BANNER>` marker.
+        if _VITALS.match(line):
+            out.append(line)
+            continue
         if _BANNER_JACK.match(line):
             if not emitted:
                 out.append("<BANNER>")
@@ -1124,6 +1139,7 @@ def normalise(text: str) -> list[str]:
     out = []
     in_reply = False
     in_art = False
+    in_vitals = False
     lines = text.split("\n")
     # Slice the preamble ONLY when a launcher row actually precedes a UI row. Slicing at the first
     # anchor unconditionally cuts a unit's own transcript: Jack's grid has no launcher and its first
@@ -1136,6 +1152,17 @@ def normalise(text: str) -> list[str]:
                 lines = lines[i:]
                 break
     for line in _collapse_banner(lines):
+        # #870: a startup vitals notice WRAPS, so its tail arrives as prefix-less rows. Skip the
+        # whole run and let the STRUCTURAL row that ends it fall through to be compared normally
+        # (a rule or the wordmark) — those are exactly what the run must not eat.
+        if in_vitals:
+            if _is_rule_row(line) or _ART_START.match(line):
+                in_vitals = False
+            else:
+                continue
+        if _VITALS.match(line):
+            in_vitals = True
+            continue
         if _JSERR.search(line) or _LAUNCHER.match(line):
             in_reply = False
             continue                       # process noise: drop, so row counts stay aligned
@@ -4096,6 +4123,31 @@ def self_test():
         ok("#809: a reply quoting braille survives the widened <ART> class")
     else:
         bad(f"braille mask ate reply content: {_drop_declared(normalise('│ ⠰⠆ x'))}")
+    # #870: a startup vitals notice (and its WRAPPED tail) is declared, but the structural row
+    # that ends it must survive — the whole point of ending the run rather than eating one row.
+    _vt_rule = "\u2500" * 120
+    _vt = "\n".join(["[note] vitals: sage.node: JACK_SAGE_BIN or run install.sh (expected at",
+                      "sage-gui). Recall will fail loudly", _vt_rule, "\u276f"])
+    if _drop_declared(normalise(_vt)) == [_vt_rule, "\u276f"]:
+        ok("#870: a wrapped vitals notice is masked and the rule below it still compares")
+    else:
+        bad(f"vitals mask ate the frame below it: {_drop_declared(normalise(_vt))}")
+    # ...and it must be the `vitals:` HEAD, not any `[note]`: an ordinary notice stays content.
+    if normalise("[note] a child started") == ["[note] a child started"]:
+        ok("#870: an ordinary notice is not swallowed by the vitals mask")
+    else:
+        bad(f"vitals mask ate an ordinary notice: {normalise('[note] a child started')}")
+    # The `irc` theme draws a notice as `-!- text`, which `_BANNER_JACK` ALSO matches — so this is
+    # the form that actually failed in CI (job 353585: line 0 was the notice's wrapped tail). The
+    # identity rows above it must still collapse to one `<BANNER>`, and the tail must go with it.
+    _vt_irc = "\n".join(["\u2800\u28c6 \u28c6 -!- Jack 0.2.0", "-!- vitals: sage.node: JACK_SAGE_BIN",
+                          "or run install.sh", _vt_rule, "\u276f"])
+    # The identity row is braille art, so it normalises to `<ART>` (not `<BANNER>`) and
+    # `_drop_declared` would remove it too — assert the FULL form so the row is still witnessed.
+    if normalise(_vt_irc) == ["<ART>", _vt_rule, "\u276f"]:
+        ok("#870: an `-!-` vitals notice and its tail are masked, and the banner still collapses")
+    else:
+        bad(f"`-!-` vitals run escaped the mask: {normalise(_vt_irc)}")
     # The nick is LIVE, so it is consumed whole rather than matched by a literal `zoe`.
     if normalise("[someone-else] > hi") == ["❯ hi"]:
         ok("#795: any nick canonicalises to the reference's bare composer glyph")

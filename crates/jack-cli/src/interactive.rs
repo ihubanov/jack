@@ -33,7 +33,25 @@
 //! The launch is Jack's own wiring; the interactive behaviors it targets are reproduced only
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Whether a startup line is something the operator must act on (#870 item 2).
+///
+/// The markers are the ones the tier lines already speak — `UNAVAILABLE`, `not serving`, `failed`,
+/// `OFF`, `cannot`, `unusable` — rather than a new vocabulary, so a fault can never be filed as
+/// healthy chatter. Deliberately a substring test: these lines are whole sentences written by
+/// several layers, and a parse would drift from them.
+fn startup_notice_is_fault(line: &str) -> bool {
+    const FAULTS: [&str; 6] = [
+        "UNAVAILABLE",
+        "not serving",
+        "failed",
+        "OFF",
+        "cannot",
+        "unusable",
+    ];
+    FAULTS.iter().any(|marker| line.contains(marker))
+}
 use std::io::IsTerminal;
 // #740: the probe message a clipboard/attachment read sends back from its worker.
 use crate::clipboard::ImageProbe;
@@ -1212,8 +1230,47 @@ pub async fn run_interactive(
     // #693: `jack --resume` with no id. The picker cannot be raised before the terminal exists,
     // so the flag is carried in and answered once the renderer owns the screen.
     resume_picker: bool,
+    // #870 item 4: `--resume <name>` — the value was not a session UUID. It is resolved HERE
+    // rather than in `session_plan` because the only resolver, `takeover::resume_target` (the
+    // one `/resume <name>` already uses), needs the renderer's crate. Resolved open the session;
+    // unresolved open this picker FILTERED by it, so the operator chooses from the sessions the
+    // word could have meant instead of being sent back to the shell with a wording that names
+    // `--print` even when they never passed it.
+    resume_name: Option<&str>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // #870 item 4: `--resume <name>`. A UUID was already resolved (and refused when unknown) by
+    // `session_plan`, so only a NAME reaches here. It resumes through the SAME `resume_target` the
+    // in-session `/resume <name>` uses — one resolver, so the flag and the command cannot disagree
+    // about what a name means (it takes the NEWEST match, as the picker's ordering already
+    // implies). No match raises the picker filtered by the word instead: the operator pressed the
+    // key for "the session called X", and answering with a wall of choices they must scroll is
+    // worse than answering with the ones that carry that word.
+    let (mut resume_picker, mut resume_filter) = (resume_picker, None::<String>);
+    // `session_plan` resolved a UUID (or a bare `--resume`) already; a NAME is resolved into the
+    // plan here, so the rest of this function cannot tell the two apart — it resumes, and the
+    // "resumed session paints its first frame later" rule below covers it unchanged.
+    let mut resumed_plan = plan.clone();
+    if let Some(word) = resume_name {
+        let probe = SessionStore::from_env(cwd.clone())
+            .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+        match crate::takeover::resume_target(&probe, word) {
+            Some(id) => {
+                if !resumed_plan.fork {
+                    resumed_plan.id = id.clone();
+                }
+                resumed_plan.resume_from = Some(id);
+            }
+            None => {
+                // Nothing matches: open the picker on the word, and the session starts fresh
+                // underneath, exactly as a bare `--resume` does.
+                resume_picker = true;
+                resume_filter = Some(word.to_string());
+            }
+        }
+    }
+    let plan = &resumed_plan;
 
     // 0. `-w, --worktree [name]` (#431, spec cli-surface §#167). The `-p` contract is unchanged —
     //    no worktree is created there (observed) — so this runs on the INTERACTIVE path only, and
@@ -1344,7 +1401,11 @@ pub async fn run_interactive(
     // line lands on the real stderr an operator and a bench gate both read, and after the
     // slow tier notices above were moved off this path (#442). The subset is local-only, so
     // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
-    crate::vitals::print_startup_line();
+    //
+    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
+    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
+    // reports: it lands above the TUI on the primary screen and is discarded with it.
+    let startup_vital = crate::vitals::startup_line_once();
 
     // #765: the two things the operator has to be able to read AFTER this process gives the
     // terminal back — the refusal that keeps them out of a held session, and the way back in.
@@ -3481,20 +3542,66 @@ pub async fn run_interactive(
     // is racing it. The sink is the debug log for the reason the block above states — a row would
     // push the banner off the top of the frame.
     //
-    // #798 item 3: the judge's startup verdict rides the SAME delivery as a BANNER FACT. The notices
-    // go to the debug sink once the screen is owned, so a judge that is down would otherwise leave a
-    // clean banner over a session that holds every write. Read AFTER the pass, from its thread: that
-    // pass is what runs `reconcile_judge`, so the verdict does not exist before it and a
-    // caller-side read would race the very pass that records it (an event lost exactly that race).
-    // The `then` half also runs inline, so an overlap-off launch still sets it once the pass ran.
+    // #798 item 3: the judge's startup verdict rides the SAME delivery as a BANNER FACT. Read AFTER
+    // the pass, from its thread: that pass is what runs `reconcile_judge`, so the verdict does not
+    // exist before it and a caller-side read would race the very pass that records it (an event
+    // lost exactly that race). The `then` half also runs inline, so an overlap-off launch still
+    // sets it once the pass ran.
+    //
+    // #870 item 2: the lines are now ROWS, not only debug entries. The frame is long up by this
+    // point, so a row cannot push the banner anywhere — reaching the transcript is the whole
+    // point: these are what the operator used to get as raw scrollback before the TUI existed.
+    //
+    // A row is a notice, so the classification matters: a WARN/FAIL line stays as it is, and the
+    // healthy chatter is reduced to ONE ready line, because "joined the brain" then "judge warmed"
+    // as separate rows is noise the operator cannot act on. `dedupe` drops a repeat of a line
+    // already shown — the embedding-tier sentence is emitted from more than one path and used to
+    // appear twice verbatim (#870). Dedupe is per launch: the set lives only for this call.
+    // The layer-2 vital is first: it is computed already, and it is the line most likely to be a
+    // fault, so it must not wait behind a node that may be slow to answer.
+    if let Some(vital) = startup_vital {
+        let _ = tree_tx.send(UiEvent::Notice {
+            level: if startup_notice_is_fault(&vital) {
+                jack_tui::NoticeLevel::Warn
+            } else {
+                jack_tui::NoticeLevel::Info
+            },
+            message: vital,
+        });
+    }
     {
         let ui = Arc::clone(&ui);
-        deferred_notices.deliver_then(
-            |notice| {
-                jack_provider::debug::log(&format!("jack-startup: {notice}"));
-            },
-            move || ui.set_memory_health(crate::vitals::memory_health_line()),
-        );
+        let notice_tx = tree_tx.clone();
+        // A `Mutex` rather than a bare set: `deliver_then` takes an `Fn`, and the thread it may run
+        // on needs `Send`, so the set is shared rather than captured mutably.
+        let seen: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::new(HashSet::new());
+        // A startup line is healthy unless it says otherwise. The markers are the ones the tier
+        // lines already use — `UNAVAILABLE`, `not serving`, `failed`, `OFF`, `cannot` — rather than
+        // a new vocabulary, so a line the operator must act on can never be filed as chatter.
+        let level = |line: &str| {
+            if startup_notice_is_fault(line) {
+                jack_tui::NoticeLevel::Warn
+            } else {
+                jack_tui::NoticeLevel::Info
+            }
+        };
+        let deliver = move |line: String| {
+            jack_provider::debug::log(&format!("jack-startup: {line}"));
+            if !seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(line.clone())
+            {
+                return;
+            }
+            let _ = notice_tx.send(UiEvent::Notice {
+                level: level(&line),
+                message: line,
+            });
+        };
+        deferred_notices.deliver_then(deliver, move || {
+            ui.set_memory_health(crate::vitals::memory_health_line())
+        });
     }
 
     // 5. One agent turn per submitted prompt.
@@ -3593,7 +3700,10 @@ pub async fn run_interactive(
             }
             Ok(rows) => {
                 session_open = Some(PickerSurface::Resume);
-                ui.render_resume_session(rows);
+                // #870 item 4: a `--resume <word>` that matched no single session opens here on
+                // that word, so the candidates are the sessions that carry it rather than the
+                // whole folder. A bare `--resume` has no word and opens on the plain list.
+                ui.render_resume_session_filtered(rows, resume_filter.as_deref());
             }
             Err(message) => {
                 ui.emit(UiEvent::Error { message }).await;

@@ -3400,7 +3400,24 @@ impl<B: Backend> TuiUi<B> {
     /// filters, Enter resumes, Esc cancels) and resolves to a different choice. A separate method
     /// rather than a bool parameter so every call site says which surface it is raising.
     pub fn render_resume_session(&self, rows: Vec<SessionRow>) {
-        *self.pending_session.lock().unwrap() = Some(SessionPicker::new_resume(rows));
+        self.render_resume_session_filtered(rows, None);
+    }
+
+    /// The same picker, opened with a filter already typed (#870 item 4).
+    ///
+    /// `jack --resume <word>` that matches no single session, or more than one, opens this surface
+    /// on `word` rather than on the whole list: the operator named a session, so the sessions whose
+    /// row carries that word are the answer's candidates. The filter is armed but NOT editing — a
+    /// keystroke still narrows it (the resume grammar types into the filter), while Enter takes the
+    /// row under the cursor, which `render_resume_session` alone would have lost.
+    pub fn render_resume_session_filtered(&self, rows: Vec<SessionRow>, filter: Option<&str>) {
+        let mut picker = SessionPicker::new_resume(rows);
+        if let Some(word) = filter {
+            for c in word.chars() {
+                picker.filter_push(c);
+            }
+        }
+        *self.pending_session.lock().unwrap() = Some(picker);
         *self.session_selected.lock().unwrap() = 1;
         self.draw();
     }
