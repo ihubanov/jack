@@ -78,6 +78,22 @@ pub(crate) fn context() -> Option<Context> {
     })
 }
 
+/// Resolve the four settings-layer paths for an **already known** `config_home` and `cwd`.
+///
+/// [`context`] reads the process's own cwd and `HOME`; the in-session listings menu (#847) already
+/// holds both, and re-reading them would let the menu disagree with the session it describes when
+/// either changed after launch.
+// `tui`-gated: the only caller is the #847 listings menu; `context()` is what the CLI surfaces use.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn context_for(config_home: &Path, cwd: &Path) -> Option<Context> {
+    Some(Context {
+        cwd: cwd.to_path_buf(),
+        config_home: config_home.to_path_buf(),
+        layers: SettingsLayers::resolve(cwd, config_home),
+    })
+}
+
 /// Which settings layers `--setting-sources` selects (#168 S6). `None` (the flag absent) selects
 /// all three — the default, which loads every layer. An explicit list selects exactly
 /// the named sources; an empty list selects none. The value is already validated by `main` (an

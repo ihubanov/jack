@@ -3332,6 +3332,36 @@ pub async fn run_interactive(
                 }
                 return ModalRoute::Consumed;
             }
+            // #847: the listings menu owns EVERY key while it is open — it is a full-frame surface,
+            // so nothing behind it is reachable. The raw key is translated exactly as the session
+            // picker's is (its grammar is wider than the dialog map's), and a resolved action
+            // reaches the driver, which performs it and keeps the menu up unless told to close.
+            if modal_ui.modal_is_menu() {
+                use crossterm::event::{KeyCode as C, KeyModifiers as M};
+                let named = match code {
+                    C::Enter => jack_tui::KeyCode::Enter,
+                    C::Esc => jack_tui::KeyCode::Esc,
+                    C::Tab => jack_tui::KeyCode::Tab,
+                    C::Up => jack_tui::KeyCode::Up,
+                    C::Down => jack_tui::KeyCode::Down,
+                    C::Left => jack_tui::KeyCode::Left,
+                    C::Right => jack_tui::KeyCode::Right,
+                    C::Backspace => jack_tui::KeyCode::Backspace,
+                    C::Char(c) => jack_tui::KeyCode::Char(c),
+                    // A key the menu has no meaning for is swallowed, never leaked behind it.
+                    _ => return ModalRoute::Consumed,
+                };
+                let key = jack_tui::Key {
+                    code: named,
+                    ctrl: mods.contains(M::CONTROL),
+                    alt: mods.contains(M::ALT),
+                    shift: mods.contains(M::SHIFT),
+                };
+                if let Some(action) = modal_ui.apply_menu_key(key) {
+                    return ModalRoute::Resolved(InputEvent::MenuKey { action });
+                }
+                return ModalRoute::Consumed;
+            }
             // #431: the `AskUserQuestion` dialog. Its own verbs, so it never borrows the permission
             // prompt's keys: ↑/↓ move, Tab/→ and shift+Tab/← page between questions, Enter selects
             // or toggles, Esc declines. `Receive` here is deliberate: unlike the permission dialog,
@@ -4002,10 +4032,29 @@ pub async fn run_interactive(
                             // never disagree about what a row's source layer is. `agents` is
                             // included here even though it has a CLI arm: in-session it must list
                             // the plugin and built-in sets this session actually resolved.
-                            "agents" | "skills" | "commands" | "hooks" => {
+                            "agents" | "skills" | "commands" | "hooks" | "tools" | "mcp" => {
+                                // #847: the four MENU tabs open the interactive surface; commands
+                                // and hooks have no tab (they are a flat list with nothing to act
+                                // on), so they keep the block listing below.
+                                if let Some(tab) = jack_tui::asset_menu::Tab::from_command(word) {
+                                    let disabled = crate::assets::mcp_disabled();
+                                    let rows = crate::assets::menu_rows_for(
+                                        tab,
+                                        &config_home,
+                                        &cwd,
+                                        plugin_dirs,
+                                        &disabled,
+                                    );
+                                    let counts = crate::assets::menu_counts(
+                                        &config_home,
+                                        &cwd,
+                                        plugin_dirs,
+                                        &disabled,
+                                    );
+                                    ui.render_menu(tab, rows, counts);
+                                    continue;
+                                }
                                 let kind = match word {
-                                    "agents" => crate::assets::Kind::Agents,
-                                    "skills" => crate::assets::Kind::Skills,
                                     "commands" => crate::assets::Kind::Commands,
                                     _ => crate::assets::Kind::Hooks,
                                 };
@@ -5467,6 +5516,74 @@ pub async fn run_interactive(
             // #431: likewise for a question resolution — the question arm consumes it while the
             // dialog is open, so this is the stray case.
             InputEvent::QuestionResolved { .. } => {}
+            // #847: the listings menu resolved a key. The menu stays open unless the action is
+            // `Close`; `TabOpen` refills it from the same discovery the slash commands run, so a
+            // tab reached by ←/→ and one opened by `/agents` cannot disagree.
+            InputEvent::MenuKey { action } => {
+                use jack_tui::asset_menu::{MenuAction, RowAction, Tab};
+                match action {
+                    MenuAction::Close | MenuAction::Detail => {}
+                    MenuAction::TabOpen(tab) => {
+                        let disabled = crate::assets::mcp_disabled();
+                        let rows = crate::assets::menu_rows_for(
+                            tab,
+                            &config_home,
+                            &cwd,
+                            plugin_dirs,
+                            &disabled,
+                        );
+                        let counts =
+                            crate::assets::menu_counts(&config_home, &cwd, plugin_dirs, &disabled);
+                        ui.menu_set_tab(tab, rows, counts);
+                    }
+                    MenuAction::Act { action, server } => {
+                        // Consume the MCP act: every branch re-reads the tab afterwards, because
+                        // the status column it shows is exactly what the action changed.
+                        match action {
+                            RowAction::Reconnect => {
+                                let message = match crate::assets::mcp_reconnect(
+                                    &server,
+                                    &config_home,
+                                    &cwd,
+                                    plugin_dirs,
+                                )
+                                .await
+                                {
+                                    Ok(()) => format!("{server} — reconnected"),
+                                    Err(e) => format!("{server} — reconnect failed: {e}"),
+                                };
+                                ui.emit(UiEvent::Notice {
+                                    level: jack_tui::NoticeLevel::Info,
+                                    message,
+                                })
+                                .await;
+                            }
+                            RowAction::Disable | RowAction::Enable => {
+                                crate::assets::mcp_toggle(&server);
+                            }
+                            RowAction::Log => {
+                                // The log is a REPORT, not a notice: it can carry a whole error
+                                // body, and a notice would weld its lines into one.
+                                let text = crate::assets::mcp_log(&server);
+                                ui.emit(UiEvent::Report { text }).await;
+                            }
+                            // Details is not an act on this tab; Enter opens it in the menu.
+                            RowAction::Details => {}
+                        }
+                        let disabled = crate::assets::mcp_disabled();
+                        let rows = crate::assets::menu_rows_for(
+                            Tab::Mcp,
+                            &config_home,
+                            &cwd,
+                            plugin_dirs,
+                            &disabled,
+                        );
+                        let counts =
+                            crate::assets::menu_counts(&config_home, &cwd, plugin_dirs, &disabled);
+                        ui.menu_set_tab(Tab::Mcp, rows, counts);
+                    }
+                }
+            }
             // T-41: the human answered the permissive-mode opt-in. On an affirmative answer the
             // engine flag flips (allow-all), the one-time state is remembered, and the badge follows;
             // a cancel leaves the session exactly as it was — the badge never claimed `bypass`.

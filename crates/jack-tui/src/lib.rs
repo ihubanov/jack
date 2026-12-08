@@ -38,6 +38,7 @@
 
 #![deny(missing_docs)]
 
+pub mod asset_menu;
 pub mod build_stamp;
 pub mod composer;
 pub mod headless;
@@ -895,6 +896,13 @@ pub enum InputEvent {
     SessionResolved {
         /// The session to import, or `Cancel`.
         choice: SessionChoice,
+    },
+    /// A key was pressed on the open **listings menu** (#847). Unlike the pickers this is not a
+    /// one-shot resolution: the menu stays open across tab switches and actions, so the driver
+    /// performs `action` and decides whether the menu survives.
+    MenuKey {
+        /// What the driver must do.
+        action: crate::asset_menu::MenuAction,
     },
     /// The **permissive-mode opt-in dialog** was resolved by a keystroke (T-41). `accepted: true`
     /// means the human confirmed entering the most permissive mode (`bypassPermissions`); `false`

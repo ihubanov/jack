@@ -109,7 +109,9 @@
         "agents",
         "skills",
         "commands",
-        "hooks"
+        "hooks",
+        "tools",
+        "mcp"
       ],
       "non_interactive": {
         "builtins": [],
