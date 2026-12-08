@@ -113,6 +113,17 @@ pub const COMMANDS: &[Command] = &[
         name: "/hooks",
         description: "list the hook entries this session runs and where each came from",
     },
+    // #847: the two listings that are not on the filesystem, and therefore had no command. Both
+    // open the same full-frame menu as the four above — tools from the live roster, MCP servers with
+    // their reconnect/disable actions.
+    Command {
+        name: "/tools",
+        description: "list the tools this session offers, with the server each comes from",
+    },
+    Command {
+        name: "/mcp",
+        description: "list the MCP servers this session resolved, with reconnect and disable",
+    },
 ];
 
 /// The command names in registry order, leading `/` included.
@@ -295,8 +306,16 @@ mod tests {
         // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
         // `/model` (6) before `/rewind` (7) before `/review-queue` (13).
         assert_eq!(ranked.last().copied(), Some("/review-queue"));
+        // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
+        // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
+        // used to head. Both are prefix hits, which is the property this case is about.
+        assert_eq!(matches("/").first().copied(), Some("/mcp"));
         // Two prefix hits still fall back to shorter-first (`/exit` before `/effort`).
-        assert_eq!(matches("/").first().copied(), Some("/exit"));
+        assert_eq!(
+            complete("/ex").as_deref(),
+            Some("/exit"),
+            "a two-letter unambiguous stem lands, shorter-first"
+        );
     }
 
     #[test]
@@ -317,17 +336,23 @@ mod tests {
     fn model_is_on_the_menu() {
         assert!(COMMANDS.iter().any(|command| command.name == "/model"));
         // `/m` no longer narrows to `/model` alone: #693's `/rename` (r-e-n-a-**m**-e) and
-        // `/resume` (r-e-s-u-**m**-e) both fuzzy-match `m`, and `/model` still ranks FIRST
-        // because it is the only true prefix — which is the guarantee this test is about.
+        // `/resume` (r-e-s-u-**m**-e) both fuzzy-match `m`, and the prefix rule puts every true
+        // prefix ahead of them.
+        //
+        // #847 added a SECOND prefix hit: `/mcp`. Both prefixes sort by length, so `/mcp` (4) now
+        // leads `/model` (6) and `/m`+Enter reaches `/mcp`. The four-letter prefix is one more key
+        // (`/mo`), which is why `complete("/mo")` below still lands on `/model` alone — the
+        // guarantee this test is about is that `/model` stays reachable and unambiguous, not that
+        // it wins the shortest input.
         //
         // #739's `/commands` (c-o-**m**-mands) fuzzy-matches `m` too, and ranks last of the
-        // four: it is not a prefix and, at nine characters, is longer than every other match.
+        // five: it is not a prefix and, at nine characters, is longer than every other match.
         assert_eq!(
             matches("/m"),
-            vec!["/model", "/rename", "/resume", "/commands"]
+            vec!["/mcp", "/model", "/rename", "/resume", "/commands"]
         );
-        // The prefix rule is what keeps Enter-after-`/model` reaching the real dispatch.
-        assert_eq!(matches("/m").first().copied(), Some("/model"));
+        // The prefix rule is what keeps a prefix hit ahead of the fuzzy ones.
+        assert_eq!(matches("/m").first().copied(), Some("/mcp"));
         assert_eq!(complete("/mo").as_deref(), Some("/model"));
     }
 

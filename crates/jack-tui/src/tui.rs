@@ -1352,6 +1352,15 @@ pub struct TuiUi<B: Backend> {
     pending_session: Mutex<Option<SessionPicker>>,
     /// The `❯` cursor position on the open session picker, 1-based over the **visible** rows.
     session_selected: Mutex<usize>,
+    /// The open `/agents`-family overlay menu (#847) — its own slot, per the #247 slot discipline:
+    /// a listings menu can never be mistaken for a permission prompt, a picker or a question.
+    ///
+    /// Unlike the pickers this one is multi-tab and return-on-confirm: Enter reaches the DRIVER
+    /// through [`crate::MenuAction`], so the menu itself resolves to nothing.
+    pending_menu: Mutex<Option<crate::asset_menu::AssetMenu>>,
+    /// The per-tab row counts the menu header summarises. Held here rather than read off the menu
+    /// because the menu carries only its OPEN tab — the other three would count as zero.
+    menu_counts: Mutex<Vec<(crate::asset_menu::Tab, usize)>>,
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
@@ -1750,6 +1759,8 @@ impl<B: Backend> TuiUi<B> {
             model_selected: Mutex::new(1),
             pending_session: Mutex::new(None),
             session_selected: Mutex::new(1),
+            pending_menu: Mutex::new(None),
+            menu_counts: Mutex::new(Vec::new()),
             composer: Mutex::new(String::new()),
             input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
@@ -3095,6 +3106,7 @@ impl<B: Backend> TuiUi<B> {
             || self.pending_mode_confirm.lock().unwrap().is_some()
             || self.pending_model.lock().unwrap().is_some()
             || self.pending_session.lock().unwrap().is_some()
+            || self.pending_menu.lock().unwrap().is_some()
     }
 
     /// Close the open dialog and redraw (#202/#77).
@@ -3422,6 +3434,83 @@ impl<B: Backend> TuiUi<B> {
         drop(pending);
         self.draw();
         choice
+    }
+
+    /// Whether the **listings menu** (#847) is the pending overlay right now.
+    #[must_use]
+    pub fn modal_is_menu(&self) -> bool {
+        self.pending_menu.lock().unwrap().is_some()
+    }
+
+    /// Open the listings menu on `tab` with `rows`, and the per-tab `counts` for the summary.
+    ///
+    /// Unlike the pickers this does not need a confirm slot: the actions live on each row
+    /// ([`crate::asset_menu::RowAction`]) and reach the driver through [`Self::apply_menu_key`].
+    pub fn render_menu(
+        &self,
+        tab: crate::asset_menu::Tab,
+        rows: Vec<crate::asset_menu::MenuRow>,
+        counts: Vec<(crate::asset_menu::Tab, usize)>,
+    ) {
+        *self.menu_counts.lock().unwrap() = counts;
+        *self.pending_menu.lock().unwrap() = Some(crate::asset_menu::AssetMenu::new(tab, rows));
+        self.draw();
+    }
+
+    /// Swap the open menu onto `tab` with that tab's freshly resolved `rows`, leaving it open.
+    ///
+    /// `counts` is refreshed here too: an MCP reconnect or disable changes a count the header
+    /// prints, so a set-tab that kept the old summary would report the state before the action.
+    pub fn menu_set_tab(
+        &self,
+        tab: crate::asset_menu::Tab,
+        rows: Vec<crate::asset_menu::MenuRow>,
+        counts: Vec<(crate::asset_menu::Tab, usize)>,
+    ) {
+        *self.menu_counts.lock().unwrap() = counts;
+        if let Some(menu) = self.pending_menu.lock().unwrap().as_mut() {
+            menu.set_tab(tab, rows);
+        }
+        self.draw();
+    }
+
+    /// Close the open listings menu and redraw.
+    pub fn clear_menu(&self) {
+        *self.pending_menu.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open listings menu (#847).
+    ///
+    /// The raw key is read here for the same reason [`Self::apply_session_key`] reads it: the
+    /// grammar is wider than the dialog map (tabs, filter, the MCP action chords), and the whole
+    /// grammar lives on the menu so it is unit-tested without a terminal. This method is the UI
+    /// half — it redraws and closes.
+    ///
+    /// Returns the [`crate::asset_menu::MenuAction`] the driver must perform, or `None` for a key
+    /// that only moved the cursor or typed into the filter.
+    pub fn apply_menu_key(&self, key: crate::Key) -> Option<crate::asset_menu::MenuAction> {
+        use crate::asset_menu::MenuAction;
+        let mut pending = self.pending_menu.lock().unwrap();
+        let menu = pending.as_mut()?;
+        // A key the menu does not use still repaints: it may have moved the cursor or typed into
+        // the filter, and both are visible. Only an unknown key on a menu-less surface is a no-op,
+        // and `?` above has already handled that.
+        let action = menu.handle_key(key);
+        // A tab switch leaves the menu OPEN: the driver refills it and calls `menu_set_tab`.
+        if matches!(action, Some(MenuAction::Close)) {
+            *pending = None;
+        }
+        drop(pending);
+        self.draw();
+        action
+    }
+
+    /// The menu's frame lines, for the renderer. Empty when no menu is open.
+    fn menu_lines(&self, width: usize) -> Option<Vec<String>> {
+        let counts = self.menu_counts.lock().unwrap().clone();
+        let menu = self.pending_menu.lock().unwrap();
+        menu.as_ref().map(|m| m.lines(width, &counts))
     }
 
     /// #507: rewrite the information header's **model** segment after a mid-session switch.
@@ -6449,6 +6538,12 @@ impl<B: Backend> TuiUi<B> {
         let model_selected = *self.model_selected.lock().unwrap();
         let session_picker = self.pending_session.lock().unwrap().clone();
         let session_selected = *self.session_selected.lock().unwrap();
+        // #847: the menu owns the WHOLE frame, so it is measured against the pane, not a card
+        // width. Read here beside the other overlay state so a frame carries one consistent view.
+        // `f` only exists inside `term.draw` below, so the width comes from the terminal; a failed
+        // size read falls back to the 80-column default every other surface assumes.
+        let pane_width = term.size().map_or(80, |size| size.width) as usize;
+        let menu_lines = self.menu_lines(pane_width);
         let composer = self.composer.lock().unwrap().clone();
         // #513: until the key reader is live the composer is inert — neither the prompt nor the
         // idle key hints may claim the screen is ready to type into.
@@ -6553,6 +6648,11 @@ impl<B: Backend> TuiUi<B> {
                 }
                 if let Some(picker) = &session_picker {
                     render_session_overlay(f, picker, session_selected);
+                }
+                // #847: the menu owns the WHOLE frame, so it goes last — after the pager body and
+                // every picker it would otherwise be drawn under.
+                if let Some(lines) = &menu_lines {
+                    render_menu_overlay(f, lines);
                 }
                 // #387: this view has no activity pane, so the previous frame's agent-row click
                 // targets are not on screen — a stale row must not steal the press.
@@ -7494,6 +7594,10 @@ impl<B: Backend> TuiUi<B> {
             if let Some(confirm) = &mode_confirm {
                 render_dialog_overlay(f, confirm, mode_confirm_selected);
             }
+            // #847: last, because the menu takes the whole frame.
+            if let Some(lines) = &menu_lines {
+                render_menu_overlay(f, lines);
+            }
         });
         // #442: send the erase and the frame above to the tty together, as one flush.
         if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
@@ -7685,6 +7789,18 @@ fn render_model_overlay(f: &mut ratatui::Frame, picker: &ModelPicker, selected: 
 /// cursor while the operator is reading it.
 fn render_session_overlay(f: &mut ratatui::Frame, picker: &SessionPicker, selected: usize) {
     render_centered_overlay(f, "sessions", picker.lines_with_cursor(selected));
+}
+
+/// Draw the listings menu (#847) as a FULL-FRAME surface, not a centered card.
+///
+/// The operator's constraint on the issue is that this must read as a BitchX window, and that means
+/// the whole pane: a `Clear` and the menu's own lines, no border of its own (the `-!-` header IS the
+/// frame). The shared dialog box would have cost two rows of chrome and centred a table that wants
+/// the full width.
+fn render_menu_overlay(f: &mut ratatui::Frame, lines: &[String]) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines.join("\n")), area);
 }
 
 /// The `AskUserQuestion` dialog's title — the model's first header. The observed frame carried no

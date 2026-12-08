@@ -36,6 +36,282 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+/// The servers disabled for THIS session (#847), and the last failure seen for each server.
+///
+/// Session state, not config: `x` hides a server until the session ends rather than rewriting the
+/// operator's settings, and the error is only ever what a reconnect just reported. Both are held
+/// here because the menu is presentation and the driver would otherwise thread two more maps
+/// through its loop for two small facts.
+///
+/// `tui`-gated with the menu (which implies `live-transport`, where `spawn_and_connect` lives): a
+/// default-feature build has no menu to open, so these would be dead code under `-D warnings`.
+#[cfg(feature = "tui")]
+static MCP_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "tui")]
+static MCP_ERRORS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The servers disabled for this session.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn mcp_disabled() -> Vec<String> {
+    MCP_OFF.lock().unwrap().clone()
+}
+
+/// Hide `name` for the session, or show it again when it is already hidden.
+#[cfg(feature = "tui")]
+pub(crate) fn mcp_toggle(name: &str) {
+    let mut off = MCP_OFF.lock().unwrap();
+    match off.iter().position(|n| n == name) {
+        Some(i) => {
+            off.remove(i);
+        }
+        None => off.push(name.to_string()),
+    }
+}
+
+/// Record `error` against `name` (or clear it, on a `None`).
+#[cfg(feature = "tui")]
+fn mcp_record(name: &str, error: Option<String>) {
+    let mut errors = MCP_ERRORS.lock().unwrap();
+    errors.retain(|(n, _)| n != name);
+    if let Some(error) = error {
+        errors.push((name.to_string(), error));
+    }
+}
+
+/// The last failure reported for `name`, for the MCP tab's "Last error" column.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn mcp_last_error(name: &str) -> Option<String> {
+    MCP_ERRORS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, e)| e.clone())
+}
+
+/// What `l` shows for `name`: the last error the reconnect recorded, or a plain statement that
+/// nothing has failed yet.
+///
+/// There is no log FILE for a workspace MCP server today (its stderr is not captured anywhere this
+/// build reads back), so this reports the one failure this session actually measured rather than
+/// promising a log that would be empty.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn mcp_log(name: &str) -> String {
+    match mcp_last_error(name) {
+        Some(error) => format!("{name} — last error:\n{error}"),
+        None => format!("{name} — no failure recorded this session"),
+    }
+}
+
+/// The server's "Last error" cell, shortened to one line for the table.
+#[cfg(feature = "tui")]
+fn mcp_error_cell(name: &str) -> String {
+    match mcp_last_error(name) {
+        Some(error) => error.lines().next().unwrap_or_default().to_string(),
+        None => String::new(),
+    }
+}
+
+/// #847: the menu rows for one tab, from the same discovery the slash commands and the CLI run.
+///
+/// The tabs are a PRESENTATION of the existing listing: an agents row is an agents listing row, and
+/// so on down the kinds. Keeping them one resolver is what stops the menu and `/agents` disagreeing
+/// about a source layer, and it is why this reads [`rows_for`] rather than a second walk.
+///
+/// Tools and MCP are the two the text listings do not cover, so they are built here:
+/// * a tool row's "From" is the `mcp__<server>__` prefix its name carries, or `built-in`;
+/// * an MCP row is a discovered server with its transport as the status column.
+///
+/// `disabled` is the session's disabled server set — the MCP tab offers Enable on exactly those and
+/// Disable on the rest, so the action a row carries always matches its own status.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn menu_rows_for(
+    tab: jack_tui::asset_menu::Tab,
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+    disabled: &[String],
+) -> Vec<jack_tui::asset_menu::MenuRow> {
+    use jack_tui::asset_menu::{MenuRow, Tab};
+    match tab {
+        Tab::Agents | Tab::Skills => {
+            let kind = match tab {
+                Tab::Agents => Kind::Agents,
+                _ => Kind::Skills,
+            };
+            rows_for(kind, config_home, cwd, plugin_dirs)
+                .into_iter()
+                .map(|row| {
+                    // The cells follow the tab's columns: Name, Source, description, then the
+                    // columns this listing has no data for stay empty rather than shifting the
+                    // table out of alignment. Agents adds Tools/Model (unknown to a static
+                    // listing); skills adds Shadowed by, which discovery DOES know.
+                    let mut cells = vec![row.source.clone(), row.description.clone()];
+                    match tab {
+                        Tab::Agents => cells.extend([String::new(), String::new()]),
+                        _ => cells.push(row.shadowed_by.clone().unwrap_or_default()),
+                    }
+                    MenuRow::new(row.name, cells, row.path.to_string_lossy().into_owned())
+                })
+                .collect()
+        }
+        Tab::Tools => tool_rows(),
+        Tab::Mcp => mcp_rows(config_home, cwd, plugin_dirs, disabled),
+    }
+}
+
+/// The Tools tab's rows: the live tool roster, with the server a bridged tool came from.
+///
+/// This reads the same `default_set()` a turn registers, so a tool that is not registered is not
+/// listed. An `mcp__<server>__<tool>` name is unpacked into its server; anything else is the
+/// session's own.
+#[cfg(feature = "tui")]
+fn tool_rows() -> Vec<jack_tui::asset_menu::MenuRow> {
+    use jack_tui::asset_menu::MenuRow;
+    let set = jack_tools::default_set();
+    let mut rows: Vec<MenuRow> = set
+        .definitions()
+        .into_iter()
+        .map(|def| {
+            let name = def["name"].as_str().unwrap_or_default().to_string();
+            let description = def["description"].as_str().unwrap_or_default().to_string();
+            let from = name
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__").map(|(server, _)| server))
+                .unwrap_or("built-in");
+            MenuRow::new(
+                name.clone(),
+                vec![from.to_string(), description, "yes".into()],
+                name,
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows
+}
+
+/// The MCP tab's rows: each discovered server, its transport, and whether it is disabled.
+///
+/// The status cell is what the action keys key off ([`menu_rows_for`]), so a server reached
+/// with `x` on a disabled row reads "disabled" and offers Enable, never Disable.
+#[cfg(feature = "tui")]
+fn mcp_rows(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+    disabled: &[String],
+) -> Vec<jack_tui::asset_menu::MenuRow> {
+    use jack_tui::asset_menu::{MenuRow, RowAction};
+    let Some(ctx) = crate::dump::context_for(config_home, cwd) else {
+        return Vec::new();
+    };
+    let Ok(servers) = crate::dump::discover_servers(&ctx, None, false, plugin_dirs) else {
+        return Vec::new();
+    };
+    servers
+        .into_iter()
+        .map(|server| {
+            let is_disabled = disabled.iter().any(|name| name == &server.name);
+            let transport = match &server.command {
+                Some(command) => format!("stdio: {command}"),
+                None => "remote".to_string(),
+            };
+            let status = if is_disabled {
+                "disabled"
+            } else {
+                "configured"
+            };
+            // Columns are Server, Status, Tools, Version, Last error. Tool count and version need a
+            // live connection this listing does not open, so they stay blank rather than guessed;
+            // the transport is in the detail. The error is the one thing here this session measured.
+            MenuRow::new(
+                server.name.clone(),
+                vec![
+                    status.to_string(),
+                    String::new(),
+                    String::new(),
+                    mcp_error_cell(&server.name),
+                ],
+                format!("{} ({})\nsource: {}", server.name, transport, server.source),
+            )
+            .acting(if is_disabled {
+                RowAction::Enable
+            } else {
+                RowAction::Disable
+            })
+        })
+        .collect()
+}
+
+/// #847: the per-tab row counts the menu header summarises.
+///
+/// Built once when the menu opens and refreshed after an action, because the menu holds only its
+/// OPEN tab — a count read off the menu would report the other three as zero.
+#[cfg(feature = "tui")]
+#[must_use]
+pub(crate) fn menu_counts(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+    disabled: &[String],
+) -> Vec<(jack_tui::asset_menu::Tab, usize)> {
+    use jack_tui::asset_menu::Tab;
+    Tab::ALL
+        .into_iter()
+        .map(|tab| {
+            (
+                tab,
+                menu_rows_for(tab, config_home, cwd, plugin_dirs, disabled).len(),
+            )
+        })
+        .collect()
+}
+
+/// #847: re-spawn an MCP server and prove it with a handshake.
+///
+/// A stale or dead server (Squire after a new release) is the case this exists for: the discovered
+/// config is spawned again through the SAME `spawn_and_connect` a session start uses, so a
+/// reconnect cannot invent a launch the start would have refused. The connection is dropped at
+/// once — the point is the round-trip, not a session this function cannot hand back.
+#[cfg(feature = "tui")]
+pub(crate) async fn mcp_reconnect(
+    name: &str,
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let ctx = crate::dump::context_for(config_home, cwd).ok_or("no context")?;
+    let servers = crate::dump::discover_servers(&ctx, None, false, plugin_dirs)
+        .map_err(|_| "could not read the MCP config".to_string())?;
+    let server = servers
+        .into_iter()
+        .find(|server| server.name == name)
+        .ok_or_else(|| format!("{name} is not configured"))?;
+    let command = server
+        .command
+        .ok_or_else(|| format!("{name} is remote; reconnect is not established for it"))?;
+    let config = jack_mcp::McpServerConfig {
+        name: server.name.clone(),
+        transport: jack_mcp::TransportConfig::Stdio {
+            command,
+            args: server.args.clone(),
+        },
+    };
+    // `spawn_and_connect` lives in the `tui`-gated turn module; the menu is only ever built there.
+    let outcome = crate::turn::spawn_and_connect(&config)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    // The error column and `l` both read what lands here, so the record is kept on EITHER result:
+    // a success clears the stale error the table was showing.
+    mcp_record(name, outcome.clone().err());
+    outcome
+}
+
 /// The four things this surface lists (#739). Each maps to a subcommand and to a slash command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -873,6 +1149,118 @@ mod tests {
             text.matches("shadowed by").count(),
             1,
             "only the beaten copy is marked:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// #847: a skills row becomes a menu row of the SAME discovery — one cell per column, the
+    /// shadow column carrying the winner. A collapse into a different walk would let `/skills`
+    /// and the tab disagree about which copy wins.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn a_skills_menu_row_carries_every_column_of_the_listing() {
+        let home = scratch("menu-home");
+        let cwd = scratch("menu-cwd");
+        write_skill(&home.join("skills"), "shared", "shared");
+        write_skill(
+            &cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("skills"),
+            "shared",
+            "shared",
+        );
+
+        let rows = menu_rows_for(jack_tui::asset_menu::Tab::Skills, &home, &cwd, &[], &[]);
+        // Both copies survive the mapping: the tab shows the loser rather than collapsing it.
+        let shared: Vec<_> = rows.iter().filter(|row| row.name == "shared").collect();
+        assert_eq!(
+            shared.len(),
+            2,
+            "both layers of the name are listed: {shared:?}"
+        );
+        // Name, Source, Use it when…, Shadowed by — the tab's four columns. A mapping that dropped
+        // a cell would shift the shadow column off its heading.
+        assert!(rows.iter().all(|row| row.cells.len() == 3), "{rows:?}");
+        // The shadow column is the loader's own answer, exactly as the listing's is.
+        let resolved = crate::skills::discovered(&home, &cwd, &[]);
+        let winner_label = skill_source_label(
+            resolved.get("shared").expect("`shared` resolves").source,
+            "shared",
+        );
+        let winner = shared
+            .iter()
+            .find(|row| row.cells[0] == winner_label)
+            .unwrap_or_else(|| panic!("the winner is listed: {shared:?}"));
+        assert_eq!(winner.cells[2], "", "the winner's shadow column is empty");
+        for loser in shared.iter().filter(|row| row.cells[0] != winner_label) {
+            assert_eq!(
+                loser.cells[2], winner_label,
+                "the beaten copy names the winner"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// #847: the tools tab is the LIVE roster, and a bridged tool reports the server it came from
+    /// rather than pretending to be built in.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn a_tool_row_names_the_server_a_bridged_tool_came_from() {
+        let rows = tool_rows();
+        assert!(!rows.is_empty(), "the roster is never empty");
+        // `Bash` is the session's own, so its From cell is `built-in`.
+        let bash = rows.iter().find(|row| row.name == "Bash").unwrap();
+        assert_eq!(bash.cells[0], "built-in");
+        // Every row has the tab's three cells after the name (From, What it does, Loaded).
+        assert!(rows.iter().all(|row| row.cells.len() == 3));
+        // Rows are sorted, so the tab is stable across opens.
+        let mut names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        let sorted = {
+            let mut n = names.clone();
+            n.sort_unstable();
+            n
+        };
+        names.dedup();
+        assert_eq!(names, sorted, "rows come out sorted");
+    }
+
+    /// #847: `x` hides a server for the session and `x` again shows it — the toggle must be its own
+    /// inverse, or a re-enabled server could never come back.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn an_mcp_toggle_hides_and_restores_the_same_server() {
+        mcp_toggle("scratch-server");
+        assert!(mcp_disabled().iter().any(|n| n == "scratch-server"));
+        mcp_toggle("scratch-server");
+        assert!(!mcp_disabled().iter().any(|n| n == "scratch-server"));
+    }
+
+    /// #847: `l` reports the last measured failure, and says so plainly when none has happened
+    /// (there is no log file to tail, so an empty string would read as a broken log).
+    #[test]
+    #[cfg(feature = "tui")]
+    fn mcp_log_reports_the_last_error_or_its_absence() {
+        assert!(mcp_log("never-tried").contains("no failure recorded this session"));
+        mcp_record("tried", Some("spawn failed: ENOENT".into()));
+        assert!(mcp_log("tried").contains("spawn failed: ENOENT"));
+        mcp_record("tried", None);
+        assert!(mcp_log("tried").contains("no failure recorded"));
+    }
+
+    /// #847: the counts cover every tab, not just the open one — the header shows all four.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn menu_counts_covers_every_tab() {
+        let home = scratch("counts-home");
+        let cwd = scratch("counts-cwd");
+        let counts = menu_counts(&home, &cwd, &[], &[]);
+        assert_eq!(counts.len(), jack_tui::asset_menu::Tab::ALL.len());
+        assert!(
+            counts
+                .iter()
+                .any(|(tab, n)| *tab == jack_tui::asset_menu::Tab::Tools && *n > 0),
+            "the tool roster is counted, not reported as zero: {counts:?}"
         );
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&cwd);

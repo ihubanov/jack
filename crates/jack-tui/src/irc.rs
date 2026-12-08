@@ -359,6 +359,20 @@ pub fn wordmark() -> Vec<String> {
 /// #760: the one-row mark used when the frame is too narrow for [`wordmark`].
 pub const BANNER_COMPACT: &str = " \u{2591} JACK \u{2591}";
 
+/// #847: the one-row mark for a header that carries a title beside it.
+///
+/// The overlay menu's header is a SINGLE line, so the five-row [`wordmark`] has no room there.
+/// This returns [`BANNER_COMPACT`] when the header can hold it and still leave the title a
+/// readable run, and `None` when it cannot — the caller then draws the title alone rather than
+/// letting the mark push it off the frame.
+#[must_use]
+pub fn fit_wordmark(width: usize) -> Option<&'static str> {
+    /// Cells kept free for the title before the mark is dropped.
+    const ROOM_FOR_TITLE: usize = 28;
+    let needed = BANNER_COMPACT.chars().count() + ROOM_FOR_TITLE;
+    (width >= needed).then_some(BANNER_COMPACT)
+}
+
 /// #760: the `-!-` info lines old clients printed under their splash — the build, the model, the
 /// session and the cwd, then the `/help` hint, in the notice shape this module already gives a
 /// system message.
