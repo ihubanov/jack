@@ -20582,6 +20582,7 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
             sess.quit();
         }
     }
+}
 /// GATE 160 (#846) — a resumed transcript replays the harness's own injected turns as notices, not
 /// as turns the operator typed.
 ///
