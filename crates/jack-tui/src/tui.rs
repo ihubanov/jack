@@ -222,10 +222,11 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
 /// away in the expand pager.
 const CARD_TAIL: usize = 4;
 /// The rows a running card spends on something other than its command and its output: a top rule,
-/// a bottom rule and the separation between command and output. A block is
+/// a bottom rule, and the labelled divider between them. The divider is drawn only once the card
+/// HAS output (#832), so this is an upper bound used for sizing, not an exact height — a block is
 /// `CARD_CHROME + command rows + CARD_TAIL`, which VARIES (#832 made the command multi-row), so
 /// the budget below measures each block instead of assuming one height.
-const CARD_CHROME: usize = 3;
+const CARD_CHROME: usize = 4;
 /// The most **command** rows a running card will spend before the rest is capped behind a
 /// `… +K lines (ctrl+o)` marker (#832).
 ///
@@ -5893,7 +5894,13 @@ impl<B: Backend> TuiUi<B> {
         // Tail rows sit behind the card's `│ ` lead, so they fold at the pane width minus it
         // (#319). Folding here, rather than letting the pane clip, is what keeps a long output
         // line readable instead of guillotined at the right edge.
-        let inner = w.saturating_sub(2);
+        // #832: the payload width is the pane width less the vertical lead AND the closing cell,
+        // so a folded row is lead + payload + cell and lands exactly on `w`. The closing cell is
+        // drawn by `body_row` below: the old `inner = w - 2` ran every body row to the pane edge
+        // with padding and left the right frame cell OPEN — that open edge is the "border is
+        // missing" the operator reported, and it only became obvious once the divider made a body
+        // row's right end visible.
+        let inner = w.saturating_sub(3);
         let row = |text: String, style: Style| -> Line<'static> {
             let used = text.chars().count();
             let mut spans = vec![Span::styled(text, style)];
@@ -5904,6 +5911,16 @@ impl<B: Backend> TuiUi<B> {
                 ));
             }
             Line::from(spans)
+        };
+        // A BODY row: the lead, the payload padded out to `inner`, then the closing cell, so the
+        // verticals sit under the corners and the frame runs unbroken down the card.
+        let body_row = |text: String, style: Style| -> Line<'static> {
+            let pad = inner.saturating_sub(text.chars().count());
+            Line::from(vec![
+                Span::styled(format!("\u{2502} {text}"), style),
+                Span::styled(" ".repeat(pad), with_bg(Style::default())),
+                Span::styled("\u{2502}", dim),
+            ])
         };
         // #832: the command keeps its line breaks and folds inside the box, capped by a marker
         // that names the live expand key. The cap is what stops a trailing heredoc from pushing
@@ -5933,10 +5950,29 @@ impl<B: Backend> TuiUi<B> {
             for (text, is_hint) in card_command(&card.summary, inner, &stamp, expand_key.as_deref())
             {
                 let style = if is_hint { dim } else { accent };
-                block.push(row(format!("\u{2502} {text}"), style));
+                block.push(body_row(text, style));
             }
-            for text in card_tail(&card.full, inner) {
-                block.push(row(format!("\u{2502} {text}"), body));
+            // #832: the output is its OWN section, opened by a labelled rule so the operator can
+            // see where the command ends and the output begins. The label is glyphs plus the same
+            // `dim` the border rows use, so it still reads on a mono/NO_COLOR frame. `\u{251c}`/`\u{2524}`
+            // sit ON the frame columns, so the outer frame stays unbroken through the divider.
+            //
+            // Drawn only when there IS output: a bar under the command with nothing after it would
+            // be a frame with nothing to divide and re-introduce the invented blank row #832
+            // removed. The bar's payload is `w - 2`, exactly `rule`'s, so `\u{251c}`/`\u{2524}` land on
+            // the frame columns and the divider row is the same width as the rules above and below.
+            let tail = card_tail(&card.full, inner);
+            if !tail.is_empty() {
+                let span = w.saturating_sub(2);
+                let label: String = " output ".chars().take(span).collect();
+                let bar = format!(
+                    "\u{2500}\u{2500}{label}{}",
+                    "\u{2500}".repeat(span.saturating_sub(label.chars().count() + 2))
+                );
+                block.push(row(format!("\u{251c}{bar}\u{2524}"), dim));
+            }
+            for text in tail {
+                block.push(body_row(text, body));
             }
             block.push(row(format!("\u{2570}{rule}\u{256f}"), dim));
             blocks.push(block);
@@ -11653,6 +11689,21 @@ mod tests {
             text.contains('\u{256d}') && text.contains('\u{2570}'),
             "the card carries its thin frame: \n{text}"
         );
+        // The command and the output are separate SECTIONS (#832): a labelled divider stands
+        // between them, so the operator can see where the command stops.
+        let rows: Vec<&str> = text.lines().collect();
+        let divider = rows
+            .iter()
+            .position(|row| row.contains("\u{2500}\u{2500} output "))
+            .unwrap_or_else(|| panic!("the output divider is drawn: \n{text}"));
+        let first_tail = rows
+            .iter()
+            .position(|row| row.contains("CARD_LINE_5"))
+            .expect("the newest tail line is on screen");
+        assert!(
+            divider < first_tail,
+            "the divider sits above the output it opens: \n{text}"
+        );
         for n in 5..=8 {
             assert!(
                 text.contains(&format!("CARD_LINE_{n}")),
@@ -11973,9 +12024,15 @@ mod tests {
     /// now BOTH fit in full where the padded fixed height had to drop the older to its header.
     /// The blocking property is unchanged: frames open and close in equal number, and neither call
     /// is hidden. What the cap still forces is covered by the older card staying reachable.
+    ///
+    /// The frame is tall on purpose. The pane's budget below is `ACTIVITY_MAX`, and on a 24-row
+    /// window the SPLASH takes rows the pane would otherwise get, so the pane was never handed the
+    /// 12 it caps at and the second card's closing rule fell off the bottom (#832 — the divider
+    /// costs a row, which made an already-wrong assumption fail). Sized so `ACTIVITY_MAX`, not the
+    /// window, is what these assertions exercise.
     #[tokio::test]
     async fn two_live_cards_never_split_a_frame_or_hide_a_call() {
-        let ui = TuiUi::new(TestBackend::new(80, 24));
+        let ui = TuiUi::new(TestBackend::new(80, 40));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         for (call, command) in [("c1", "sleep 30"), ("c2", "make -j2")] {
             ui.emit(UiEvent::ToolCallRequested {
@@ -12014,8 +12071,14 @@ mod tests {
             2,
             "both small cards fit the capped pane once the tail stops padding (#832): \n{text}"
         );
+        assert!(
+            text.matches('\u{256d}').count() == 2 && text.matches('\u{2570}').count() == 2,
+            "the divider row still fits the pane (ACTIVITY_MAX = {ACTIVITY_MAX}), so neither \
+             card is clipped: \n{text}"
+        );
         // The padding that used to fill a card with blank rows is gone: with one line of output a
-        // card is command row, that output row, then its closing rule — nothing between them.
+        // card is command row, the `output` divider, that output row, then its closing rule —
+        // with no blank rows anywhere (#832). The divider is the one added row.
         for (command, output) in [
             ("$ sleep 30", "still running"),
             ("$ make -j2", "still running"),
@@ -12026,11 +12089,15 @@ mod tests {
                 .position(|row| row.contains(command))
                 .unwrap_or_else(|| panic!("{command} is on screen: \n{text}"));
             assert!(
-                rows[at + 1].contains(output),
-                "the output follows {command} directly, with no blank padding row: \n{text}"
+                rows[at + 1].contains("output") && rows[at + 1].contains('\u{251c}'),
+                "the divider separates {command} from its output: \n{text}"
             );
             assert!(
-                rows[at + 2].contains('\u{2570}'),
+                rows[at + 2].contains(output),
+                "the output sits under the divider, with no blank padding row: \n{text}"
+            );
+            assert!(
+                rows[at + 3].contains('\u{2570}'),
                 "the card closes right under its output: \n{text}"
             );
         }
