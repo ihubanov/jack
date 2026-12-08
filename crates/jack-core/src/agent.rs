@@ -17383,17 +17383,37 @@ mod tests {
             .await
             .expect("the run answers");
 
+        let mut ids = Vec::new();
         for (index, options) in provider.call_options().iter().enumerate() {
             assert_eq!(
                 options.thinking, None,
                 "round {index}: an unset policy must send the same body it always did"
             );
+            // #843: compared on `body_key()` (the id stripped), not on the whole struct. A
+            // per-attempt `request_id` is new and MUST ride along, but it is a header, so
+            // `body_key()` is exactly "the options that decide the body" — the assertion keeps
+            // meaning what it says.
             assert_eq!(
-                *options,
+                options.body_key(),
                 jack_provider::CallOptions::NONE,
-                "round {index}: and no other knob rides along either"
+                "round {index}: and no other knob rides along in the body either"
             );
+            assert!(
+                options.request_id.is_some(),
+                "round {index}: an attempt must carry a header id (#843) — an absent id is the \
+                 pre-#843 request a gateway answers identically"
+            );
+            ids.push(options.request_id);
         }
+        // Being present is not enough: a retry must be a DIFFERENT request.
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "an attempt reused the request id of the one before it: {ids:?}"
+        );
     }
 
     /// #599: a turn that already spoke a tool round and THEN ran out of output budget must not
