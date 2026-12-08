@@ -243,7 +243,7 @@ pub struct VerificationSettings {
     /// the #600 behaviour byte-for-byte.
     pub maintenance_paths: Vec<String>,
     /// **#833: a CI run's own output is admissible evidence, and a run still going is WAITING.**
-    /// `"JACK_VERIFY_CI_WAITING"`, **OFF by default**.
+    /// `"JACK_VERIFY_CI_WAITING"`, **ON by default in an install**.
     ///
     /// The defect: a lane that dispatched a real `gh run watch` got twelve — on jack-core, up to
     /// forty-one — `Not verified yet` rounds on TRUE results, then the refusal budget ended the
@@ -258,8 +258,10 @@ pub struct VerificationSettings {
     /// 3. the same evidence refused twice kept being asked for — [`ci_run_signature`] is compared
     ///    against the ledger, and an unchanged answer ends the turn with the gap reported once.
     ///
-    /// **Off (the default) is byte-identical to the pre-#833 verdict**: no CI row is admitted, a
-    /// pending run refuses, and every refusal is handed back.
+    /// **Off is byte-identical to the pre-#833 verdict**: no CI row is admitted, a pending run
+    /// refuses, and every refusal is handed back. An install turns it on ([`Self::install_default`])
+    /// because the defect is a spent budget on true work — a switch left off fixes nothing — while a
+    /// library or unit test that builds settings directly keeps the untouched path.
     pub ci_waiting: bool,
 }
 
@@ -292,6 +294,10 @@ impl VerificationSettings {
     pub fn install_default() -> Self {
         Self {
             gate: true,
+            // #833: ON in an install. The defect is the gate refusing real evidence until the
+            // refusal budget ends the turn, so an arm that stays opt-in leaves it in place; the
+            // A/B still exists because `JACK_VERIFY_CI_WAITING=0` restores the old verdict exactly.
+            ci_waiting: true,
             ..Self::default()
         }
     }
@@ -873,6 +879,11 @@ pub enum EvidenceSource {
     Ci,
     /// A task-owned acceptance script ran and reported.
     AcceptanceScript,
+    /// **#833**: a tool call ran a check and reported — a test command, a readability/existence
+    /// shell test, or a `Skill` invocation whose own result came back. Something ran and its output
+    /// was read, which is exactly §4's bar; before this it was filed as the model's say-so and
+    /// refused.
+    ToolCheck,
     /// The model said so. **Never admissible**, at any confidence. This is the false "done" (§1).
     ModelAssertion,
 }
@@ -887,7 +898,11 @@ impl EvidenceSource {
     #[must_use]
     pub fn is_observing(&self) -> bool {
         match self {
-            Self::TestRunner | Self::Compiler | Self::Ci | Self::AcceptanceScript => true,
+            Self::TestRunner
+            | Self::Compiler
+            | Self::Ci
+            | Self::AcceptanceScript
+            | Self::ToolCheck => true,
             Self::ModelAssertion => false,
         }
     }
@@ -1650,6 +1665,111 @@ pub fn has_ci_assertion(criterion: &DerivedCriterion) -> bool {
     )
 }
 
+/// The command shapes that make a `Bash` call a **check** rather than ordinary work.
+///
+/// Narrow on purpose: "its output was not empty" cannot admit every command, or the first `ls`
+/// would close any goal. Each entry is something that answers a question rather than changing
+/// state — a test suite, a lint/type check, the task's own script, or a shell existence/equality
+/// test — so what comes back IS the answer to a criterion.
+///
+/// These are the **broad** shapes: a suite or lint run answers any check-shaped criterion about the
+/// thing it covers, so no subject test is needed.
+const CHECK_COMMANDS: &[&str] = &[
+    "cargo test",
+    "cargo nextest",
+    "cargo check",
+    "cargo clippy",
+    "npm test",
+    "npm run test",
+    "yarn test",
+    "pnpm test",
+    "pytest",
+    "go test",
+    "make test",
+];
+
+/// The **narrow** shapes, each with the words a criterion must carry for that command to be the
+/// answer to it (review, medium): without this a cited `wc -l` or `grep -` closed *any* criterion,
+/// so "the parser tests pass" was settled by a line count. A subject match is only required of the
+/// narrow shapes — the order of the two lists is what keeps a broad `cargo test` free of one.
+///
+/// Matched as substrings, so "readable"/"exists" answer `read`/`exist`.
+const CHECK_SUBJECTS: &[(&str, &[&str])] = &[
+    ("[ -r ", &["read", "exist", "present"]),
+    ("[ -f ", &["file", "exist", "present"]),
+    ("[ -e ", &["exist", "present"]),
+    ("[ -d ", &["dir", "exist", "present"]),
+    ("[ -x ", &["exec", "exist", "present"]),
+    ("test -", &["exist", "present"]),
+    ("wc -l", &["line", "count", "size"]),
+    ("sha256sum", &["hash", "digest", "checksum", "sha"]),
+    ("shasum", &["hash", "digest", "checksum", "sha"]),
+    ("grep -", &["contain", "match", "mention", "grep", "line"]),
+];
+
+/// Output markers that mean the check itself did NOT pass.
+///
+/// Chosen so a green run cannot trip them: `0 failed` contains "failed", so "failed" alone is
+/// useless — these are the phrasings only a failure prints.
+const CHECK_FAILURES: &[&str] = &[
+    "test result: failed",
+    "failures:",
+    "error:",
+    "error[",
+    "panic",
+    "no such file",
+    "does not exist",
+    "assertion",
+    "traceback",
+];
+
+/// **#833**: was this cited call a CHECK that already passed?
+///
+/// #833's second live case (note 44352) is this function's whole reason. A session invoked each
+/// Skill, saw `ok`, and checked readability with `[ -r ... ] && wc -l`; the gate injected
+/// `Not verified yet` for every one of them and the run started a second turn to re-run checks it
+/// had already run. The claim was refused only because the deriver filed a real observation as the
+/// model's own assertion.
+///
+/// `Some(what)` means the call is an admitting one; `what` names what it rested on, for a refusal
+/// that has to distinguish it from an assertion.
+///
+/// Fail-closed throughout: the call must have succeeded, and its output must carry no failure
+/// marker — that scan runs for **every** tool, `Skill` included, because a skill that loaded and
+/// then printed an error is a failed check. A `Skill` needs no command test beyond that (loading the
+/// skill IS what a skill criterion asks for), and a `Bash` must additionally be check-shaped.
+fn check_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<&'static str> {
+    if call.failed {
+        return None;
+    }
+    let output = call.excerpt.to_ascii_lowercase();
+    if CHECK_FAILURES.iter().any(|failed| output.contains(failed)) {
+        return None;
+    }
+    if call.name == "Skill" {
+        return Some("the skill's own result");
+    }
+    if call.name != "Bash" {
+        return None;
+    }
+    let command = call.input.to_ascii_lowercase();
+    if CHECK_COMMANDS.iter().any(|shape| command.contains(shape)) {
+        return Some("the check's own output");
+    }
+    // A narrow shape has to be the answer to THIS criterion, not merely a check that ran: the
+    // criterion's own words must name the subject the command speaks to (review, medium).
+    let text = criterion.text.to_ascii_lowercase();
+    CHECK_SUBJECTS
+        .iter()
+        .find(|(shape, _)| command.contains(shape))
+        .and_then(|(_, words)| {
+            words
+                .iter()
+                .any(|word| text.contains(word))
+                .then_some("the check's own output")
+        })
+}
+
 /// Why `call` is CI evidence this criterion may close on, or `None` if it is not.
 ///
 /// Every rule here is a fact about the arguments and the output — no judgement:
@@ -1747,6 +1867,42 @@ fn waive_ci_assertion(criteria: &mut [DerivedCriterion], calls: &[ToolCall], ci_
                 EvidenceConfidence::Inferred
             },
             source: EvidenceSource::Ci,
+            measured: *measured,
+        });
+    }
+}
+
+/// **#833** (note 44352): rewrite the model-assertion claims a check's own passing output proves.
+///
+/// The same rewrite shape as [`waive_ci_assertion`] and for the same reason, but the admission is
+/// broader and the bar is the check's own result rather than a run's conclusion: a cited `Bash`
+/// call that runs a check, or a `Skill` invocation, which SUCCEEDED and whose output carries no
+/// failure marker, is an observation of the thing the criterion asks about.
+///
+/// A criterion with the precise source already — artifact claims, and the four observing sources the
+/// deriver may have named itself — is untouched, so this can only lift what §4 actually refused.
+fn waive_check_assertion(criteria: &mut [DerivedCriterion], calls: &[ToolCall]) {
+    for criterion in criteria.iter_mut() {
+        if !has_ci_assertion(criterion) {
+            continue;
+        }
+        let Some(id) = criterion.evidence else {
+            continue;
+        };
+        let Some(call) = calls.iter().find(|call| call.id == id) else {
+            continue;
+        };
+        if check_evidence_for(criterion, call).is_none() {
+            continue;
+        }
+        let Some(Evidence::Observation { what, measured, .. }) = &criterion.claim else {
+            continue;
+        };
+        criterion.claim = Some(Evidence::Observation {
+            what: what.clone(),
+            id,
+            confidence: EvidenceConfidence::Observed,
+            source: EvidenceSource::ToolCheck,
             measured: *measured,
         });
     }
@@ -2754,22 +2910,28 @@ fn has_run_id_after(text: &str) -> bool {
 
 /// Concluded CI states, and whether each is green. Both CLIs' vocabularies, and the decorated
 /// glyphs a run prints in a terminal.
+///
+/// **Order is load-bearing** — every failure word is listed before every success word, because
+/// [`ci_observation`] takes the FIRST match. Real `gh`/`glab` output prints a per-job `passed` line
+/// beside `conclusion: failure`; with the greens on top that red run graded green, closed the
+/// criterion, and (with the waiting switch armed) ended the turn PASSED. Any red anywhere therefore
+/// wins over any green. `a_red_run_beats_a_passed_job_line` is the test that holds this.
 const CI_CONCLUSIONS: &[(&str, bool)] = &[
-    ("conclusion\t success", true),
-    ("conclusion: success", true),
-    ("completed\tsuccess", true),
-    ("✓ success", true),
-    ("passed", true),
     ("conclusion\t failure", false),
     ("conclusion: failure", false),
     ("completed\tfailure", false),
     ("✗ failure", false),
     ("× failure", false),
-    ("failed", false),
+    ("startup_failure", false),
+    ("timed out", false),
     ("cancelled", false),
     ("canceled", false),
-    ("timed out", false),
-    ("startup_failure", false),
+    ("failed", false),
+    ("conclusion\t success", true),
+    ("conclusion: success", true),
+    ("completed\tsuccess", true),
+    ("✓ success", true),
+    ("passed", true),
 ];
 
 /// CI states that mean "still going" — a WAITING run, not a refusal.
@@ -3135,22 +3297,35 @@ fn prove_goal_inner(
     kinds: bool,
     waiting: bool,
 ) -> Vec<Unverified> {
-    // **#833**: with the CI arm armed, a claim the model made about a CI run that the run's own
-    // output proves is re-read as the CI observation it actually is, BEFORE (2) below grades it.
-    // Done on an owned copy because the rewrite is a property of this verdict, not of the caller's
-    // criteria — `store_run` keeps the deriver's own words. Applied at the top so (1), (2) **and the
-    // surface pass below** all read the amended claim; without that an amended claim would be
-    // re-graded as the assertion it no longer is.
+    // **#833**: a claim the model made about a result that a CALL's own output proves is re-read as
+    // the observation it actually is, BEFORE (2) below grades it. Done on an owned copy because the
+    // rewrite is a property of this verdict, not of the caller's criteria — `store_run` keeps the
+    // deriver's own words. Applied at the top so (1), (2) **and the surface pass below** all read the
+    // amended claim; without that an amended claim would be re-graded as the assertion it no longer
+    // is.
+    //
+    // **Two admissions, deliberately on different sides of the switch.** A check that RAN and passed
+    // — a Bash test command, a shell readability test, a `Skill` result (note 44352) — is admitted
+    // ALWAYS, because it is a plain correctness fix: that output really was observed, and filing it
+    // as the model's say-so was simply the wrong verdict. The CI arm, and with it the WAITING end
+    // for a run still going, waits for `JACK_VERIFY_CI_WAITING` because it changes when a turn ends
+    // rather than only what counts as evidence.
     let owned;
     let criteria: &[DerivedCriterion] = if waiting {
         owned = {
             let mut copy = criteria.to_vec();
             waive_ci_assertion(&mut copy, calls, true);
+            waive_check_assertion(&mut copy, calls);
             copy
         };
         &owned
     } else {
-        criteria
+        owned = {
+            let mut copy = criteria.to_vec();
+            waive_check_assertion(&mut copy, calls);
+            copy
+        };
+        &owned
     };
     // (1) #600's rules, verbatim — one implementation, called not copied. #661 (B) hands the reply
     // in, which diverts only the criteria whose subject is the reply's own form.
@@ -4528,6 +4703,7 @@ fn parse_claim(item: &Value, id: usize, text: &str) -> Option<Evidence> {
                 Some("compiler") => EvidenceSource::Compiler,
                 Some("ci") => EvidenceSource::Ci,
                 Some("acceptance_script") => EvidenceSource::AcceptanceScript,
+                Some("tool_check") => EvidenceSource::ToolCheck,
                 Some("model_assertion") => EvidenceSource::ModelAssertion,
                 // Absent or unrecognised: the honest default is that the model said so, which is the
                 // one source that never refuses a goal it should have (the CI waiver can lift it).
@@ -5397,6 +5573,23 @@ mod tests {
         // The neutral library value is deliberately still off (the install policy is from_env).
         assert!(!VerificationSettings::default().gate);
         assert!(VerificationSettings::install_default().gate);
+    }
+
+    #[test]
+    fn the_ci_arm_is_on_in_an_install_and_off_in_a_library_default() {
+        // #833: the defect is the gate refusing real evidence until the budget ends the turn, so an
+        // install — where it actually bites — turns the arm on. `VerificationSettings::default()`
+        // stays off so an embedding or a unit test that builds settings directly keeps the untouched
+        // turn path, and an explicit falsy env value restores the pre-#833 verdict exactly, which is
+        // what keeps the A/B meaningful.
+        assert!(VerificationSettings::install_default().ci_waiting);
+        assert!(VerificationSettings::from_get(|_| None).ci_waiting);
+        assert!(!VerificationSettings::default().ci_waiting);
+        let off = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_CI_WAITING" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(!off.ci_waiting, "the operator off switch wins");
     }
 
     #[test]
@@ -7595,7 +7788,6 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 stop_gate_relay: false,
-                ci_waiting: false,
                 ..armed
             },
             shipped,
@@ -7693,7 +7885,6 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 refusal_evidence: false,
-                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -7733,7 +7924,6 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 skip_verified: false,
-                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -7905,7 +8095,6 @@ mod tests {
         assert_eq!(
             VerificationSettings {
                 goal_kinds: false,
-                ci_waiting: false,
                 ..armed
             },
             VerificationSettings::install_default(),
@@ -8554,6 +8743,142 @@ mod tests {
 
     const WAIT: &str = "the CI pipeline run is watched to completion";
 
+    // --- #833 note 44352: a check that RAN and passed is an observation ------------------------
+    //
+    // The live case, verbatim: a session invoked each Skill, saw `ok`, and checked readability with
+    // `[ -r ... ] && wc -l`; the gate injected `Not verified yet` for every one and the run started
+    // a second turn to re-run checks it had already run. Each test below fails on the pre-change
+    // tree — the citation really is a model assertion by §4, which is exactly the mis-filing.
+
+    /// A recorded check: the command that ran and the output it printed.
+    fn check_call(id: usize, command: &str, output: &str) -> ToolCall {
+        ToolCall::new("Bash", false, output)
+            .with_input(command)
+            .with_effect(id, false)
+    }
+
+    #[test]
+    fn a_passing_test_command_counts_as_verification() {
+        let calls = vec![check_call(
+            0,
+            "cargo test -p jack-core parser",
+            "test result: ok. 93 passed; 0 failed; 0 ignored",
+        )];
+        let unverified = prove_goal_in(
+            &[asserted("the parser tests pass", 0)],
+            &TaskStatement::from_text("fix the parser"),
+            &calls,
+        );
+        assert!(
+            unverified.is_empty(),
+            "a green test run is the thing the criterion asked for: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_skill_result_counts_as_verification() {
+        // The issue's own first example: the Skill tool returned, the pane showed `ok`, and the
+        // gate refused it anyway.
+        let calls = vec![ToolCall::new("Skill", false, "ok").with_effect(0, false)];
+        let unverified = prove_goal_in(
+            &[asserted("the kai-prod-ops skill loads", 0)],
+            &TaskStatement::from_text("what does the prod skill say"),
+            &calls,
+        );
+        assert!(
+            unverified.is_empty(),
+            "loading the skill IS what a skill criterion asks for: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_readability_shell_test_counts_as_verification() {
+        let calls = vec![check_call(
+            0,
+            "[ -r /opt/kai/prod.md ] && wc -l /opt/kai/prod.md",
+            "148",
+        )];
+        let unverified = prove_goal_in(
+            &[asserted("the prod skill file is readable", 0)],
+            &TaskStatement::from_text("what does the prod skill say"),
+            &calls,
+        );
+        assert!(
+            unverified.is_empty(),
+            "`[ -r f ]` exiting 0 is the readability answer itself: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_is_still_refused_and_named() {
+        // The other half: a check that RAN is not a pass. The criterion must still come back, and
+        // be named, so the model knows which one to fix rather than re-running everything.
+        let calls = vec![check_call(
+            0,
+            "cargo test -p jack-core parser",
+            "test result: FAILED. 92 passed; 1 failed",
+        )];
+        let unverified = prove_goal_in(
+            &[asserted("the parser tests pass", 0)],
+            &TaskStatement::from_text("fix the parser"),
+            &calls,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "a red suite is not evidence of a pass: {unverified:?}"
+        );
+        assert_eq!(unverified[0].text(), "the parser tests pass");
+    }
+
+    #[test]
+    fn an_ordinary_command_is_not_swept_into_evidence() {
+        // `ls` answers nothing in particular, so "the output was not empty" cannot admit every
+        // Bash call or the first listing would close any goal.
+        let calls = vec![check_call(
+            0,
+            "ls -la /tmp",
+            "total 8\ndrwxr-xr-x 2 root root",
+        )];
+        let unverified = prove_goal_in(
+            &[asserted("the parser tests pass", 0)],
+            &TaskStatement::from_text("fix the parser"),
+            &calls,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "an unclassifiable command keeps the §4 refusal: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_derivers_own_observing_source_is_not_overwritten() {
+        // A criterion the deriver already filed as a real test run stays as it is — the waiver may
+        // only lift what §4 refused, never relabel a correct classification.
+        let criterion = DerivedCriterion::claiming(
+            "the parser tests pass",
+            Evidence::Observation {
+                what: "the parser tests pass".into(),
+                id: 0,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::TestRunner,
+                measured: None,
+            },
+        );
+        let calls = vec![check_call(0, "cargo test", "test result: ok. 1 passed")];
+        let mut copy = vec![criterion];
+        waive_check_assertion(&mut copy, &calls);
+        assert_eq!(
+            copy[0].claim,
+            Some(Evidence::Observation {
+                what: "the parser tests pass".into(),
+                id: 0,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::TestRunner,
+                measured: None,
+            })
+        );
+    }
+
     #[test]
     fn a_pending_ci_run_is_waiting_and_is_named() {
         // The BB84-qa shape: a true `glab ci status` naming a run that is still going. §4 refuses it
@@ -8596,6 +8921,71 @@ mod tests {
         assert!(
             prove_goal_in_waiting(&[asserted(WAIT, 0)], &task, &red).is_empty(),
             "a conclusion, red or green, is settled — a red run is a real answer"
+        );
+    }
+
+    #[test]
+    fn a_red_run_beats_a_passed_job_line() {
+        // Review, high. This is what a real runner prints: a job that DID pass, printed beside the
+        // run's conclusion. The scan takes the first match, so with the greens listed first this red
+        // run graded green and closed the criterion — the false pass the review is about.
+        let observed = ci_observation(
+            "run 12345\nbuild\tpassed\t1m0s\ntest\tpassed\t2m0s\nconclusion: failure",
+        )
+        .expect("a run id and a conclusion are present");
+        assert_eq!(observed.state, CiState::Completed);
+        assert_eq!(observed.green, Some(false), "the conclusion is the answer");
+
+        // ...and the decorated per-job `passed` line alone, with no conclusion yet, is not a red.
+        let jobs_only = ci_observation("run 12345 build\tpassed\ttest\tpassed").unwrap();
+        assert_eq!(jobs_only.green, Some(true));
+    }
+
+    #[test]
+    fn a_skill_that_errored_is_not_verification() {
+        // Review, medium. The Skill name was accepted before the failure scan, so a skill that
+        // loaded and printed an error admitted the criterion anyway. `failed` stayed false — which is
+        // exactly why the scan cannot be skipped for this tool.
+        let calls = vec![ToolCall::new(
+            "Skill",
+            false,
+            "error: the kai-prod-ops skill has no SKILL.md",
+        )
+        .with_effect(0, false)];
+        let unverified = prove_goal_in(
+            &[asserted("the kai-prod-ops skill loads", 0)],
+            &TaskStatement::from_text("what does the prod skill say"),
+            &calls,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "a skill result carrying an error is a refusal: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_check_must_name_its_subject() {
+        // Review, medium: without a subject gate a cited `wc -l` closed ANY criterion.
+        let unrelated = vec![check_call(0, "wc -l Cargo.toml", "42")];
+        let unverified = prove_goal_in(
+            &[asserted("the parser tests pass", 0)],
+            &TaskStatement::from_text("fix the parser"),
+            &unrelated,
+        );
+        assert!(
+            matches!(unverified.as_slice(), [Unverified::NotEvidence { .. }]),
+            "a line count does not answer a test criterion: {unverified:?}"
+        );
+        // ...but it does answer a size/line criterion.
+        let on_subject = vec![check_call(0, "wc -l Cargo.toml", "42")];
+        assert!(
+            prove_goal_in(
+                &[asserted("Cargo.toml has 42 lines", 0)],
+                &TaskStatement::from_text("count the lines"),
+                &on_subject
+            )
+            .is_empty(),
+            "the same call answers a line-count criterion"
         );
     }
 
