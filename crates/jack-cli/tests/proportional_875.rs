@@ -83,6 +83,39 @@ fn the_prompt_carries_the_proportion_rule() {
     );
 }
 
+/// The exemption half, through the shipped binary: a deliverable the user asked for is NOT capped by
+/// the few-lines budget, and bullet 4 keeps it in the turn. Without this the rule compresses a
+/// requested report, diff or plan — and banishes to a background task exactly the output the user
+/// asked to read now.
+#[test]
+fn the_prompt_exempts_a_deliverable_the_user_asked_for() {
+    let home = scratch("deliverable");
+    let prompt = prompt(&home);
+
+    assert!(
+        prompt.contains("as long as it needs to be"),
+        "a requested deliverable must be exempt from the few-lines budget: {prompt}"
+    );
+    for shape in ["report", "diff", "plan"] {
+        assert!(
+            prompt.contains(shape),
+            "the exemption must name a {shape}: {prompt}"
+        );
+    }
+    assert!(
+        prompt.contains("budget is for quick answers"),
+        "the few-lines budget must stay scoped to quick answers: {prompt}"
+    );
+    assert!(
+        prompt.contains("did not ask to see inline"),
+        "background work must be scoped to output the user did not ask to see: {prompt}"
+    );
+    assert!(
+        prompt.contains("produce it in the turn"),
+        "a requested deliverable must stay in the turn: {prompt}"
+    );
+}
+
 /// The rule is **static**: it holds for every session, so it must be identical whether or not any
 /// per-session fact is present. A rule that only appeared once a session had context would not
 /// constrain the first turn — which is the turn the incident was lost to.
