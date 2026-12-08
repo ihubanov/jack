@@ -9499,15 +9499,25 @@ impl Agent {
                     if !transient {
                         return Err(err);
                     }
+                    // #871 review: the same action boundary the idle arm keeps above. A retry
+                    // re-sends the whole request, so the model re-emits the call it was part way
+                    // through and the tool RUNS TWICE — the issue's own "edits in flight". Neither
+                    // arm may cross it; a reset after the first delta of a call ends the turn.
+                    if tool_started {
+                        return Err(err);
+                    }
                     let attempts_allowed = if refused && !is_transient_error(&err) {
                         REFUSED_MID_SESSION_ATTEMPTS
                     } else {
                         TRANSIENT_ATTEMPTS
                     };
-                    // #672: the COUNT stays [`TRANSIENT_ATTEMPTS`] for every kind — the terminal
-                    // sentence names it and that contract must not drift. What a connection-level
-                    // outage gets extra is longer WAITS (a higher per-wait ceiling) and a longer
-                    // budget, not more attempts.
+                    // #672: for a *status* outage the COUNT stays [`TRANSIENT_ATTEMPTS`] — the
+                    // terminal sentence names it and that contract must not drift — and what a
+                    // connection-level outage gets extra is longer WAITS (a higher ceiling) and a
+                    // longer budget, not more attempts. Two kinds are narrower than either: an
+                    // effort remap is once-only, and a mid-session refusal gets
+                    // [`REFUSED_MID_SESSION_ATTEMPTS`]. Every count shown below is therefore
+                    // `attempts_allowed`, not the constant, or the operator is told 10 and ends at 3.
                     if attempt >= attempts_allowed {
                         return Err(ProviderError::RetriesExhausted(terminal_failure(
                             &err,
@@ -9541,14 +9551,14 @@ impl Agent {
                     // connection-level patience — the operator must be able to tell a 0.5 s blip
                     // from a 60 s cooldown (#290).
                     if let Some(obs) = observer {
-                        obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS, wait);
+                        obs.model_retry(&detail, attempt + 1, attempts_allowed, wait);
                     }
                     // #292: the retry ladder, in the debug log the operator actually reads —
                     // `n/N`, the cause, and the wait.
                     jack_provider::debug::log(&format!(
                         "model retry attempt {}/{} cause {detail} wait={wait}ms",
                         attempt + 1,
-                        TRANSIENT_ATTEMPTS
+                        attempts_allowed
                     ));
                     // #433: the backoff YIELDS (monitor thread + AtomicWaker), so the
                     // `model_call_or_cancel` race a caller holds can end the turn while it waits —
@@ -25376,6 +25386,10 @@ mod tests {
     /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
     /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
     /// issue cannot regress unnoticed.
+    ///
+    /// The name says *retried*, not *exhausted* (review, low): this pins the first retry only. The
+    /// ending on the last of [`EMPTY_REPLY_RETRY_MAX`] is #686/#813's own path — the verify-steer
+    /// arm ends "cannot verify" (`:6410-:6430`) — so a second test would re-pin that, not this.
     #[tokio::test]
     async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
         let stub = SharedStub::new(
@@ -25404,6 +25418,56 @@ mod tests {
             "an empty stream with no stop reason must be retried, not ended"
         );
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #871 review: a mid-stream reset AFTER a tool call began must still stop the retry.
+    ///
+    /// The idle arm has always guarded this (`tool_started` at :9365); the transient arm did not,
+    /// so a cut after the first `ToolCallDelta` re-sent the whole request, the model re-emitted the
+    /// call, and the tool RAN TWICE — the issue's own "edits in flight". The retry is not merely
+    /// wasteful here, it is a duplicate effect.
+    #[tokio::test]
+    async fn a_reset_after_a_tool_call_began_is_not_retried() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // A call starts streaming, and only THEN the socket cuts.
+                .with_frames(vec![
+                    Ok(Event::TextDelta {
+                        text: "checking".into(),
+                    }),
+                    Ok(Event::ToolCallDelta {
+                        id: "call-1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: r#"{"command":"cargo test"}"#.into(),
+                    }),
+                    Err(ProviderError::Transport("connection reset by peer".into())),
+                ])
+                // The retry that must NOT be taken: a second, different answer.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "second try".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent
+            .run(vec![])
+            .await
+            .expect_err("an action boundary ends the turn instead of replaying it");
+
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "a tool call had begun, so the request must not be re-sent"
+        );
+        assert!(
+            err.to_string().contains("connection reset by peer"),
+            "the cause still reaches the operator: {err}"
+        );
     }
 
     /// #871 control: a real 4xx is deterministic and must NOT be retried — the fix widens the
