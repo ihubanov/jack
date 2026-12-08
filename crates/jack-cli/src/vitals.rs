@@ -1365,8 +1365,8 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         );
     }
     // The flat store is the source of truth; an index with fewer rows than it is behind it.
-    let chunks =
-        count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default()).0;
+    let (chunks, with_vectors) =
+        count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default());
     if rows < chunks {
         return Check::fail(
             expectation,
@@ -1378,10 +1378,37 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
             ),
         );
     }
+    // Row parity is not enough: a rebuild that restored the text and not the VECTORS leaves every
+    // row in place and the dense index empty, so recall silently drops to BM25 alone while a
+    // row-only count reads level. `vec0` rows are the dense side, so they are counted too.
+    let dense = match db.dense_len() {
+        Ok(dense) => dense,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!(
+                    "the vectors in the index at {} could not be counted: {err}",
+                    index.display()
+                ),
+            )
+        }
+    };
+    if dense < with_vectors {
+        return Check::fail(
+            expectation,
+            format!(
+                "{dense} vector(s) indexed against {with_vectors} in the store — the dense index is \
+                 {} short, so those rows rank on text alone; {}",
+                with_vectors - dense,
+                reindex_line(db.last_reindex().ok().flatten())
+            ),
+        );
+    }
     Check::pass(
         expectation,
         format!(
-            "{rows} row(s) indexed, level with the {chunks} in the store; {}",
+            "{rows} row(s) and {dense} vector(s) indexed, level with the {chunks}/{with_vectors} \
+             in the store; {}",
             reindex_line(db.last_reindex().ok().flatten())
         ),
     )
@@ -4147,5 +4174,46 @@ mod tests {
         let check = ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::default());
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::CeilingsClearRoute);
+    }
+
+    /// (2) An index that holds the ROWS but none of the vectors is the shape a rebuild-without-vec
+    /// leaves: row parity reads level, so a rows-only comparison would pass it. It has to FAIL.
+    #[test]
+    fn an_index_that_lost_its_vectors_fails_even_at_row_parity() {
+        let home = std::env::temp_dir().join(format!("jack-861-novec-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            concat!(r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#, "\n"),
+        )
+        .unwrap();
+        match jack_dynmem::sqlite::open(&dir) {
+            jack_dynmem::sqlite::Open::Ok(db) => {
+                // A sparse row with the same id: the row is there, the vector is not.
+                db.insert(&jack_dynmem::sqlite::Row {
+                    id: "a".to_string(),
+                    session_id: None,
+                    producer: None,
+                    model: None,
+                    created_at: 0,
+                    meta: None,
+                    text: "one".to_string(),
+                    vec: Vec::new(),
+                    vec_dim: None,
+                })
+                .unwrap();
+                assert_eq!(db.len().unwrap(), 1, "row parity holds...");
+                assert_eq!(
+                    db.dense_len().unwrap(),
+                    0,
+                    "...and the dense index is empty"
+                );
+            }
+            jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
+        }
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(check.evidence.contains("vector"), "{}", check.evidence);
     }
 }

@@ -220,15 +220,61 @@ fn ensure_vec_table(conn: &Connection, dim: usize) -> rusqlite::Result<()> {
 }
 
 /// What one `reindex` did — the report an operator acts on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReindexReport {
     /// Rows read from the transcripts and written back into a fresh index.
     pub imported: usize,
-    /// Rows already indexed at the rebuild head that were re-imported anyway (a rebuild has no
-    /// incremental "already have it" notion: it starts empty).
+    /// Rows the rebuilt index holds once the import is done — the count an operator checks against
+    /// the store. Not an "already have it" tally: a rebuild starts from an empty index, so it reads
+    /// level with `imported` unless the store repeats an id (`chunks.id` is the primary key, so a
+    /// repeat is skipped, not overwritten).
     pub total: usize,
     /// `vec0` tables dropped, one per embedding width the old index had seen.
     pub dropped_vec_tables: usize,
+    /// Vectors re-inserted into the rebuilt `vec0` tables, summed over their widths.
+    pub restored_vectors: usize,
+    /// Where a corrupt index was moved to, when one had to be quarantined to rebuild at all. The
+    /// file is renamed, never deleted: it is the only evidence of what went wrong.
+    pub quarantined: Option<std::path::PathBuf>,
+}
+
+/// Open the index for a rebuild, quarantining a file that will not open at all.
+///
+/// A corrupt index is one of the cases a rebuild exists for, and it is exactly the case that cannot
+/// be opened — `connect` succeeds (the file opens) and then the first statement answers "file is not
+/// a database". So the open AND the schema pass are attempted, and only if that fails is the file
+/// moved aside and a fresh one built. It is renamed rather than deleted, with any `-wal`/`-shm`
+/// beside it: left in place those would be replayed against the new database, and the old file is
+/// the only record of what went wrong.
+fn open_for_rebuild(path: &Path) -> std::io::Result<(Connection, Option<std::path::PathBuf>)> {
+    if let Ok(conn) = connect(path, true) {
+        if conn.execute_batch(SCHEMA).is_ok() {
+            return Ok((conn, None));
+        }
+        drop(conn);
+    }
+    let aside = path.with_extension(format!("corrupt-{}-{}", now_unix(), std::process::id()));
+    if path.exists() {
+        std::fs::rename(path, &aside).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "the index at {} is unreadable and could not be moved aside to {}: {e}",
+                    path.display(),
+                    aside.display()
+                ),
+            )
+        })?;
+        for suffix in ["-wal", "-shm"] {
+            let side = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if side.exists() {
+                let _ = std::fs::rename(&side, format!("{}{suffix}", aside.display()));
+            }
+        }
+    }
+    let conn = connect(path, true).map_err(|e| bad(path, e))?;
+    conn.execute_batch(SCHEMA).map_err(|e| bad(path, e))?;
+    Ok((conn, Some(aside)))
 }
 
 /// Rebuild the index under `dir` from the flat store, by dropping what is there and importing anew.
@@ -258,9 +304,14 @@ pub fn reindex_from_jsonl(
             ),
         ));
     }
-    let mut conn = connect(&path, true).map_err(|e| bad(&path, e))?;
-    conn.execute_batch(SCHEMA).map_err(|e| bad(&path, e))?;
-    let tx = conn.transaction().map_err(|e| bad(&path, e))?;
+    let (mut conn, quarantined) = open_for_rebuild(&path)?;
+    // IMMEDIATE for the same reason `insert` takes it: this transaction reads (the id lookups) and
+    // then writes, and under WAL a DEFERRED one takes its write lock only at the upgrade, where a
+    // second writer is answered SQLITE_BUSY at once instead of by the busy handler — so a rebuild
+    // running beside a live session died "database is locked" rather than waiting out its 5 s.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| bad(&path, e))?;
     // Every width the index ever saw, including widths this build's embedder would not produce —
     // a stale `vec0` table left behind is a table whose rows nothing will ever rank.
     //
@@ -303,7 +354,7 @@ pub fn reindex_from_jsonl(
     }
     tx.execute("DELETE FROM chunks", [])
         .map_err(|e| bad(&path, e))?;
-    let (imported, _) = migrate_with(&tx, jsonl.as_ref())?;
+    let (imported, restored_vectors, _) = migrate_with(&tx, jsonl.as_ref())?;
     let total: i64 = tx
         .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
         .map_err(|e| bad(&path, e))?;
@@ -318,6 +369,8 @@ pub fn reindex_from_jsonl(
         imported,
         total: total as usize,
         dropped_vec_tables: tables.len(),
+        restored_vectors,
+        quarantined,
     })
 }
 
@@ -421,6 +474,37 @@ impl Database {
             )
             .map_err(|e| bad(&self.path, e))?;
         Ok(count > 0)
+    }
+
+    /// Rows across every `vec0` table — how much of the store the DENSE index can actually rank.
+    ///
+    /// The counterpart of `len` for the vector side: a rebuild that restored the text and not the
+    /// vectors leaves `len` level with the store while this falls to zero, which is what the
+    /// `dynmem-index` vitals row has to notice (#861 review).
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn dense_len(&self) -> std::io::Result<usize> {
+        let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| bad(&self.path, e))?;
+            rows.filter_map(Result::ok)
+                .filter(|name| vec_table_width(name).is_some())
+                .collect()
+        };
+        let mut total = 0usize;
+        for table in tables {
+            let n: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(|e| bad(&self.path, e))?;
+            total += n as usize;
+        }
+        Ok(total)
     }
 
     /// Number of rows (vitals and the migration report).
@@ -895,16 +979,25 @@ pub fn migrate_from_jsonl(
 }
 
 /// [`migrate_from_jsonl`]'s loop, over a caller's open TRANSACTION and `Transaction`, so a rebuild
-/// pays one commit instead of one per row.
+/// pays one commit, and with the `vec0` side table maintained — the rebuild DELETES every `vec0`
+/// table before it calls this, so a loop that only wrote `chunks` rows would restore the text and
+/// leave the dense index empty: an index that reports rows and ranks nothing (#861 review).
 ///
-/// `skipped` answers "already present", which a rebuild never sees — it counts only because the same
-/// loop serves both.
-fn migrate_with(tx: &rusqlite::Transaction<'_>, jsonl: &Path) -> std::io::Result<(usize, usize)> {
+/// There is no `insert()` to lean on here — that opens its own connection and transaction — so the
+/// side table is written by hand, per vector, with the width taken from the row's own dimension.
+///
+/// Returns `(imported, restored_vectors, skipped)`. `skipped` answers "already present", which a
+/// rebuild only sees when the store repeats an id.
+fn migrate_with(
+    tx: &rusqlite::Transaction<'_>,
+    jsonl: &Path,
+) -> std::io::Result<(usize, usize, usize)> {
     use std::io::BufRead;
 
     let file = std::fs::File::open(jsonl)?;
     let reader = std::io::BufReader::new(file);
     let mut imported = 0;
+    let mut restored = 0;
     let mut skipped = 0;
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -941,8 +1034,22 @@ fn migrate_with(tx: &rusqlite::Transaction<'_>, jsonl: &Path) -> std::io::Result
         )
         .map_err(|e| std::io::Error::other(e.to_string()))?;
         imported += 1;
+        // #227: a sparse row has no vector, so it needs no `vec0` row either.
+        if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
+            let rowid = tx.last_insert_rowid();
+            ensure_vec_table(tx, dim as usize).map_err(|e| std::io::Error::other(e.to_string()))?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(dim as usize)
+                ),
+                params![rowid, &row.vec],
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            restored += 1;
+        }
     }
-    Ok((imported, skipped))
+    Ok((imported, restored, skipped))
 }
 
 /// One `chunks.jsonl` line as a [`Row`] — the import's parse, matching the JSONL loader's shape and
@@ -1398,5 +1505,121 @@ mod tests {
         let err = reindex_from_jsonl(&dir, dir.join("chunks.jsonl")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(db.len().unwrap(), 1);
+    }
+
+    /// (1) A rebuild restores the VECTORS, not just the rows: KNN finds the same hits after it as
+    /// before. The regression this pins — the import writing `chunks` and not `vec0` — left the index
+    /// full of text, empty of vectors, and ranking nothing.
+    #[test]
+    fn a_rebuild_keeps_the_hits_knn_finds() {
+        let dir = tmpdir("reindex-knn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        let mut dense = row("a", "one", None);
+        dense.vec = encode_vec(&[1.0, 0.0, 0.0]);
+        dense.vec_dim = Some(3);
+        std::fs::write(
+            &jsonl,
+            format!(
+                "{{\"id\":\"a\",\"text\":\"one\",\"model\":\"test-model\",\"vec\":{:?}}}\n",
+                vec![1.0f32, 0.0, 0.0]
+            ),
+        )
+        .unwrap();
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        db.insert(&dense).unwrap();
+        let before = db.knn(&[1.0f32, 0.0, 0.0], Some("test-model"), 5).unwrap();
+        assert_eq!(before.len(), 1, "precondition: the vector is rankable");
+        let report = reindex_from_jsonl(&dir, &jsonl).unwrap();
+        let after = db.knn(&[1.0f32, 0.0, 0.0], Some("test-model"), 5).unwrap();
+        assert_eq!(after, before, "the same hits survive the rebuild");
+        assert_eq!(report.restored_vectors, 1, "and it says so");
+    }
+
+    /// (3) A corrupt index is one of the cases a rebuild exists for, so it must rebuild rather than
+    /// answer "file is not a database" — and the unreadable file is moved aside, not deleted.
+    #[test]
+    fn a_corrupt_index_is_moved_aside_and_rebuilt() {
+        let dir = tmpdir("reindex-corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        std::fs::write(&jsonl, "{\"id\":\"a\",\"text\":\"one\",\"vec\":[]}\n").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        std::fs::write(index_path(&dir), b"this is not a database at all").unwrap();
+        let report = reindex_from_jsonl(&dir, &jsonl).unwrap();
+        assert_eq!(
+            report.imported, 1,
+            "the store was read despite the corrupt index"
+        );
+        let aside = report.quarantined.expect("the corrupt file is reported");
+        assert!(
+            aside.is_file(),
+            "moved aside and KEPT at {}",
+            aside.display()
+        );
+        assert_eq!(
+            std::fs::read(&aside).unwrap(),
+            b"this is not a database at all",
+            "the bytes are the evidence, so they are preserved"
+        );
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        assert_eq!(db.len().unwrap(), 1, "the new index is readable and full");
+    }
+
+    /// (4) A rebuild meets a live writer instead of dying on it: `insert` takes an IMMEDIATE
+    /// transaction so `busy_timeout` applies, and the rebuild has to do the same.
+    #[test]
+    fn a_rebuild_waits_for_a_writer_holding_the_lock() {
+        use std::sync::mpsc;
+        let dir = tmpdir("reindex-busy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        std::fs::write(&jsonl, "{\"id\":\"a\",\"text\":\"one\",\"vec\":[]}\n").unwrap();
+        let _db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        let (held_tx, held_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let path = index_path(&dir);
+        let writer = std::thread::spawn(move || {
+            let conn = connect(&path, true).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            tx.execute(
+                "INSERT INTO chunks(id, text, created_at) VALUES ('held','held',0)",
+                [],
+            )
+            .unwrap();
+            held_tx.send(()).unwrap();
+            // Hold the write lock until the rebuild has had time to try and take it.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            tx.commit().unwrap();
+            go_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // This is the assertion that matters: it returns Ok rather than "database is locked".
+        let res = reindex_from_jsonl(&dir, &jsonl);
+        assert!(
+            res.is_ok(),
+            "reindex waited out the writer: {:?}",
+            res.err()
+        );
+        assert_eq!(res.unwrap().imported, 1);
+        let _ = go_tx.send(());
+        writer.join().unwrap();
     }
 }

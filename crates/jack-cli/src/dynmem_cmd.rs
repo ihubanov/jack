@@ -69,10 +69,18 @@ fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
     }
     match sqlite::reindex_from_jsonl(&dir, &jsonl) {
         Ok(report) => {
+            if let Some(aside) = &report.quarantined {
+                eprintln!(
+                    "dynmem reindex: the old index was unreadable and has been moved to {} (kept, \
+                     not deleted)",
+                    aside.display()
+                );
+            }
             println!(
-                "dynmem reindex: rebuilt {} row(s) into {} ({} stale vector table(s) dropped); \
-                 chunks.jsonl untouched",
+                "dynmem reindex: rebuilt {} row(s) and {} vector(s) into {} ({} stale vector \
+                 table(s) dropped); chunks.jsonl untouched",
                 report.imported,
+                report.restored_vectors,
                 sqlite::index_path(&dir).display(),
                 report.dropped_vec_tables
             );
