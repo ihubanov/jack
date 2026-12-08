@@ -39,7 +39,7 @@ TOKEN="PROBE_BODY_TOKEN_187"
 # The bundled skills the gate requires the shipped binary to advertise. Keep this in step with
 # `bundled::BUNDLED` in crates/jack-skills/src/bundled.rs (whose names `bundled_names()` reports):
 # each name here is asserted as the catalog line prefix `- <name> — ` (#502 shape, spec §7.1).
-BUNDLED_SKILLS="board team peers review security-review"
+BUNDLED_SKILLS="board ci-watch team peers review security-review"
 
 # gate <bin> [<config-home>] — plant the probe skill, then check the model-facing surface.
 gate() {
@@ -112,7 +112,7 @@ do_self_test() {
 #!/usr/bin/env bash
 # Mirrors catalog_section's real shape (#502): `- <name> — <description>` per skill, no body.
 printf 'You are Jack.\n\n## Skills\n\nThe following skills are available. Each is listed by name and description only; call the `Skill` tool with a skill name to load its full instructions.\n'
-for s in board peers review security-review team; do
+for s in board ci-watch peers review security-review team; do
   printf -- '- %s — %s guidance\n' "$s" "$s"
 done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
@@ -135,14 +135,14 @@ FAKE
   cat > "$tmp/jack-noprobe" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\nThe following skills are available. Each is listed by name and description only.\n'
-for s in board peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in board ci-watch peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 FAKE
   chmod +x "$tmp/jack-noprobe"
   # The #502 flip as a binary: correct catalog, but it also dumps the body into the prompt.
   cat > "$tmp/jack-bodyleak" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\n'
-for s in board peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in board ci-watch peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
 for s in "$d"/*/SKILL.md; do
   [ -e "$s" ] || continue
@@ -176,7 +176,7 @@ FAKE
   cat > "$tmp/jack-big" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\n'
-for s in board team peers review security-review; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in board ci-watch team peers review security-review; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
 for s in "$d"/*/SKILL.md; do
   [ -e "$s" ] || continue

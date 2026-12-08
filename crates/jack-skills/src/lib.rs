@@ -472,8 +472,15 @@ mod tests {
         let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["board", "peers", "review", "security-review", "team"],
-            "the compiled-in bundled set (#176, #302)"
+            vec![
+                "board",
+                "ci-watch",
+                "peers",
+                "review",
+                "security-review",
+                "team"
+            ],
+            "the compiled-in bundled set (#176, #302, #851)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -497,7 +504,67 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["board", "peers", "review", "security-review", "team"]
+            vec![
+                "board",
+                "ci-watch",
+                "peers",
+                "review",
+                "security-review",
+                "team"
+            ]
+        );
+    }
+
+    /// #851: the bundled skill is *discoverable* — listed under its name, and its one-line
+    /// description carries the words a routing pass ranks. A skill that is compiled in but whose
+    /// description is empty is never a route candidate (`crates/jack-cli/src/skills.rs` drops an
+    /// empty-description skill), so "registered" alone does not make it reachable.
+    ///
+    /// The behavioural half — that a real prompt actually scores this candidate — lives beside the
+    /// routing code (`crates/jack-cli/src/skills.rs`), where the embedder is available. This half is
+    /// offline and runs on every `cargo test -p jack-skills`.
+    #[test]
+    fn the_ci_watch_skill_is_listed_with_a_description_that_can_trigger() {
+        assert!(
+            bundled_names().contains(&"ci-watch"),
+            "ci-watch must be a registered bundled skill, not only a directory"
+        );
+        let set = discover_bundled();
+        let skill = set.get("ci-watch").expect("the bundled skill parses");
+        let description = skill.description.trim();
+        assert!(!description.is_empty(), "an empty description never routes");
+
+        // The vocabulary a user's ask shares with this skill: a request that names a pipeline/CI
+        // run, a pushed sha or branch, a failure, or a fix must be able to match on these words.
+        // Kept as a LIST, not one assert, so a rewrite that drops a whole axis names the axis.
+        for axis in ["watch", "pipeline", "run", "conclusion", "trace", "fix"] {
+            assert!(
+                description.to_lowercase().contains(axis),
+                "the description lost the `{axis}` axis, which a user's ask shares: {description}"
+            );
+        }
+
+        // The two forge-side commands the body tells the model to use, one per forge: a body that
+        // names only one forge is not the generic skill #848 binds it to.
+        for command in ["glab", "gh "] {
+            assert!(
+                skill.body.contains(command),
+                "the body must cover the `{}` forge",
+                command.trim()
+            );
+        }
+        // ...and it must not hard-code a project, host or stack-specific path.
+        for foreign in ["gitlab.com", "github.com", "dreamteam"] {
+            assert!(
+                !skill.body.contains(foreign),
+                "`{foreign}` is a host/project name; the skill should stay generic"
+            );
+        }
+        // #845's rule is the reason this skill reads a field rather than a log: the body has to say
+        // so, or the model re-learns the defect the issue fixed.
+        assert!(
+            skill.body.contains("conclusion"),
+            "the body must state the conclusion-field rule (#845)"
         );
     }
 }

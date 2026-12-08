@@ -1,0 +1,23 @@
+{
+  "name": "bundled-ci-watch",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md §7.2, §7.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "- ci-watch — Watch a pushed branch's pipeline or CI run"
+    }
+  },
+  "notes": "Jack-internal acceptance for the `ci-watch` bundled skill (#851): the delivered system prompt lists the skill by NAME and DESCRIPTION only; #502 removed the body (loaded on demand with the `Skill` tool, body-absence pinned by `crates/jack-cli/tests/skills_502.rs`). NOT a reference-parity case: `ci-watch` is Jack-authored."
+}

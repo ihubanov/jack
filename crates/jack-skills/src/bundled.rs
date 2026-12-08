@@ -25,6 +25,10 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/board/SKILL.md"),
     },
     BundledSkill {
+        name: "ci-watch",
+        body: include_str!("../bundled/ci-watch/SKILL.md"),
+    },
+    BundledSkill {
         name: "peers",
         body: include_str!("../bundled/peers/SKILL.md"),
     },

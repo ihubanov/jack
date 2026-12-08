@@ -1292,6 +1292,7 @@
     "skills": {
       "bundled": [
         "board",
+        "ci-watch",
         "peers",
         "review",
         "security-review",
