@@ -1078,25 +1078,25 @@ mod tests {
     fn groups_are_headed_and_rows_sort_within_them() {
         let mk = |name: &str| Row {
             name: name.to_string(),
-            source: "plugin:kai".to_string(),
+            source: "plugin:acme".to_string(),
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: "d".to_string(),
         };
-        let rows = vec![mk("kai-zulu"), mk("kai-alpha"), mk("kai-mike")];
+        let rows = vec![mk("acme-zulu"), mk("acme-alpha"), mk("acme-mike")];
         let text = render(Kind::Agents, &rows, 80);
         assert!(
-            text.contains("plugin:kai (3):"),
+            text.contains("plugin:acme (3):"),
             "the group is headed:\n{text}"
         );
         let order: Vec<&str> = text
             .lines()
-            .filter(|line| line.contains("kai-"))
+            .filter(|line| line.contains("acme-"))
             .map(str::trim)
             .collect();
         assert_eq!(order.len(), 3, "one row per agent:\n{text}");
-        assert!(order[0].starts_with("kai-alpha"), "sorted:\n{text}");
-        assert!(order[2].starts_with("kai-zulu"), "sorted:\n{text}");
+        assert!(order[0].starts_with("acme-alpha"), "sorted:\n{text}");
+        assert!(order[2].starts_with("acme-zulu"), "sorted:\n{text}");
     }
 
     /// #796: two sources carrying the same bare name is the ONE case the qualified name is used,
@@ -1111,17 +1111,17 @@ mod tests {
             description: "d".to_string(),
         };
         let rows = vec![
-            mk("kai:reviewer", "plugin:kai"),
+            mk("acme:reviewer", "plugin:acme"),
             mk("other:reviewer", "plugin:other"),
-            mk("kai:solo-one", "plugin:kai"),
+            mk("acme:solo-one", "plugin:acme"),
         ];
         let text = render(Kind::Agents, &rows, 100);
         assert!(
-            text.contains("kai:reviewer") && text.contains("other:reviewer"),
+            text.contains("acme:reviewer") && text.contains("other:reviewer"),
             "a clashing bare name is qualified:\n{text}"
         );
         assert!(
-            text.contains("solo-one") && !text.contains("kai:solo-one"),
+            text.contains("solo-one") && !text.contains("acme:solo-one"),
             "a unique name stays short:\n{text}"
         );
     }

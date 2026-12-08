@@ -2072,7 +2072,7 @@ mod tests {
     /// #789 acceptance: ONE user message carrying two decisions, then five work steps, must produce
     /// at most ONE acknowledgement preamble.
     ///
-    /// The replay is the real one from the report (kai-agents `d098f888`): request 1 still carries
+    /// The replay is the real one from the report (acme-agents `d098f888`): request 1 still carries
     /// the user turn, so the pin is suppressed there and the model reads the turn itself. The fold
     /// then evicts that turn, and before #789 the pin came back **verbatim** on every later request —
     /// the model read its own answered message as new and said "Both decisions noted" again, on each
@@ -2080,7 +2080,7 @@ mod tests {
     /// compact reference: the counter below is 5 before the fix and 1 after.
     #[test]
     fn one_turn_with_two_decisions_across_five_work_steps_acknowledges_once() {
-        const TURN: &str = "two calls: the plugin goes under kai-v2-app, and the runner stays";
+        const TURN: &str = "two calls: the plugin goes under acme-v2-app, and the runner stays";
         let judge = Scripted::new(&[(TURN, "calls", false)]);
         // A wide abandonment window: this test is about the pin being re-SEEN, not re-retired.
         let mut st = ThreadState::new(true).with_stale_turns(1000);
@@ -2136,11 +2136,11 @@ mod tests {
             acknowledged: true,
             ..pin(
                 "t1",
-                "two calls: the plugin goes under kai-v2-app, and the runner stays",
+                "two calls: the plugin goes under acme-v2-app, and the runner stays",
             )
         });
         assert!(body.starts_with(PIN_ACK_MARKER), "state-marked: {body}");
-        assert!(body.contains("kai-v2-app"), "the decision survives: {body}");
+        assert!(body.contains("acme-v2-app"), "the decision survives: {body}");
         assert!(body.contains("the runner stays"), "both decisions: {body}");
         // Un-acknowledged, the same pin is the ask, byte for byte: nothing is generated.
         let fresh = pin_body(&pin("t1", "  Please build the  WIDGET  "));
@@ -2171,7 +2171,7 @@ mod tests {
     /// the decisions would be lost with the fold.
     #[test]
     fn already_live_matches_a_reference_only_while_its_turn_is_still_present() {
-        let turn = "two calls: the plugin goes under kai-v2-app, and the runner stays";
+        let turn = "two calls: the plugin goes under acme-v2-app, and the runner stays";
         let item = pin_body(&Pin {
             acknowledged: true,
             ..pin("t1", turn)
@@ -2200,7 +2200,7 @@ mod tests {
     /// one, or that decision is lost for the rest of the turn.
     #[test]
     fn a_multi_pin_reference_is_live_only_while_every_line_is() {
-        let a = "the plugin goes under kai-v2-app";
+        let a = "the plugin goes under acme-v2-app";
         let b = "the runner stays where it is";
         let item = acknowledged_refs(&[
             &Pin {

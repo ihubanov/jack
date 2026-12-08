@@ -415,10 +415,10 @@ async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
             ],
         ),
         (
-            "For each candidate hit, verify KAI generated the presentation via author metadata, tool \
+            "For each candidate hit, verify the deployment generated the presentation via author metadata, tool \
              calls, and timestamps, then write the final findings.",
             &[
-                "investigate/client-02Dec2026/kai_authorship_verification.md",
+                "investigate/client-02Dec2026/acme_authorship_verification.md",
                 "investigate/client-02Dec2026/final_findings.md",
             ],
         ),
@@ -441,7 +441,7 @@ async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
             &[],
         ),
         (
-            "Synthesize the confirmed mapping of each presentation to the KAI-generated \
+            "Synthesize the confirmed mapping of each presentation to the deployment's generated \
              conversations, with ids, timestamps, evidence quotes, and ruled-out false positives.",
             &["investigate/client-02Dec2026/findings.md"],
         ),

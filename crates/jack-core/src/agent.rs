@@ -2422,7 +2422,7 @@ fn rung_four(
     // NOT a missing authority: the call got through, the server answered, and the answer carried no
     // verdict (a reasoning model spending its whole budget before emitting a content token:
     // `finish_reason=length` with `content=null`). Treating that as "no judge could settle this"
-    // is what turned EVERY turn in the KAI-online container into `stop_reason=error`.
+    // is what turned EVERY turn in the downstream deployment container into `stop_reason=error`.
     //
     // The turn's answer already exists — the model produced it and it is in `messages`. So the turn
     // CONCLUDES here and is recorded unverified, reusing the rung-1 mechanism (`*code_unjudged`
