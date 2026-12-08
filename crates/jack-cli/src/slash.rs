@@ -231,14 +231,22 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 // no caller and `-D warnings` refuses a dead function. `test` keeps the registry check.
 #[cfg(any(test, feature = "tui"))]
 pub(crate) fn help_text(plugin_commands: &[String]) -> String {
-    let names: Vec<&str> = jack_tui::slash_menu::names().collect();
+    // #866: an alias is advertised as `irc-name (plain)`, on one line, IRC name FIRST — the
+    // rename is the point, so it goes first and the name it renames stays discoverable beside it.
+    // The registry is ordered alias-then-target, so the pair renders in that order too.
+    let names: Vec<String> = jack_tui::slash_menu::names()
+        .map(|name| match jack_tui::slash_menu::canonical(name) {
+            Some(target) if target != name => format!("{name} ({target})"),
+            _ => name.to_string(),
+        })
+        .collect();
     // #535: the session's `--plugin-dir` commands, appended to the SAME list the menu renders
     // (both come from `plugin_cmd::plugin_commands`), so `/help` and the menu advertise one set.
     // The observed CLI's own `/help` `custom-commands` tab was never observed (spec §4.4), so this
     // is the #512 single-registry rule applied to plugin commands — a Jack design consequence,
     // declared as such, not claimed as reference parity.
-    let mut all: Vec<&str> = names;
-    all.extend(plugin_commands.iter().map(String::as_str));
+    let mut all: Vec<String> = names;
+    all.extend(plugin_commands.iter().cloned());
     format!(
         "/help — implemented: {}, plus loaded skills. Any other /word is refused by Jack \
          (named unimplemented); it is never sent to the model. The memory review queue is \
@@ -247,6 +255,35 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
          ctrl+left/ctrl+right move by word, Home/End jump to the start or end of the input.",
         all.join(", ")
     )
+}
+
+/// The command names a `/help` reply advertises, parsed from the prose the user actually sees
+/// (never read back from the registry, so a help string that stopped deriving from the registry
+/// fails the tests that use this).
+///
+/// #866: an alias advertises as `irc-name (plain)` on one line, so one entry names TWO commands.
+/// Both are returned — the menu must offer both, and a pair that the help printed without the menu
+/// offering it is exactly the drift the callers guard against.
+#[cfg(test)]
+pub(crate) fn advertised_commands(help: &str) -> std::collections::BTreeSet<String> {
+    help.split_once("implemented:")
+        .and_then(|(_, rest)| rest.split_once(", plus loaded"))
+        .map(|(names, _)| names)
+        .expect("the /help reply names its implemented commands")
+        .split(',')
+        .flat_map(|entry| {
+            let entry = entry.trim();
+            match entry.split_once('(') {
+                // `irc (plain)`: both, with the closing paren trimmed off the plain name.
+                Some((alias, plain)) => vec![
+                    alias.trim().to_string(),
+                    plain.trim_end_matches(')').trim().to_string(),
+                ],
+                None => vec![entry.to_string()],
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
@@ -530,15 +567,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
             .map(str::to_string)
             .collect();
         let help = help_text(&[]);
-        let listed = help
-            .split_once("implemented:")
-            .and_then(|(_, rest)| rest.split_once(", plus loaded"))
-            .map(|(names, _)| names)
-            .expect("the /help reply names its implemented commands");
-        let advertised: BTreeSet<String> = listed
-            .split(',')
-            .map(|name| name.trim().to_string())
-            .collect();
+        let advertised = advertised_commands(&help);
         // Every surface that talks about commands must agree with the menu — the menu offered 4
         // while `/help` advertised 7 before #512.
         assert_eq!(menu, advertised, "the menu and /help disagree: {help}");
