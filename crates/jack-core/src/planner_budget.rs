@@ -306,6 +306,19 @@ impl ReplanBudget {
         self.ask.is_some() && self.injection_allowed() && !progress_ledger::step_in_flight(messages)
     }
 
+    /// #877: whether a NEW ask has just arrived, reseating first.
+    ///
+    /// `true` once per arriving message and never again for it: [`Self::reseat`] moves the seat, so
+    /// the comparison is against the previous one. Reseating here rather than only in
+    /// [`Self::may_inject`] is what lets the arrival survive an in-flight refusal — the flag is
+    /// already recorded when the placement rule turns the turn away, and the next turn's
+    /// evaluation consumes it. First seat included, which is the run's first real ask.
+    pub(crate) fn take_arrival(&mut self, messages: &[Message]) -> bool {
+        let before = self.ask;
+        self.reseat(messages);
+        self.ask.is_some() && before != self.ask
+    }
+
     /// Record one injection. Called only where a directive actually reached the transcript — a
     /// planner that was asked and declined pushed nothing, so it charged nothing.
     pub(crate) fn spend(&mut self) {

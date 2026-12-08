@@ -512,7 +512,8 @@ pub trait TurnObserver: Send + Sync {
     /// it and the frontier counts behind it.
     ///
     /// `trigger` is [`crate::planner::Trigger`]'s wire spelling (`frontier_branch`, `blocked`,
-    /// `stagnation`); `ready`/`stalled` are the ready and stalled subtask counts at the evaluation
+    /// `stagnation`, `arrival`); `ready`/`stalled` are the ready and stalled subtask counts at the
+    /// evaluation
     /// that fired. Fired **once per inference actually spent** — a planner that declined, or a gate
     /// whose decision was suppressed by the per-run bound, fires nothing here.
     ///
@@ -9979,6 +9980,12 @@ impl Agent {
         if self.planner_turns_spent() >= PLANNER_TURNS_MAX {
             return;
         }
+        // #877: a NEW user message is planned for once, up front. Armed BEFORE the placement rule
+        // below so an in-flight refusal defers the arrival to the next turn rather than dropping
+        // it — the latch is consumed by whatever evaluation runs next.
+        if replan.take_arrival(messages) {
+            self.plan_gate.lock_ok().arm_arrival();
+        }
         // #774: and bounded AGAIN, per user task, and refused while the main thread is mid-step.
         // `PLANNER_TURNS_MAX` is the run's spend ceiling; this one is the operator's — how many
         // times the main thread may be told to stop and re-plan. The in-flight refusal is what
@@ -16658,6 +16665,80 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "the plan must be folded into the turn as a steer"
+            );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #877 THE WITNESS: a **fresh brief** — a goal with no subtasks at all — is decomposed by the
+    /// arrival trigger.
+    ///
+    /// This is the defect the issue is about, driven end to end. The frontier of a brand-new task
+    /// cannot branch (there is nothing in flight yet) so `Split::of` collapsed and no planner was
+    /// ever consulted: measured, eight inferences across four dogfood lanes in one morning, every
+    /// one of them `stagnation` and none a decomposition. The graph is a real journal with a goal
+    /// and ZERO subtasks, and both assertions read ground truth — the split's own call count and
+    /// the steer the transcript actually received.
+    ///
+    /// The arrival arm is what has to make this pass. Delete `arm_arrival` and the count below is
+    /// 0; delete the `fresh` guard and it is 2 on a follow-up.
+    #[tokio::test]
+    async fn a_fresh_brief_is_decomposed_on_arrival() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-877-arrival-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        // Zero subtasks: the goal exists and nothing is running. A serial chain of length one
+        // would collapse; this collapses too, and that is the point.
+        let journal = journal_with_ready(0, &dir);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Turn 1 MUST be a tool round: `apply_planner_split` refuses at `turns == 0`, so a
+                // script starting `EndTurn` would end the run before the seam is reached and the
+                // test would pass or fail for a reason unrelated to the arrival.
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("second worker turn")),
+        );
+        let split = RecordingSplit::new(Some("step one, then step two"));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+        .with_planner_split(Some(split.clone()));
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "edit a file, then run the script".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            split.calls(),
+            1,
+            "a fresh brief must reach the planner exactly once — a collapsed frontier alone never does"
+        );
+        assert!(
+            run.messages.iter().any(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
+            "the decomposition must be folded into the turn as a steer"
             );
         let _ = std::fs::remove_dir_all(&dir);
     }

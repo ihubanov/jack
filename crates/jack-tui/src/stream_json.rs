@@ -299,8 +299,8 @@ pub struct PlannerEvent {
     kind: &'static str,
     /// `"planner_inference"` or `"planner_stagnation"` — see the two constructors.
     subtype: &'static str,
-    /// Which condition forced the inference: `frontier_branch`, `blocked` or `stagnation`.
-    /// Absent on a stagnation frame, which reports a *signal* rather than a spend.
+    /// Which condition forced the inference: `frontier_branch`, `blocked`, `stagnation` or
+    /// `arrival`. Absent on a stagnation frame, which reports a *signal* rather than a spend.
     #[serde(skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
     /// Ready subtasks across every unsatisfied goal at the evaluation that fired.
@@ -1621,7 +1621,7 @@ mod tests {
     /// Every trigger spelling §3 names reaches the wire unchanged, so the adapter can match on it.
     #[test]
     fn every_planner_trigger_reaches_the_frame() {
-        for trigger in ["frontier_branch", "blocked", "stagnation"] {
+        for trigger in ["frontier_branch", "blocked", "stagnation", "arrival"] {
             let ev = PlannerEvent::inference(trigger, 1, 0, "sid", "u");
             let v = serde_json::to_value(&ev).unwrap();
             assert_eq!(v["trigger"], trigger);
