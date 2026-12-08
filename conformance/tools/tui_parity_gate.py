@@ -1119,6 +1119,13 @@ def _collapse_banner(lines: list[str]) -> list[str]:
             if _BANNER_REF_END.match(line):
                 in_box = False
             continue
+        # #870: the `irc` theme draws a notice as `-!- text`, which `_BANNER_JACK` matches too — so
+        # a vitals notice would be swallowed HERE as if it were the identity line. Let it through
+        # instead: `normalise`'s own `_VITALS` arm starts (and ends) that run, and the identity rows
+        # above it still collapse to the one `<BANNER>` marker.
+        if _VITALS.match(line):
+            out.append(line)
+            continue
         if _BANNER_JACK.match(line):
             if not emitted:
                 out.append("<BANNER>")
@@ -4130,6 +4137,17 @@ def self_test():
         ok("#870: an ordinary notice is not swallowed by the vitals mask")
     else:
         bad(f"vitals mask ate an ordinary notice: {normalise('[note] a child started')}")
+    # The `irc` theme draws a notice as `-!- text`, which `_BANNER_JACK` ALSO matches — so this is
+    # the form that actually failed in CI (job 353585: line 0 was the notice's wrapped tail). The
+    # identity rows above it must still collapse to one `<BANNER>`, and the tail must go with it.
+    _vt_irc = "\n".join(["\u2800\u28c6 \u28c6 -!- Jack 0.2.0", "-!- vitals: sage.node: JACK_SAGE_BIN",
+                          "or run install.sh", _vt_rule, "\u276f"])
+    # The identity row is braille art, so it normalises to `<ART>` (not `<BANNER>`) and
+    # `_drop_declared` would remove it too — assert the FULL form so the row is still witnessed.
+    if normalise(_vt_irc) == ["<ART>", _vt_rule, "\u276f"]:
+        ok("#870: an `-!-` vitals notice and its tail are masked, and the banner still collapses")
+    else:
+        bad(f"`-!-` vitals run escaped the mask: {normalise(_vt_irc)}")
     # The nick is LIVE, so it is consumed whole rather than matched by a literal `zoe`.
     if normalise("[someone-else] > hi") == ["❯ hi"]:
         ok("#795: any nick canonicalises to the reference's bare composer glyph")
