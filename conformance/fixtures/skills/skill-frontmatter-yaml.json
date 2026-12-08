@@ -52,7 +52,7 @@
     {
       "form": "double quoted, wrapped",
       "frontmatter": "description: \"first half\n  second half\"",
-      "expects": "first half\nsecond half"
+      "expects": "first half second half"
     },
     {
       "form": "single quoted",

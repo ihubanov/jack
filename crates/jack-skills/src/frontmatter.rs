@@ -147,8 +147,11 @@ fn block_scalar(lines: &[&str], block: Block) -> Result<(String, usize), String>
 /// Apply the chomp indicator: `-` nothing, `+` everything, default one newline.
 fn chomp(mut value: String, chomp: Option<char>) -> String {
     match chomp {
+        // Keep retains every trailing break. The loop already emitted one per trailing blank
+        // line, and a trailing non-blank has emitted none — so this restores that line's own
+        // break. Unconditional, because the already-present newlines are the blanks' own.
         Some('+') => {
-            if !value.is_empty() && !value.ends_with('\n') {
+            if !value.is_empty() {
                 value.push('\n');
             }
             value
