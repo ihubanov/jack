@@ -835,6 +835,11 @@ fn an_unreachable_node_fails_naming_the_node() {
     let stub = stack(DIM);
     let embed_url = format!("{}/v1/embeddings", stub.url);
     let dead = dead_url();
+    // #719: prove the port is STILL dead at the moment the binary reads it -- `dead_url` proves
+    // only that it was free when chosen, and a stand-in leaked from another fixture (#716) can take
+    // it in the milliseconds since. Left unguarded, the injected fault vanishes and the run passes
+    // for the wrong reason.
+    wait_provably_dead(&dead);
     let envs = [
         ("JACK_SAGE_URL", dead.as_str()),
         ("JACK_EMBED_URL", embed_url.as_str()),
@@ -882,6 +887,11 @@ fn an_unreachable_embedder_fails_naming_the_embedder() {
     scratch.agent_key();
     let stub = stack(DIM);
     let dead = dead_url();
+    // #719: prove the port is STILL dead at the moment the binary reads it -- `dead_url` proves
+    // only that it was free when chosen, and a stand-in leaked from another fixture (#716) can take
+    // it in the milliseconds since. Left unguarded, the injected fault vanishes and the run passes
+    // for the wrong reason.
+    wait_provably_dead(&dead);
     let dead_embed = format!("{dead}/v1/embeddings");
     let envs = [
         ("JACK_SAGE_URL", stub.url.as_str()),
@@ -1219,6 +1229,11 @@ fn an_unreachable_judge_fails_naming_the_judge() {
     let stub = stack(DIM);
     let embed_url = format!("{}/v1/embeddings", stub.url);
     let dead = dead_url();
+    // #719: prove the port is STILL dead at the moment the binary reads it -- `dead_url` proves
+    // only that it was free when chosen, and a stand-in leaked from another fixture (#716) can take
+    // it in the milliseconds since. Left unguarded, the injected fault vanishes and the run passes
+    // for the wrong reason.
+    wait_provably_dead(&dead);
     let envs = [
         ("JACK_SAGE_URL", stub.url.as_str()),
         ("JACK_EMBED_URL", embed_url.as_str()),
@@ -1516,6 +1531,14 @@ fn a_managed_node_with_a_dead_address_fails_naming_it() {
     let stub = stack(DIM);
     let dead = dead_url();
     scratch.managed_node(&dead);
+    // #719: `dead_url` proves the port was free WHEN IT WAS CHOSEN, not that it still is. The
+    // sentinel write and the stub build above take milliseconds, and a stand-in leaked from another
+    // fixture (#716) can take the port in that window. The recorded node is then no longer dead,
+    // `node-reachable` answers, and the run exits 0 -- the reported red, whose report row read
+    // "answered at http://127.0.0.1:35027". The sibling heal test closes this same window the same
+    // way, for the same reason; here the window decides the EXIT CODE, so it needs the guard at
+    // least as much.
+    wait_provably_dead(&dead);
     let embed_url = format!("{}/v1/embeddings", stub.url);
     let envs = [
         ("JACK_EMBED_URL", embed_url.as_str()),
@@ -1991,6 +2014,11 @@ fn a_backfill_with_a_dead_embedder_writes_nothing_and_reports_the_failure() {
         .expect("read the seeded store");
 
     let dead = dead_url();
+    // #719: prove the port is STILL dead at the moment the binary reads it -- `dead_url` proves
+    // only that it was free when chosen, and a stand-in leaked from another fixture (#716) can take
+    // it in the milliseconds since. Left unguarded, the injected fault vanishes and the run passes
+    // for the wrong reason.
+    wait_provably_dead(&dead);
     let envs = [
         // Configured but unreachable: the tier resolves, and every embed fails.
         ("JACK_EMBED_URL", dead.as_str()),
@@ -2095,6 +2123,11 @@ fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
         }
     });
     let dead = dead_url();
+    // #719: prove the port is STILL dead at the moment the binary reads it -- `dead_url` proves
+    // only that it was free when chosen, and a stand-in leaked from another fixture (#716) can take
+    // it in the milliseconds since. Left unguarded, the injected fault vanishes and the run passes
+    // for the wrong reason.
+    wait_provably_dead(&dead);
     scratch.managed_judge(&stub.url, &dead, "sage-memory-judge:test");
 
     let envs = [
