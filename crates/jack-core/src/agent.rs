@@ -25255,9 +25255,7 @@ mod tests {
         let result = agent
             .run(vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "go".into(),
-                }],
+                content: vec![ContentBlock::Text { text: "go".into() }],
                 is_meta: false,
             }])
             .await
@@ -25331,9 +25329,7 @@ mod tests {
         let endpoint = "http://127.0.0.1:53991/v1/messages";
         let answer = || {
             vec![
-                Event::TextDelta {
-                    text: "one".into(),
-                },
+                Event::TextDelta { text: "one".into() },
                 Event::MessageStop {
                     stop_reason: StopReason::EndTurn,
                 },
@@ -25356,9 +25352,7 @@ mod tests {
         let prompt = || {
             vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "go".into(),
-                }],
+                content: vec![ContentBlock::Text { text: "go".into() }],
                 is_meta: false,
             }]
         };
@@ -25399,7 +25393,10 @@ mod tests {
         );
         let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
 
-        let result = agent.run(vec![]).await.expect("the empty stream must be retried");
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the empty stream must be retried");
 
         assert_eq!(
             stub.requests().len(),
