@@ -39,6 +39,12 @@ use std::path::{Path, PathBuf};
 /// The filename every skill directory must contain.
 pub const SKILL_FILE: &str = "SKILL.md";
 
+/// The compatibility skill directory the source install owns, under a home or a project (#882).
+///
+/// One definition of the literal: the loader, the takeover report and the tests all name the same
+/// directory, and the publish-voice gate excuses one line per concept rather than one per use site.
+pub const COMPAT_SKILL_DIR: &str = ".claude";
+
 mod bundled;
 
 /// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < squire <
@@ -46,6 +52,13 @@ mod bundled;
 /// overrides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillSource {
+    /// A **compatibility root** owned by the source install (#882): `<home>/.claude/skills` and
+    /// `<cwd>/.claude/skills`, read LIVE on every start rather than frozen into a copy at takeover
+    /// time, so a skill added or edited there reaches Jack with no second takeover.
+    ///
+    /// Declared FIRST and appended LAST by the loader, so it is the weakest layer: a Jack skill of
+    /// the name always wins and this one only fills a gap.
+    Source,
     /// Compiled into the binary (`crate::bundled`) — Jack's own shipped skills (#176).
     Bundled,
     /// A skill the **installed Squire** ships (#797), read out of the Squire installation on this
@@ -71,6 +84,7 @@ impl SkillSource {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            SkillSource::Source => "source",
             SkillSource::Bundled => "bundled",
             SkillSource::Squire => "squire",
             SkillSource::Managed => "managed",
@@ -307,6 +321,32 @@ pub fn discover_squire(root: &Path) -> SkillSet {
     let mut set = discover_root(root, SkillSource::Squire);
     for skill in &mut set.skills {
         skill.name = format!("squire:{}", skill.name);
+    }
+    set
+}
+
+/// Discover the source install's **compatibility skill roots** (#882) — each entry is already a
+/// `skills/` directory, and every one is read LIVE on every start.
+///
+/// Read rather than copied, so the two installs share ONE source of truth. The defect this fixes is
+/// a takeover that snapshotted the skill set: a skill added on the source side afterwards never
+/// arrived, and an edited one silently diverged into two copies.
+///
+/// The caller builds the list (it owns the config-directory names and the env override), so this
+/// crate keeps no vendor path of its own. An absent root contributes nothing, exactly as every
+/// other absent layer does, and a repeated root is read once. Names are bare — unlike a plugin's
+/// `<plugin>:<name>` — because a compatibility skill IS the same skill under the same name; that
+/// identity is the whole point, and the layer ranks below Jack's own so it only fills a gap.
+#[must_use]
+pub fn discover_compat(roots: &[PathBuf]) -> SkillSet {
+    let mut set = SkillSet::default();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if seen.iter().any(|p| p == root) {
+            continue;
+        }
+        seen.push(root.clone());
+        set = set.merged(discover_root(root, SkillSource::Source));
     }
     set
 }

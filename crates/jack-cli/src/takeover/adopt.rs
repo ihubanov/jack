@@ -654,10 +654,24 @@ fn adopt_libraries(
     let project_dir = cwd.join(jack_config::PROJECT_SETTINGS_DIR);
     let dest_plugin = project_dir.join(PLUGIN_DIR).join(SKILLS_DIR);
     let layer_skills = project_dir.join(SKILLS_DIR);
+    // #882: a skill the loader serves LIVE answers to its name just as a copied one would, so a
+    // library of that name would shadow it — the same clash, one layer out. Without this a source
+    // skill no longer copied here would quietly stop being a clash at all.
+    let live = crate::skills::live_skill_dirs(
+        cwd,
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    );
 
     for library in libraries(src_project) {
         let dest = dest_plugin.join(&library.name);
         if layer_skills.join(&library.name).is_dir()
+            || live.iter().any(|root| {
+                root.join(&library.name)
+                    .join(jack_skills::SKILL_FILE)
+                    .is_file()
+            })
             || (dest.is_dir() && !same_skill(&library.path, &dest))
         {
             out.items.push(ItemReport {

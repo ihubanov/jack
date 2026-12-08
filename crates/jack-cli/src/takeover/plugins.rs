@@ -345,6 +345,27 @@ fn install_one(store: &Store, plugin: &SourcePlugin) -> Applied {
     }
 }
 
+/// The skill names a source plugin's payload carries (`skills/<name>/SKILL.md`), sorted (#882).
+///
+/// A plugin's skills are the ones a takeover most easily loses sight of: the payload IS copied, but
+/// install is inert (§7), so none of them loads until the plugin is enabled. This names them, so the
+/// operator is told each skill that will stay invisible until they do that — the kai-online-dev
+/// case lost a whole plugin's skills exactly this way.
+#[must_use]
+pub fn payload_skills(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join("skills")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join(jack_skills::SKILL_FILE).is_file())
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
 /// The width of the action column, matching the config report's (`report.rs`'s `ACTION_COL`).
 ///
 /// Wide enough for the longest word either tense prints — `would install` (13) — so a dry run and a

@@ -87,7 +87,59 @@ pub(crate) fn discovered_at(
         };
         set = set.merged(jack_skills::discover_plugin(root, &plugin));
     }
+    // #882: the source install's compatibility skill roots, read LIVE every start. Appended LAST so
+    // the layer is the weakest one — a Jack skill of the name still wins — and so a skill added or
+    // edited on the source side reaches Jack with no second `/takeover config`. Before this a
+    // takeover froze the skill set into a copy, so a later source-side skill was simply lost.
+    set = set.merged(jack_skills::discover_compat(&compat_skill_roots(cwd, home)));
     set
+}
+
+/// The compatibility `skills/` directories under one base, in `ident`'s probe order (#882).
+///
+/// Both config-directory names are read, not just the official one: the operator's real install is
+/// the RENAMED layout, and a takeover of it was the case that lost its skills.
+#[must_use]
+pub(crate) fn compat_skill_dirs_under(base: &Path) -> Vec<PathBuf> {
+    crate::takeover::ident::SOURCE_CONFIG_DIR_NAMES
+        .iter()
+        .map(|name| base.join(name).join("skills"))
+        .collect()
+}
+
+/// The env override's `skills/` directory, when the operator set one.
+///
+/// `takeover` resolves its source the same way, so the live layer and a takeover of the same
+/// machine cannot end up naming different trees.
+#[must_use]
+pub(crate) fn compat_skill_dirs_from_env() -> Vec<PathBuf> {
+    jack_config::env_first_set(crate::takeover::ident::SOURCE_ROOT_KEYS)
+        .map(|dir| vec![PathBuf::from(dir).join("skills")])
+        .unwrap_or_default()
+}
+
+/// The compatibility `skills/` directories a SESSION in `cwd` will actually read live.
+///
+/// This is the set a takeover must not copy: it is exactly [`compat_skill_roots`] of the same
+/// session, so a copied skill would land in a layer that outranks the live one and then shadow it.
+#[must_use]
+pub(crate) fn live_skill_dirs(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    compat_skill_roots(cwd, home)
+}
+
+/// The source install's compatibility `skills/` directories for this session, in probe order (#882).
+///
+/// Each name is read under `$HOME` and under `cwd` — the user layer and the project layer of the
+/// source install — so the order is official-home, renamed-home, official-project, renamed-project,
+/// with the env override FIRST because it is the operator saying outright which root they mean.
+#[must_use]
+pub(crate) fn compat_skill_roots(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = compat_skill_dirs_from_env();
+    if let Some(home) = home {
+        roots.extend(compat_skill_dirs_under(home));
+    }
+    roots.extend(compat_skill_dirs_under(cwd));
+    roots
 }
 
 /// The header every non-empty catalog opens with. One copy, so the capped and the uncapped

@@ -247,6 +247,16 @@ pub fn run(
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .filter(|text| !text.trim().is_empty()),
+        // The env override's root goes FIRST: it is the operator naming the source outright, and
+        // a takeover of that root must not leave a copy behind either.
+        live_skills: {
+            let mut live = crate::skills::compat_skill_dirs_from_env();
+            live.extend(crate::skills::live_skill_dirs(
+                cwd,
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            ));
+            live
+        },
     };
 
     // The USER pass: the source's own config home into Jack's config home (§5.1).
@@ -267,6 +277,9 @@ pub fn run(
             // second pass would report every row twice.
             Some(src) if project_dest != jack_home => {
                 import_tree(&src, &project_dest, Layer::Project, &ctx, &mut report)?;
+                // #882: the project's hooks WIRE, not only copy. Setting them up by hand is what
+                // this removes — the kai-online-dev case lost four guard hooks that way.
+                carry_project_hooks(&src, &project_dest, dry_run, &mut report)?;
             }
             Some(_) => {}
             // Only an EXPLICIT `--project-only` run reports the absence: on the default `both` run a
@@ -302,6 +315,26 @@ fn import_tree(
             continue;
         }
         let dest_root = dest_home.join(category.dir());
+
+        // #882: a source root that the LOADER already reads live must not be copied — a copy lands
+        // in a layer that outranks the live one and then shadows it, which is the frozen snapshot
+        // this fixes. `src_root` IS the source config directory, so its parent is the base whose
+        // compatibility roots are already in `compat_skill_roots`.
+        let live = (category == Category::Skills).then_some(&ctx.live_skills);
+        if let Some(live) = live {
+            if live.iter().any(|root| root == &src_dir) {
+                for path in source::entries(&src_dir) {
+                    if !is_live_name(&path) || !category.has_expected_shape(&path) {
+                        continue;
+                    }
+                    let name = item_name(category, &path);
+                    report
+                        .items
+                        .push(skip(category, &path, SkipReason::ReadLive, name));
+                }
+                continue;
+            }
+        }
 
         for path in source::entries(&src_dir) {
             // §5.1: a sidecar or an unexpected shape is reported as a named skip, never imported
@@ -362,6 +395,9 @@ struct Ctx {
     configured: std::collections::BTreeSet<String>,
     /// The operator's shared project-facts block, if they wrote one (#759 repair 5).
     facts: Option<String>,
+    /// The skill roots the loader serves LIVE for a session in this `cwd` (#882). A source root in
+    /// this set is reported `read live` instead of copied, so nothing here freezes it.
+    live_skills: Vec<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -573,6 +609,128 @@ fn report_hook_wiring(src_root: &Path, jack_home: &Path, report: &mut Report) {
             settings.display()
         )),
     }
+}
+
+/// Carry a source project's `hooks` wiring into the destination project's `settings.json` (#882).
+///
+/// The user layer only REPORTS its wiring (§10: importing `settings.json` wholesale would import
+/// `permissions`, which is a security decision). For the PROJECT layer that is too little — the
+/// kai-online-dev case lost four `PreToolUse`/`PostToolUse` guard hooks, and the operator had to
+/// retype them. So here the `hooks` block alone is merged in, and the rest of the file is left
+/// exactly as it was:
+///
+/// * only events Jack actually fires ([`crate::takeover::adopt::JACK_HOOK_EVENTS`]) are carried;
+///   an event with no Jack equivalent is REPORTED, never silently dropped;
+/// * a command already present on that event is not added twice, so a re-run is a no-op;
+/// * every embedded source-project path is rewritten to the destination, exactly as a copied hook's
+///   body is (§6) — otherwise the carried entry runs a script that is no longer where it says;
+/// * an unparsable destination is an error, not a clobber: the operator's file is theirs.
+fn carry_project_hooks(
+    src: &Path,
+    project_dest: &Path,
+    dry_run: bool,
+    report: &mut Report,
+) -> Result<(), String> {
+    let Some(source_hooks) = fs::read(src.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("hooks").cloned())
+        .filter(|hooks| hooks.is_object())
+    else {
+        return Ok(()); // nothing wired on the source side — a finding, not a failure
+    };
+
+    let settings = project_dest.join("settings.json");
+    let mut dest: serde_json::Value = match fs::read(&settings) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} is not valid JSON: {e}", settings.display()))?,
+        Err(_) => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    if !dest.is_object() {
+        dest = serde_json::Value::Object(serde_json::Map::new());
+    }
+
+    let mut carried: Vec<String> = Vec::new();
+    let mut unmapped: Vec<(String, usize)> = Vec::new();
+    for (event, entries) in source_hooks.as_object().into_iter().flatten() {
+        let count = entries.as_array().map_or(0, Vec::len);
+        if !crate::takeover::adopt::JACK_HOOK_EVENTS.contains(&event.as_str()) {
+            unmapped.push((event.clone(), count));
+            continue;
+        }
+        for entry in entries.as_array().into_iter().flatten() {
+            // The source path becomes the destination path IN the entry itself, so a carried
+            // command names a script that exists. `rewrite_paths` is the one §6 rewrite.
+            let rewritten: serde_json::Value = serde_json::from_slice(&rewrite_paths(
+                serde_json::to_string(entry).unwrap_or_default().as_bytes(),
+                src,
+                project_dest,
+            ))
+            .unwrap_or_else(|_| entry.clone());
+            // `get_mut` finds nothing when the key is ABSENT (a fresh destination), so the `hooks`
+            // object is created rather than looked up: reading it alone silently carried nothing.
+            let Some(top) = dest.as_object_mut() else {
+                continue;
+            };
+            let hooks = top
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let Some(hooks) = hooks.as_object_mut() else {
+                continue;
+            };
+            let Some(serde_json::Value::Array(list)) = Some(
+                hooks
+                    .entry(event.clone())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new())),
+            ) else {
+                continue;
+            };
+            if list.contains(&rewritten) {
+                continue;
+            }
+            list.push(rewritten);
+            carried.push(event.clone());
+        }
+    }
+
+    if carried.is_empty() && unmapped.is_empty() {
+        return Ok(());
+    }
+    // Only the `hooks` key is written; every other key survives untouched, which is what keeps this
+    // from becoming the wholesale settings import §10 rules out.
+    if !dry_run && !carried.is_empty() {
+        if let Some(parent) = settings.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&dest)
+            .map_err(|e| format!("serialise {}: {e}", settings.display()))?;
+        fs::write(&settings, format!("{text}\n"))
+            .map_err(|e| format!("write {}: {e}", settings.display()))?;
+    }
+    if !carried.is_empty() {
+        report.notes.push(format!(
+            "hooks: project wiring {} ({}) — merged into the `hooks` block of {}",
+            if dry_run {
+                "would be carried"
+            } else {
+                "carried"
+            },
+            carried.join(", "),
+            settings.display()
+        ));
+    }
+    if !unmapped.is_empty() {
+        let listed = unmapped
+            .iter()
+            .map(|(event, count)| format!("{event} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        report.notes.push(format!(
+            "hooks: {listed} have NO Jack equivalent and were not carried — Jack fires {}",
+            crate::takeover::adopt::JACK_HOOK_EVENTS.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Give `dest` the permission bits of `src`, so an imported hook stays executable.

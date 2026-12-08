@@ -1311,7 +1311,8 @@
         "managed",
         "user",
         "project",
-        "plugin"
+        "plugin",
+        "source"
       ]
     },
     "stop_conditions": {

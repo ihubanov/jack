@@ -399,6 +399,9 @@ fn skill_source_label(source: jack_skills::SkillSource, name: &str) -> String {
         // #797: the installed Squire's own layer, labelled by its origin so the operator can see
         // the asset came from Squire rather than from Jack or from their own config.
         jack_skills::SkillSource::Squire => "squire".to_string(),
+        // #882: the source install's own root, labelled by the directory it is read from so the
+        // operator can see the row lives outside Jack's tree (and is therefore not frozen in it).
+        jack_skills::SkillSource::Source => "source".to_string(),
         other => match other.as_str() {
             "plugin" => match name.split_once(':') {
                 Some((plugin, _)) => format!("plugin:{plugin}"),

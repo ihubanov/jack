@@ -1537,6 +1537,21 @@ fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
             streams.err(&format!("takeover: {}: {message}", done.plugin.key));
         }
     }
+    // #882: name every skill the payloads carry. Install is inert (§7), so each one stays invisible
+    // until `plugin enable` — the case that lost a whole plugin's skills is exactly this silence.
+    for done in &run.done {
+        let skills = plugins::payload_skills(&done.plugin.install_path);
+        if skills.is_empty() {
+            continue;
+        }
+        streams.err(&format!(
+            "takeover: {} carries {} skill(s) that stay invisible until `jack plugin enable {}`: {}",
+            done.plugin.key,
+            skills.len(),
+            done.plugin.name,
+            skills.join(", ")
+        ));
+    }
     if !run.wrote {
         streams.err("takeover: nothing to install");
     } else if args.dry_run {
