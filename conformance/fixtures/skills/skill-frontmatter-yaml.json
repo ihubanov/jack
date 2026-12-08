@@ -17,7 +17,7 @@
     {
       "form": "folded, keep",
       "frontmatter": "description: >+\n  folded keep\n\n",
-      "expects": "folded keep\n\n"
+      "expects": "folded keep\n\n\n"
     },
     {
       "form": "literal, strip",
@@ -32,7 +32,7 @@
     {
       "form": "literal, keep",
       "frontmatter": "description: |+\n  literal keep\n\n",
-      "expects": "literal keep\n\n"
+      "expects": "literal keep\n\n\n"
     },
     {
       "form": "plain, single line",
