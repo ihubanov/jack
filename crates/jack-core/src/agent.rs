@@ -3017,6 +3017,11 @@ pub struct Agent {
     /// the two failures are not alike: a status says the service answered and is limiting us, a
     /// connection failure says the path is gone.
     connection_retry_budget_ms: u64,
+    /// #871: has this process ever got an answer from the endpoint? Set on the first successful
+    /// call and never cleared, so a REFUSED connection can tell a launch-time wrong port (fast-fail,
+    /// `#290`'s control) from a restart mid-session (short retry window). `false` is the pre-#871
+    /// behaviour for every call until the endpoint has actually worked.
+    endpoint_reached: AtomicBool,
     /// #702: the effort level this model was measured to accept, learned from a rejection that
     /// stated its own supported set. Shared across turns (and sub-agents) of one agent so a mapping
     /// costs one rejected call per model, not one per turn. Empty until a rejection teaches it, so
@@ -3537,6 +3542,8 @@ impl Agent {
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             connection_retry_budget_ms: CONNECTION_RETRY_BUDGET_MS,
+            // #871: nothing has answered yet, so a refusal is a wrong endpoint until one does.
+            endpoint_reached: AtomicBool::new(false),
             // #702: nothing learned yet, so the first request states exactly the configured effort.
             effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
@@ -9353,7 +9360,13 @@ impl Agent {
                 )
                 .await
             {
-                Ok(turn) => return Ok(turn),
+                Ok(turn) => {
+                    // #871: the endpoint answered, so a refusal from here on is a restart rather
+                    // than a wrong port. Sticky for the process: the launch probe keeps its
+                    // fast-fail, and every later call gets the short window.
+                    self.endpoint_reached.store(true, Ordering::Relaxed);
+                    return Ok(turn);
+                }
                 Err(ModelCallFailure {
                     error: err,
                     tool_started,
@@ -9470,14 +9483,32 @@ impl Agent {
                             continue;
                         }
                     }
-                    if !is_transient_error(&err) {
+                    // #871: a REFUSED connection is deterministic at launch (a wrong port must fail
+                    // on the first try, with its endpoint intact — `#290`'s dead-port control), but
+                    // not mid-session: the endpoint demonstrably worked a moment ago, so a refusal
+                    // now is far likelier to be the box restarting than the port changing. It gets
+                    // a SHORT window, never the full ladder, so a genuinely dead port still ends
+                    // the turn promptly.
+                    // The window is for a refusal AFTER this process has reached the endpoint at
+                    // least once — read off the agent, not this call: a mid-session refusal arrives
+                    // on a NEW logical call, where `attempt` is back to 1 and a per-call flag would
+                    // have said "never reached" and fast-failed exactly as today.
+                    let refused = is_connection_refused(&err);
+                    let reached_before = self.endpoint_reached.load(Ordering::Relaxed);
+                    let transient = is_transient_error(&err) || (refused && reached_before);
+                    if !transient {
                         return Err(err);
                     }
+                    let attempts_allowed = if refused && !is_transient_error(&err) {
+                        REFUSED_MID_SESSION_ATTEMPTS
+                    } else {
+                        TRANSIENT_ATTEMPTS
+                    };
                     // #672: the COUNT stays [`TRANSIENT_ATTEMPTS`] for every kind — the terminal
                     // sentence names it and that contract must not drift. What a connection-level
                     // outage gets extra is longer WAITS (a higher per-wait ceiling) and a longer
                     // budget, not more attempts.
-                    if attempt >= TRANSIENT_ATTEMPTS {
+                    if attempt >= attempts_allowed {
                         return Err(ProviderError::RetriesExhausted(terminal_failure(
                             &err,
                             attempt,
@@ -14335,6 +14366,13 @@ pub fn provider_failure_detail(err: &ProviderError) -> String {
 /// instead of failing the turn after under a second (#290's 3-attempt, 0.75 s window).
 const TRANSIENT_ATTEMPTS: u32 = 10;
 
+/// #871: the shorter ladder a **refused** connection gets when it is refused *mid-session*.
+///
+/// A refusal at launch is a wrong endpoint and stays a one-shot answer (`#290`'s control). A
+/// refusal after this call has already reached the endpoint is a restart, and a restart is usually
+/// over in seconds — but if it is not, the turn must not sit behind the full ladder. Three tries.
+const REFUSED_MID_SESSION_ATTEMPTS: u32 = 3;
+
 /// The first wait between transient attempts (#297). Each subsequent wait doubles, capped at
 /// [`TRANSIENT_BACKOFF_CAP_MS`]: 0.5, 1, 2, 4, 8, 16, 30, 30, 30 s = **121.5 s of cover**, which
 /// is the "at least ~2 minutes in total" the issue requires. Jitter is added on top, so the floor
@@ -14385,7 +14423,7 @@ fn backoff_ms_with_cap(failures: u32, cap_ms: u64) -> u64 {
 ///
 /// `connection refused` is deliberately ABSENT: a refused port is deterministic, and `#290`'s
 /// dead-port control depends on it failing fast and keeping its endpoint in the text.
-const CONNECTION_SIGNATURES: [&str; 13] = [
+const CONNECTION_SIGNATURES: [&str; 14] = [
     "connection reset",
     "reset by peer",
     "broken pipe",
@@ -14399,6 +14437,13 @@ const CONNECTION_SIGNATURES: [&str; 13] = [
     "operation timed out",
     "timed out",
     "os error 110",
+    // #871: reqwest's CONNECT deadline. The reported text was `client error (Connect): tcp connect
+    // error: deadline has elapsed` — a blip that answers < 0.1 s later — and it matched none of the
+    // signatures above (`timed out` is not in it, `os error 110` is the read-side form), so it
+    // classified deterministic and the turn ended on attempt 1. Deliberately the DEADLINE and not
+    // `tcp connect error`: a refused port renders through the same `client error (Connect): tcp
+    // connect error:` prefix, and `connection refused` must stay fast-fail (#290's control).
+    "deadline has elapsed",
 ];
 
 /// #672: a host that became unreachable — the router/NAT case (`os error 113`). Separate from
@@ -14412,6 +14457,19 @@ fn has_connection_signature(msg: &str) -> bool {
         .iter()
         .chain(UNREACHABLE_SIGNATURES.iter())
         .any(|signature| lower.contains(signature))
+}
+
+/// #871: is this a **refused** connection — the one class that is deterministic by default?
+///
+/// Kept separate from [`CONNECTION_SIGNATURES`] because the answer is not "retry": a refused port at
+/// launch is a wrong endpoint, and `#290`'s dead-port control depends on it failing on the first try
+/// with its endpoint intact. Only a refusal **after** this process has already reached the endpoint
+/// earns the short window ([`REFUSED_MID_SESSION_ATTEMPTS`]).
+fn is_connection_refused(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport(msg) => msg.to_ascii_lowercase().contains("connection refused"),
+        _ => false,
+    }
 }
 
 /// #672: does this failure say the **path** is gone (a socket or a deadline), as opposed to a
@@ -15102,6 +15160,11 @@ fn transient_label(err: &ProviderError) -> String {
     if let Some(status) = gateway_page_status(msg) {
         return format!("HTTP {status}");
     }
+    // #871: a refusal is not a reset — saying "reset" would tell the operator a socket died when
+    // the port was actually closed. The endpoint still rides the terminal sentence either way.
+    if is_connection_refused(err) {
+        return "connection refused".to_string();
+    }
     match err {
         ProviderError::Transport(_) => "transport reset".to_string(),
         other => other.to_string(),
@@ -15118,7 +15181,10 @@ fn transient_label(err: &ProviderError) -> String {
 /// bare label `transport reset` is precisely the unactionable ending #672 reports: the operator got
 /// "connection error: Operation timed out" and nothing else to act on.
 fn terminal_failure(err: &ProviderError, attempt: u32, label: &str) -> String {
-    if is_connection_failure(err) {
+    // #871: a refused connection keeps its transport text too. It has no connection signature, so
+    // without this the one thing the operator needs — the endpoint — would be dropped from the
+    // sentence as soon as the mid-session window retried it.
+    if is_connection_failure(err) || is_connection_refused(err) {
         let detail = match err {
             ProviderError::Transport(msg) => msg.trim(),
             _ => label,
@@ -25156,6 +25222,208 @@ mod tests {
             "WITNESS #290 B: err=\"{err}\" attempts={}",
             stub.requests().len()
         ));
+    }
+
+    /// #871: reqwest's CONNECT deadline is transient and must be retried. The reported text matched
+    /// no signature, so the turn ended on the first try with edits in flight while the endpoint
+    /// answered again seconds later. The stub times out twice, then answers: the turn must complete,
+    /// with the two retries spent, and no user action.
+    #[tokio::test]
+    async fn a_connect_deadline_is_retried_and_the_turn_completes() {
+        let endpoint = "http://gw:9510/v1/messages";
+        let blip = || {
+            vec![Err(ProviderError::Transport(format!(
+                "error sending request for url ({endpoint}): client error (Connect): tcp connect \
+                 error: deadline has elapsed"
+            )))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "go".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("a connect blip must not end the turn");
+
+        // Three requests: the two timed-out ones and the one that got through.
+        assert_eq!(
+            stub.requests().len(),
+            3,
+            "the two connect deadlines must each be retried"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        witness(&format!(
+            "WITNESS #871 A: connect deadline retried twice, then answered; requests={} \
+             outcome={:?}",
+            stub.requests().len(),
+            result.outcome
+        ));
+    }
+
+    /// #871: the same failure with no recovery is bounded, not endless — and the terminal sentence
+    /// keeps the endpoint so the operator can act on it.
+    #[tokio::test]
+    async fn a_connect_deadline_that_never_recovers_ends_bounded_and_names_the_endpoint() {
+        let endpoint = "http://gw:9510/v1/messages";
+        let blip = || {
+            vec![Err(ProviderError::Transport(format!(
+                "error sending request for url ({endpoint}): client error (Connect): tcp connect \
+                 error: deadline has elapsed"
+            )))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip())
+                .with_frames(blip()),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        let text = err.to_string();
+        // The attempt COUNT is the ladder's, unchanged by this fix (#672's contract).
+        assert!(
+            text.contains("after 10 attempts"),
+            "the bound must still be stated: {text}"
+        );
+        assert!(
+            text.contains(":9510/v1/messages"),
+            "the operator needs the endpoint: {text}"
+        );
+        assert!(
+            text.contains("deadline has elapsed"),
+            "the underlying cause must be carried: {text}"
+        );
+        assert_eq!(stub.requests().len(), 10);
+    }
+
+    /// #871: a refusal is deterministic at LAUNCH — the existing control above pins that — but not
+    /// once the endpoint has demonstrably answered. A refusal mid-session is a restart, and gets a
+    /// SHORT window rather than the full ladder.
+    #[tokio::test]
+    async fn a_refusal_after_the_endpoint_answered_gets_a_short_window() {
+        let endpoint = "http://127.0.0.1:53991/v1/messages";
+        let answer = || {
+            vec![
+                Event::TextDelta {
+                    text: "one".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let refused = || {
+            vec![Err(ProviderError::Transport(format!(
+                "error sending request for url ({endpoint}): connection refused"
+            )))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // First call answers: the endpoint has now been reached.
+                .with_script(answer())
+                .with_frames(refused())
+                .with_frames(refused())
+                .with_script(answer()),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+        let prompt = || {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "go".into(),
+                }],
+                is_meta: false,
+            }]
+        };
+
+        agent.run(prompt()).await.expect("the first call answers");
+
+        let result = agent
+            .run(prompt())
+            .await
+            .expect("a mid-session refusal must be ridden out");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        // 1 for the first run, then two refusals and the answer on the third try.
+        assert_eq!(
+            stub.requests().len(),
+            4,
+            "a post-answer refusal must be retried on the short window"
+        );
+    }
+
+    /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
+    /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
+    /// issue cannot regress unnoticed.
+    #[tokio::test]
+    async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // An empty stream: no frames at all, so no stop reason and no content.
+                .with_frames(vec![])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent.run(vec![]).await.expect("the empty stream must be retried");
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "an empty stream with no stop reason must be retried, not ended"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #871 control: a real 4xx is deterministic and must NOT be retried — the fix widens the
+    /// transport arm only, and a widened classifier that retried a 400 would fail here.
+    #[tokio::test]
+    async fn a_client_status_is_not_retried() {
+        let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![Err(
+            ProviderError::Transport(
+                "HTTP 400 Bad Request: \"messages\": at least one message is required".into(),
+            ),
+        )]));
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert_eq!(stub.requests().len(), 1, "a 400 is an answer, not a blip");
+        assert!(!err.to_string().contains("after 10 attempts"));
     }
 
     #[tokio::test]
