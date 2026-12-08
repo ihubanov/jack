@@ -176,10 +176,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/tools",
         description: "list the tools this session offers, with the server each comes from",
+        alias_of: None,
     },
     Command {
         name: "/mcp",
         description: "list the MCP servers this session resolved, with reconnect and disable",
+        alias_of: None,
     },
 ];
 
