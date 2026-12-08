@@ -22,9 +22,17 @@ use jack_herdr::registration::{
     Error as HerdrError, Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS,
     DEFAULT_TTL_MS,
 };
+#[cfg(feature = "live-transport")]
+use jack_herdr::server::InboundFrame;
+#[cfg(feature = "live-transport")]
+use jack_herdr::server::InterruptOutcome;
 use jack_herdr::server::Server;
 use jack_herdr::state::{Reporter, StateHandle};
+#[cfg(feature = "live-transport")]
+use jack_herdr::AgentFrame;
 use std::path::PathBuf;
+#[cfg(feature = "live-transport")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A live pane advertisement. Dropping it stops nothing already spawned, but removes the socket
@@ -96,6 +104,134 @@ impl StreamPublisher {
     pub fn publish_line(&self, line: &str) {
         if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
             self.producer.publish(msg, None);
+        }
+    }
+
+    /// Route inbound frames to `responder` (#855). Lives here because the publisher is the only
+    /// handle a driver holds: a session that can write the stream is exactly one that can be
+    /// driven by it.
+    pub fn route_inbound(&self, responder: jack_herdr::server::InboundSender) {
+        self.producer.route_inbound(responder);
+    }
+}
+
+/// Routes inbound `say`/`interrupt` from the stream into the session (#855).
+///
+/// The split with [`StreamPublisher`] is deliberate and is the whole shape of the fix: the session
+/// **reads** a plain prompt here and **writes** `stream-json` lines there, so an inbound frame takes
+/// the same path a typed stdin line does and the reply comes back over the socket as an ordinary
+/// `frame`. Nothing re-shapes a message, and there is no second way to drive a session.
+///
+/// `busy` is tracked here rather than in the socket because only this side knows whether a model
+/// run is happening; the flag is raised by [`Self::turn_started`] and cleared by
+/// [`Self::turn_finished`]. A `say` landing while it is set is answered `busy` and NOT queued —
+/// §5's code means "not now", and silently queueing would make a client's next turn start at an
+/// unpredictable time, long after it was told nothing.
+#[cfg(feature = "live-transport")]
+#[derive(Clone)]
+pub struct Inbound {
+    /// The session's queue; the held loop is the only receiver.
+    say: std::sync::mpsc::Sender<jack_herdr::server::SayRequest>,
+    /// Whether a turn is in flight — the one fact the socket cannot see.
+    busy: std::sync::Arc<AtomicBool>,
+    /// The run's cancellation token. An `interrupt` trips it, so a stop takes the SAME path Ctrl-C
+    /// does instead of inventing a second one.
+    cancel: jack_core::CancelToken,
+}
+
+#[cfg(feature = "live-transport")]
+impl Inbound {
+    /// Bind a queue and the run's cancellation token.
+    pub fn new(
+        say: std::sync::mpsc::Sender<jack_herdr::server::SayRequest>,
+        cancel: jack_core::CancelToken,
+    ) -> Self {
+        Self {
+            say,
+            busy: std::sync::Arc::new(AtomicBool::new(false)),
+            cancel,
+        }
+    }
+
+    /// The channel the server binds with [`jack_herdr::server::Producer::route_inbound`].
+    ///
+    /// Replies are produced by [`Self::handle`], not by the server: the server owns the socket and
+    /// the session owns the meaning, so the direction of every answer is decided here.
+    pub fn responder(&self) -> jack_herdr::server::InboundSender {
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for frame in rx {
+                me.handle(frame);
+            }
+        });
+        tx
+    }
+
+    /// Mark the start of a turn. Called before the model run and cleared in every exit arm, so a
+    /// failed turn cannot leave the session looking busy forever.
+    pub fn turn_started(&self) {
+        self.busy.store(true, Ordering::SeqCst);
+    }
+
+    /// Mark the end of a turn (success or failure).
+    pub fn turn_finished(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+
+    /// Answer one inbound frame. Public so the mapping is testable on its own: the socket is only
+    /// a carrier, and every decision here (busy, cancel, queue, refuse) is this side's.
+    pub fn handle(&self, InboundFrame { frame, reply }: InboundFrame) -> InterruptOutcome {
+        use jack_herdr::ClientFrame;
+        match frame {
+            // An answer, not a turn: claimed and stopped, exactly like Ctrl-C. Tripping the
+            // token is the whole action — the run's own cancellation path writes the terminal
+            // `interrupted` result, so no frame is synthesized here.
+            ClientFrame::Interrupt { .. } => {
+                if self.busy.load(Ordering::SeqCst) {
+                    self.cancel.cancel();
+                    return InterruptOutcome::Stopped;
+                }
+                let _ = reply.send(AgentFrame::Error {
+                    code: "busy".into(),
+                    reference: None,
+                    message: "no turn in flight to interrupt".into(),
+                });
+                InterruptOutcome::Idle
+            }
+            ClientFrame::Say { text, author, .. } => {
+                if self.busy.load(Ordering::SeqCst) {
+                    let _ = reply.send(AgentFrame::Error {
+                        code: "busy".into(),
+                        reference: None,
+                        message: "a turn is already in flight".into(),
+                    });
+                    return InterruptOutcome::Idle;
+                }
+                if self
+                    .say
+                    .send(jack_herdr::server::SayRequest { text, author })
+                    .is_err()
+                {
+                    let _ = reply.send(AgentFrame::Error {
+                        code: "not_routed".into(),
+                        reference: None,
+                        message: "the session is no longer reading its queue".into(),
+                    });
+                }
+                // A say is not an interrupt, so there is no turn state to report.
+                InterruptOutcome::Idle
+            }
+            // The server only routes these two, so anything else is a caller bug rather than a
+            // protocol state. Answered rather than dropped, so it is never a silent hang.
+            other => {
+                let _ = reply.send(AgentFrame::Error {
+                    code: "not_routed".into(),
+                    reference: None,
+                    message: format!("{other:?} is not an inbound-routed frame"),
+                });
+                InterruptOutcome::Idle
+            }
         }
     }
 }

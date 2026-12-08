@@ -63,11 +63,69 @@ pub struct Producer {
     inner: Arc<Inner>,
 }
 
+/// One inbound `say` delivered to the session.
+///
+/// The text is the plain user text: the server unwraps the frame rather than forwarding it, so the
+/// session side handles a prompt and not a protocol envelope, and a future `ClientFrame` variant
+/// cannot smuggle a new shape past it.
+#[cfg(unix)]
+pub struct SayRequest {
+    /// The message text, verbatim.
+    pub text: String,
+    /// Who said it (advisory; the client authenticates the human, §4).
+    pub author: String,
+}
+
+/// How the session answers an inbound `interrupt` (#855).
+///
+/// `busy` when no turn is in flight, so the client learns the difference between "stopping" and
+/// "there was nothing to stop" — the whole point of the code, and a state only the SESSION can
+/// know (the socket cannot see the model run).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    /// A running turn was signalled to stop.
+    Stopped,
+    /// No turn was running; nothing to stop.
+    Idle,
+}
+
+/// The channel an inbound frame reaches the session through (#855).
+///
+/// The server hands `say`/`interrupt` to whatever is bound; the session answers on the `Sender`,
+/// which sends a fully-formed [`AgentFrame`] back down the same socket the frame arrived on.
+///
+/// The same type serves both kinds — a `say` answers its `result`, an `interrupt` answers `busy` or
+/// nothing — because a reply is always "one frame, this connection", whichever it is.
+///
+/// Ungated: [`Inner`] holds an `Option` of this unconditionally, so the name has to resolve on every
+/// target even though only the unix serving path ever binds one.
+pub type InboundSender = Sender<InboundFrame>;
+
+/// Where a single answer goes: back down the socket the frame arrived on.
+pub type ReplySender = Sender<AgentFrame>;
+
+/// An inbound frame plus the channel back to the connection it arrived on.
+#[derive(Debug, Clone)]
+pub struct InboundFrame {
+    /// The client frame, already decoded (only routed kinds are ever sent).
+    pub frame: ClientFrame,
+    /// Where the answer goes: straight back down this connection.
+    pub reply: ReplySender,
+}
+
 struct Inner {
     hub: Mutex<Hub>,
     subs: Mutex<Vec<Sender<AgentFrame>>>,
     agent: String,
     session: String,
+    /// #855: the destination for routed inbound frames; `None` means read-only serving, which is
+    /// what `Server::bind` gives a caller that never calls [`Producer::route_inbound`].
+    ///
+    /// Gated with [`Producer::route_inbound`] (its only writer) so the Windows build does not carry
+    /// a field nothing there can read.
+    #[cfg(unix)]
+    inbound: Mutex<Option<InboundSender>>,
 }
 
 impl Producer {
@@ -78,6 +136,8 @@ impl Producer {
                 subs: Mutex::new(Vec::new()),
                 agent,
                 session,
+                #[cfg(unix)]
+                inbound: Mutex::new(None),
             }),
         }
     }
@@ -112,6 +172,25 @@ impl Producer {
     #[must_use]
     pub fn high_water(&self) -> u64 {
         self.inner.hub.lock().unwrap().high_water()
+    }
+
+    /// Route inbound frames to `session` from now on (#855).
+    ///
+    /// Binding is what makes a `say` a turn. A server nobody routed to keeps answering the routed
+    /// kinds with `not_routed`, byte-identically to before, so a read-only embedder that wants
+    /// only the render path is unaffected.
+    ///
+    /// Idempotent in effect: a second call replaces the destination, and frames already queued to
+    /// the old one are not re-sent.
+    #[cfg(unix)]
+    pub fn route_inbound(&self, session: InboundSender) {
+        *self.inner.inbound.lock().unwrap() = Some(session);
+    }
+
+    /// The current inbound destination, cloned. `None` = read-only serving.
+    #[cfg(unix)]
+    fn inbound(&self) -> Option<InboundSender> {
+        self.inner.inbound.lock().unwrap().clone()
     }
 
     fn subscribe(&self) -> Receiver<AgentFrame> {
@@ -249,7 +328,10 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
     // complete line, which is what keeps a `pong` from being spliced into the middle of a `frame`.
     let writer = Arc::new(Mutex::new(writer));
     let inbound_writer = Arc::clone(&writer);
-    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader));
+    // Resolved once per connection, not per frame: a frame already being read belongs to the
+    // destination that was bound when the connection opened.
+    let inbound = producer.inbound();
+    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound));
 
     // Live: stream frames until the client disconnects. A catch-up connection subscribed
     // before the snapshot, so frames at or below the high-water mark can also arrive on the
@@ -320,7 +402,11 @@ const KNOWN_CLIENT_TYPES: [&str; 6] = [
 /// silence: a client that gets no answer cannot tell "not yet implemented" from "the session is
 /// wedged", and silence is the failure mode #178 exists to remove.
 #[cfg(unix)]
-fn serve_inbound(writer: &Mutex<UnixStream>, reader: &mut BufReader<UnixStream>) {
+fn serve_inbound(
+    writer: &Arc<Mutex<UnixStream>>,
+    reader: &mut BufReader<UnixStream>,
+    inbound: Option<InboundSender>,
+) {
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -405,6 +491,41 @@ fn serve_inbound(writer: &Mutex<UnixStream>, reader: &mut BufReader<UnixStream>)
             ),
             // Understood, not yet routed. `busy` is the one code the spec establishes and it is
             // already used by the pre-`hello` path for a different condition, so this uses its own.
+            //
+            // #855: `say` and `interrupt` are ROUTED — an unbound agent (read-only serving) keeps
+            // the old answer, so `-p` and every embedder without a session is unchanged.
+            //
+            // The reply channel is a fresh channel per frame, and a frame is delivered only when
+            // `route_inbound` has bound a session. A `send` failing means the session went away
+            // between the check and the send; the client then gets `not_routed` rather than an
+            // answer that will never come.
+            ClientFrame::Say { .. } | ClientFrame::Interrupt { .. } if inbound.is_some() => {
+                if let Some(sink) = &inbound {
+                    let (tx, rx) = mpsc::channel::<AgentFrame>();
+                    if sink.send(InboundFrame { frame, reply: tx }).is_ok() {
+                        // The answering thread is gone the moment it sends, so this one ends with
+                        // the first frame: `recv` returning `Err` is the normal exit, and the
+                        // scope is one reply, never the connection's growth.
+                        let writer = Arc::clone(writer);
+                        thread::spawn(move || {
+                            while let Ok(frame) = rx.recv() {
+                                write_shared(&writer, &frame);
+                            }
+                        });
+                        continue;
+                    }
+                }
+                write_shared(
+                    writer,
+                    &error_frame(
+                        "not_routed",
+                        id,
+                        format!("`{kind}` had no session to route to"),
+                    ),
+                );
+            }
+            // The §7 round-trips stay here until the HITL emitter exists (#855): there is nothing
+            // to answer, so claiming a route would be a promise the prompt never makes.
             ClientFrame::Say { .. }
             | ClientFrame::Interrupt { .. }
             | ClientFrame::PermissionReply { .. }
@@ -714,6 +835,171 @@ mod tests {
         match read_frame(&mut r) {
             AgentFrame::Pong => {}
             other => panic!("expected pong after errors, connection should be open: {other:?}"),
+        }
+    }
+
+    /// #855: a bound producer ROUTES `say`/`interrupt` to the session instead of refusing them.
+    ///
+    /// The whole fix in one test: the frame reaches the session with its text intact, and the
+    /// answer the session writes comes back down the same socket as a normal `frame`.
+    #[test]
+    fn a_bound_session_receives_say_and_replies_on_the_same_socket() {
+        let path = tmp_sock("routed");
+        let server = Server::bind(&path, "jack", "s8").expect("bind");
+        let producer = server.producer();
+
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: "summarise the diff".into(),
+                id: Some("c9".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // The session side got the frame, unwrapped.
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the bound session receives the say");
+        match &got.frame {
+            ClientFrame::Say { text, author, .. } => {
+                assert_eq!(text, "summarise the diff", "the text arrives verbatim");
+                assert_eq!(author, "alice", "the author arrives with it");
+            }
+            other => panic!("expected say, got {other:?}"),
+        }
+
+        // What the session writes back reaches the CLIENT — on this socket, unwrapped.
+        got.reply
+            .send(AgentFrame::Error {
+                code: "busy".into(),
+                reference: Some("c9".into()),
+                message: "a turn is already in flight".into(),
+            })
+            .unwrap();
+        match read_frame(&mut r) {
+            AgentFrame::Error {
+                code, reference, ..
+            } => {
+                assert_eq!(code, "busy");
+                assert_eq!(reference.as_deref(), Some("c9"));
+            }
+            other => panic!("expected the session's reply, got {other:?}"),
+        }
+    }
+
+    /// #855: an `interrupt` is routed the same way — the server does not decide whether one is
+    /// meaningful, because only the session knows if a turn is in flight.
+    #[test]
+    fn a_bound_session_receives_interrupt() {
+        let path = tmp_sock("routedint");
+        let server = Server::bind(&path, "jack", "s9").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        w.write_all(
+            encode(&ClientFrame::Interrupt {
+                author: "alice".into(),
+                id: Some("c1".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the bound session receives the interrupt")
+            .frame
+        {
+            ClientFrame::Interrupt { author, .. } => assert_eq!(author, "alice"),
+            other => panic!("expected interrupt, got {other:?}"),
+        }
+    }
+
+    /// #855: an UNBOUND producer keeps the old refusal. Read-only serving (every `-p` embedder)
+    /// must not start claiming a route it does not have.
+    #[test]
+    fn an_unbound_session_still_refuses_a_say() {
+        let path = tmp_sock("unbound");
+        let server = Server::bind(&path, "jack", "s10").expect("bind");
+        let _producer = server.producer();
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: "hello".into(),
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match read_frame(&mut r) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "not_routed"),
+            other => panic!("expected not_routed, got {other:?}"),
         }
     }
 
