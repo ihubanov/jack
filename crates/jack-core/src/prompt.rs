@@ -131,6 +131,7 @@ mod mcp_instructions;
 mod memory;
 mod memory_discipline;
 mod output_style;
+mod proportional_answers;
 mod roster_first;
 mod scratchpad;
 mod summarize_reminder;
@@ -194,6 +195,13 @@ pub fn registry() -> Vec<Section> {
             name: "output_efficiency",
             side: Side::Static,
             render: output_efficiency,
+        },
+        // #875: the proportion rule. Static, and immediately above the always-on discipline overlay
+        // it belongs beside — the effort an ask earns is a property of the ask, not the session.
+        Section {
+            name: "proportional_answers",
+            side: Side::Static,
+            render: |_facts| proportional_answers::render().to_string(),
         },
         // #391: the operating-discipline overlay is ALWAYS on and is Jack's own text, so it sits
         // last in the static block — after the document's behaviour sections and immediately above
@@ -879,6 +887,9 @@ mod tests {
             .map(|(_, anchor)| spec_fence_voiced(anchor))
             .collect();
         statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
+        // #875: the proportion rule is Jack's own static section, last of the document's own run and
+        // immediately above the discipline overlay it belongs beside.
+        statics.push(apply_voice(proportional_answers::SPEC_PROPORTIONAL_ANSWERS));
         statics.push(SPEC_OPERATING_DISCIPLINE.to_string()); // #391, the always-on overlay
 
         // #744: the roster-first rule is Jack's own static section, registered immediately after
