@@ -14,7 +14,7 @@
 # see #198 for the generate-and-drift-check design, and #196/#197 for why a stale value could not
 # be fixed at all.
 #
-gate_sha: 38d2e23a5d9047ee86b70408471b027a1cf2ab02
+gate_sha: 71fcb9160f0b7ffcdaff356ccd4f887410a63e2f
 artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
 artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
 artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
