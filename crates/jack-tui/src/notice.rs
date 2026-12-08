@@ -123,13 +123,16 @@ pub fn shorten_lines(message: &str) -> Vec<String> {
 /// Which source a notice belongs to, for collapsing repeats — `None` when it is not a repeat.
 ///
 /// `UiEvent::Notice` carries only `level` and `message` (#685 leaves the model-facing shape
-/// alone), so the source is recovered from the message's own leading form. Only TWO kinds
+/// alone), so the source is recovered from the message's own leading form. Only THREE kinds
 /// repeat, and each is recognised by the exact header its producer emits:
 ///
 /// - a monitor's poll window, `[monitor "<desc>" output[ N unchanged window(s) folded]] full output: <path>`
 ///   (`crates/jack-cli/src/monitor_relay.rs::render`) — key `monitor <desc>`;
 /// - a child's progress window, `[background subagent <id> ("<desc>") update]`
-///   (`agent.rs::CompletionNotification::folded`) — key `subagent <id>`.
+///   (`agent.rs::CompletionNotification::folded`) — key `subagent <id>`;
+/// - a watched background shell's progress window, `[background shell <id> ("<desc>") update]`
+///   (the same `folded`, one marker across) — key `shell <id>` (#845: a watch posted a full
+///   block per poll, so an unchanged line stacked identical rows down the transcript).
 ///
 /// Everything else returns `None` and keeps its own row, which is what the issue requires:
 ///
@@ -168,6 +171,17 @@ pub fn source_key(message: &str) -> Option<String> {
             return None;
         }
         return Some(format!("subagent {id}"));
+    }
+    // #845: the same for a watched BACKGROUND SHELL, which had no key at all — so a watch on an
+    // unchanged line stacked one identical block per poll down the transcript instead of counting
+    // onto one row. The two markers differ only by kind; the `) update]` test is the same, so the
+    // `failed`/`completed` finish line still keeps its own row.
+    if let Some(rest) = message.strip_prefix("[background shell ") {
+        let (id, tail) = rest.split_once(' ')?;
+        if !tail.contains(") update]") {
+            return None;
+        }
+        return Some(format!("shell {id}"));
     }
     None
 }
@@ -342,6 +356,33 @@ mod tests {
         assert_eq!(
             source_key("[background subagent sub-1 (\"explore\") failed]\nboom"),
             None
+        );
+    }
+
+    /// #845: a watched background shell's updates collapse onto ONE counted row, and its finish
+    /// line keeps its own — the same contract a sub-agent already had.
+    #[test]
+    fn a_shell_updates_collapse_but_its_finish_does_not() {
+        assert_eq!(
+            source_key("[background shell watch-4 (\"the Release run finishes\") update]\nstep"),
+            Some("shell watch-4".to_string())
+        );
+        assert_eq!(
+            source_key("[background shell watch-4 (\"the Release run finishes\") failed]\nx"),
+            None
+        );
+        assert_eq!(
+            source_key("[background shell watch-4 (\"the Release run finishes\") completed]\nx"),
+            None
+        );
+        // Two watches stay distinct, and a shell never shares a key with a sub-agent.
+        assert_ne!(
+            source_key("[background shell watch-4 (\"a\") update]\nx"),
+            source_key("[background shell watch-5 (\"b\") update]\nx")
+        );
+        assert_ne!(
+            source_key("[background shell sub-1 (\"a\") update]\nx"),
+            source_key("[background subagent sub-1 (\"a\") update]\nx")
         );
     }
 

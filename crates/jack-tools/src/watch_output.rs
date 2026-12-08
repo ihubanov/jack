@@ -582,17 +582,21 @@ impl Budget {
     }
 }
 
-/// Deduplication: what the last looks already said.
+/// Deduplication: what was last actually posted.
 ///
 /// Without it the judge is paid twice for one error — once when it arrives and again while it is
-/// still the newest bytes — and a watcher left armed warns about the same traceback forever. A repeat
-/// one look old is still reported, so a short blip cannot be swallowed by an earlier identical one.
+/// still the newest bytes — and a watcher left armed warns about the same traceback forever.
+///
+/// #845: the key is the LAST POSTED observation, not the look before this one. The old rule
+/// re-posted a repeat that happened to be exactly one look old, so a poll whose output had not
+/// changed (a CI run re-reading its own unchanged step line) posted again on every single look and
+/// filled the transcript with identical blocks. Posting only on a CHANGE is both quieter and what
+/// the operator asked for, and it keeps the blip case: A, B, A re-posts the second A because it
+/// differs from the last posted B.
 #[derive(Debug, Default)]
 struct Seen {
-    /// Everything reported so far, as (verdict hash, evidence hash, length).
-    reported: Vec<(u64, u64, usize)>,
-    /// The look the last report was filed under.
-    last_look: Option<u32>,
+    /// The most recently reported observation, as (verdict hash, evidence hash, length).
+    last: Option<(u64, u64, usize)>,
     /// Occurrences seen per fatal signature, so "once" is per occurrence and not per string.
     fatal: std::collections::BTreeMap<&'static str, usize>,
 }
@@ -613,20 +617,10 @@ impl Seen {
             fnv(outcome.evidence.as_bytes()),
             outcome.evidence.len(),
         );
-        let fresh = !self.reported.contains(&key);
-        if !fresh && self.last_look != Some(outcome.look.wrapping_sub(1)) {
+        if self.last == Some(key) {
             return None;
         }
-        if fresh {
-            self.reported.push(key);
-            if self.reported.len() > 64 {
-                self.reported.remove(0);
-            }
-            // Only a fresh report moves the mark. Refreshing it on a repeat would make the grace
-            // renew itself: every identical look is one look after the previous one, so nothing
-            // would ever be dropped.
-            self.last_look = Some(outcome.look);
-        }
+        self.last = Some(key);
         Some(outcome)
     }
 }
@@ -1783,21 +1777,105 @@ fn emit(watch: &Watch, registry: &WatchRegistry, outcome: WatchOutcome) {
     }
 }
 
+/// A CI run's OWN stated conclusion, read from its output (#845).
+///
+/// The goal names the thing the run decided, so the run's own field is the answer; the exit status
+/// of the poll command is only a proxy for it, and a bad proxy — `gh run watch` exits non-zero on a
+/// successful run often enough that the session was told `done-failure` about a run that had
+/// succeeded. A `conclusion=` line beats the exit status, and the status is what the reason says
+/// only when no conclusion was printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conclusion {
+    /// The run says it finished successfully.
+    Success,
+    /// The run says it failed, timed out, was cancelled, or started over.
+    Failure,
+}
+
+/// Read the newest conclusion the window states, if any.
+///
+/// Scans the output BOTH ways — the `conclusion=success` form a `gh run view` prints and the
+/// `Conclusion: success` form a glab summary prints — and takes the LAST match, because a run
+/// prints its progress before its verdict and only the verdict is terminal. A `conclusion=`
+/// belonging to a step is not mistaken for the run's: the run line carries no `step` key, and a
+/// verdict line is read here only when it names one of the known concluding words.
+fn stated_conclusion(text: &str) -> Option<Conclusion> {
+    fn classify(raw: &str) -> Option<Conclusion> {
+        let word: String = raw
+            .trim()
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '.')
+            .to_lowercase();
+        match word.as_str() {
+            "success" | "succeeded" | "passed" | "pass" | "ok" => Some(Conclusion::Success),
+            "failure" | "failed" | "fail" | "timed_out" | "timeout" | "cancelled" | "canceled"
+            | "startup_failure" | "action_required" | "stale" | "skipped" | "neutral" => {
+                Some(Conclusion::Failure)
+            }
+            _ => None,
+        }
+    }
+    let mut found = None;
+    for line in text.lines() {
+        // `conclusion=success`, `"conclusion": "success"`, `conclusion: success`.
+        let lowered = line.to_lowercase();
+        // `Conclusion: timed_out` lowercases to the same shape as `conclusion=timed_out`, so the
+        // one branch reads both.
+        let Some(at) = lowered.find("conclusion") else {
+            continue;
+        };
+        let rest = &lowered[at + "conclusion".len()..];
+        let rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || c == '=' || c == ':' || c == '"' || c == '\''
+        });
+        // A step's own conclusion line is not the run's; skip it rather than misreport one
+        // step's result as the whole run's.
+        if lowered.contains("step") && !lowered.contains("run") {
+            continue;
+        }
+        if let Some(kind) = classify(rest) {
+            found = Some(kind);
+        }
+    }
+    found
+}
+
 /// The terminal outcome for a command's exit, keeping a judged reason where one fits.
+///
+/// #845: a conclusion the run stated about ITSELF outranks the exit status of the poll command. The
+/// operator's goal is the run's result, and the command is only an instrument for reading it.
 fn command_end(ending: Ending, judged: WatchOutcome) -> WatchOutcome {
-    let verdict = if ending.is_success() {
-        Verdict::DoneSuccess
-    } else {
-        Verdict::DoneFailure
+    let stated = stated_conclusion(&judged.evidence);
+    let verdict = match stated {
+        Some(Conclusion::Success) => Verdict::DoneSuccess,
+        Some(Conclusion::Failure) => Verdict::DoneFailure,
+        None => {
+            if ending.is_success() {
+                Verdict::DoneSuccess
+            } else {
+                Verdict::DoneFailure
+            }
+        }
     };
-    let reason = if judged.verdict == verdict && !judged.reason.is_empty() {
-        format!(
-            "{} — the command then ended with {}",
-            judged.reason,
+    let reason = match stated {
+        Some(Conclusion::Success) => format!(
+            "the run concluded success — the watching command ended with {}",
             ending.describe()
-        )
-    } else {
-        format!("the command ended with {}", ending.describe())
+        ),
+        Some(Conclusion::Failure) => format!(
+            "the run concluded a failure — the watching command ended with {}",
+            ending.describe()
+        ),
+        None => {
+            if judged.verdict == verdict && !judged.reason.is_empty() {
+                format!(
+                    "{} — the command then ended with {}",
+                    judged.reason,
+                    ending.describe()
+                )
+            } else {
+                format!("the command ended with {}", ending.describe())
+            }
+        }
     };
     WatchOutcome::new(verdict, reason, judged.evidence, judged.look)
 }
@@ -2146,16 +2224,53 @@ mod tests {
     }
 
     #[test]
-    fn an_identical_verdict_is_held_for_one_look_then_dropped() {
+    fn an_identical_verdict_is_posted_once_and_then_dropped() {
+        // #845: an unchanged line is one post, not one post plus a repeat a look later. The old
+        // grace re-posted on the second look, so a poll that never changed still stacked the same
+        // block into the transcript on every poll.
         let mut seen = Seen::default();
         let ev = "same bytes";
         let out = |look| WatchOutcome::new(Verdict::NeedsAttention, "r", ev, look);
         assert!(seen.report(out(1)).is_some());
         assert!(
-            seen.report(out(2)).is_some(),
-            "one look later is still reported"
+            seen.report(out(2)).is_none(),
+            "the second identical look is not news"
         );
-        assert!(seen.report(out(3)).is_none(), "from then on it is a repeat");
+        assert!(seen.report(out(3)).is_none(), "nor is the third");
+    }
+
+    #[test]
+    fn ten_unchanged_looks_post_at_most_one_notice() {
+        // The issue's own acceptance shape: a stub watcher whose output repeats an unchanged line
+        // 10x must not post 10 notices.
+        let mut seen = Seen::default();
+        let posts = (1..=10)
+            .filter(|look| {
+                seen.report(WatchOutcome::new(
+                    Verdict::NeedsAttention,
+                    "the judge flagged this",
+                    "* Post Run actions/checkout@v6",
+                    *look,
+                ))
+                .is_some()
+            })
+            .count();
+        assert_eq!(posts, 1, "ten identical polls are one notice");
+    }
+
+    #[test]
+    fn a_change_re_posts_even_when_the_earlier_text_returns() {
+        // The blip the old one-look grace protected: A, B, A. A must be posted again on its
+        // return, because what matters is that it differs from what is CURRENTLY on the pane.
+        let mut seen = Seen::default();
+        let out = |ev: &str, look| WatchOutcome::new(Verdict::NeedsAttention, "r", ev, look);
+        assert!(seen.report(out("a", 1)).is_some());
+        assert!(seen.report(out("b", 2)).is_some(), "a change is news");
+        assert!(
+            seen.report(out("a", 3)).is_some(),
+            "the return of a is news"
+        );
+        assert!(seen.report(out("a", 4)).is_none(), "and then it is not");
     }
 
     #[test]
@@ -2228,6 +2343,63 @@ mod tests {
         assert!(
             ok.reason.contains("it printed DONE"),
             "a corroborating reason is kept"
+        );
+    }
+
+    #[test]
+    fn a_runs_own_conclusion_outranks_the_exit_status() {
+        // #845, the operator's repo case: `gh run watch` exited 1 on a run that had SUCCEEDED, and
+        // the session was told done-failure. The run's own field is the answer, the command is
+        // only the instrument that read it.
+        let ev = "✓ v1.34.18\n\t* Post Run actions/checkout@v6\nconclusion=success\n";
+        let judged = WatchOutcome::new(Verdict::NeedsAttention, "the judge flagged this", ev, 7);
+        let out = command_end(Ending::Exited(Some(1)), judged);
+        assert_eq!(out.verdict, Verdict::DoneSuccess);
+        assert!(
+            out.reason.contains("concluded success"),
+            "the reason names the conclusion: {}",
+            out.reason
+        );
+
+        // And the same the other way round: a clean exit on a run that said it failed.
+        let bad = "name: Release\nconclusion=failure\n";
+        let judged = WatchOutcome::new(Verdict::NeedsAttention, "flagged", bad, 8);
+        let out = command_end(Ending::Exited(Some(0)), judged);
+        assert_eq!(out.verdict, Verdict::DoneFailure);
+        assert!(out.reason.contains("concluded a failure"));
+    }
+
+    #[test]
+    fn a_conclusion_is_read_in_the_forms_a_run_prints_it() {
+        assert_eq!(
+            stated_conclusion("conclusion=success"),
+            Some(Conclusion::Success)
+        );
+        assert_eq!(
+            stated_conclusion("\"conclusion\": \"failure\""),
+            Some(Conclusion::Failure)
+        );
+        assert_eq!(
+            stated_conclusion("Conclusion: timed_out"),
+            Some(Conclusion::Failure)
+        );
+        // A run's progress line carries a step conclusion too; the LAST verdict wins, so a step's
+        // conclusion=success cannot outrank the run's later failure.
+        let both = "step 3 conclusion=success\nname: Release\nconclusion=failure\n";
+        assert_eq!(stated_conclusion(both), Some(Conclusion::Failure));
+        assert_eq!(stated_conclusion("nothing said here"), None);
+    }
+
+    #[test]
+    fn with_no_conclusion_the_exit_status_speaks() {
+        let judged = WatchOutcome::new(Verdict::NeedsAttention, "flagged", "no field", 9);
+        assert_eq!(
+            command_end(Ending::Exited(Some(1)), judged.clone()).verdict,
+            Verdict::DoneFailure
+        );
+        assert_eq!(
+            command_end(Ending::Exited(Some(0)), judged).verdict,
+            Verdict::DoneSuccess
         );
     }
 
