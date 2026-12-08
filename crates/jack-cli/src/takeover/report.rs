@@ -52,14 +52,19 @@ pub enum SkipReason {
     /// A clash is not an error and not a silent overwrite: the existing skill keeps the name and the
     /// report says so, because two skills answering to one name is a defect either way.
     NameClash,
+    /// The destination is already served LIVE from the source install (#882), so a copy here would
+    /// freeze it and then shadow the live one — the defect this fixes. Not a failure: nothing lands
+    /// because nothing needs to.
+    ReadLive,
 }
 
 /// Every [`SkipReason`], in report order — the order the grouped rows print in.
-const SKIP_REASONS: [SkipReason; 4] = [
+const SKIP_REASONS: [SkipReason; 5] = [
     SkipReason::NotTheLiveName,
     SkipReason::StructuralMismatch,
     SkipReason::AlreadyCurrent,
     SkipReason::NameClash,
+    SkipReason::ReadLive,
 ];
 
 impl SkipReason {
@@ -71,6 +76,7 @@ impl SkipReason {
             Self::StructuralMismatch => "structural mismatch",
             Self::AlreadyCurrent => "already current",
             Self::NameClash => "name already taken",
+            Self::ReadLive => "read live",
         }
     }
 
@@ -86,6 +92,7 @@ impl SkipReason {
             Self::StructuralMismatch => "item(s)",
             Self::AlreadyCurrent => "item(s)",
             Self::NameClash => "library(ies)",
+            Self::ReadLive => "item(s)",
         }
     }
 }

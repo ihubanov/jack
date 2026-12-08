@@ -926,6 +926,8 @@ fn skills_section() -> Value {
         SkillSource::User,
         SkillSource::Project,
         SkillSource::Plugin,
+        // #882: the source install's live compatibility root, weakest of all.
+        SkillSource::Source,
     ]
     .iter()
     .map(|s| s.as_str())

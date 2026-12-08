@@ -800,13 +800,27 @@ fn project_only_and_global_only_narrow_their_half() {
         &["config", "--root", root, "--project-only"],
     );
     assert!(p.status.success(), "--project-only: {}", stderr_of(&p));
+    // #882: a source root the loader reads LIVE is no longer copied — `cwd/.claude/skills` is
+    // exactly such a root, so the skill is reported `read live` instead of frozen into `.jack`.
     assert!(
-        cwd.join(".jack")
+        stdout_of(&p).contains("read live"),
+        "a live-served project skill is reported with its reason:\n{}",
+        stdout_of(&p)
+    );
+    assert!(
+        !cwd.join(".jack")
+            .join("skills")
+            .join("project-skill")
+            .exists(),
+        "a live-served skill must not also be copied, or the copy shadows it"
+    );
+    assert!(
+        cwd.join(".claude")
             .join("skills")
             .join("project-skill")
             .join("SKILL.md")
             .is_file(),
-        "--project-only must populate the project layer from the repository's own source"
+        "the skill still lives in the source tree"
     );
     assert!(
         !cwd.join(".jack").join("skills").join("demo-skill").exists(),
@@ -1369,8 +1383,11 @@ fn config_adopts_an_imported_tree_end_to_end() {
         text.contains("name already taken"),
         "the clash is a named skip, not a silent overwrite:\n{text}"
     );
+    // #882: the layer skill is no longer COPIED out of `.claude/skills` (it is read live), and a
+    // live-served name still counts as taken, so the library of that name is the same clash — read
+    // from the source, which is now where that skill lives.
     let kept = fs::read_to_string(
-        repo.join(".jack")
+        repo.join(".claude")
             .join("skills")
             .join("clash-lib")
             .join("SKILL.md"),
@@ -1379,6 +1396,15 @@ fn config_adopts_an_imported_tree_end_to_end() {
     assert!(
         kept.contains("imported skill body"),
         "the existing skill keeps its name and its bytes:\n{kept}"
+    );
+    assert!(
+        !repo
+            .join(".jack")
+            .join("plugin")
+            .join("skills")
+            .join("clash-lib")
+            .exists(),
+        "the clashing library must not land and shadow the live skill"
     );
 
     // (d) the unmapped event is NAMED, never silently dropped.
