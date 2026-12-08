@@ -2841,14 +2841,6 @@ fn record_node_version(home: &Path, version: &str) {
     let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
 }
 
-/// The node version the sentinel records as having last opened the data directory (#695).
-fn recorded_node_version(home: &Path) -> Option<String> {
-    read_sentinel_json(home)?
-        .get(crate::sage_db_snapshot::NODE_VERSION_KEY)?
-        .as_str()
-        .map(str::to_string)
-}
-
 /// What Jack's OWN sentinel says about the node — the read-only half of the self-map's live
 /// overlay (#314).
 ///
@@ -7757,7 +7749,10 @@ fn start_locked(
     // snapshot rather than assuming it is a first start: a spare copy costs megabytes, a missing
     // one costs the whole memory.
     let incoming_version = node_binary_version(&bin).unwrap_or_else(|| "unknown".to_string());
-    let previous_version = recorded_node_version(home);
+    // #858: read from the DURABLE record, not the sentinel. The sentinel is deleted on every stop,
+    // so reading it here made every start look like an upgrade from "unknown" and snapshotted each
+    // time — the accumulation this issue reports.
+    let previous_version = crate::sage_db_snapshot::recorded_version(home);
     match crate::sage_db_snapshot::take_before_upgrade(
         home,
         previous_version.as_deref(),
@@ -7802,6 +7797,9 @@ fn start_locked(
                 // reads to decide whether it is an upgrade. Recorded only on success, so a run
                 // that dies part-way keeps the old value and snaps again next time.
                 record_node_version(home, &incoming_version);
+                // #858: and durably, since the sentinel this also writes is deleted on every stop
+                // and would otherwise be the only record.
+                crate::sage_db_snapshot::record_version(home, &incoming_version);
                 return Ok(());
             }
             Err(e) => last = e,

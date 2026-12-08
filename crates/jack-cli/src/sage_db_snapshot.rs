@@ -14,8 +14,18 @@
 //!     unreadable with no way back;
 //!   * it is named with BOTH versions, so a restore target is never ambiguous;
 //!   * its path is printed, so the operator knows where it is without asking;
-//!   * it is **never pruned automatically**. Disk is cheap; an unrecoverable brain is not. Jack
-//!     writes these and never deletes them, exactly like `~/.sage/backups`.
+//!   * the NEWEST is never pruned, and older ones are bounded to [`BACKUPS_KEPT`]. #695 originally
+//!     said "never prune", but a bug (#858) made a snapshot fire on EVERY start, which turned the
+//!     rule into an unbounded log. The bound keeps a rollback point for the current version plus
+//!     several earlier ones, and a foreign file in `backups/` is never touched.
+//!
+//! ## Where the "last version" comes from (#858)
+//!
+//! The decision needs the version that last opened the data dir. #695 read it from Jack's
+//! ownership sentinel (`jack-node.json`), and **that file is deleted on every stop**, so every
+//! start read `None`, said `from unknown`, and snapshotted again. It now comes from
+//! [`recorded_version`]: a durable file Jack owns, falling back to SAGE's own `version.txt` (which
+//! an install predating this feature has).
 //!
 //! ## Why a file copy is correct here
 //!
@@ -32,13 +42,32 @@ use std::path::{Path, PathBuf};
 
 /// The sentinel key recording which node version last opened the data directory.
 ///
-/// Absent on a fresh install and on every install whose sentinel predates this feature, which is
-/// why [`needs_snapshot`] treats "unknown" as "snapshot anyway" — the cost of a spare copy is a few
-/// megabytes, and the cost of a missing one is the whole memory.
+/// #858: this is no longer what the snapshot DECISION reads — the sentinel is deleted on every
+/// stop, so a decision keyed on it saw "unknown" each start. [`recorded_version`] is the decision
+/// source; the key survives as the self-map's status field and because the sentinel is still the
+/// natural place for per-node facts while the node is running.
 pub const NODE_VERSION_KEY: &str = "node_version";
 
 /// The SQLite file the node keeps its memory records in, relative to the data directory.
 const DB_FILE: &str = "sage.db";
+
+/// The node's own version marker, in the data root (#858).
+///
+/// This is SAGE's marker, not Jack's, which is exactly why it is the right place: it is written by
+/// the node that actually opened the data directory and it SURVIVES a stop. The `#695` record was
+/// kept in `jack-node.json` — Jack's ownership sentinel — and that file is deleted every time the
+/// node is stopped (`stop_locked`, the stale-sentinel reap), so the next start read `None`, said
+/// `from unknown`, and took a fresh snapshot. Every start, forever.
+pub const VERSION_FILE: &str = "version.txt";
+
+/// How many pre-upgrade snapshots are kept (#858).
+///
+/// The original rule was "never prune": disk is cheap, an unrecoverable brain is not. That still
+/// holds for the NEWEST copy — which is the only one an upgrade can be rolled back to — but an
+/// unbounded pile of identical, superseded copies is what #858 reports. Five keeps a rollback point
+/// for the current version plus four earlier ones, which covers a chain of upgrade mistakes without
+/// turning the backups directory into a log.
+pub const BACKUPS_KEPT: usize = 5;
 
 /// The two SQLite sidecar files that are part of the same durable state.
 ///
@@ -50,6 +79,88 @@ const DB_SIDECARS: [&str; 2] = ["sage.db-wal", "sage.db-shm"];
 /// The subdirectory under the SAGE home that holds the node's data (`<home>/data`).
 fn data_dir(home: &Path) -> PathBuf {
     home.join("data")
+}
+
+/// Where JACK records the version that last opened the data dir (#858).
+///
+/// Jack's own file rather than overwriting SAGE's `version.txt`: the node owns that marker, and
+/// rewriting it would be Jack putting words in the node's mouth. This one is durable (nothing
+/// deletes it) and is the record `record_version`/`recorded_version` use.
+fn version_record(home: &Path) -> PathBuf {
+    home.join("node-version.txt")
+}
+
+/// The version that last opened the data directory, or `None` when it cannot be established.
+///
+/// Jack's own record first, then SAGE's `version.txt` — an install that predates this feature has
+/// only the latter, and reading it costs nothing. Both are trimmed; an empty or unreadable file is
+/// `None`, which [`needs_snapshot`] treats as "unknown, snapshot anyway".
+#[must_use]
+pub fn recorded_version(home: &Path) -> Option<String> {
+    for path in [version_record(home), home.join(VERSION_FILE)] {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let version = raw.trim();
+            if !version.is_empty() {
+                return Some(version.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Record that `version` has opened the data directory (#858).
+///
+/// Called only after a start SUCCEEDS, because that is when the binary has actually opened the
+/// database and run its migrations. A failure here is not fatal — the cost is one redundant
+/// snapshot on the next start, never a wrong decision about the data.
+pub fn record_version(home: &Path, version: &str) {
+    let _ = std::fs::write(version_record(home), format!("{version}\n"));
+}
+
+/// Keep only the newest [`BACKUPS_KEPT`] snapshots plus their sidecars (#858).
+///
+/// Ordering is by the name, which is why the stamp is `%Y-%m-%dT%H-%M-%SZ`: lexical order is
+/// chronological order, so no metadata has to be read. A file is a snapshot if it matches this
+/// module's own name shape; anything else in `backups/` (the operator's manual copies) is left
+/// alone. A sidecar is removed with the snapshot it belongs to.
+///
+/// Best-effort: a failed delete costs space, never correctness.
+pub fn prune(home: &Path) {
+    let dir = home.join("backups");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    // Only OUR `.db` snapshots, never a `.db-wal`/`.db-shm`, and never a foreign file.
+    let mut snapshots: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_snapshot_name)
+        })
+        .collect();
+    if snapshots.len() <= BACKUPS_KEPT {
+        return;
+    }
+    // Newest last; drop the oldest overflow from the front.
+    snapshots.sort();
+    let doomed = snapshots.len() - BACKUPS_KEPT;
+    for path in snapshots.into_iter().take(doomed) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        for sidecar in DB_SIDECARS {
+            let suffix = sidecar.trim_start_matches(DB_FILE);
+            let _ = std::fs::remove_file(dir.join(format!("{name}{suffix}")));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Is `name` one of this module's snapshots? `sage-<last>-before-<incoming>-<stamp>.db`.
+fn is_snapshot_name(name: &str) -> bool {
+    name.starts_with("sage-") && name.contains("-before-") && name.ends_with(".db")
 }
 
 /// Does an upgrade snapshot need to be taken before starting `incoming`?
@@ -219,6 +330,9 @@ pub fn take_before_upgrade(
             copy_one(&from, &dest.with_file_name(sibling_name(&dest, sidecar)))?;
         }
     }
+    // #858: the copy above is complete, so the NEWEST snapshot is safe before anything is dropped.
+    // Pruning runs after the copy and never fails the start.
+    prune(home);
     Ok(Snapshot::Taken { path: dest })
 }
 
@@ -302,6 +416,139 @@ mod tests {
             "an unknown last version must be treated as a possible upgrade"
         );
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// #858, the issue's own acceptance test: two consecutive starts at the SAME version take no
+    /// second snapshot.
+    ///
+    /// Driven through the durable record the start path now uses, not through `needs_snapshot`
+    /// alone — the old unit tests all passed while every real start still snapped, because they
+    /// handed `last` in directly and the bug was entirely in how the start path READ it.
+    #[test]
+    fn two_starts_at_the_same_version_write_one_snapshot_over() {
+        let home = tempfile_dir();
+        let data = data_dir(&home);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(DB_FILE), b"db").unwrap();
+
+        // First start: nothing recorded yet, so this is (correctly) treated as an upgrade.
+        assert_eq!(recorded_version(&home), None);
+        let first = take_before_upgrade(&home, recorded_version(&home).as_deref(), "v11.25.12", 1);
+        assert!(
+            matches!(first, Ok(Snapshot::Taken { .. })),
+            "first: {first:?}"
+        );
+        record_version(&home, "v11.25.12");
+
+        // Second start at the SAME version: the record survives (it is not the sentinel), so there
+        // is nothing left to protect and NO new file appears.
+        let before = count_snapshots(&home);
+        let second = take_before_upgrade(&home, recorded_version(&home).as_deref(), "v11.25.12", 2);
+        assert_eq!(
+            second,
+            Ok(Snapshot::NotNeeded),
+            "same version must not re-snap"
+        );
+        assert_eq!(
+            count_snapshots(&home),
+            before,
+            "a repeat start at the same version must write no new snapshot"
+        );
+        assert_eq!(before, 1, "exactly the one upgrade snapshot exists");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// The record is DURABLE: it must not live anywhere a stop deletes. The sentinel is deleted on
+    /// every `stop_locked`, which is what made the version read back as `unknown` each start.
+    #[test]
+    fn the_recorded_version_outlives_the_sentinel() {
+        let home = tempfile_dir();
+        record_version(&home, "v11.25.14");
+        assert_eq!(recorded_version(&home).as_deref(), Some("v11.25.14"));
+        // A stop removes the sentinel; the record is a different file and must still be there.
+        std::fs::write(home.join("jack-node.json"), "{}").unwrap();
+        std::fs::remove_file(home.join("jack-node.json")).unwrap();
+        assert_eq!(
+            recorded_version(&home).as_deref(),
+            Some("v11.25.14"),
+            "the recorded version must survive a stop"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// An install that predates this feature has only SAGE's own `version.txt`, and it is read.
+    #[test]
+    fn a_legacy_marker_is_read_when_jacks_own_record_is_absent() {
+        let home = tempfile_dir();
+        std::fs::write(home.join(VERSION_FILE), "v11.25.14\n").unwrap();
+        assert_eq!(recorded_version(&home).as_deref(), Some("v11.25.14"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Snapshots are bounded, and the NEWEST are the ones kept (#858).
+    #[test]
+    fn pruning_keeps_the_newest_and_takes_sidecars_with_them() {
+        let home = tempfile_dir();
+        let backups = home.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        // More than the bound, oldest first by the timestamp in the name.
+        for i in 0..(BACKUPS_KEPT + 3) {
+            let name = snapshot_name(Some("v1"), "v2", 1_000 + i as u64);
+            std::fs::write(backups.join(&name), b"db").unwrap();
+            std::fs::write(backups.join(format!("{name}-wal")), b"wal").unwrap();
+        }
+        // A foreign file (an operator's own backup) must be left alone.
+        std::fs::write(backups.join("mine.db"), b"keep").unwrap();
+
+        prune(&home);
+
+        assert_eq!(
+            count_snapshots(&home),
+            BACKUPS_KEPT,
+            "the bound is enforced"
+        );
+        assert_eq!(
+            std::fs::read(backups.join("mine.db")).unwrap(),
+            b"keep",
+            "a file that is not one of our snapshots is untouched"
+        );
+        // The survivor set is the newest: the oldest stamp is gone, the newest is present.
+        let oldest = snapshot_name(Some("v1"), "v2", 1_000);
+        let newest = snapshot_name(Some("v1"), "v2", 1_000 + (BACKUPS_KEPT + 2) as u64);
+        assert!(!backups.join(&oldest).exists(), "the oldest is pruned");
+        assert!(backups.join(&newest).exists(), "the newest is kept");
+        // And its sidecar went with it, so no orphan `.db-wal` can outlive its database.
+        assert!(!backups.join(format!("{oldest}-wal")).exists());
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Under the bound, nothing is deleted.
+    #[test]
+    fn pruning_below_the_bound_removes_nothing() {
+        let home = tempfile_dir();
+        let backups = home.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        for i in 0..BACKUPS_KEPT {
+            let name = snapshot_name(Some("v1"), "v2", 1_000 + i as u64);
+            std::fs::write(backups.join(&name), b"db").unwrap();
+        }
+        prune(&home);
+        assert_eq!(count_snapshots(&home), BACKUPS_KEPT);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// How many of OUR snapshots are in `backups/`, so an assertion cannot be satisfied by counting
+    /// a stray file.
+    fn count_snapshots(home: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(home.join("backups")) else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().is_some_and(is_snapshot_name))
+            .count()
     }
 
     #[test]
