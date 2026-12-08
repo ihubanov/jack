@@ -1,8 +1,9 @@
 //! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
 //!
 //! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
-//! per line) and the **index** loads into memory; brute-force cosine is milliseconds at transcript
-//! scale. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
+//! per line) and the **index** loads into memory. The default backend ranks by brute-force cosine,
+//! milliseconds at transcript scale; the optional SQLite backend (#861) ranks from its own FTS5 and
+//! `vec0` indexes instead, which is what the scale finding asks for. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
 //! is fully unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never
 //! thrown.
 //!
@@ -991,6 +992,13 @@ pub fn size(store: &VectorStore) -> usize {
 /// Hybrid top-`k` search: `cosine(query.vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
 /// fused by RRF. Returns the top hits, best first, each with its text fetched from disk. An empty
 /// store → empty.
+///
+/// The two signals are the same on both backends; only their *source* differs. The flat store scans
+/// every candidate and streams its text to score it (#574). The sqlite store asks its own indexes
+/// instead — FTS5 for the sparse half, a `vec0` KNN for the dense one — and touches the text of the
+/// `k` hits alone (`index_rank`). Ranking, scoping and the namespace rule are shared code either
+/// way, so the backends agree on the result (`the_index_ranks_like_the_flat_store`) while the index
+/// does the work a scan used to.
 ///
 /// When `query` is `None` (the embedding could not be produced — config absent, endpoint
 /// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather

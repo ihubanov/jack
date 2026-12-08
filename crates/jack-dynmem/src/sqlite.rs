@@ -600,9 +600,11 @@ impl Database {
     /// The ids the FTS index matches for `query_text`, ranked by FTS5's own BM25 — the whole text
     /// index in one query, instead of scoring every candidate in Rust.
     ///
-    /// This is the sparse half. It is deliberately NOT yet what [`crate::vector::search`] calls (that
-    /// slice keeps the resident scorer so recall is bit-identical to the JSONL store); it exists to be
-    /// called, and proves the trigger-maintained index answers.
+    /// This is the sparse half of an indexed recall: [`crate::vector::search_scoped`] calls it, with
+    /// [`Self::knn`] as the dense half, and fuses the two by the same RRF the flat store uses. Only
+    /// the candidate *sources* differ between the backends; the scoping, the namespace rule and the
+    /// fusion are shared, which is what makes the two rankings agree
+    /// (`the_index_ranks_like_the_flat_store`).
     ///
     /// # Errors
     /// Propagates a database failure. A blank query is `Ok(vec![])` — FTS5 refuses an empty MATCH.
