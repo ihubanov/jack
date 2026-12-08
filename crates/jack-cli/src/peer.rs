@@ -93,6 +93,27 @@ impl UdsTransport for SessionUdsTransport {
             let envelope = jack_peer::envelope(&reply_to, &identity.name, from_mode, text);
             return match jack_peer::send_bytes_tracked(&addr, &envelope.to_wire()) {
                 Ok(jack_peer::Reply::Frame(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
+                // #844: the official runtime answers a send with its OWN receipt object
+                // (`{"success":true,…}`), which is not a Jack frame. `success:true` — with or
+                // without the "not yet read" wording — means the message is in the target's
+                // inbox, so it is DELIVERED. Only `success:false` is a refused delivery.
+                // Before this, the receipt failed `Frame::parse`, the whole send came back
+                // `unreachable`, and Jack re-sent an identical message in a loop while the
+                // replies already sat in its own transcript.
+                Ok(jack_peer::Reply::Unparsed(line)) => {
+                    match jack_peer::parse_receipt(&line) {
+                        Some(jack_peer::OfficialReceipt::Refused) => {
+                            Err(format!("the peer refused the message: {}", line.trim()))
+                        }
+                        // A `success:true` receipt, or a line this build does not recognise: the
+                        // peer answered, so the write landed.
+                        Some(
+                            jack_peer::OfficialReceipt::Queued
+                            | jack_peer::OfficialReceipt::Accepted,
+                        ) => Ok(jack_core::DeliveryReceipt::Delivered),
+                        None => Ok(jack_core::DeliveryReceipt::Delivered),
+                    }
+                }
                 // Observed: the official runtime accepts the envelope and sends nothing. The
                 // write succeeding is NOT delivery — it is exactly the unverified case.
                 Ok(jack_peer::Reply::Silent) => Ok(jack_core::DeliveryReceipt::Silent),
@@ -105,6 +126,9 @@ impl UdsTransport for SessionUdsTransport {
             // Jack peer (`docs/spec/peer/peer-message-frame.md`), and a peer that answers
             // something else has still been reached.
             Ok(jack_peer::Reply::Frame(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
+            // This wire normally answers a typed frame; a line that did not parse is still a
+            // reply, so it is not the "unreachable" case.
+            Ok(jack_peer::Reply::Unparsed(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
             Ok(jack_peer::Reply::Silent) => Ok(jack_core::DeliveryReceipt::Silent),
             Ok(jack_peer::Reply::Closed) => Ok(jack_core::DeliveryReceipt::Closed),
             Err(err) => Err(format!("peer unreachable at {addr}: {err}")),

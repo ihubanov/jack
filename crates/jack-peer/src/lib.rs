@@ -45,7 +45,10 @@ pub use client::{
 };
 pub use frame::Frame;
 pub use inbox::{PeerInbox, SocketIdentity};
-pub use official::{envelope, from_mode, OfficialEnvelope, OfficialMessage, RELAY_NOTICE};
+pub use official::{
+    envelope, from_mode, parse_receipt, OfficialEnvelope, OfficialMessage, OfficialReceipt,
+    RELAY_NOTICE,
+};
 pub use registry::{
     clearance_of, discover, list_peers, official_registry_home, official_socket_dir,
     parse_locations, render_list, Clearance, Peer, PeerKind, PeerLocation, RegistryEntry,

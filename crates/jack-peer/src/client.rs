@@ -53,6 +53,16 @@ pub fn exchange(stream: UnixStream, frame: &Frame) -> io::Result<Frame> {
 /// [`RECEIPT_TIMEOUT`] on the read.
 #[cfg(unix)]
 pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
+    let line = exchange_line(stream, bytes)?;
+    Frame::parse(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Write raw bytes and return the reply LINE unparsed, bounded by [`RECEIPT_TIMEOUT`] on the read.
+///
+/// Split out for the official runtime (#844): it replies with its own receipt object, which is not
+/// a [`Frame`], so parsing here would discard a perfectly good acknowledgement.
+#[cfg(unix)]
+pub fn exchange_line(stream: UnixStream, bytes: &[u8]) -> io::Result<String> {
     let mut writer = stream.try_clone()?;
     writer.write_all(bytes)?;
     writer.flush()?;
@@ -69,7 +79,7 @@ pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
             "peer closed without a reply",
         ));
     }
-    Frame::parse(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    Ok(line)
 }
 
 /// What came back after a frame was written to a peer (#749).
@@ -83,10 +93,17 @@ pub fn exchange_raw(stream: UnixStream, bytes: &[u8]) -> io::Result<Frame> {
 ///   which its own `ListPeers` description predicts ("expect no read receipt, because official
 ///   sessions do not acknowledge"). Delivery is therefore **unverified**, not failed.
 /// - [`Reply::Closed`] — the peer accepted the bytes and closed without replying.
+/// - [`Reply::Unparsed`] — the peer replied, but not with a Jack [`Frame`] (#844). The official
+///   runtime's `{"success":true,…}` send receipt is exactly this: a real, positive reply that
+///   [`Frame::parse`] rejects because it carries no `type`. Folding it into an `Err` (as the
+///   shared path does) is what made a successful send read as an unreachable peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     /// The peer's reply frame.
     Frame(Frame),
+    /// The peer replied with a line that is not a Jack frame; the raw text is kept for the caller
+    /// that knows its own wire.
+    Unparsed(String),
     /// The bytes were written; no reply arrived within [`RECEIPT_TIMEOUT`].
     Silent,
     /// The bytes were written; the peer closed the connection without a reply.
@@ -125,10 +142,17 @@ pub fn tracked_exchange(stream: UnixStream, frame: &Frame) -> io::Result<Reply> 
 ///
 /// This is the seam the **official** runtime needs (#749): its envelope is not a [`Frame`], so the
 /// bytes are built by [`crate::official`] and handed over already encoded.
+///
+/// #844: a reply that does not parse as a [`Frame`] is [`Reply::Unparsed`], not an `Err`. The
+/// official runtime's `{"success":true,…}` receipt is exactly that, and treating it as an error
+/// made a delivered message look unreachable.
 #[cfg(unix)]
 pub fn tracked_exchange_bytes(stream: UnixStream, bytes: &[u8]) -> io::Result<Reply> {
-    match exchange_raw(stream, bytes) {
-        Ok(reply) => Ok(Reply::Frame(reply)),
+    match exchange_line(stream, bytes) {
+        Ok(line) => Ok(match Frame::parse(&line) {
+            Ok(frame) => Reply::Frame(frame),
+            Err(_) => Reply::Unparsed(line),
+        }),
         Err(err)
             if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock =>
         {

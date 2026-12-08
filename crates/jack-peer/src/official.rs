@@ -260,6 +260,64 @@ pub fn parse_inbound(line: &str) -> Option<InboundOfficial> {
     })
 }
 
+/// The `success` key of the official runtime's **send receipt** (#844).
+const RECEIPT_SUCCESS: &str = "success";
+
+/// The phrase the receipt carries only when the message was queued but not yet read.
+///
+/// Matched as a substring, never as the whole sentence: the receipt also names the target and adds
+/// a bracketed notice, both of which vary per send. This phrase is the part that is stable, and it
+/// is what distinguishes "in the inbox, waiting" from a refusal.
+const RECEIPT_QUEUED: &str = "in that session's inbox, not yet read";
+
+/// What the official runtime's send receipt established (#844).
+///
+/// The sender's `SendMessage` answers one JSON object, observed in a real session:
+///
+/// ```text
+/// {"success":true,"message":"“<summary>” → <target> (another Claude session on this machine; in
+///  that session's inbox, not yet read by its Claude — a [Cross-session delivery notice] follows
+///  if that session holds it (usually a different permission mode) or refuses it)","msg_id":"<uuid>"}
+/// ```
+///
+/// `success: true` with `in that session's inbox, not yet read` is a **delivered** receipt: the
+/// message was accepted into the target's inbox. "Not yet read" is the NORMAL state for a peer
+/// that has not taken a turn since, and reading it as a failure made Jack re-send an identical
+/// message in a loop while the replies sat in its own transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficialReceipt {
+    /// `success: true`, queued in the target's inbox — DELIVERED (it is waiting to be read).
+    Queued,
+    /// `success: true` without the queued phrase — accepted, though the state is not spelled out.
+    Accepted,
+    /// `success: false` — an explicit refusal. The ONE shape that is a failed delivery.
+    Refused,
+}
+
+/// Read one line as the official runtime's send receipt, or `None` when it is not one (#844).
+///
+/// Recognition is narrow so a message frame is never mistaken for a receipt: the object must
+/// carry a boolean `success`, which no [`OfficialEnvelope`] does. Everything else returns `None`.
+///
+/// Only an explicit `success: false` is [`OfficialReceipt::Refused`]. This is the whole point of
+/// the type: a `true` receipt means the bytes are in the target's inbox and re-sending them is a
+/// duplicate, so the caller must not treat "not yet read" as failure.
+#[must_use]
+pub fn parse_receipt(line: &str) -> Option<OfficialReceipt> {
+    let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    match value.get(RECEIPT_SUCCESS)?.as_bool()? {
+        false => Some(OfficialReceipt::Refused),
+        true => {
+            let text = value.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            if text.contains(RECEIPT_QUEUED) {
+                Some(OfficialReceipt::Queued)
+            } else {
+                Some(OfficialReceipt::Accepted)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +449,57 @@ mod tests {
              (inert; no action requested)."
         );
         assert!(!got.body.contains(RELAY_NOTICE));
+    }
+
+    /// #844: the receipt a REAL official send answers with. Verbatim from the 2026-12-07 session
+    /// (`2cb4fa14`): `success: true` plus "in that session's inbox, not yet read". That phrase is
+    /// the normal state of a peer that has not taken a turn yet, and reading it as failure is what
+    /// put Jack in a resend loop.
+    #[test]
+    fn a_queued_send_receipt_is_delivered() {
+        let wire = concat!(
+            r#"{"success":true,"message":"“Answer six questions” → some-peer (another Claude session on this machine; "#,
+            r#"it is also connected via Remote Control; in that session's inbox, not yet read by its Claude — "#,
+            r#"a [Cross-session delivery notice] follows if that session holds it (usually a different permission mode) or refuses it)","#,
+            r#""display":"“Answer six questions” → sent to some-peer","msg_id":"5c04eaac-a415-428c-96d1-97794744506b"}"#
+        );
+        assert_eq!(parse_receipt(wire), Some(OfficialReceipt::Queued));
+    }
+
+    /// Only an explicit `success:false` is a refusal — the one shape allowed to drive a re-send.
+    #[test]
+    fn only_an_explicit_failure_is_a_refusal() {
+        assert_eq!(
+            parse_receipt(r#"{"success":false,"message":"no such session"}"#),
+            Some(OfficialReceipt::Refused)
+        );
+        // A success with wording this build has never seen is still an acceptance, not a failure.
+        assert_eq!(
+            parse_receipt(r#"{"success":true,"message":"→ peer"}"#),
+            Some(OfficialReceipt::Accepted)
+        );
+    }
+
+    /// Narrow recognition: a message envelope has no `success`, so it is never read as a receipt
+    /// (and vice versa), and junk is `None` rather than a guess.
+    #[test]
+    fn a_receipt_is_recognised_only_by_its_boolean_success() {
+        assert!(parse_receipt(r#"{"type":"receipt","status":"delivered"}"#).is_none());
+        assert!(parse_receipt(r#"not json"#).is_none());
+        assert!(
+            parse_receipt(r#"{"success":"yes"}"#).is_none(),
+            "non-boolean success"
+        );
+        assert!(parse_receipt(r#"{"message":"no success key"}"#).is_none());
+    }
+
+    /// The two directions stay disjoint: the queue receipt must still not parse as an envelope,
+    /// which is the whole reason `Frame::parse` rejected it.
+    #[test]
+    fn a_receipt_is_not_an_envelope_and_an_envelope_is_not_a_receipt() {
+        let receipt = r#"{"success":true,"message":"in that session's inbox, not yet read"}"#;
+        assert!(parse_inbound(receipt).is_none());
+        let wire = envelope("uds:/a.sock", "me", FROM_MODE_BYPASS, "hi").to_wire();
+        assert!(parse_receipt(&String::from_utf8_lossy(&wire)).is_none());
     }
 }
