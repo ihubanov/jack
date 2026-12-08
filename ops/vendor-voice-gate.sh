@@ -84,6 +84,17 @@ ALLOW_STR+=$'claude-plugin\tplugin-format manifest directory name — a name in 
 # same class-5 kind as `claude-plugin`. The sibling SOURCE gate excuses the same line for the same
 # reason (ops/publish-voice-allow.txt), so the two gates cannot disagree about this one literal.
 ALLOW_STR+=$'claude-code\ttool-name namespace of a third-party MCP server — compared against by the auto-dispatch pre-filter, never emitted (class 5)\n'
+# THE AGENT LABEL Jack hands to herdr and installs its kind file under (#853). herdr's `Agent` enum
+# and `lookup_agent` have NO `jack` arm, so a pane that advertises `HERDR_AGENT=jack` is detected as
+# nothing at all and a file at `jack.toml` is never read. The name is therefore the vendor's, not a
+# choice: it is EXPORTED to the child (`command.env("HERDR_AGENT", "claude")`) and is the filename
+# herdr's own `override_path` resolves. It also leaks into `--help` as the `--label` default, which
+# is the one place it is genuinely emitted — so it is a class-5 external name that happens to be
+# visible, the same footing as `.claude` below (a name in a path the user is shown), not vendor voice.
+# BARE, not `claude.toml`/`HERDR_AGENT`: the literal the compiler stores is the 6-byte label alone
+# (`strings` emitted it glued as `claudejack:`), and mask() is a SUBSTRING delete, so a longer
+# spelling would not cover the emitted form.
+ALLOW_STR+=$'claude\therdr agent label the launcher EXPORTS and installs the kind file under — herdr has no `jack` arm, so the vendor spelling is forced (#853 class 5)\n'
 # A PLUGIN-ROOT ENV-VAR NAME — the same class-5 kind as `claude-plugin`, one level down: not a path
 # the loader opens but the NAME of the variable a plugin's own manifest addresses its scripts with.
 # Jack never prints it. It (a) expands `$CLAUDE_PLUGIN_ROOT`/`${CLAUDE_PLUGIN_ROOT}` inside a hook
@@ -263,11 +274,15 @@ do_self_test() {
   }
   make_bin() {  # $1 = path ; $2 = variant (clean|vendor-banner|allows-egress|mixed)
     local help='Jack - a command-line coding agent'
-    [ "${2:-}" = vendor-banner ] && help='Jack, a fork of Claude Code'
+    # The banner is planted with an `anthropic-` token, not the historical `Claude Code`: since #853
+    # the allowlist carries a BARE `claude` (the agent label the binary really embeds), and mask() is
+    # a substring delete, so it also masks every `claude*` spelling. An `anthropic` survivor keeps
+    # this arm biting instead of passing on a token nothing extracts any more.
+    [ "${2:-}" = vendor-banner ] && help='Jack, a fork of anthropic-agents'
     # mixed: ONE line holding a FORBIDDEN vendor token AND an ALLOWLISTED one. The pointer the
     # per-occurrence mechanism has to get right: the forbidden token is RED, the allowlisted
     # `anthropic-version` on the same line must NOT excuse it (nor leak into the report).
-    [ "${2:-}" = mixed ] && help='claude-forbidden anthropic-version'
+    [ "${2:-}" = mixed ] && help='anthropic-forbidden anthropic-version'
     local wf='{"content":"[local-only] Blocked outbound call","data":null,"status":"error","tool":"WebFetch"}'
     [ "${2:-}" = allows-egress ] && wf='{"content":"ok","data":null,"status":"ok","tool":"WebFetch"}'
     {
@@ -275,7 +290,7 @@ do_self_test() {
       # allowlisted tokens as bare words inside a never-called function -> their own strings
       printf 'unused_tokens() {\n'
       _tokens "$ALLOW_STR"
-      [ "${2:-}" = reserved ] && printf 'claudecode/toolUseId\n'
+      [ "${2:-}" = reserved ] && printf 'anthropic_code_version\n'
       printf '}\n'
       printf 'case "${1:-}" in\n'
       printf '  --help) printf "%%s\\n" %s ; exit 0 ;;\n' "'$help'"
@@ -313,7 +328,7 @@ do_self_test() {
   #    OCCURRENCE (`Claude`), not the whole merged line.
   if out="$(run "$tmp/bin-vb" "$tmp/clean")"; then
     bad "vendor-banner: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -qi 'A/vendor-in-binary: Claude'; then
+  elif printf '%s' "$out" | grep -qi 'A/vendor-in-binary: anthropic-agents'; then
     ok "vendor-banner RED — $(printf '%s' "$out" | grep -m1 'A/vendor-in-binary' | cut -c1-90)"
   else
     bad "vendor-banner: RED for the WRONG reason: $out"
@@ -348,9 +363,9 @@ do_self_test() {
 
   # 6. a former "reserved" interop key is NO LONGER allowlisted -> RED (operator ruled it in, 52ea409)
   if out="$(run "$tmp/bin-res" "$tmp/clean")"; then
-    bad "reserved-key: expected RED (claudecode/toolUseId is no longer allowlisted), got GREEN"
+    bad "reserved-key: expected RED (anthropic_code_version is not allowlisted), got GREEN"
   elif printf '%s' "$out" | grep -q 'A/vendor-in-binary'; then
-    ok "reserved-key RED — claudecode/toolUseId is no longer allowlisted; it is a vendor name like any other"
+    ok "reserved-key RED — a bare-form reserved key is not allowlisted; it is a vendor name like any other"
   else
     bad "reserved-key: RED for the WRONG reason: $out"
   fi
@@ -369,7 +384,7 @@ do_self_test() {
   #     token that merely CONTAINED an allowlisted one was erased by the substring removal.
   if out="$(run "$tmp/bin-mixed" "$tmp/clean")"; then
     bad "mixed-token line: expected RED, got GREEN: $out"
-  elif printf '%s' "$out" | grep -q 'A/vendor-in-binary: claude-forbidden' \
+  elif printf '%s' "$out" | grep -q 'A/vendor-in-binary: anthropic-forbidden' \
     && ! printf '%s' "$out" | grep -q 'anthropic-version'; then
     ok "per-occurrence: a line with a forbidden token AND an allowlisted one is RED for the forbidden token, not excused by the allowlisted one — $(printf '%s' "$out" | grep -m1 'A/vendor-in-binary')"
   else
