@@ -2017,6 +2017,30 @@ windows-msvc-check:
     # which toolchain and target actually ran, so image drift would be undetectable after
     # the fact. A green here then means "compiled for msvc", not merely "a job exited 0".
     - rustc --version
+    # #861: the workspace now has C dependencies — `rusqlite`(bundled) and `sqlite-vec` — and BOTH
+    # compile a `.c` through cc-rs. With no `CC_<target>` set, cc-rs falls back to the HOST `cc`,
+    # and this runner is arm64: an aarch64 gcc given `-m64` for an msvc target answers
+    # `unrecognized command-line option '-m64'` and the job dies in a build script, not in Rust
+    # (job 351756). So a real cross compiler is required, exactly as `scripts/release.sh` already
+    # requires `musl-gcc` for the musl shapes.
+    #
+    # `mingw-w64`'s `gcc` rather than `clang-cl`: it is a plain apt package (no MSVC install), and
+    # cc-rs already treats a set `CC_<target>` as authoritative and stops reaching for a toolchain
+    # of its own. `llvm-ar` rather than the mingw `ar` because cc-rs drives the archiver with MSVC
+    # syntax (`-out:`, `-nologo`), which GNU ar rejects — proven both ways on the Jetson before
+    # either was written here.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 llvm
+    - |
+      # Named resolution BEFORE cargo: an image that stopped shipping either tool would otherwise
+      # degrade to the host compiler and fail with the confusing cc-rs error this fix exists for.
+      for t in x86_64-w64-mingw32-gcc llvm-ar; do
+        command -v "$t" >/dev/null || { echo "cross C tool '$t' is missing — the msvc arms cannot be graded (#861)"; exit 1; }
+      done
+      x86_64-w64-mingw32-gcc --version | head -1
+      llvm-ar --version | head -1
+      export CC_x86_64_pc_windows_msvc=x86_64-w64-mingw32-gcc
+      export AR_x86_64_pc_windows_msvc=llvm-ar
+      echo "cross cc: $CC_x86_64_pc_windows_msvc / ar: $AR_x86_64_pc_windows_msvc"
     - rustup target add x86_64-pc-windows-msvc
     - rustup target list --installed
     - rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc' || { echo "msvc target std is not installed — this row cannot grade the windows arms (#374)"; exit 1; }
