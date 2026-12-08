@@ -183,7 +183,7 @@ has_hits() {
 # workflow rewritten into a supplier-free sense), and SAGE's child env names changed UPSTREAM so no
 # external contract depends on the word. Until then `vendor` stays out, and the self-test keeps a
 # `vendor-neutral prose` GREEN control so a later lane cannot add it silently.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)|jetson-agx-orin|fdef-mac-mini|gitlab[[:space:]._-]*runner|gitlab-ci\.yml:[0-9]|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)|kaiv2|demobaza|dreamteam|beast-sage'
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)|jetson-agx-orin|fdef-|kai-|gitlab[[:space:]._-]*runner|gitlab-ci\.yml:[0-9]|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)|kaiv2|demobaza|dreamteam|beast-sage'
 
 # #588 — a file above this size is scanned for its FIRST match only (see the SCOPE note above).
 VOICE_MAX_BYTES=8388608
@@ -711,6 +711,7 @@ do_self_test() {
   for t_case in \
     'a.rs|// Measured on jetson-agx-orin at `0ed5cb571`.|operator host (arm64 CI host)|jetson-agx-orin' \
     'b.rs|// runner `fdef-mac-mini` (`macos-arm64`), `status=failed`.|operator host (macOS CI runner)|fdef-mac-mini' \
+    'b2.rs|const CMD: &str = "H=FDEF-kai-base-camp-AD\\n\\.|operator host, UPPERCASE + different suffix (case-blind family match)|fdef-' \
     'c.rs|// Runner 6 (`fdef-mac-mini`, GitLab Runner 18.11, SHELL executor, darwin/arm64).|"GitLab Runner 6"|gitlab[[:space:]._-]*runner' \
     'd.rs|// the macOS arm64 runner (`.gitlab-ci.yml:1911`).|`.gitlab-ci.yml:NNNN` comment ref|gitlab-ci\.yml:[0-9]' \
     'e.rs|//! Ivo'"'"'s rule: Jack never answers from cut information.|the operator'"'"'s name|ivo' \
@@ -736,6 +737,7 @@ do_self_test() {
   # resembles a term. Each MUST stay GREEN.
   for t_line in \
     '// Measured on an arm64 CI host at `0ed5cb571`.' \
+    '        const CMD: &str = "H=build-host-1\\n\\.' \
     '// Runner 6 on a macOS CI runner, SHELL executor, darwin/arm64.' \
     '//! The operator'"'"'s rule: Jack never answers from cut information.' \
     '// The measured failure (issue #768, a downstream deployment'"'"'s `pptp-fix` fleet).' \

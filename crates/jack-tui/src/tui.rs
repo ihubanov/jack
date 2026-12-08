@@ -11917,7 +11917,7 @@ mod tests {
         // The operator's own report, plus the shape they were writing: a heredoc. Flattened, the
         // first two lines read as one command (`.../data/isiran` + `rm -f` becoming the bogus
         // `/data/isiranrm -f`), which is the whole defect.
-        const CMD: &str = "H=FDEF-kai-base-camp-AD\n\
+        const CMD: &str = "H=build-host-1\n\
             timeout 120 ssh -o BatchMode=yes isiran-builder \\\n\
             'cd /data/isiran && rm -f state/stop; rm -rf state/claims state/active'\n\
             cat > /tmp/notes.md <<'EOF'\n\
@@ -11938,7 +11938,7 @@ mod tests {
             // Each line that survives the row cap must START its own row: on one flattened row the
             // first would run into the second with no separator at all.
             for line in [
-                "H=FDEF-kai-base-camp-AD",
+                "H=build-host-1",
                 "timeout 120 ssh",
                 "cd /data/isiran",
             ] {

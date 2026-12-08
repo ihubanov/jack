@@ -20300,7 +20300,7 @@ fn gate159_a_running_command_is_separated_from_its_output_by_a_labelled_divider(
     // The trailing `sleep` is the headroom: the gate spends a flat 8s in its dump loop BEFORE it
     // starts waiting, so the command has to outlive that plus the wait. At 15s a cold runner could
     // tear the card down underneath the read and fail on a card that had actually been right.
-    let cmd = "H=FDEF-live-832\n\
+    let cmd = "H=build-host-1\n\
                echo OUT_'832_DISTINCT'\n\
                rm -f state/stop\n\
                cat > /tmp/n832 <<'EOF'\n\
