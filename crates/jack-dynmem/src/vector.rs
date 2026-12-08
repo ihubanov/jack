@@ -1,8 +1,9 @@
 //! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
 //!
 //! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
-//! per line) and the **index** loads into memory; brute-force cosine is milliseconds at transcript
-//! scale. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
+//! per line) and the **index** loads into memory. The default backend ranks by brute-force cosine,
+//! milliseconds at transcript scale; the optional SQLite backend (#861) ranks from its own FTS5 and
+//! `vec0` indexes instead, which is what the scale finding asks for. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
 //! is fully unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never
 //! thrown.
 //!
@@ -214,6 +215,13 @@ struct MetaInterner {
 /// (a couple of session ids and roles) with room to spare, not to index a per-row-unique store.
 const META_INTERN_CAP: usize = 256;
 
+/// #861: how many rows the index is asked for, per signal, per query. The pool is a multiple of the
+/// requested `k` because the scope and namespace filters below can veto most of it — a session
+/// scoped recall in a store holding many sessions would otherwise be handed a pool of other
+/// sessions' rows — with a floor so small `k` still has room to be filtered.
+const INDEX_POOL_FACTOR: usize = 8;
+const INDEX_POOL_MIN: usize = 64;
+
 impl MetaInterner {
     fn new() -> Self {
         Self { table: Vec::new() }
@@ -395,6 +403,10 @@ pub struct VectorStore {
     /// It is a path handle, not a live connection: a connection opened per operation keeps this
     /// struct `Clone` and pins nothing across a session.
     db: Option<crate::sqlite::Database>,
+    /// #862: `rowid` → resident index, for resolving the index's own hits (FTS5 and `vec0` both
+    /// answer in rowids) back to a [`Chunk`]. Empty on the JSONL backend, which ranks every candidate
+    /// directly and so never needs the reverse lookup.
+    by_rowid: HashMap<u64, usize>,
 }
 
 impl VectorStore {
@@ -513,6 +525,7 @@ pub fn open_vector_store_with(
         chunks: Vec::new(),
         stats: CorpusStats::new(),
         db: None,
+        by_rowid: HashMap::new(),
     };
     // #861: the backend switch. `sqlite` loads the index (migrating an existing chunks.jsonl into it
     // once, idempotently) and falls back to the JSONL load below — with ONE notice — when the index
@@ -584,9 +597,15 @@ impl VectorStore {
                         .into_owned();
                     self.stats.replace_doc(held, &old_text, &row.text);
                     self.chunks[held] = chunk;
+                    // Re-point the superseded row's own key: its rowid is the one this row now
+                    // carries. A stale entry for the old rowid would resolve to a row whose
+                    // locator no longer reads it.
+                    self.by_rowid.retain(|_, idx| *idx != held);
+                    self.by_rowid.insert(rowid, held);
                 }
                 None => {
                     self.stats.add_doc(&row.text);
+                    self.by_rowid.insert(rowid, self.chunks.len());
                     self.chunks.push(chunk);
                 }
             }
@@ -806,6 +825,9 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
         )?,
     };
     store.stats.add_doc(&text);
+    if let Some(rowid) = chunk.rowid_of() {
+        store.by_rowid.insert(rowid, store.chunks.len());
+    }
     store.chunks.push(chunk);
     Ok(())
 }
@@ -971,6 +993,13 @@ pub fn size(store: &VectorStore) -> usize {
 /// fused by RRF. Returns the top hits, best first, each with its text fetched from disk. An empty
 /// store → empty.
 ///
+/// The two signals are the same on both backends; only their *source* differs. The flat store scans
+/// every candidate and streams its text to score it (#574). The sqlite store asks its own indexes
+/// instead — FTS5 for the sparse half, a `vec0` KNN for the dense one — and touches the text of the
+/// `k` hits alone (`index_rank`). Ranking, scoping and the namespace rule are shared code either
+/// way, so the backends agree on the result (`the_index_ranks_like_the_flat_store`) while the index
+/// does the work a scan used to.
+///
 /// When `query` is `None` (the embedding could not be produced — config absent, endpoint
 /// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather
 /// than returning nothing: the embedding tier fails open, it never fails the turn.
@@ -1044,40 +1073,58 @@ pub fn search_scoped<'a>(
             ChunkText::Rowid(rowid) => store.db.as_ref()?.text(*rowid).ok().flatten(),
         }
     };
-    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
-    let sparse: Vec<f64> = candidates
-        .iter()
-        .map(|&i| match read(&mut handle, &chunks[i]) {
-            Some(text) => bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)),
-            None => 0.0,
-        })
-        .collect();
-    let order = match query {
-        Some(q) => {
-            // Only a vector whose namespace is the query's model may be compared. A wildcard
-            // (NULL-namespace) row is rankable, but its vector is unattributable: score it as the
-            // worst possible so it can only ever rank on its text.
-            let dense: Vec<f64> = candidates
+    // #861: with an index, each candidate source is ONE query against it instead of a scan plus a
+    // text stream per candidate. Ranking itself does not change — the same RRF over the same two
+    // signals, under the same eligibility and namespace rules — so only the *sources* differ, and
+    // the result of a fused ranking is the same ranking. `None` means the index nominated nothing
+    // (no `vec0` table at this width, or no FTS match) and the scan below answers exactly as it did
+    // before this backend existed.
+    let ranked: Vec<usize> = match store
+        .db
+        .as_ref()
+        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible))
+    {
+        Some(ranked) => ranked,
+        None => {
+            let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
+            let sparse: Vec<f64> = candidates
                 .iter()
-                .map(|&i| {
-                    if dense_comparable(&chunks[i], q) {
-                        cosine(q.vec, &chunks[i].vec)
-                    } else {
-                        f64::NEG_INFINITY
-                    }
+                .map(|&i| match read(&mut handle, &chunks[i]) {
+                    Some(text) => bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)),
+                    None => 0.0,
                 })
                 .collect();
-            rrf_fuse_scores(&dense, &sparse, RRF_K0)
+            let order = match query {
+                Some(q) => {
+                    // Only a vector whose namespace is the query's model may be compared. A wildcard
+                    // (NULL-namespace) row is rankable, but its vector is unattributable: score it as
+                    // the worst possible so it can only ever rank on its text.
+                    let dense: Vec<f64> = candidates
+                        .iter()
+                        .map(|&i| {
+                            if dense_comparable(&chunks[i], q) {
+                                cosine(q.vec, &chunks[i].vec)
+                            } else {
+                                f64::NEG_INFINITY
+                            }
+                        })
+                        .collect();
+                    rrf_fuse_scores(&dense, &sparse, RRF_K0)
+                }
+                // The degradation path: no embedding ⇒ rank by the sparse (token-overlap) signal.
+                // A best-first *index order* over the candidates — `order_desc`, NOT `ranks_desc`,
+                // which returns the inverse (rank-per-index) and would scramble the result (#240).
+                None => order_desc(&sparse),
+            };
+            order
+                .into_iter()
+                .filter_map(|j| candidates.get(j).copied())
+                .collect()
         }
-        // The degradation path: no embedding ⇒ rank by the sparse (token-overlap) signal.
-        // A best-first *index order* over the candidates — `order_desc`, NOT `ranks_desc`, which
-        // returns the inverse (rank-per-index) and would scramble the result (#240).
-        None => order_desc(&sparse),
     };
-    order
+    ranked
         .into_iter()
         .take(k)
-        .filter_map(|j| candidates.get(j).copied())
         .map(|i| {
             let chunk = &chunks[i];
             // Fetch the text for this returned hit alone (#574). An unreadable range yields an empty
@@ -1090,6 +1137,96 @@ pub fn search_scoped<'a>(
             SearchHit { chunk, text }
         })
         .collect()
+}
+
+/// #861: the ranked chunk indices for one query, taken from the index rather than by scanning.
+///
+/// The two signals are the index's own — FTS5's `bm25` ordering for the sparse half, a `vec0` KNN
+/// for the dense one. Both answer in rowids and are resolved through [`VectorStore::by_rowid`],
+/// then narrowed by exactly the rules the scan already applied (`eligible`, the caller's scope, and
+/// the #227 namespace rule), so the fusion sees the pool the scan would have seen without touching
+/// a row neither signal nominated.
+///
+/// `None` when the index nominated nothing at all: the caller then falls back to the scan, which is
+/// how a query whose terms match no FTS token — or a store with no `vec0` table at this width — still
+/// answers instead of returning empty.
+#[must_use]
+fn index_rank(
+    store: &VectorStore,
+    db: &crate::sqlite::Database,
+    query: Option<QueryVector<'_>>,
+    query_text: &str,
+    k: usize,
+    eligible: &impl Fn(&Chunk) -> bool,
+) -> Option<Vec<usize>> {
+    let chunks = &store.chunks;
+    let pool = k.saturating_mul(INDEX_POOL_FACTOR).max(INDEX_POOL_MIN);
+    let resolve = |hits: Vec<(u64, f64)>| -> Vec<usize> {
+        hits.into_iter()
+            .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
+            .collect()
+    };
+    // The sparse half, kept in the index's own rank order. `in_namespace` is applied here rather
+    // than in SQL because it admits the NULL-namespace wildcard, which the dense KNN excludes.
+    let sparse: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
+        .into_iter()
+        .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
+        .collect();
+    // The dense half, restricted in SQL to the query's own space and re-checked here, because only
+    // a same-space, same-width, non-empty vector may be compared (#227).
+    let dense: Vec<(usize, f64)> = match query {
+        Some(q) => {
+            let space = crate::embed::canonical_namespace(q.model);
+            db.knn(q.vec, Some(&space), pool)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(rowid, distance)| store.by_rowid.get(&rowid).map(|&i| (i, distance)))
+                .filter(|(i, _)| eligible(&chunks[*i]) && dense_comparable(&chunks[*i], q))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    if sparse.is_empty() && dense.is_empty() {
+        return None;
+    }
+    // One aligned index space for the fusion — the union, dense first. A row the dense signal
+    // nominated but FTS did not ranks last on the sparse side; the mirror case scores
+    // `NEG_INFINITY` dense, which is what an uncomparable vector already scores.
+    let mut rows: Vec<usize> = Vec::with_capacity(sparse.len() + dense.len());
+    for &i in dense.iter().map(|(i, _)| i).chain(sparse.iter()) {
+        if !rows.contains(&i) {
+            rows.push(i);
+        }
+    }
+    let sparse_rank: HashMap<usize, f64> = sparse
+        .iter()
+        .enumerate()
+        .map(|(rank, &i)| (i, rank as f64))
+        .collect();
+    let dense_score: HashMap<usize, f64> = dense.iter().copied().collect();
+    let worst_sparse = sparse.len() as f64;
+    // Higher is better on both sides, as `rrf_fuse_scores` requires: the sparse rank is negated so
+    // rank 0 is the best, and `vec0`'s distance is flipped back into a similarity.
+    let sparse_scores: Vec<f64> = rows
+        .iter()
+        .map(|i| sparse_rank.get(i).map_or(-worst_sparse, |r| -r))
+        .collect();
+    let dense_scores: Vec<f64> = rows
+        .iter()
+        .map(|i| dense_score.get(i).map_or(f64::NEG_INFINITY, |d| 1.0 - d))
+        .collect();
+    let order = match query {
+        Some(_) => rrf_fuse_scores(&dense_scores, &sparse_scores, RRF_K0),
+        // The degradation path: no embedding ⇒ the sparse signal alone, best first — `order_desc`
+        // over the scores, not `ranks_desc` (#240).
+        None => order_desc(&sparse_scores),
+    };
+    Some(
+        order
+            .into_iter()
+            .filter_map(|j| rows.get(j).copied())
+            .collect(),
+    )
 }
 
 /// A chunk's namespace — the model that produced its vector. `None` (or a blank string) means
@@ -1290,6 +1427,92 @@ mod tests {
             "tabs",
             "the lexically matching chunk wins on the sparse signal"
         );
+    }
+
+    /// #861: a sqlite-backed store must rank through the INDEX, and produce the ranking the flat
+    /// store produces — the two candidate sources (FTS5, `vec0`) may only change where the signals
+    /// come from, never the fusion, the scoping or the namespace rule.
+    #[test]
+    fn the_index_ranks_like_the_flat_store() {
+        let build = |d: &Path, sqlite: bool| -> VectorStore {
+            let mut s = if sqlite {
+                open_vector_store_with(d, crate::sqlite::Backend::Sqlite)
+            } else {
+                open_vector_store(d)
+            };
+            assert_eq!(s.db.is_some(), sqlite, "the backend under test");
+            add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
+            add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
+            add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
+            s
+        };
+        let q = [1.0f32, 0.0];
+        let query = Some(QueryVector {
+            vec: &q,
+            model: TEST_MODEL,
+        });
+        let ids = |s: &VectorStore| -> Vec<String> {
+            search(s, query, "convention tabs", 3)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect()
+        };
+        let flat = build(&tmpdir("idx-vs-flat"), false);
+        let indexed = build(&tmpdir("idx-vs-idx"), true);
+        assert_eq!(
+            ids(&indexed),
+            ids(&flat),
+            "the index must reproduce the flat ranking, hits and order both"
+        );
+        // The hit TEXT must survive the rowid locator — a hit whose text came back empty would
+        // still match on ids alone.
+        let hits = search(&indexed, query, "convention tabs", 3);
+        assert!(
+            hits.iter().all(|h| !h.text.is_empty()),
+            "every indexed hit must carry its text"
+        );
+    }
+
+    /// #861: the index path is still scoped. A session filter must narrow the pool the index
+    /// nominates, not merely the rows after it.
+    #[test]
+    fn indexed_search_respects_the_scope() {
+        let d = tmpdir("idx-scope");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(&mut s, mk("mine", "tabs tabs convention", vec![])).unwrap();
+        add_chunk(&mut s, mk("theirs", "tabs tabs convention", vec![])).unwrap();
+        // `mk` carries no session meta; scope by id, which is all the predicate sees.
+        let hits: Vec<String> = search_scoped(&s, None, "convention", 5, |c| c.id == "mine")
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        assert_eq!(hits, vec!["mine".to_string()]);
+    }
+
+    /// #861: a query whose terms match no token must still be answered from the index by its dense
+    /// signal, rather than collapsing to empty because FTS nominated nothing.
+    #[test]
+    fn indexed_search_answers_a_query_fts_cannot_match() {
+        let d = tmpdir("idx-nomatch");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(
+            &mut s,
+            mk("a", "completely different words", vec![1.0, 0.0]),
+        )
+        .unwrap();
+        add_chunk(&mut s, mk("b", "other text entirely", vec![0.0, 1.0])).unwrap();
+        let q = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "zzz-no-such-token",
+            2,
+        );
+        assert_eq!(hits.len(), 2, "the dense signal alone must still answer");
+        assert_eq!(hits[0].id(), "a", "nearest vector first");
     }
 
     /// #240: the no-embedding (degraded) path must return chunks **best-first**, not scrambled.
