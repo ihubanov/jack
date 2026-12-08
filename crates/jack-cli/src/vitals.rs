@@ -279,7 +279,12 @@ impl Expectation {
     #[must_use]
     pub fn fix(self) -> Option<&'static str> {
         match self {
-            Self::NodeReachable => Some("start or repoint the node with JACK_SAGE_URL"),
+            // #854: the opt-out is named here because a host with no user session bus is the case
+            // where starting the node keeps failing and no other surface suggests the switch.
+            Self::NodeReachable => Some(
+                "start or repoint the node with JACK_SAGE_URL; on a host with no user systemd bus \
+                 (WSL2 with systemd off, a container) set JACK_SAGE_NODE_NO_SCOPE=1",
+            ),
             Self::EmbedderAnswers => Some(
                 "point JACK_EMBED_URL/JACK_EMBED_MODEL at the embedder the store was built with",
             ),
