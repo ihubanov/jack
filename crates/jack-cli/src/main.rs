@@ -2257,8 +2257,8 @@ async fn run(cli: Cli) -> ExitCode {
     // Resolve the session *before* any model call, so the observed argument-error contract
     // (spec session-store §6) holds without a provider: a bad `--resume`/`--session-id` exits 1
     // with its diagnostic on stderr and empty stdout.
-    let plan = match session_plan(&cli) {
-        Ok(plan) => plan,
+    let (plan, resume_name) = match session_plan(&cli) {
+        Ok(resolved) => resolved,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::from(1);
@@ -2423,6 +2423,8 @@ async fn run(cli: Cli) -> ExitCode {
                 // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
                 // malformed id; `session_plan` above has already treated it as a fresh session.
                 cli.resume.as_deref().is_some_and(str::is_empty),
+                // #870 item 4: a non-UUID `--resume` value, resolved once the terminal exists.
+                resume_name.as_deref(),
             )
             .await;
         }
@@ -2431,6 +2433,7 @@ async fn run(cli: Cli) -> ExitCode {
             let _ = (
                 &permission_mode,
                 &plan,
+                &resume_name,
                 skip_permissions,
                 &cli.add_dir,
                 &cli.allowed_tools,
@@ -2730,24 +2733,38 @@ fn resolved_effort(cli: &Cli) -> String {
 /// (spec session-store §6). The store's home is `JACK_CONFIG_DIR` else `$HOME/.jack`; if no home
 /// can be resolved, a cwd-rooted store is used (the plan is
 /// still valid, it just cannot be persisted).
-fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionError> {
+fn session_plan(
+    cli: &Cli,
+) -> Result<(SessionPlan, Option<String>), jack_core::session::SessionError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let store =
         SessionStore::from_env(cwd.clone()).unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd));
-    resolve_session(
+    // #693: a BARE `--resume` (`Some("")`, see the arg's `default_missing_value`) is not a
+    // malformed id — it asks for the picker. Resolution starts a fresh session, and the interactive
+    // path raises the picker over this folder once the terminal is up. A session id is never
+    // empty, so this cannot swallow a real resume.
+    let resume = cli.resume.clone().filter(|id| !id.is_empty());
+    // #870 item 4: on the INTERACTIVE path a non-UUID `--resume` value is a session NAME (or a
+    // title the picker would have shown), not a malformed id. The refusal is reproduced
+    // byte-for-byte for `-p` — its own sentence names `--print`, and that fixture pins it — so
+    // only the TUI hands the value on: `resolve_session` starts a fresh session and the name
+    // comes back beside the plan for the renderer to resolve (a match resumes the newest such
+    // session; no match opens the picker filtered by the word).
+    let as_name = resume
+        .as_deref()
+        .filter(|value| !jack_core::session::is_valid_session_id(value))
+        .filter(|_| runs_interactive(cli));
+    let plan = resolve_session(
         &store,
         &SessionOptions {
-            // #693: a BARE `--resume` (`Some("")`, see the arg's `default_missing_value`) is not
-            // a malformed id — it asks for the picker. Resolution starts a fresh session, and the
-            // interactive path raises the picker over this folder once the terminal is up. A
-            // session id is never empty, so this cannot swallow a real resume.
-            resume: cli.resume.clone().filter(|id| !id.is_empty()),
+            resume: resume.clone().filter(|_| as_name.is_none()),
             continue_: cli.continue_,
             session_id: cli.session_id.clone(),
             fork: cli.fork_session,
             persist: !cli.no_session_persistence,
         },
-    )
+    )?;
+    Ok((plan, as_name.map(str::to_string)))
 }
 
 /// Jack's own single-tool test surface (#46): run one built-in tool and print its outcome as one
