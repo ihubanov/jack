@@ -600,6 +600,21 @@ pub const JUDGE_COLD_TIMEOUT_MS_KEYS: &[&str] = &["JACK_JUDGE_COLD_TIMEOUT_MS"];
 /// Jack's own name (#153 class 2): the operator's original opt-out is renamed to Jack's namespace
 /// on the port, exactly as `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
 pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
+
+/// The env name for the dynmem **store backend** switch (#861): `JACK_DYNMEM_STORE`.
+///
+/// `sqlite` opens the indexed `<config_home>/dynmem/index.sqlite`; `jsonl` (or absent/empty, or any
+/// unrecognised value) keeps the flat `chunks.jsonl`. **`jsonl` is the default** until the A/B on the
+/// operator's real store passes, so this ships opt-in like every other behaviour change and the
+/// default flips in a later change, not this one.
+///
+/// Only the *backend* is switched: the JSONL transcripts under `projects/` stay the source of truth
+/// either way, so a sqlite session writes the same transcripts a jsonl one does and the index is
+/// rebuildable (`jack dynmem reindex`).
+///
+/// A store that fails to open is not a session failure: the open falls back to `jsonl` with one
+/// notice, which is the same fail-open posture the rest of the tier takes.
+pub const DYNMEM_STORE_KEYS: &[&str] = &["JACK_DYNMEM_STORE"];
 /// The env name for the provider **output token cap**: `JACK_MAX_OUTPUT_TOKENS`.
 ///
 /// This is the `max_tokens` ceiling Jack puts on every model request, and the number it hands the
@@ -2064,6 +2079,7 @@ mod tests {
             // #735: the cold judge window. Jack's own name like every other knob.
             JUDGE_COLD_TIMEOUT_MS_KEYS,
             DYNMEM_SCOPE_KEYS,
+            DYNMEM_STORE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,
             DYN_MEM_SUFFICIENCY_GATE_KEYS,

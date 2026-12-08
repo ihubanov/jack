@@ -81,6 +81,10 @@ pub enum ChunkText {
     /// The decoded text held in memory, for a row whose text could not be addressed on disk (a JSON
     /// escape makes it longer in the line than in the string) or whose file cannot be re-read.
     Resident(String),
+    /// #861: the row's SQLite `rowid` — the locator used when the store's backend is
+    /// [`Backend::Sqlite`]. It addresses the text in `index.sqlite` instead of the JSONL file, and is
+    /// what a sqlite-loaded chunk carries in place of [`ChunkText::OnDisk`].
+    Rowid(u64),
 }
 
 /// One stored transcript chunk.
@@ -158,14 +162,26 @@ impl Chunk {
         }
     }
 
+    /// The locator's rowid, when this chunk came from the sqlite backend (#861) — the one update
+    /// path that must keep the locator rather than writing a new one.
+    #[must_use]
+    pub fn rowid_of(&self) -> Option<u64> {
+        match &self.text {
+            ChunkText::Rowid(rowid) => Some(*rowid),
+            _ => None,
+        }
+    }
+
     /// The chunk's text, if this handle can produce it without the file — a [`ChunkText::Pending`]
-    /// or [`ChunkText::Resident`] chunk. An [`ChunkText::OnDisk`] chunk yields `None` here: its
-    /// bytes live in the store file, so read them through [`VectorStore::text`].
+    /// or [`ChunkText::Resident`] chunk. A locator chunk ([`ChunkText::OnDisk`],
+    /// [`ChunkText::Rowid`]) yields `None` here: its bytes live in the store, so read them through
+    /// [`VectorStore::text`].
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match &self.text {
             ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text),
-            ChunkText::OnDisk { .. } => None,
+            // Both locator forms need the store to resolve them.
+            ChunkText::OnDisk { .. } | ChunkText::Rowid(_) => None,
         }
     }
 }
@@ -373,6 +389,12 @@ pub struct VectorStore {
     /// Store-wide BM25 corpus statistics (#574, #220): per-document token lengths, document
     /// frequencies and `n`. Index-aligned with `chunks` — `stats.len[i]` is `chunks[i]`'s length.
     stats: CorpusStats,
+    /// #861: the SQLite index backing this store, when the backend is `sqlite`. `None` is the flat
+    /// JSONL store — the default — and the two are otherwise indistinguishable to a caller.
+    ///
+    /// It is a path handle, not a live connection: a connection opened per operation keeps this
+    /// struct `Clone` and pins nothing across a session.
+    db: Option<crate::sqlite::Database>,
 }
 
 impl VectorStore {
@@ -394,6 +416,24 @@ impl VectorStore {
         match &chunk.text {
             ChunkText::Pending(text) | ChunkText::Resident(text) => Some(Cow::Borrowed(text)),
             ChunkText::OnDisk { off, len } => match read_range(&self.file, *off, *len) {
+                Some(text) => Some(Cow::Owned(text)),
+                None => {
+                    crate::debug::emit(
+                        crate::debug::sink().as_deref(),
+                        &format!("[store] unreadable_text id={}", chunk.id),
+                    );
+                    None
+                }
+            },
+            // #861: the sqlite locator. Nothing is pinned: the read is one indexed lookup on a
+            // per-operation connection. A missing row reads as unreadable text for the same reason an
+            // unreadable range does — the hit is kept and its loss is reported, never dropped.
+            ChunkText::Rowid(rowid) => match self
+                .db
+                .as_ref()
+                .and_then(|db| db.text(*rowid).ok())
+                .flatten()
+            {
                 Some(text) => Some(Cow::Owned(text)),
                 None => {
                     crate::debug::emit(
@@ -453,6 +493,17 @@ fn read_at(f: &mut std::fs::File, off: u64, len: u32) -> Option<String> {
 /// append that this pass resolves.
 #[must_use]
 pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
+    open_vector_store_with(dir, crate::sqlite::Backend::from_env())
+}
+
+/// [`open_vector_store`] with the backend stated instead of read from the environment — the form the
+/// tests drive, so a case cannot be decided by whatever `JACK_DYNMEM_STORE` the runner happens to
+/// carry.
+#[must_use]
+pub fn open_vector_store_with(
+    dir: impl AsRef<Path>,
+    backend: crate::sqlite::Backend,
+) -> VectorStore {
     let dir = dir.as_ref().to_path_buf();
     let file = dir.join("chunks.jsonl");
     let _ = std::fs::create_dir_all(&dir);
@@ -461,52 +512,84 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
         file,
         chunks: Vec::new(),
         stats: CorpusStats::new(),
+        db: None,
     };
-    if let Ok(f) = std::fs::File::open(&store.file) {
-        let mut reader = std::io::BufReader::new(f);
-        let mut line = String::new();
-        // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
-        // one tree instead of parsing ~770 B of it each.
-        let mut metas = MetaInterner::new();
-        // #706: id → row, so a repeated line supersedes instead of appending a second row.
-        let mut ids = IdIndex::default();
-        let mut superseded: usize = 0;
-        // The byte offset of the line about to be read. A line's contents begin at `line_start`
-        // plus however much leading whitespace `trim` removes, which is what makes the recorded
-        // range address the text field and not the indentation before it.
-        let mut line_start: u64 = 0;
-        loop {
-            line.clear();
-            // A read error ends the load: the contract is fail-open, so whatever parsed so far is
-            // kept rather than the store failing to open.
-            let read = match std::io::BufRead::read_line(&mut reader, &mut line) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                let indent = line.len() - line.trim_start().len();
-                let row_start = line_start + indent as u64;
-                if let Some((chunk, text)) = parse_row(trimmed, row_start, &mut metas) {
-                    match ids.claim(&chunk.id, store.chunks.len(), &store.chunks) {
-                        // The later line wins. The row keeps its position, so nothing index-aligned
-                        // has to be rebuilt; only the statistics move to the surviving text.
-                        Some(held) => {
-                            superseded += 1;
-                            let old_text = chunk_text_of(&store, held).unwrap_or_default();
-                            store.stats.replace_doc(held, &old_text, &text);
-                            store.chunks[held] = chunk;
-                        }
-                        None => {
-                            store.stats.add_doc(&text);
-                            store.chunks.push(chunk);
-                        }
+    // #861: the backend switch. `sqlite` loads the index (migrating an existing chunks.jsonl into it
+    // once, idempotently) and falls back to the JSONL load below — with ONE notice — when the index
+    // cannot be opened. `jsonl` (the default) is exactly the old path.
+    if backend == crate::sqlite::Backend::Sqlite {
+        match crate::sqlite::open(&store.dir) {
+            crate::sqlite::Open::Ok(db) => {
+                // #861: migrate the flat store in, once. A JSONL that is not there is not an error —
+                // a fresh sqlite install simply has nothing to import.
+                if let Ok((imported, skipped)) = crate::sqlite::migrate_from_jsonl(&db, &store.file)
+                {
+                    if imported > 0 || skipped > 0 {
+                        crate::debug::emit(
+                            crate::debug::sink().as_deref(),
+                            &format!(
+                                "[store] migrated_jsonl imported={imported} skipped={skipped}"
+                            ),
+                        );
                     }
                 }
-                // else: skip a corrupt line — never let the store fail to open.
+                let loaded = store.load_from(&db);
+                if loaded.is_ok() {
+                    store.db = Some(db);
+                    return store;
+                }
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] index_unreadable err={}", loaded.unwrap_err()),
+                );
             }
-            line_start += read as u64;
+            crate::sqlite::Open::FellBack(notice) => {
+                // The operator must be able to see this without the debug sink being on: the switch
+                // says `sqlite` and they are getting the JSONL store.
+                eprintln!("jack: {notice}");
+            }
+        }
+    }
+    store.load_from_jsonl();
+    store
+}
+
+impl VectorStore {
+    /// #861: fill the resident index from the SQLite store. Text is addressed by rowid, so nothing
+    /// proportional to the text is retained here either.
+    fn load_from(&mut self, db: &crate::sqlite::Database) -> std::io::Result<()> {
+        let rows = db.rows()?;
+        let mut metas = MetaInterner::new();
+        let mut ids = IdIndex::default();
+        let mut superseded: usize = 0;
+        for (rowid, row) in rows {
+            let chunk = Chunk {
+                id: row.id,
+                text: ChunkText::Rowid(rowid),
+                vec: crate::sqlite::decode_vec(&row.vec),
+                model: row.model,
+                producer: row.producer,
+                meta: row
+                    .meta
+                    .as_deref()
+                    .and_then(|m| serde_json::from_str::<Value>(m).ok())
+                    .map(|m| metas.intern(m)),
+            };
+            match ids.claim(&chunk.id, self.chunks.len(), &self.chunks) {
+                Some(held) => {
+                    superseded += 1;
+                    let old_text = self
+                        .text(&self.chunks[held])
+                        .unwrap_or_default()
+                        .into_owned();
+                    self.stats.replace_doc(held, &old_text, &row.text);
+                    self.chunks[held] = chunk;
+                }
+                None => {
+                    self.stats.add_doc(&row.text);
+                    self.chunks.push(chunk);
+                }
+            }
         }
         if superseded > 0 {
             crate::debug::emit(
@@ -514,18 +597,75 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
                 &format!("[store] superseded_rows={superseded}"),
             );
         }
+        Ok(())
     }
-    // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
-    // wildcards; nothing is relabelled. The sink is a file or nothing (#225), so this is a no-op
-    // unless the operator enabled the debug file.
-    let unnamespaced = unnamespaced_rows(&store);
-    if unnamespaced > 0 {
-        crate::debug::emit(
-            crate::debug::sink().as_deref(),
-            &format!("[store] unnamespaced_rows={unnamespaced}"),
-        );
+
+    /// #861: the JSONL load, unchanged — the body of the old `open_vector_store` past the struct.
+    fn load_from_jsonl(&mut self) {
+        if let Ok(f) = std::fs::File::open(&self.file) {
+            let mut reader = std::io::BufReader::new(f);
+            let mut line = String::new();
+            // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
+            // one tree instead of parsing ~770 B of it each.
+            let mut metas = MetaInterner::new();
+            // #706: id → row, so a repeated line supersedes instead of appending a second row.
+            let mut ids = IdIndex::default();
+            let mut superseded: usize = 0;
+            // The byte offset of the line about to be read. A line's contents begin at `line_start`
+            // plus however much leading whitespace `trim` removes, which is what makes the recorded
+            // range address the text field and not the indentation before it.
+            let mut line_start: u64 = 0;
+            loop {
+                line.clear();
+                // A read error ends the load: the contract is fail-open, so whatever parsed so far is
+                // kept rather than the store failing to open.
+                let read = match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let indent = line.len() - line.trim_start().len();
+                    let row_start = line_start + indent as u64;
+                    if let Some((chunk, text)) = parse_row(trimmed, row_start, &mut metas) {
+                        match ids.claim(&chunk.id, self.chunks.len(), &self.chunks) {
+                            // The later line wins. The row keeps its position, so nothing index-aligned
+                            // has to be rebuilt; only the statistics move to the surviving text.
+                            Some(held) => {
+                                superseded += 1;
+                                let old_text = chunk_text_of(self, held).unwrap_or_default();
+                                self.stats.replace_doc(held, &old_text, &text);
+                                self.chunks[held] = chunk;
+                            }
+                            None => {
+                                self.stats.add_doc(&text);
+                                self.chunks.push(chunk);
+                            }
+                        }
+                    }
+                    // else: skip a corrupt line — never let the store fail to open.
+                }
+                line_start += read as u64;
+            }
+            if superseded > 0 {
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] superseded_rows={superseded}"),
+                );
+            }
+        }
+        // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
+        // wildcards; nothing is relabelled. The sink is a file or nothing (#225), so this is a no-op
+        // unless the operator enabled the debug file.
+        let unnamespaced = unnamespaced_rows(self);
+        if unnamespaced > 0 {
+            crate::debug::emit(
+                crate::debug::sink().as_deref(),
+                &format!("[store] unnamespaced_rows={unnamespaced}"),
+            );
+        }
     }
-    store
 }
 
 /// Parse one trimmed line into a [`Chunk`] whose text is a locator, plus that text as a **borrow of
@@ -640,15 +780,31 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
             "#574: refusing to append a chunk whose text is already on disk",
         ));
     };
-    chunk.text = write_row(
-        store,
-        &chunk.id,
-        &text,
-        &chunk.vec,
-        chunk.model.as_deref(),
-        chunk.producer.as_deref(),
-        chunk.meta.as_deref(),
-    )?;
+    // #861: the row goes to whichever backend this store opened. Only the locator differs between
+    // them — a `rowid` for sqlite, a byte range for JSONL — so the chunk shape, the statistics and
+    // the in-memory push below are identical.
+    chunk.text = match store.db.as_ref() {
+        Some(db) => {
+            let rowid = db.insert_chunk(
+                &chunk.id,
+                &text,
+                &chunk.vec,
+                chunk.model.as_deref(),
+                chunk.producer.as_deref(),
+                chunk.meta.as_deref(),
+            )?;
+            ChunkText::Rowid(rowid)
+        }
+        None => write_row(
+            store,
+            &chunk.id,
+            &text,
+            &chunk.vec,
+            chunk.model.as_deref(),
+            chunk.producer.as_deref(),
+            chunk.meta.as_deref(),
+        )?,
+    };
     store.stats.add_doc(&text);
     store.chunks.push(chunk);
     Ok(())
@@ -709,15 +865,24 @@ pub fn set_vector(
         ));
     };
     let meta = store.chunks[index].meta.clone();
-    let text_locator = write_row(
-        store,
-        id,
-        &text,
-        vec,
-        Some(&namespace),
-        Some(model),
-        meta.as_deref(),
-    )?;
+    // #861: sqlite rewrites the vector in place (one UPDATE) where JSONL must append a superseding
+    // line for the loader to collapse. The in-memory update below is the same either way, so a new
+    // vector is recallable immediately on both.
+    let text_locator = match store.db.as_ref() {
+        Some(db) => {
+            db.set_vector(id, vec, &namespace, model)?;
+            ChunkText::Rowid(store.chunks[index].rowid_of().unwrap_or(0))
+        }
+        None => write_row(
+            store,
+            id,
+            &text,
+            vec,
+            Some(&namespace),
+            Some(model),
+            meta.as_deref(),
+        )?,
+    };
     // Update the resident row in place: same position (insertion order is what every index-aligned
     // structure depends on) and the same statistics — the text did not change, so only the vector,
     // its namespace and its provenance move.
@@ -874,6 +1039,9 @@ pub fn search_scoped<'a>(
         match &chunk.text {
             ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
             ChunkText::OnDisk { off, len } => read_at(handle.as_mut()?, *off, *len),
+            // #861: the sqlite locator. One indexed lookup per hit — the text of every returned hit
+            // is fetched exactly as the JSONL path fetches its range (#574).
+            ChunkText::Rowid(rowid) => store.db.as_ref()?.text(*rowid).ok().flatten(),
         }
     };
     let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);

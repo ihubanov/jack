@@ -504,6 +504,23 @@ elif [ "$REQUIRE_BUNDLE" = 1 ]; then
     exit 1
 fi
 
+# #861: SQLite is public domain (no obligation, recorded for provenance); sqlite-vec is
+# MIT OR Apache-2.0 and Jack takes the Apache-2.0 half, whose §4 makes the text travel.
+if [ -f "$ROOT/licensing/third-party/sqlite-NOTICE.txt" ]; then
+    install -m 0644 "$ROOT/licensing/third-party/sqlite-NOTICE.txt" \
+        "$STAGE/THIRD-PARTY-LICENSES/sqlite-NOTICE"
+fi
+for half in MIT APACHE; do
+    if [ -f "$ROOT/licensing/third-party/sqlite-vec-LICENSE-$half.txt" ]; then
+        install -m 0644 "$ROOT/licensing/third-party/sqlite-vec-LICENSE-$half.txt" \
+            "$STAGE/THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-$half"
+    elif [ "$REQUIRE_BUNDLE" = 1 ]; then
+        echo "release: ERROR: --require-bundle: licensing/third-party/sqlite-vec-LICENSE-$half.txt" >&2
+        echo "         is missing; the sqlite-vec licence must travel with the binary" >&2
+        exit 1
+    fi
+done
+
 # --- bundle the pinned SAGE node (#147) ------------------------------------------------
 # Without this the artifact is brainless and install.sh's `$SRCDIR/sage-gui` branch never fires.
 GUI_DEST="$STAGE/sage-gui"

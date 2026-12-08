@@ -40,6 +40,7 @@ JACK_DEFAULT_SONNET_MODEL	never	unset	none		value knob: unset means no override
 JACK_DELIVERABLE_CHECK	experimental	off	none	deliverable misses per run, judged vs unjudged	
 JACK_DIRECTIVE_NAME_MAP	experimental	off	none	dropped directives per run, fallback on vs off	
 JACK_DYNMEM_SCOPE	experimental	unset	none	recall precision by scope, narrow vs wide	
+JACK_DYNMEM_STORE	experimental	jsonl	none	turn latency and recall precision on the operator's store, sqlite vs jsonl	the A/B that decides the default (#861); jsonl until it passes
 JACK_DYN_MEM_CUELESS_BOUND	experimental	off	none	cue-less hijacks caught vs false positives	
 JACK_DYN_MEM_DEBUG	experimental	unset	none	sink writes vs turn latency with the sink armed	
 JACK_DYN_MEM_DEBUG_FILE	never	unset	none		value knob: unset means no override

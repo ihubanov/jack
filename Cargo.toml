@@ -79,6 +79,25 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # (MSRV 1.85) is the newest 1.x that builds on 1.87.
 uuid = { version = ">=1, <1.27", features = ["v4"] }
 
+# #861: the indexed transcript store. `bundled` compiles SQLite from source and links it
+# statically, so no host `libsqlite3` is needed on any release shape (musl x86-64, linux arm64,
+# macOS arm64).
+#
+# `windows-msvc-check` is the shape this pin must NOT break. That job runs `cargo check --target
+# x86_64-pc-windows-msvc` on a LINUX host, so it needs a host `cc` to compile the bundled C — and
+# an arm64 runner's `cc` rejects the `-m64` cc-rs passes (measured: `cc: error: unrecognized
+# command-line option '-m64'`), then fails again at the archive step for want of `lib.exe`. BOTH
+# are fixed in that job's environment (an amd64-pinned image, plus
+# `AR_x86_64_pc_windows_msvc=llvm-ar`), not here. Measured: `cargo check --target
+# x86_64-pc-windows-msvc` EXIT 0 with this exact dependency in that environment.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# #861 operator decision: the vector extension is there from the FIRST slice, not deferred. `vec0`
+# virtual tables per embedding dimension are what make a dense search a KNN query instead of a
+# cosine over every row. `cc` over the vendored C is the same host-compiler requirement `rusqlite`
+# already has, so it adds no new build shape.
+sqlite-vec = "0.1"
+
 # MSRV floor for the transitive `icu` tree under `reqwest` (#111). `reqwest 0.12 -> url ->
 # idna -> idna_adapter -> icu_* 2.3.x` raises the build MSRV to 1.88, one feature flag over
 # from the #89 divergence: the default 1.87 build never enters it, but `--features

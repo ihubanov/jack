@@ -312,6 +312,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_DYNMEM_STORE",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_DYN_MEM_CUELESS_BOUND",
           "path": "crates/jack-config/src/lib.rs"
         },

@@ -122,7 +122,8 @@ fn tally(store: &VectorStore) -> (usize, usize, usize) {
         // and "prove" the fix changed nothing, which is the trap this line exists to avoid.
         text_bytes += match &chunk.text {
             ChunkText::Resident(s) | ChunkText::Pending(s) => s.len(),
-            ChunkText::OnDisk { .. } => 0,
+            // #861: a `rowid` is a locator too — the text is on disk, held by neither.
+            ChunkText::OnDisk { .. } | ChunkText::Rowid(_) => 0,
         };
         if !chunk.vec.is_empty() {
             vec_rows += 1;

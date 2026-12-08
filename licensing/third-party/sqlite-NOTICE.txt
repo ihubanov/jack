@@ -1,0 +1,13 @@
+SQLite (via rusqlite's `bundled` feature) — https://sqlite.org
+The SQLite source code is in the **public domain**: its authors (D. Richard Hipp
+and others) dedicate it to the public domain and require no attribution.
+Nothing here is an obligation; this file records the fact so the artifact says
+where the engine came from.
+
+SQLite is statically linked into the Jack binary through
+`rusqlite = { features = ["bundled"] }`, which compiles the amalgamation from
+`libsqlite3-sys`. Pin of record: `Cargo.lock`.
+
+Bundling note: the amalgamation is built by the crate's own build script at
+compile time. SQLite is not a shipped file — it is inside `jack`, so no licence
+file needs to travel beside it; this notice is the travelling attribution.
