@@ -1172,9 +1172,7 @@ fn index_rank(
             db.knn(q.vec, Some(&space), pool)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(rowid, distance)| {
-                    store.by_rowid.get(&rowid).map(|&i| (i, distance))
-                })
+                .filter_map(|(rowid, distance)| store.by_rowid.get(&rowid).map(|&i| (i, distance)))
                 .filter(|(i, _)| eligible(&chunks[*i]) && dense_comparable(&chunks[*i], q))
                 .collect()
         }
@@ -1215,7 +1213,12 @@ fn index_rank(
         // over the scores, not `ranks_desc` (#240).
         None => order_desc(&sparse_scores),
     };
-    Some(order.into_iter().filter_map(|j| rows.get(j).copied()).collect())
+    Some(
+        order
+            .into_iter()
+            .filter_map(|j| rows.get(j).copied())
+            .collect(),
+    )
 }
 
 /// A chunk's namespace — the model that produced its vector. `None` (or a blank string) means
@@ -1416,6 +1419,92 @@ mod tests {
             "tabs",
             "the lexically matching chunk wins on the sparse signal"
         );
+    }
+
+    /// #861: a sqlite-backed store must rank through the INDEX, and produce the ranking the flat
+    /// store produces — the two candidate sources (FTS5, `vec0`) may only change where the signals
+    /// come from, never the fusion, the scoping or the namespace rule.
+    #[test]
+    fn the_index_ranks_like_the_flat_store() {
+        let build = |d: &Path, sqlite: bool| -> VectorStore {
+            let mut s = if sqlite {
+                open_vector_store_with(d, crate::sqlite::Backend::Sqlite)
+            } else {
+                open_vector_store(d)
+            };
+            assert_eq!(s.db.is_some(), sqlite, "the backend under test");
+            add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
+            add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
+            add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
+            s
+        };
+        let q = [1.0f32, 0.0];
+        let query = Some(QueryVector {
+            vec: &q,
+            model: TEST_MODEL,
+        });
+        let ids = |s: &VectorStore| -> Vec<String> {
+            search(s, query, "convention tabs", 3)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect()
+        };
+        let flat = build(&tmpdir("idx-vs-flat"), false);
+        let indexed = build(&tmpdir("idx-vs-idx"), true);
+        assert_eq!(
+            ids(&indexed),
+            ids(&flat),
+            "the index must reproduce the flat ranking, hits and order both"
+        );
+        // The hit TEXT must survive the rowid locator — a hit whose text came back empty would
+        // still match on ids alone.
+        let hits = search(&indexed, query, "convention tabs", 3);
+        assert!(
+            hits.iter().all(|h| !h.text.is_empty()),
+            "every indexed hit must carry its text"
+        );
+    }
+
+    /// #861: the index path is still scoped. A session filter must narrow the pool the index
+    /// nominates, not merely the rows after it.
+    #[test]
+    fn indexed_search_respects_the_scope() {
+        let d = tmpdir("idx-scope");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(&mut s, mk("mine", "tabs tabs convention", vec![])).unwrap();
+        add_chunk(&mut s, mk("theirs", "tabs tabs convention", vec![])).unwrap();
+        // `mk` carries no session meta; scope by id, which is all the predicate sees.
+        let hits: Vec<String> = search_scoped(&s, None, "convention", 5, |c| c.id == "mine")
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        assert_eq!(hits, vec!["mine".to_string()]);
+    }
+
+    /// #861: a query whose terms match no token must still be answered from the index by its dense
+    /// signal, rather than collapsing to empty because FTS nominated nothing.
+    #[test]
+    fn indexed_search_answers_a_query_fts_cannot_match() {
+        let d = tmpdir("idx-nomatch");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(
+            &mut s,
+            mk("a", "completely different words", vec![1.0, 0.0]),
+        )
+        .unwrap();
+        add_chunk(&mut s, mk("b", "other text entirely", vec![0.0, 1.0])).unwrap();
+        let q = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "zzz-no-such-token",
+            2,
+        );
+        assert_eq!(hits.len(), 2, "the dense signal alone must still answer");
+        assert_eq!(hits[0].id(), "a", "nearest vector first");
     }
 
     /// #240: the no-embedding (degraded) path must return chunks **best-first**, not scrambled.
