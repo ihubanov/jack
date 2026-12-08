@@ -16839,9 +16839,9 @@ fn gate125_jack_theme_irc_renders_nick_lines_and_the_status_bar() {
     sess.send(b"hi");
     std::thread::sleep(Duration::from_millis(150));
     sess.send(b"\r"); // submit
-                      // The reply opens with `<jack> ` on its own row and the words hang under the blank indent of
-                      // the same width (the irc shape [`crate::irc::assistant_cont`] defines), so the nick line and
-                      // the body are asserted separately rather than as one row.
+                      // #790: the reply opens `[hh:mm] <jack> ` with its first words BESIDE the nick, on that same
+                      // row, and later rows hang under the operator's text indent (`crate::irc::prompt_cont`).
+                      // gate159 owns that shape; this leg only needs the nick and the words to be present.
     let turn_ok = sess.wait_until(|s| {
         let g = s.grid_text();
         g.contains("<jack>") && g.contains(REPLY_738)
@@ -20384,5 +20384,202 @@ fn gate159_a_running_command_is_separated_from_its_output_by_a_labelled_divider(
             rows.join("\n")
         );
         sess.quit();
+    }
+}
+
+/// GATE 160 (#790) — under `irc` the reply's FIRST line rides the `[hh:mm] <jack>` nick row, its
+/// continuations hang under the operator's own text column, and the block leaves NO empty row
+/// behind it.
+///
+/// Reported twice by the operator (2026-12-04 and again 2026-12-07, after !1967): the nick was
+/// pushed as a header row of its own, so every reply cost two rows before it said anything — and a
+/// blank row followed it into the composer rule. The fix is layout only, so this gate captures the
+/// real pty grid and asserts on ROWS:
+///
+/// 1. the row carrying `[hh:mm] <jack>` also carries non-blank reply text after the nick;
+/// 2. every continuation row is indent-only up to the operator's text column and non-blank after
+///    it — the same column the user's own continuation rows use;
+/// 3. the reply leaves no blank row between its last text row and the next non-empty row;
+/// 4. a paragraph break INSIDE a multi-line reply survives as the theme's own break run (two blank
+///    indent-only rows under `irc`) — the block's own trailing newlines are dropped, an internal
+///    break is content.
+///
+/// Both a one-line and a multi-line reply, at 80 and 160 columns: 80 is the narrow frame the
+/// defect was reported on, 160 the roomy one where a folded-per-word continuation would hide.
+///
+/// It fails on the pre-fix grid: there `<jack>` is on a row of its own (assert 1 finds no text
+/// after the nick — the header row ends at `> `), and a blank row follows the block into the rule
+/// (assert 3 counts one). Both were measured on `main` before the change.
+#[test]
+fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
+    let _serial = pty_lock();
+    const ONE: &str = "SOLO_790_Q single line";
+    const P_ONE: &str = "FIRSTPARA_Z";
+    const P_TWO: &str = "SECONDPARA_Y";
+
+    // (case, the reply text served, whether an internal paragraph break is expected)
+    for (case, reply, para_break) in [
+        ("one", "SOLO_790_Q single line\n\n", false),
+        ("multi", "FIRSTPARA_Z\n\nSECONDPARA_Y\n\n", true),
+    ] {
+        for cols in [80u16, 160u16] {
+            // A `Bash` call after the text gives the gap a real NEXT row to be measured against,
+            // exactly the shape the operator reported (a reply, then the collapsed tool badge).
+            let base = serve_turn_shape(
+                reply,
+                "call_790t",
+                "Bash",
+                "{\"command\":\"echo GAPTOOLZ\"}",
+                "FINAL_790T",
+            );
+            let home = private_home(&format!("790-{case}-{cols}"));
+            let sess = Session::start_with_cols(
+                &base,
+                &home,
+                &[],
+                true,
+                &[("JACK_THEME", "toxic"), ("USER", "zoe"), ("NO_COLOR", "")],
+                true,
+                None,
+                cols,
+                ROWS,
+            );
+            // The irc composer lead is `[zoe] > `, never the `❯` chevron.
+            await_or_block!(
+                sess.wait_until(|s| s.grid_text().contains("[zoe] > ")),
+                "the irc prompt never appeared ({case}, {cols} cols); grid:\n{}",
+                sess.grid_text()
+            );
+            sess.send(b"hi");
+            std::thread::sleep(Duration::from_millis(80));
+            sess.send(b"\r"); // submit
+
+            // The tool badge is the row AFTER the reply, so it has to be up before the gap means
+            // anything; the LAST text row of the reply is what the gap is measured from.
+            let last = if para_break { P_TWO } else { ONE };
+            await_or_block!(
+                sess.wait_until(|s| {
+                    let g = s.grid_text();
+                    g.contains(last) && g.contains("GAPTOOLZ")
+                }),
+                "the reply/tool row never rendered ({case}, {cols} cols); grid:\n{}",
+                sess.grid_text()
+            );
+
+            let rows = sess.grid_rows();
+            // The operator's text column, taken from the composer label the frame itself draws —
+            // never a literal, so a renamed nick moves the expectation with it. Matched on the
+            // whole label (`[zoe] > `): the user's transcript row also ends its nick with `> `,
+            // at a wider column, so `"> "` alone would measure the wrong edge.
+            let cont_col = rows
+                .iter()
+                .find_map(|r| r.find("[zoe] > ").map(|at| at + "[zoe] > ".len()))
+                .expect("the irc composer label `[nick] > ` is not on screen");
+            assert!(
+                cont_col > 0,
+                "the composer label produced a zero text column"
+            );
+            let nick = rows
+                .iter()
+                .position(|r| r.contains("] <jack>"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no `[hh:mm] <jack>` row on screen ({case}, {cols} cols); grid:\n{}",
+                        sess.grid_text()
+                    )
+                });
+
+            // (1) The nick row carries the reply's first line.
+            let after = &rows[nick][rows[nick].find('>').expect("a `>` in the nick row") + 1..];
+            assert!(
+                !after.trim().is_empty(),
+                "the first reply line is not on the nick row ({case}, {cols} cols) — the nick sits \
+                 alone; grid:\n{}",
+                sess.grid_text()
+            );
+            assert!(
+                after.contains(&last[..last.len().min(4)])
+                    || (case == "multi" && after.contains(P_ONE)),
+                "the text beside the nick is not the reply's first line ({case}, {cols} cols); \
+                 grid:\n{}",
+                sess.grid_text()
+            );
+
+            // The block is the reply's OWN rows: from the nick row down to the first row that
+            // starts at column 0 again — the tool badge's top border (`╰...`/`╭...`), which is
+            // not a continuation. A reply row is either indent-only (the internal break) or
+            // indented to the text column, so neither can start in column 0; the badge's border
+            // is drawn there and ended up counted as one. Blank rows at the block's tail are the
+            // gap being measured; text rows are the reply's continuations.
+            let end = (nick + 1..rows.len())
+                .find(|&i| !rows[i].starts_with(' '))
+                .expect("nothing follows the reply — not even the frame's own rule");
+            let block = &rows[nick + 1..end];
+            let trailing = block
+                .iter()
+                .rev()
+                .take_while(|r| r.trim().is_empty())
+                .count();
+
+            // (2) Every non-blank continuation row is indented to the text column, and carries text.
+            let mut breaks = 0usize;
+            for row in block.iter().take(block.len() - trailing) {
+                if row.trim().is_empty() {
+                    // An indent-only row: the single internal paragraph break.
+                    assert!(
+                        row.chars().take(cont_col).all(|c| c == ' '),
+                        "the internal break row is not indent-only ({case}, {cols} cols); \
+                         grid:\n{}",
+                        sess.grid_text()
+                    );
+                    breaks += 1;
+                    continue;
+                }
+                assert!(
+                    row.chars().take(cont_col).all(|c| c == ' ')
+                        && row.get(cont_col..).is_some_and(|t| !t.trim().is_empty()),
+                    "a continuation row is not indented under the text column ({case}, {cols} \
+                     cols); grid:\n{}",
+                    sess.grid_text()
+                );
+            }
+
+            // (3) No empty row between the reply and the next row.
+            assert_eq!(
+                trailing,
+                0,
+                "the reply left {trailing} empty row(s) before the next row ({case}, {cols} \
+                 cols); grid:\n{}",
+                sess.grid_text()
+            );
+
+            // (4) The internal paragraph break survives. Under `irc` it is a run of TWO blank
+            //     indent-only rows, not one: the theme's body rows are indent-only, so a break is
+            //     drawn as a stack of blank indents and the run is two tall. That is the count
+            //     gate153 measures per theme (`dark`'s gutter needs one row, `irc`'s indent two),
+            //     and its own irc leg passes unchanged beside this one. Only the block's TRAILING
+            //     newlines are dropped, so a break is the one blank run and never also a tail.
+            let want_breaks = if para_break { 2 } else { 0 };
+            assert_eq!(
+                breaks,
+                want_breaks,
+                "the internal paragraph break is {breaks} row(s), want {want_breaks} ({case}, \
+                 {cols} cols); grid:\n{}",
+                sess.grid_text()
+            );
+            if para_break {
+                let two = rows
+                    .iter()
+                    .position(|r| r.contains(P_TWO))
+                    .expect("the second paragraph is not on screen");
+                assert!(
+                    two < end,
+                    "the second paragraph rendered after the reply's own block ({case}, {cols} \
+                     cols); grid:\n{}",
+                    sess.grid_text()
+                );
+            }
+            sess.quit();
+        }
     }
 }
