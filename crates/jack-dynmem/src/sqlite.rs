@@ -179,7 +179,9 @@ fn register_vec() {
                     *mut *mut std::os::raw::c_char,
                     *const rusqlite::ffi::sqlite3_api_routines,
                 ) -> std::os::raw::c_int,
-            >(sqlite_vec::sqlite3_vec_init as *const ())));
+            >(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            )));
         }
     });
 }
@@ -264,9 +266,11 @@ impl Database {
     pub fn contains(&self, id: &str) -> std::io::Result<bool> {
         let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
         let count: i64 = conn
-            .query_row("SELECT count(*) FROM chunks WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM chunks WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .map_err(|e| bad(&self.path, e))?;
         Ok(count > 0)
     }
@@ -370,7 +374,10 @@ impl Database {
                     created_at: row.get(5).map_err(|e| bad(&self.path, e))?,
                     meta: row.get(6).map_err(|e| bad(&self.path, e))?,
                     text: row.get(7).map_err(|e| bad(&self.path, e))?,
-                    vec: row.get::<_, Option<Vec<u8>>>(8).map_err(|e| bad(&self.path, e))?.unwrap_or_default(),
+                    vec: row
+                        .get::<_, Option<Vec<u8>>>(8)
+                        .map_err(|e| bad(&self.path, e))?
+                        .unwrap_or_default(),
                     vec_dim: row.get(9).map_err(|e| bad(&self.path, e))?,
                 },
             ));
@@ -385,7 +392,11 @@ impl Database {
     pub fn text(&self, rowid: u64) -> std::io::Result<Option<String>> {
         let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
         let found = conn
-            .query_row("SELECT text FROM chunks WHERE rowid = ?1", params![rowid as i64], |r| r.get(0))
+            .query_row(
+                "SELECT text FROM chunks WHERE rowid = ?1",
+                params![rowid as i64],
+                |r| r.get(0),
+            )
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -432,7 +443,10 @@ impl Database {
             let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
             ensure_vec_table(&conn, vec.len()).map_err(|e| bad(&self.path, e))?;
             conn.execute(
-                &format!("INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)", vec_table(vec.len())),
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(vec.len())
+                ),
                 params![rowid as i64, encode_vec(vec)],
             )
             .map_err(|e| bad(&self.path, e))?;
@@ -447,7 +461,12 @@ impl Database {
     /// # Errors
     /// Propagates a database failure. A width with no `vec0` table yet is `Ok(vec![])`: the store has
     /// no vector at that width, so nothing can be near.
-    pub fn knn(&self, vec: &[f32], model: Option<&str>, limit: usize) -> std::io::Result<Vec<(u64, f64)>> {
+    pub fn knn(
+        &self,
+        vec: &[f32],
+        model: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<Vec<(u64, f64)>> {
         if vec.is_empty() {
             return Ok(Vec::new());
         }
@@ -618,10 +637,18 @@ impl Database {
     ///
     /// # Errors
     /// Propagates a database failure.
-    pub fn set_vector(&self, id: &str, vec: &[f32], model: &str, producer: &str) -> std::io::Result<bool> {
+    pub fn set_vector(
+        &self,
+        id: &str,
+        vec: &[f32],
+        model: &str,
+        producer: &str,
+    ) -> std::io::Result<bool> {
         let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         let rowid: Option<i64> = conn
-            .query_row("SELECT rowid FROM chunks WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row("SELECT rowid FROM chunks WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -631,7 +658,11 @@ impl Database {
         // The OLD width, read before the UPDATE overwrites the column — it names the `vec0` table the
         // stale entry lives in.
         let old_dim: Option<i64> = conn
-            .query_row("SELECT vec_dim FROM chunks WHERE rowid = ?1", params![rowid], |r| r.get(0))
+            .query_row(
+                "SELECT vec_dim FROM chunks WHERE rowid = ?1",
+                params![rowid],
+                |r| r.get(0),
+            )
             .unwrap_or(None);
         conn.execute(
             "UPDATE chunks SET vec = ?2, vec_dim = ?3, model = ?4, producer = ?5 WHERE id = ?1",
@@ -644,14 +675,20 @@ impl Database {
         // update.
         if let Some(old_dim) = old_dim {
             let _ = conn.execute(
-                &format!("DELETE FROM {} WHERE rowid = ?1", vec_table(old_dim as usize)),
+                &format!(
+                    "DELETE FROM {} WHERE rowid = ?1",
+                    vec_table(old_dim as usize)
+                ),
                 params![rowid],
             );
         }
         if !vec.is_empty() {
             ensure_vec_table(&conn, vec.len()).map_err(|e| bad(&self.path, e))?;
             conn.execute(
-                &format!("INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)", vec_table(vec.len())),
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(vec.len())
+                ),
                 params![rowid, encode_vec(vec)],
             )
             .map_err(|e| bad(&self.path, e))?;
@@ -672,7 +709,10 @@ impl Database {
 ///
 /// # Errors
 /// Propagates a database failure or an unreadable `chunks.jsonl`.
-pub fn migrate_from_jsonl(db: &Database, jsonl: impl AsRef<Path>) -> std::io::Result<(usize, usize)> {
+pub fn migrate_from_jsonl(
+    db: &Database,
+    jsonl: impl AsRef<Path>,
+) -> std::io::Result<(usize, usize)> {
     use std::io::BufRead;
 
     let file = std::fs::File::open(jsonl.as_ref())?;
@@ -830,7 +870,9 @@ mod tests {
         assert!(db.path().exists());
         assert!(db.is_empty().unwrap());
         let conn = connect(db.path(), false).unwrap();
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
     }
 
@@ -843,7 +885,8 @@ mod tests {
         let path = index_path(&dir);
         {
             let conn = connect(&path, true).unwrap();
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
         }
         match open(&dir) {
             Open::FellBack(notice) => assert!(notice.contains("newer"), "{notice}"),
@@ -867,9 +910,14 @@ mod tests {
     #[test]
     fn an_inserted_row_reads_back_with_its_columns_and_a_stable_rowid() {
         let db = db("insert");
-        let rowid = db.insert(&row("a", "the convention is tabs", Some("s1"))).unwrap();
+        let rowid = db
+            .insert(&row("a", "the convention is tabs", Some("s1")))
+            .unwrap();
         assert_eq!(db.len().unwrap(), 1);
-        assert_eq!(db.text(rowid).unwrap().as_deref(), Some("the convention is tabs"));
+        assert_eq!(
+            db.text(rowid).unwrap().as_deref(),
+            Some("the convention is tabs")
+        );
         assert!(db.contains("a").unwrap());
         let rows = db.rows().unwrap();
         assert_eq!(rows[0].1.session_id.as_deref(), Some("s1"));
@@ -903,13 +951,27 @@ mod tests {
         let db = db("delete-sync");
         db.insert_chunk("a", "apple pie recipe", &[1.0, 0.0], Some("m"), None, None)
             .unwrap();
-        assert_eq!(db.fts("apple", 10).unwrap().len(), 1, "fts should match before");
-        assert_eq!(db.knn(&[1.0, 0.0], Some("m"), 10).unwrap().len(), 1, "knn before");
+        assert_eq!(
+            db.fts("apple", 10).unwrap().len(),
+            1,
+            "fts should match before"
+        );
+        assert_eq!(
+            db.knn(&[1.0, 0.0], Some("m"), 10).unwrap().len(),
+            1,
+            "knn before"
+        );
 
         assert!(db.delete("a").unwrap());
         assert_eq!(db.len().unwrap(), 0);
-        assert!(db.fts("apple", 10).unwrap().is_empty(), "fts must be empty after");
-        assert!(db.knn(&[1.0, 0.0], Some("m"), 10).unwrap().is_empty(), "knn must be empty after");
+        assert!(
+            db.fts("apple", 10).unwrap().is_empty(),
+            "fts must be empty after"
+        );
+        assert!(
+            db.knn(&[1.0, 0.0], Some("m"), 10).unwrap().is_empty(),
+            "knn must be empty after"
+        );
     }
 
     /// The `chunks_au` trigger re-indexes the new text on an UPDATE — `set_vector` must not leave the
@@ -917,7 +979,8 @@ mod tests {
     #[test]
     fn an_update_reindexes_the_text_and_replaces_the_vector() {
         let db = db("update-sync");
-        db.insert_chunk("a", "apple pie", &[1.0, 0.0], Some("m"), None, None).unwrap();
+        db.insert_chunk("a", "apple pie", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
         assert!(db.set_vector("a", &[0.0, 1.0], "m", "test").unwrap());
         assert!(!db.set_vector("absent", &[1.0, 0.0], "m", "test").unwrap());
 
@@ -933,8 +996,10 @@ mod tests {
     #[test]
     fn knn_filters_by_namespace_in_the_query() {
         let db = db("knn-ns");
-        db.insert_chunk("mine", "x", &[1.0, 0.0], Some("m"), None, None).unwrap();
-        db.insert_chunk("other", "y", &[1.2, 0.0], Some("other"), None, None).unwrap();
+        db.insert_chunk("mine", "x", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
+        db.insert_chunk("other", "y", &[1.2, 0.0], Some("other"), None, None)
+            .unwrap();
         let hits = db.knn(&[1.0, 0.0], Some("m"), 10).unwrap();
         assert_eq!(hits.len(), 1);
         // `None` is the wildcard case: no namespace at all.
@@ -965,7 +1030,8 @@ mod tests {
     #[test]
     fn a_blank_fts_query_is_empty() {
         let db = db("fts-blank");
-        db.insert_chunk("a", "apple", &[1.0, 0.0], Some("m"), None, None).unwrap();
+        db.insert_chunk("a", "apple", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
         assert!(db.fts("   ", 5).unwrap().is_empty());
     }
 
