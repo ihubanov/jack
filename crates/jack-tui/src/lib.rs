@@ -435,6 +435,20 @@ pub enum UiEvent {
         /// The body, folded with its warnings (`peer_message_text`).
         text: String,
     },
+    /// #846: an `is_meta` user turn replayed on resume — a nudge the harness injected (a
+    /// done-check refusal, the `[empty-reply]` re-ask, a memory or peer attachment), not the
+    /// operator's words.
+    ///
+    /// Live, these are painted as a notice, so a replay that emits [`UiEvent::UserTurn`] for them
+    /// re-attributes the operator with text they never typed. This event lets the restored screen
+    /// draw the same `-!-` row the live one did. Not an exchange: a meta turn continues the turn
+    /// already open, so it opens no rule.
+    MetaTurn {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// The injected text, exactly as it was sent to the model.
+        text: String,
+    },
     /// A chunk of streamed assistant text. Zero or more per turn.
     AssistantTextDelta {
         /// The turn this belongs to.

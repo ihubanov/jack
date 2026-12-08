@@ -10317,6 +10317,14 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 }
                 self.seal_assistant_block();
             }
+            // #846: a replayed harness nudge. Live these are notices, so a restored screen must
+            // draw the same `-!-` row rather than a `<nick>` line with words the operator never
+            // typed. No exchange rule: a meta turn continues the open turn.
+            UiEvent::MetaTurn { text, .. } => {
+                self.seal_thinking_block();
+                self.push_notice(&text);
+                self.seal_assistant_block();
+            }
             UiEvent::ThinkingDelta { turn, text } => {
                 // Reasoning tokens count as output for the stall cue (#295-U2): a turn that is
                 // still thinking is not stalled.

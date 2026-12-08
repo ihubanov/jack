@@ -20583,3 +20583,109 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
         }
     }
 }
+/// GATE 161 (#846) — a resumed transcript replays the harness's own injected turns as notices, not
+/// as turns the operator typed.
+///
+/// A done-check refusal and the `[empty-reply]` re-ask are `is_meta` user turns. LIVE they are
+/// painted as `-!-`/notice rows; the replay put them through `UiEvent::UserTurn`, so `--resume`
+/// showed them under the operator's nick — words they never typed — and crowded out the real
+/// exchange at the tail. The flag is persisted with the turn (`crates/jack-core/src/session.rs`
+/// writes `is_meta` into the record and reads it back), so the replay can honour it.
+///
+/// The transcript is seeded as JSONL rather than driven through the gateway: a real refusal needs a
+/// full done-check round to produce, and the file's content is the whole input under test. The
+/// resume then proves the SHAPE — the injected text lands on a notice row, and no row carrying it
+/// is attributed to the operator.
+const SID_846: &str = "84684684-6846-4846-8846-846846846846";
+
+/// Seed: the operator's real ask, then a refusal and an empty-reply nudge, both `is_meta`.
+fn seed_transcript_846(home: &std::path::Path) {
+    let dir = project_dir_765(home);
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    let records = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "22222222-2222-4222-8222-222222222222",
+            "message": { "role": "user", "content": "ASK_846 run the eight workers" },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "33333333-3333-4333-8333-333333333333",
+            "message": {
+                "role": "user",
+                "is_meta": true,
+                "content": "REFUSAL_846 Not verified yet: all 8 workers hold distinct items.\n\nThe turn continues (refusal 1 of 5): address this, then end the turn with the check satisfied.",
+            },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "44444444-4444-4444-8444-444444444444",
+            "message": {
+                "role": "user",
+                "is_meta": true,
+                "content": "EMPTYREPLY_846 Your last message came back empty.",
+            },
+        }),
+    ];
+    let body: String = records.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(dir.join(format!("{SID_846}.jsonl")), body).expect("write the seed transcript");
+}
+
+#[test]
+fn gate161_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
+    let _serial = pty_lock();
+    let home = short_root().join(format!("jack-tui-pty-meta846-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home (gate161)");
+    seed_transcript_846(&home);
+    let base = serve_sse("REPLY_846");
+    let sess = Session::start_with(&base, &home, &["--resume", SID_846]);
+
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // Both injected turns must render at all — a replay that DROPS them would otherwise pass the
+    // attribution assertions below by having nothing to mis-attribute.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.contains("REFUSAL_846") && grid.contains("EMPTYREPLY_846")
+        }),
+        "the resumed meta turns did not render (#846):\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    // The notice MARK is theme-dependent — `[note] ` under the harness's pinned `dark`, `-!- `
+    // under `toxic` — so it is stripped before the shape is judged, and an operator row is
+    // recognised by the user label rather than by "not a notice" (a bare continuation row is
+    // neither).
+    let body = |line: &str| -> String {
+        line.trim_start()
+            .strip_prefix("[note] ")
+            .or_else(|| line.trim_start().strip_prefix("-!- "))
+            .unwrap_or_else(|| line.trim_start())
+            .to_string()
+    };
+    let notice_row = |needle: &str| -> bool {
+        grid.lines().any(|line| {
+            let b = body(line);
+            b.contains(needle) && !b.starts_with(USER_LABEL.trim())
+        })
+    };
+
+    // The injected turns are NOT the operator's: whatever row carries them, it is not their turn.
+    for needle in ["REFUSAL_846", "EMPTYREPLY_846"] {
+        assert!(
+            notice_row(needle),
+            "{needle} replayed under the operator's nick instead of as a notice (#846):\n{grid}"
+        );
+    }
+    // The operator's OWN ask is still attributed to them — the fix must not blanket-hide the tail.
+    assert!(
+        grid.contains(&format!("{USER_LABEL}ASK_846")),
+        "the operator's own resumed turn lost its attribution (#846):\n{grid}"
+    );
+    sess.quit();
+}

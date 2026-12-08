@@ -211,6 +211,7 @@ impl HeadlessUi {
             | UiEvent::UsageUpdated { .. }
             | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::MetaTurn { .. }
             | UiEvent::PeerTurn { .. }
             | UiEvent::TurnFinished { .. }
             | UiEvent::ToolCallRequested { .. }
@@ -327,6 +328,7 @@ impl HeadlessUi {
             UiEvent::TurnSettled { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::MetaTurn { .. }
             | UiEvent::PeerTurn { .. }
             | UiEvent::ToolCallStarted { .. }
             | UiEvent::ToolOutputDelta { .. }

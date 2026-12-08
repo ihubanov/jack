@@ -6588,16 +6588,30 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                 }
             }
             Role::User => {
+                // #846: an `is_meta` turn is the harness's own injected nudge (a done-check
+                // refusal, the `[empty-reply]` re-ask, a folded report, a memory attachment) — LIVE
+                // it is painted as a notice, and the operator never typed it. Replaying those as
+                // `UserTurn` put the operator's nick on harness words, so they replay as a
+                // `MetaTurn` and draw the same `-!-` row live did. Read once for the message so
+                // every block of one meta turn takes the same shape.
+                let is_meta = message.is_meta;
                 for block in &message.content {
                     match block {
                         // The user's own turn, attributed (#145, #149) — needed so a RESTORED
                         // session shows the prior prompt, not just the reply.
                         ContentBlock::Text { text } => {
-                            ui.emit(UiEvent::UserTurn {
-                                turn,
-                                text: text.clone(),
-                            })
-                            .await;
+                            let event = if is_meta {
+                                UiEvent::MetaTurn {
+                                    turn,
+                                    text: text.clone(),
+                                }
+                            } else {
+                                UiEvent::UserTurn {
+                                    turn,
+                                    text: text.clone(),
+                                }
+                            };
+                            ui.emit(event).await;
                         }
                         ContentBlock::ToolResult {
                             tool_use_id,
@@ -8952,5 +8966,95 @@ mod tests {
             Some(ComposerKey::Submit),
             "the default table still submits on Enter"
         );
+    }
+
+    /// #846: a resumed transcript must not attribute the harness's own injected turns to the
+    /// operator.
+    ///
+    /// The refusal and the `[empty-reply]` re-ask are `is_meta` user turns: live they were painted
+    /// as `-!-` notices, so replaying them as `UserTurn` put the operator's nick on words they
+    /// never typed and crowded out the real exchange. `emit_messages` is the one replay path
+    /// (`--resume` and `/resume` both reach it through `replay_restored`), so it is what this pins:
+    /// the meta turn comes back as `MetaTurn`, the operator's own ask still comes back as
+    /// `UserTurn`, and no `<operator>`-attributed turn carries the injected text.
+    #[tokio::test]
+    async fn a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
+        let ask = |text: &str, is_meta: bool| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            is_meta,
+        };
+        let history = vec![
+            ask("run the eight workers", false),
+            ask(
+                "Not verified yet: all 8 workers hold distinct items.\n\n\
+                 The turn continues (refusal 1 of 5): address this, then end the turn with the \
+                 check satisfied.",
+                true,
+            ),
+            ask("[empty-reply] Your last message came back empty.", true),
+        ];
+
+        let ui = RecordingUi::default();
+        emit_messages(&ui, &history, 1).await;
+
+        let events = ui.events.lock().unwrap().clone();
+        let user_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::UserTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let meta_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::MetaTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            user_text,
+            vec!["run the eight workers"],
+            "only the operator's own ask is attributed to them"
+        );
+        assert_eq!(meta_text.len(), 2, "both injected turns replay as notices");
+        assert!(!user_text[0].contains("Not verified yet"));
+        assert!(!user_text[0].contains("[empty-reply]"));
+        assert!(meta_text[0].contains("refusal 1 of 5"));
+    }
+
+    /// The minimum a `Ui` double needs for a replay: it records what was emitted and answers the
+    /// interactive prompts with the fail-safe default (no choice, decline, interrupt).
+    #[derive(Default)]
+    struct RecordingUi {
+        events: std::sync::Mutex<Vec<UiEvent>>,
+    }
+
+    impl Ui for RecordingUi {
+        async fn emit(&self, event: UiEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        async fn next_input(&self) -> InputEvent {
+            InputEvent::Interrupt
+        }
+        async fn request_permission(
+            &self,
+            _request: jack_tui::PermissionRequest,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny { message: None }
+        }
+        async fn request_rewind(&self, _checkpoints: &[Checkpoint]) -> RewindChoice {
+            RewindChoice::Cancel
+        }
+        async fn request_question(
+            &self,
+            _questions: Vec<jack_tui::DialogQuestion>,
+        ) -> jack_tui::QuestionOutcome {
+            jack_tui::QuestionOutcome::Declined
+        }
     }
 }
