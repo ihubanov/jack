@@ -5085,12 +5085,30 @@ fn reconcile_judge(
         Some(judge_server::GateReport::On) => managed_ollama_ownership(home),
         _ => ServiceOwnership::Ours,
     };
+    // #864: a boot that will not keep the judge resident must not load it either. Both the warm-up
+    // and the health probe below are a real load, and on a host with no GPU that load is a CPU one
+    // the operator has already said they do not want. The decision is made once, here, and a
+    // normal line states it: silence would read like the old CPU warm.
+    let load_denied = judge_load_denied(crate::sage::GateLocalJudge::from_env(), planned_target);
+    if let (Some(reason), Some(judge_server::GateReport::On)) = (load_denied, report) {
+        judge_line(format!(
+            "jack: the managed judge was neither warmed nor probed — {reason}, so no model was \
+             loaded at start"
+        ));
+    }
     // #525: START THE LOAD NOW, before the truth probe. The measured cold load is ~62 s and the
     // first judged write used to pay it inside SAGE's own judge budget (HTTP 499, "read response:
     // no header terminator"). This thread is never joined: session start returns while the model
     // is still loading, and the completion is a normal line (see `judge_warm_line`). A gate the
-    // node did not build, or an engine this install cannot prove is its own, is left alone.
-    match judge_warm_target(report, ownership, judge_model, managed_judge_url(home)) {
+    // node did not build, an engine this install cannot prove is its own, or a #864 boot that must
+    // not load the judge at all is left alone.
+    match judge_warm_target(
+        report,
+        ownership,
+        judge_model,
+        managed_judge_url(home),
+        load_denied,
+    ) {
         JudgeWarmTarget::Warm { url, model } => start_judge_warm(url, model),
         JudgeWarmTarget::Skip(reason) => {
             judge_debug(&format!("not warming the judge — {reason}"));
@@ -5102,11 +5120,13 @@ fn reconcile_judge(
     // #581: the probe also asks the engine WHERE the model actually loaded (`/api/ps`), because a
     // GPU plan is otherwise only arithmetic. `NotRun` on the non-probing arms: nothing was measured,
     // so nothing is claimed.
-    let probe = match report {
-        Some(judge_server::GateReport::On) => {
-            managed_judge_health(home, judge_model, ownership, planned_target)
-        }
-        _ => judge_server::JudgeProbe::not_run(judge_server::JudgeHealth::Ready),
+    // #864: a boot that must not load the judge is not probed either — the probe asks the engine
+    // for the tag, and the engine loads a model it does not have. The rule is `judge_probe_needed`,
+    // so it is keyed on the SAME denial the warm-up consults instead of being re-derived here.
+    let probe = if judge_probe_needed(report, load_denied) {
+        managed_judge_health(home, judge_model, ownership, planned_target)
+    } else {
+        judge_server::JudgeProbe::not_run(judge_server::JudgeHealth::Ready)
     };
     let outcome = judge_server::judge_outcome(report, asked, prep.clone(), probe.health);
     if let Err(reason) = &prep {
@@ -5232,6 +5252,50 @@ fn managed_judge_health(
     }
 }
 
+/// #864: why this boot must not load the managed judge at all, or `None` when it may.
+///
+/// The warm-up and the health probe are each a real model load, and Ollama keeps what it loaded. On
+/// a host with no GPU that residency is a CPU one, and it is exactly what the operator took away
+/// when they switched the gate's local half off — the switch would otherwise be honoured by the
+/// write path while the model was loaded at node boot anyway (observed: `sage-memory-judge:v17b-gpu`
+/// resident with `size_vram 0` on every start). The second arm is the same statement without the
+/// switch: a judge the fit does not place on a GPU falls back to a stock tag that autodetects onto
+/// the CPU, so warming it there is the same CPU load.
+///
+/// PURE, so the rule is a test rather than a claim about a host. `Some` is the denial reason: it is
+/// what the normal line says, so an operator is told why nothing loaded instead of inferring it
+/// from a missing line.
+#[must_use]
+fn judge_load_denied(
+    local_judge: crate::sage::GateLocalJudge,
+    planned: Target,
+) -> Option<&'static str> {
+    if local_judge == crate::sage::GateLocalJudge::Off {
+        return Some("the local judge is off for this install (JACK_GATE_LOCAL_JUDGE=off)");
+    }
+    if planned == Target::Cpu {
+        return Some(
+            "the fit places the judge on the CPU, so loading it would not put it on a GPU",
+        );
+    }
+    None
+}
+
+/// #864: may this boot PROBE the judge? The probe is a second load path — `probe_judge_placement`
+/// asks the engine for the tag, and an engine without it loads the model to answer — so it must
+/// follow the same denial as the warm-up rather than only the gate report.
+///
+/// PURE, so the paired rule is a test: [`judge_load_denied`] says whether loading is allowed at
+/// all, and this says whether the probe may run. Both are fed the one `load_denied` value computed
+/// in `reconcile_judge`, so the warm-up and the probe cannot drift apart.
+#[must_use]
+fn judge_probe_needed(
+    report: Option<judge_server::GateReport>,
+    denied: Option<&'static str>,
+) -> bool {
+    report == Some(judge_server::GateReport::On) && denied.is_none()
+}
+
 /// #525: what the startup path should do about warming the judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JudgeWarmTarget {
@@ -5248,14 +5312,21 @@ enum JudgeWarmTarget {
 /// reach another instance's engine (#509) and must never START anything (#521): a foreign engine
 /// and an absent engine both skip. `Ours` on a gate-ON report is the only arm that warms — every
 /// other reason a judge may be unavailable (a gate the node never built) is not a loading delay.
+///
+/// #864 adds one more refusal in front of all of it: a boot that must not load the judge
+/// ([`judge_load_denied`]) skips even an engine of its own.
 fn judge_warm_target(
     report: Option<judge_server::GateReport>,
     ownership: ServiceOwnership,
     model: judge_server::JudgeModel,
     url: String,
+    denied: Option<&'static str>,
 ) -> JudgeWarmTarget {
     if report != Some(judge_server::GateReport::On) {
         return JudgeWarmTarget::Skip("the node does not report its memory gate ON");
+    }
+    if let Some(reason) = denied {
+        return JudgeWarmTarget::Skip(reason);
     }
     match ownership {
         ServiceOwnership::Ours => JudgeWarmTarget::Warm {
@@ -11446,7 +11517,8 @@ mod tests {
                 Some(GateReport::On),
                 Ours,
                 judge_server::JudgeModel::Stock,
-                url()
+                url(),
+                None
             ),
             JudgeWarmTarget::Warm {
                 url: "http://127.0.0.1:11434".to_string(),
@@ -11459,7 +11531,8 @@ mod tests {
                 Some(GateReport::On),
                 Ours,
                 judge_server::JudgeModel::Derived,
-                url()
+                url(),
+                None
             ),
             JudgeWarmTarget::Warm {
                 url: "http://127.0.0.1:11434".to_string(),
@@ -11474,7 +11547,8 @@ mod tests {
                 Some(GateReport::On),
                 Foreign,
                 judge_server::JudgeModel::Derived,
-                url()
+                url(),
+                None
             ),
             JudgeWarmTarget::Skip(_)
         ));
@@ -11484,7 +11558,8 @@ mod tests {
                 Some(GateReport::On),
                 Start,
                 judge_server::JudgeModel::Derived,
-                url()
+                url(),
+                None
             ),
             JudgeWarmTarget::Skip(_)
         ));
@@ -11492,10 +11567,73 @@ mod tests {
         for report in [Some(GateReport::Off), Some(GateReport::Absent), None] {
             assert!(
                 matches!(
-                    judge_warm_target(report, Ours, judge_server::JudgeModel::Derived, url()),
+                    judge_warm_target(report, Ours, judge_server::JudgeModel::Derived, url(), None),
                     JudgeWarmTarget::Skip(_)
                 ),
                 "report {report:?} must not warm"
+            );
+        }
+    }
+
+    /// #864: the boot's own refusal, in front of every engine question. The switch off is the
+    /// operator's ruling and beats even our own warm engine; a CPU-only fit is the same CPU load
+    /// without the switch. Nothing denied means the old behaviour is untouched.
+    #[test]
+    fn a_boot_that_must_not_load_the_judge_never_warms_it() {
+        use judge_server::GateReport;
+        use ServiceOwnership::Ours;
+
+        let url = || "http://127.0.0.1:11434".to_string();
+        let denial = |planned| judge_load_denied(crate::sage::GateLocalJudge::On, planned);
+
+        // The switch off is the reason, whatever the fit says.
+        for planned in [Target::Gpu, Target::Cpu, Target::Unverified] {
+            let reason = judge_load_denied(crate::sage::GateLocalJudge::Off, planned)
+                .expect("the switch off must deny the load on every placement");
+            assert!(reason.contains("JACK_GATE_LOCAL_JUDGE=off"), "{reason}");
+            assert!(matches!(
+                judge_warm_target(
+                    Some(GateReport::On),
+                    Ours,
+                    judge_server::JudgeModel::Derived,
+                    url(),
+                    Some(reason)
+                ),
+                JudgeWarmTarget::Skip(_)
+            ));
+        }
+        // Without the switch, a CPU fit is its own denial: warming there is a CPU load.
+        assert!(judge_load_denied(crate::sage::GateLocalJudge::On, Target::Cpu).is_some());
+        // A GPU fit and an unprobeable inventory keep the warm-up: the engine decides on a GPU.
+        assert_eq!(denial(Target::Gpu), None);
+        assert_eq!(denial(Target::Unverified), None);
+    }
+
+    /// #864: the PROBE follows the same denial as the warm-up. A probe is a second load path (it
+    /// asks the engine for the tag, and the engine loads the model to answer), so a boot that must
+    /// not load the judge must not probe either — and the allowed boot must still probe, so the
+    /// #581 placement truth is not lost by accident.
+    #[test]
+    fn the_judge_probe_follows_the_same_denial_as_the_warm_up() {
+        use judge_server::GateReport;
+
+        let on = Some(GateReport::On);
+        // Denied: no probe, whatever the gate says.
+        for planned in [Target::Gpu, Target::Cpu, Target::Unverified] {
+            let reason = judge_load_denied(crate::sage::GateLocalJudge::Off, planned)
+                .expect("the switch off must deny");
+            assert!(
+                !judge_probe_needed(on, Some(reason)),
+                "{planned:?} denied must not probe"
+            );
+        }
+        // Allowed on a gate-ON report: the probe runs, so `NotRun` is never claimed for nothing.
+        assert!(judge_probe_needed(on, None));
+        // No running gate: no probe, exactly as before #864.
+        for report in [Some(GateReport::Off), Some(GateReport::Absent), None] {
+            assert!(
+                !judge_probe_needed(report, None),
+                "{report:?} must not probe"
             );
         }
     }
