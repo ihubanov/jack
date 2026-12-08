@@ -5244,6 +5244,15 @@ build:
   # and then canceled, never RUN. This job exists only when a release input changes, so a docs-only
   # push still cancels freely.
   interruptible: false
+  # ONE FAT-LTO LINK AT A TIME on the runner (#847). This job and `build-arm64` both link a
+  # `jack-cli` release bin with `lto = true, codegen-units = 1`, and on the shared arm64 runner
+  # (`fdef-mac-mini`) that link is the pipeline's memory peak. They ran CONCURRENTLY and both red
+  # pipelines died in the arm64 leg with a bare `signal: 9, SIGKILL` mid-link — the OOM signature,
+  # with no compiler diagnostic (jobs 351997, 352092). The profile is shared and demonstrably fine
+  # (`build` passes it on main and in those very pipelines), so the fault is the DOUBLED peak on one
+  # host, not the flags. This group serialises the two so only one LTO link is ever resident.
+  # Group-scoped, so it also holds ACROSS pipelines — the point, since two MRs can build at once.
+  resource_group: rel-link
   # #309: registry-only restore. This is the musl `--release` build, so the dev-profile `target/` in
   # the shared archive cannot be reused here either; `registry/` still is. Narrowing the restore does
   # NOT touch what this job proves or publishes — see `artifacts:` below, unchanged.
@@ -5371,6 +5380,11 @@ build-arm64:
   # NOT interruptible, for the artifact-chain reason `build` documents (#156/#154): a superseded
   # pipeline must still FINISH its build, or the gates that need it are canceled before they start.
   interruptible: false
+  # The other half of the `rel-link` group (#847): this job's `jack-cli` fat-LTO link must not run
+  # while `build`'s does — together they exhausted the runner's memory and the arm64 leg was
+  # SIGKILLed mid-link in jobs 351997 and 352092. See `build` for the evidence and the rejected
+  # alternatives. Waiting here costs the x86 job's duration, and only on release-input pipelines.
+  resource_group: rel-link
   rules: *release-inputs
   cache:
     key:
