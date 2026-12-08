@@ -346,6 +346,18 @@ case "$TRIPLE" in
         # `<triple>-gcc` name; Debian's musl-tools ships it as plain `musl-gcc`, so point
         # cc-rs at that when the triple-named wrapper is absent.
         #
+        # #861: sqlite-vec's single C file typedefs `u_int8_t`/`u_int16_t`/`u_int64_t` beside
+        # its `<stdint.h>` include. glibc exports those BSD names and C11 tolerates the redundant
+        # typedef, but musl exports neither, so the file does not compile against musl at all and
+        # the static musl x86_64 build (the SHIPPED one) fails at cc-rs. Spelling each one as the
+        # standard type it aliases makes the typedef a legal no-op on musl and changes nothing on
+        # glibc, so it is set for every musl triple rather than for one arch.
+        # The values must be SINGLE TOKENS: cc-rs splits CFLAGS on spaces, so `-DVAR=unsigned char`
+        # reaches the compiler as `-DVAR=unsigned\` plus a stray `char` word (measured, 8m19s of
+        # rebuild wasted). `-Du_int8_t=uint8_t` is the one-token spelling of the same thing.
+        export CFLAGS_x86_64_unknown_linux_musl="-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t"
+        export CFLAGS_aarch64_unknown_linux_musl="$CFLAGS_x86_64_unknown_linux_musl"
+        #
         # #691: the CC_* variable name is ARCH-SPECIFIC and must match the TARGET. Setting only
         # CC_x86_64_... on an aarch64 build leaves cc-rs to look for `aarch64-linux-musl-gcc`,
         # which musl-tools does not ship, so ring's C/asm fails to compile for no obvious reason.
