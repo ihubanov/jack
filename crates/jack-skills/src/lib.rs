@@ -28,8 +28,19 @@
 //!
 //! **Not established** (spec §5): whether *any* malformed case is skipped (invalid YAML syntax
 //! and non-`key: value` lines were not probed — this loader tolerates them too), `name` source on
-//! conflict, and cross-layer name conflicts. Frontmatter is read by a minimal `key: value` reader
-//! (no YAML dependency).
+//! conflict, and cross-layer name conflicts.
+//!
+//! ## #883 — frontmatter is YAML, not `key: value`
+//!
+//! The minimal reader reported a block scalar as the literal `>-` and dropped its body, so every
+//! skill written in the usual style indexed with no usable description and could never trigger by
+//! description (seen live: 8 operator skills). Frontmatter now goes through [`frontmatter`], which
+//! reads block scalars, multi-line plain and quoted scalars, and comments.
+//!
+//! The old line reader is **kept as the fallback**, because malformed frontmatter must still load
+//! the skill (spec §3): a block the YAML reader refuses falls back to it and logs a debug note.
+//! That is why the reader returns a `Result` — a fallback nobody recorded would let a parse defect
+//! look like absent frontmatter, which is the shape #883 was found in.
 
 #![deny(missing_docs)]
 
@@ -46,6 +57,7 @@ pub const SKILL_FILE: &str = "SKILL.md";
 pub const COMPAT_SKILL_DIR: &str = ".claude";
 
 mod bundled;
+pub mod frontmatter;
 
 /// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < squire <
 /// managed < user < project — a bundled skill is Jack's own, compiled in, and any user layer
@@ -128,33 +140,43 @@ pub fn parse(content: &str, path: &Path, source: SkillSource, fallback_name: &st
     let mut body = text.to_string();
 
     // Try to read a `---` … `---` frontmatter block. Absent/unterminated → tolerate (whole doc).
-    let mut lines = text.lines();
-    if matches!(lines.next(), Some(l) if l.trim_end() == "---") {
-        let mut closed = false;
-        let mut consumed = 0usize;
-        for line in lines.by_ref() {
-            consumed += 1;
-            if line.trim_end() == "---" {
-                closed = true;
-                break;
-            }
-            // A non `key: value` line is tolerated (not probed as a skip case, spec §5): ignore it.
-            if let Some((k, v)) = line.split_once(':') {
-                let value = v.trim().trim_matches('"').to_string();
-                match k.trim() {
-                    "name" => name = Some(value),
-                    "description" => description = value,
-                    _ => {}
+    let lines: Vec<&str> = text.lines().collect();
+    if matches!(lines.first(), Some(l) if l.trim_end() == "---") {
+        let close = lines
+            .iter()
+            .skip(1)
+            .position(|l| l.trim_end() == "---")
+            .map(|at| at + 1);
+        if let Some(close) = close {
+            let block: Vec<&str> = lines[1..close].to_vec();
+            match frontmatter::block(&block) {
+                Ok(map) => {
+                    name = map.get("name").cloned();
+                    description = map.get("description").cloned().unwrap_or_default();
+                }
+                // Malformed YAML: keep loading (spec §3) on the old tolerant reader, and say so.
+                // Without the note a parse defect is indistinguishable from absent frontmatter —
+                // which is exactly the shape #883 presented as.
+                Err(reason) => {
+                    jack_provider::debug::log(&format!(
+                        "skill frontmatter: {} is not YAML ({reason}); using the line reader",
+                        path.display()
+                    ));
+                    for line in &block {
+                        // A non `key: value` line is tolerated (not probed as a skip case, §5).
+                        if let Some((k, v)) = line.split_once(':') {
+                            let value = v.trim().trim_matches('"').to_string();
+                            match k.trim() {
+                                "name" => name = Some(value),
+                                "description" => description = value,
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if closed {
             // body = the lines after the closing fence.
-            body = text
-                .lines()
-                .skip(consumed + 1)
-                .collect::<Vec<_>>()
-                .join("\n");
+            body = lines[close + 1..].join("\n");
         }
     }
 
@@ -413,6 +435,100 @@ mod tests {
         assert_eq!(skill.name, "demo");
         assert_eq!(skill.description, "A demo skill");
         assert!(skill.body.contains("# Demo"), "body={:?}", skill.body);
+    }
+
+    /// #883: `description: >-` used to parse as the literal `>-`, with the indented body dropped —
+    /// so every skill written in the usual style indexed with no usable description and could
+    /// never trigger by description. This is that exact shape, seen live.
+    #[test]
+    fn a_folded_block_scalar_description_is_read_not_literal() {
+        let src = "---\nname: folded\ndescription: >-\n  Diagnose and operate stuff.\n  Use before ANY of: a, b.\n---\nbody\n";
+        let skill = parse(
+            src,
+            Path::new("/x/folded/SKILL.md"),
+            SkillSource::User,
+            "folded",
+        );
+        assert_eq!(
+            skill.description, "Diagnose and operate stuff. Use before ANY of: a, b.",
+            "the folded description must reach the model, not the indicator"
+        );
+        assert!(
+            !skill.description.contains(">-"),
+            "the indicator is not the value"
+        );
+    }
+
+    /// Every scalar form the issue names, driven from the fixture so one cannot drift from the
+    /// other: each must produce the string a YAML parser produces.
+    #[test]
+    fn every_scalar_form_parses_like_yaml() {
+        let raw = include_str!("../../../conformance/fixtures/skills/skill-frontmatter-yaml.json");
+        let fixture: serde_json::Value = serde_json::from_str(raw).expect("the fixture is JSON");
+        let forms = fixture["forms"].as_array().expect("forms");
+        assert!(
+            forms.len() >= 15,
+            "the fixture lost scalar forms: {}",
+            forms.len()
+        );
+        for form in forms {
+            let frontmatter = form["frontmatter"].as_str().expect("frontmatter");
+            let expects = form["expects"].as_str().expect("expects");
+            let src = format!("---\n{frontmatter}\n---\nbody\n");
+            let skill = parse(&src, Path::new("/x/f"), SkillSource::User, "f");
+            assert_eq!(
+                skill.description, expects,
+                "form {:?} must parse to the YAML value",
+                form["form"]
+            );
+        }
+    }
+
+    /// A block scalar is not the only way to take several lines: the BODY must still start after
+    /// the closing fence, not inside the scalar. A reader that swallows the fence eats the skill.
+    #[test]
+    fn a_block_scalar_does_not_swallow_the_body() {
+        let src = "---\nname: b\ndescription: |-\n  one\n  two\n---\n# Real body\n";
+        let skill = parse(src, Path::new("/x/b/SKILL.md"), SkillSource::User, "b");
+        assert_eq!(skill.description, "one\ntwo");
+        assert!(skill.body.contains("# Real body"), "body={:?}", skill.body);
+        assert!(!skill.body.contains("one"), "the scalar is not in the body");
+    }
+
+    /// Unknown keys are ignored, as before (#883 restates it): the reader returns every key and the
+    /// caller uses the ones it knows.
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let src = "---\nname: k\nallowed-tools: Read, Grep\ndescription: kept\n---\nbody\n";
+        let skill = parse(src, Path::new("/x/k"), SkillSource::User, "k");
+        assert_eq!(skill.name, "k");
+        assert_eq!(skill.description, "kept");
+    }
+
+    /// Malformed YAML falls back to the tolerant line reader rather than failing: the skill still
+    /// loads (spec §3), and what it can still read is read.
+    #[test]
+    fn malformed_yaml_falls_back_to_the_tolerant_reader() {
+        let raw = include_str!("../../../conformance/fixtures/skills/skill-frontmatter-yaml.json");
+        let fixture: serde_json::Value = serde_json::from_str(raw).expect("the fixture is JSON");
+        for case in fixture["malformed_falls_back"].as_array().expect("cases") {
+            let frontmatter = case["frontmatter"].as_str().expect("frontmatter");
+            let src = format!("---\n{frontmatter}\n---\nbody\n");
+            let skill = parse(&src, Path::new("/x/m"), SkillSource::User, "from-dir");
+            assert!(
+                !skill.body.is_empty(),
+                "case {:?} must still load the skill",
+                case["case"]
+            );
+            // The tolerant reader keeps whatever key: value lines it can still see.
+            if frontmatter.contains("name: x") {
+                assert_eq!(
+                    skill.name, "x",
+                    "case {:?}: the fallback still reads",
+                    case["case"]
+                );
+            }
+        }
     }
 
     #[test]
