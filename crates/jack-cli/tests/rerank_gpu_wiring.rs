@@ -1411,7 +1411,7 @@ fn wait_for_log_line(path: &Path, needle: &str, jack: &mut std::process::Child) 
 }
 
 /// A TEI-shaped stand-in remote (#676 follow-up): `POST /rerank` answering a bare
-/// `[{index, score}]` array, the shape the shared KAI endpoint at `:9501` returns.
+/// `[{index, score}]` array, the shape the shared gateway endpoint at `:9501` returns.
 const FAKE_REMOTE_TEI: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 portfile = os.environ["RERANK_TEST_REMOTE_PORT"]

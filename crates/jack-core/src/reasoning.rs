@@ -533,7 +533,7 @@ fn steer_mode_or_default(value: &str) -> SteerMode {
 ///
 /// What the record had was a container endpoint answering in 565–600 ms, and the 400 / 800 pair was
 /// fitted to it (note 36649 on #640). The fit is right for a container and wrong for the route Jack
-/// actually runs on — the KAI gateway (DeepSeek V4.1 Flash), which answers in **seconds**. On
+/// actually runs on — the deployment's gateway (DeepSeek V4.1 Flash), which answers in **seconds**. On
 /// 0.2.2657 the operator lane abandoned **78 of 78** directive calls at the 800 ms group ceiling and
 /// applied none; the whole fleet record is **1 107** "abandoned at its 800 ms" lines across eight
 /// lanes. A ceiling below the route's own floor is inert by construction: the arm then measures the

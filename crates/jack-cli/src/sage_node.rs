@@ -8990,7 +8990,7 @@ mod tests {
     ///
     /// It is NOT a speed assertion: the peer (`serve_one`) runs on the test thread, so a healthy
     /// exchange returns as soon as the peer answers and only a wedged one reaches this bound. The
-    /// old design spawned the PEER and gave the client a 2 s read window; on the throttled KAI
+    /// old design spawned the PEER and gave the client a 2 s read window; on the throttled CI
     /// runner the scheduler could starve that sibling past the window and the probe returned
     /// `None` (#532 job 187324, `left: None`/`right: Some(...)`). A sibling can be starved at any
     /// width, so the fix is the role split, not a larger number. A genuine hang still fails here,

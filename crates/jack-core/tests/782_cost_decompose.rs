@@ -436,7 +436,7 @@ async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
             &[],
         ),
         (
-            "For each raw hit, determine whether the KAI agent is the author of the deck. Output a \
+            "For each raw hit, determine whether the deployment's agent is the author of the deck. Output a \
              per-conversation verdict with evidence citations. Read-only.",
             &[],
         ),
