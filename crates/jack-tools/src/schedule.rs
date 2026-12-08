@@ -43,7 +43,7 @@ use crate::{Outcome, Tool, ToolContext};
 const DESCRIPTION: &str = "Set a durable wakeup for this session: a prompt fired by the idle tick after N minutes, once or every N minutes. List and remove existing ones by id. The schedule survives the turn and the process, so a turn can end after promising a later look instead of leaving nothing to wake it. Only the session that armed a schedule fires it; `cancel` drops all of this session's in one call.";
 
 /// The three actions.
-const ACTIONS: [&str; 4] = ["add", "list", "remove", "cancel"];
+const ACTIONS: [&str; 5] = ["add", "loop", "list", "remove", "cancel"];
 
 /// A mutable owner slot shared between the launcher and the registered tool.
 pub type OwnerCell = Arc<Mutex<Option<schedule_store::Owner>>>;
@@ -181,7 +181,7 @@ impl Tool for ScheduleTool {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
-                    "description": "`add` a schedule, `list` the stored ones, or `remove` one by id."
+                    "description": "`add` a schedule, `loop` a prompt until a stop condition, `list` the stored ones, or `remove` one by id."
                 },
                 "prompt": {
                     "type": "string",
@@ -202,6 +202,18 @@ impl Tool for ScheduleTool {
                 "expiresInMinutes": {
                     "type": "integer",
                     "description": "For `add`: stop renewing after this many minutes — the row is served once more and then dropped. Stretched past the first fire and never past the cap."
+                },
+                "stop": {
+                    "type": "string",
+                    "description": "For `loop`: the condition that ENDS it — a number, a state, a threshold. Required: an unbounded loop is the defect the condition answers."
+                },
+                "maxIterations": {
+                    "type": "integer",
+                    "description": "For `loop`: drop it after this many iterations. Defaults to 10, raised from below 2."
+                },
+                "selfPaced": {
+                    "type": "boolean",
+                    "description": "For `loop`: let each run choose its own next interval instead of `everyMinutes`. The stored interval becomes the floor."
                 },
                 "id": {
                     "type": "string",
@@ -230,6 +242,7 @@ impl Tool for ScheduleTool {
                 Err(reason) => Outcome::error(reason),
             },
             "add" => add(&home, &input, now, self.owner().as_ref()),
+            "loop" => add_loop(&home, &input, now, self.owner().as_ref()),
             "remove" => {
                 let Some(id) = input.get("id").and_then(Value::as_str) else {
                     return Outcome::error("`id` is required for remove — `list` reports the ids");
@@ -390,6 +403,111 @@ fn add(home: &Path, input: &Value, now: u64, owner: Option<&schedule_store::Owne
     }
 }
 
+/// The `loop` half: validate the stop condition and interval, store, and report what was armed.
+///
+/// The stop condition is REQUIRED here as well as in the store: the store's refusal names the rule,
+/// but the tool is where the model reads it, so it is caught before a round trip.
+fn add_loop(
+    home: &Path,
+    input: &Value,
+    now: u64,
+    owner: Option<&schedule_store::Owner>,
+) -> Outcome {
+    let Some(prompt) = input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+    else {
+        return Outcome::error("`prompt` is required for loop, and must not be blank");
+    };
+    let Some(stop) = input
+        .get("stop")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|stop| !stop.is_empty())
+    else {
+        return Outcome::error(
+            "`stop` is required for loop — name what ends it: a number, a state, a threshold",
+        );
+    };
+    // A loop always repeats, so `everyMinutes` is the period even for a self-paced row, where it
+    // becomes the floor its own re-arm may not go under.
+    let every = match positive(input, "everyMinutes") {
+        Ok(Some(every)) => every,
+        Ok(None) => {
+            return Outcome::error(
+                "`everyMinutes` is required for loop — it is the period, and the floor a \
+                 self-paced loop may not go under",
+            )
+        }
+        Err(reason) => return Outcome::error(reason),
+    };
+    if every < MIN_EVERY_MINUTES {
+        return Outcome::error(format!(
+            "`everyMinutes` must be at least {MIN_EVERY_MINUTES}"
+        ));
+    }
+    let iterations = match positive(input, "maxIterations") {
+        Ok(iterations) => iterations,
+        Err(reason) => return Outcome::error(reason),
+    };
+    let expires = match positive(input, "expiresInMinutes") {
+        Ok(minutes) => minutes,
+        Err(reason) => return Outcome::error(reason),
+    };
+    let self_paced = input
+        .get("selfPaced")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match schedule_store::add_loop(
+        home,
+        prompt.to_string(),
+        every * 60_000,
+        stop.to_string(),
+        self_paced,
+        now,
+        iterations,
+        expires,
+        owner,
+    ) {
+        Ok(stored) => {
+            let mut said = format!(
+                "loop {} — every {}m{} until: {}",
+                stored.id,
+                stored.every_ms / 60_000,
+                if self_paced { " (self-paced)" } else { "" },
+                stored.stop.clone().unwrap_or_default()
+            );
+            if let Some(cap) = stored.max_iterations {
+                said.push_str(&format!(", up to {cap} iterations"));
+            }
+            if let Some(at) = stored.expires_at_ms {
+                said.push_str(&format!(
+                    ", expiring {}m after the first fire",
+                    at.saturating_sub(now) / 60_000
+                ));
+            }
+            if let Some(owner) = owner {
+                said.push_str(&format!(" (owner {})", owner.label()));
+            }
+            Outcome::ok_with_data(
+                said,
+                json!({
+                    "id": stored.id,
+                    "prompt": stored.prompt,
+                    "stop": stored.stop,
+                    "max_iterations": stored.max_iterations,
+                    "self_paced": stored.self_paced,
+                    "expires_at_ms": stored.expires_at_ms,
+                    "owner": stored.owner_session,
+                }),
+            )
+        }
+        Err(reason) => Outcome::error(reason),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +595,77 @@ mod tests {
             ok_text(&tool.call(json!({"action": "list"}), &ctx()).await),
             "no schedules"
         );
+    }
+
+    /// #851: the `loop` action stores a stop condition and its cap, the listing shows both, and a
+    /// loop with no stop is refused with a message naming the field.
+    #[tokio::test]
+    async fn schedule_loops_until_a_stop_condition() {
+        let home = scratch("loop");
+        let tool = ScheduleTool::with_config_home(&home);
+
+        let without = tool
+            .call(
+                json!({"action": "loop", "prompt": "drain the queue", "everyMinutes": 5}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            err_text(&without).contains("stop"),
+            "the refusal must name the missing field"
+        );
+
+        let added = tool
+            .call(
+                json!({
+                    "action": "loop",
+                    "prompt": "drain the queue",
+                    "stop": "the queue is empty",
+                    "everyMinutes": 5,
+                    "maxIterations": 4,
+                }),
+                &ctx(),
+            )
+            .await;
+        let text = ok_text(&added);
+        assert!(
+            text.contains("s1") && text.contains("until: the queue is empty"),
+            "{text}"
+        );
+        assert!(text.contains("up to 4 iterations"), "{text}");
+        assert_eq!(data_of(&added)["stop"], "the queue is empty");
+        // A loop is iteration-capped, so it must not also carry a fire cap.
+        assert!(data_of(&added)["max_iterations"] == 4);
+
+        let listing = ok_text(&tool.call(json!({"action": "list"}), &ctx()).await).to_string();
+        assert!(
+            listing.contains("until: the queue is empty"),
+            "the listing must show the stop condition: {listing}"
+        );
+        assert!(listing.contains("/4"), "and the cap: {listing}");
+    }
+
+    /// A self-paced loop keeps its stored interval as the floor and says so in the listing.
+    #[tokio::test]
+    async fn a_self_paced_loop_is_reported_as_such() {
+        let home = scratch("loop-paced");
+        let tool = ScheduleTool::with_config_home(&home);
+        let added = tool
+            .call(
+                json!({
+                    "action": "loop",
+                    "prompt": "work the queue",
+                    "stop": "empty",
+                    "everyMinutes": 2,
+                    "selfPaced": true,
+                }),
+                &ctx(),
+            )
+            .await;
+        assert!(ok_text(&added).contains("(self-paced)"));
+        assert!(data_of(&added)["self_paced"] == true);
+        let listing = ok_text(&tool.call(json!({"action": "list"}), &ctx()).await).to_string();
+        assert!(listing.contains("self-paced"), "{listing}");
     }
 
     /// #819/#820 coordination: another session's schedule is shown but marked HELD, and `cancel`

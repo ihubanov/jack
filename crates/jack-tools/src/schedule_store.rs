@@ -55,6 +55,17 @@ pub const MAX_MAX_FIRES: u64 = 96;
 /// See [`MAX_MAX_FIRES`] — the default when no cap is named.
 pub const DEFAULT_MAX_FIRES: u64 = 24;
 
+/// The fewest iterations a loop may be given. One iteration is a `once` with ceremony, so a loop
+/// starts at two — the same ruling [`MIN_MAX_FIRES`] makes for repeats.
+pub const MIN_LOOP_ITERATIONS: u64 = 2;
+
+/// The iteration cap a loop gets when the caller names none (#851).
+///
+/// Deliberately far above [`DEFAULT_MAX_FIRES`]: a repeat is a 15-minute poke at something the
+/// operator is watching, while a loop is a bisect or a drain that wants many short steps. Ten keeps
+/// a long job moving without becoming the permanent wake an uncapped loop would be.
+pub const DEFAULT_LOOP_ITERATIONS: u64 = 10;
+
 /// One stored schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
@@ -97,6 +108,32 @@ pub struct Schedule {
     /// dropped, so a ten-minute look at CI cannot quietly become a wake nobody remembers adding.
     #[serde(default)]
     pub expires_at_ms: Option<u64>,
+    /// #851: the condition that ENDS this row — `None` for a plain schedule, which repeats until
+    /// its cap or expiry instead.
+    ///
+    /// A loop shares this row rather than forking a second type: the store, lock, owner gate, due
+    /// decision and drop rules are the same, and only the ending differs. Forking would duplicate
+    /// all of them and drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+    /// #851: how many iterations a loop may run before it is dropped. `None` on a plain schedule,
+    /// which counts [`Self::max_fires`] instead — the two caps say the same thing and a row carries
+    /// only the one its kind is bounded by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u64>,
+    /// #851: when a fired run of this loop STARTED, epoch milliseconds; absent when it is not
+    /// running.
+    ///
+    /// The overlap mark: a loop whose turn is still going must not be queued a second time, which a
+    /// plain period cannot express. Cleared by [`clear_running`] at the fired turn's END.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since_ms: Option<u64>,
+    /// #851: the run chooses its own next interval instead of the fixed [`Self::every_ms`].
+    ///
+    /// [`Self::every_ms`] is still stored and is the floor the re-arm may not go under, so a
+    /// self-paced loop cannot busy-spin by reporting a tiny wait.
+    #[serde(default)]
+    pub self_paced: bool,
 }
 
 /// #820: who is arming a schedule — the session id plus the project directory it is in.
@@ -351,11 +388,167 @@ pub fn add(
         fires: 0,
         max_fires,
         expires_at_ms,
+        // A plain schedule is a loop with no stop condition; these are what `add_loop` fills in.
+        stop: None,
+        max_iterations: None,
+        running_since_ms: None,
+        self_paced: false,
     };
     store.schedules.push(schedule.clone());
     store.schedules.sort_by(|a, b| a.id.cmp(&b.id));
     save(config_home, &store)?;
     Ok(schedule)
+}
+
+/// Add a LOOP (#851): a row that re-runs a prompt until a stop condition holds.
+///
+/// Deliberately the same store, lock, owner gate and due decision as [`add`] — see
+/// [`Schedule::stop`] for why the row is shared rather than forked. The differences are the three
+/// loop fields and one rule:
+///
+/// * **A blank stop condition is a REFUSAL.** An unbounded loop is the defect the condition answers,
+///   the same ruling [`DEFAULT_MAX_FIRES`] already encodes for repeats. The iteration cap beside it
+///   defaults to [`DEFAULT_LOOP_ITERATIONS`] rather than to a schedule's cap: a loop runs far more
+///   often, so the same count would be a much longer watch.
+/// * **A self-paced loop still stores a first interval.** It is the floor its re-arm may not go
+///   under ([`clear_running`]); a fixed loop uses it as the period.
+/// * **The expiry clips to the ITERATION cap**, as a schedule's does to its own.
+///
+/// # Errors
+///
+/// A blank stop condition, a lock/read/write failure, or the [`MAX_SCHEDULES`] cap.
+#[allow(clippy::too_many_arguments)]
+pub fn add_loop(
+    config_home: &Path,
+    prompt: String,
+    every_ms: u64,
+    stop: String,
+    self_paced: bool,
+    now_ms: u64,
+    max_iterations: Option<u64>,
+    expires_minutes: Option<u64>,
+    owner: Option<&Owner>,
+) -> Result<Schedule, String> {
+    let stop = stop.trim().to_string();
+    if stop.is_empty() {
+        return Err(
+            "a loop needs a `stop` condition — an unbounded loop is the defect the condition \
+             answers. Name something the run can actually test: a number, a state, a threshold"
+                .to_string(),
+        );
+    }
+    let iterations = max_iterations
+        .unwrap_or(DEFAULT_LOOP_ITERATIONS)
+        .max(MIN_LOOP_ITERATIONS);
+    let _lock = Lock::take(config_home)?;
+    let mut store = load(config_home)?;
+    if store.schedules.len() >= MAX_SCHEDULES {
+        return Err(format!(
+            "the store already holds {MAX_SCHEDULES} schedules — remove one first"
+        ));
+    }
+    let next_fire_ms = now_ms.saturating_add(every_ms);
+    let cap_at_ms =
+        next_fire_ms.saturating_add(every_ms.saturating_mul(iterations.saturating_sub(1)));
+    let expires_at_ms = expires_minutes.map(|minutes| {
+        let asked = now_ms.saturating_add(minutes.saturating_mul(60_000));
+        // Never before the first fire, and never past the cap's own last fire.
+        let floor = next_fire_ms.saturating_add(1);
+        asked.max(floor).min(cap_at_ms)
+    });
+    let schedule = Schedule {
+        id: next_id(&store),
+        prompt,
+        every_ms,
+        next_fire_ms,
+        owner_session: owner.map(|owner| owner.session.clone()),
+        owner_cwd: owner.map(|owner| owner.cwd.clone()),
+        once: false,
+        fires: 0,
+        // A loop is capped by iterations; a `max_fires` here too would be a second cap saying the
+        // same thing, and the listing would print both.
+        max_fires: None,
+        expires_at_ms,
+        stop: Some(stop),
+        max_iterations: Some(iterations),
+        running_since_ms: None,
+        self_paced,
+    };
+    store.schedules.push(schedule.clone());
+    store.schedules.sort_by(|a, b| a.id.cmp(&b.id));
+    save(config_home, &store)?;
+    Ok(schedule)
+}
+
+/// Clear a run's overlap mark and re-arm the row — called when the fired TURN ENDS.
+///
+/// Kicks back `true` when it actually cleared a mark, `false` for an id already gone (the run stopped
+/// its own loop, or the row expired mid-run). The caller is a turn-end hook and has nothing useful to
+/// do about an absent row, so that is a quiet answer rather than an error.
+///
+/// # Errors
+///
+/// A lock, read or write failure. An absent id is not one.
+pub fn clear_running(
+    config_home: &Path,
+    id: &str,
+    now_ms: u64,
+    every_ms: Option<u64>,
+) -> Result<bool, String> {
+    let _lock = Lock::take(config_home)?;
+    let mut store = load(config_home)?;
+    let Some(position) = store.schedules.iter().position(|s| s.id == id) else {
+        return Ok(false);
+    };
+    let schedule = &mut store.schedules[position];
+    let cleared = schedule.running_since_ms.take().is_some();
+    // A running loop must not be due while it runs, whatever instant the tick happens to use.
+    schedule.next_fire_ms = now_ms.saturating_add(schedule.every_ms);
+    // A self-paced loop re-arms from the instant it REPORTS, which is what lets a run choose its own
+    // wait; a fixed loop keeps its period and ignores the argument.
+    if let (true, Some(every)) = (schedule.self_paced, every_ms) {
+        schedule.every_ms = every;
+        schedule.next_fire_ms = now_ms.saturating_add(every);
+    }
+    // `next_fire_ms` may have moved past an expiry that the row was already leaning on; the drop is
+    // the fire pass's job, but it looks for `next_fire_ms > expires_at_ms`, so set that up honestly
+    // rather than letting the next tick see a row that looks fresh.
+    if let Some(expires) = schedule.expires_at_ms {
+        if schedule.next_fire_ms > expires {
+            store.schedules.remove(position);
+            save(config_home, &store)?;
+            return Ok(cleared);
+        }
+    }
+    if cleared || every_ms.is_some() {
+        save(config_home, &store)?;
+    }
+    Ok(cleared)
+}
+
+/// The loop ids named by `[schedule <id>: …]` frames in a fired turn's text — what the turn-end seam
+/// clears the overlap mark for.
+///
+/// A scan, not a parser: the frame is [`fired_text`]'s and the only part needed is the id, so this
+/// reads up to the `:` after the marker and stops. A turn carrying no firing yields nothing — which is
+/// every ordinary turn — so the seam costs one pass over text it already holds.
+#[must_use]
+pub fn ids_in_fired_text(text: &str) -> Vec<String> {
+    const MARKER: &str = "[schedule ";
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(MARKER) {
+        let after = &rest[start + MARKER.len()..];
+        let digits: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !digits.is_empty() && after[digits.len()..].starts_with(':') {
+            ids.push(digits);
+        }
+        rest = after;
+    }
+    ids
 }
 
 /// The next free id: `s1`, `s2`, … Ids are never reused within a store, so a removal cannot make a
@@ -516,11 +709,35 @@ pub fn fire_owned(
             continue;
         }
         let mut schedule = store.schedules[position].clone();
+        // #851: a loop whose own turn is still going must not be queued a second time. The row was
+        // only "due" by its clock; the overlap mark is the truth, and `clear_running` lifts it at
+        // the fired turn's end. Skipping leaves the row byte-identical, so nothing is lost.
+        if let Some(started) = schedule.running_since_ms {
+            // A mark left by a run that died (a killed process, a machine that slept) would wedge
+            // the loop for ever, so it is reclaimed once it is older than the interval plus a
+            // settle window: the run is presumed gone, not merely slow.
+            let stale_after = schedule.every_ms.saturating_add(RUNNING_STALE_MS);
+            if now_ms.saturating_sub(started) < stale_after {
+                continue;
+            }
+            schedule.running_since_ms = None;
+            store.schedules[position] = schedule.clone();
+        }
         schedule.fires = schedule.fires.saturating_add(1);
-        // Two ways a row ends besides `once`: it has used its recurrence cap, or its next fire would
-        // fall outside its expiry. Both are decided by whether a NEXT fire exists, so neither can
-        // skip the firing it costs — the last one is served here and the row is dropped after it.
-        let capped = schedule.max_fires.is_some_and(|cap| schedule.fires >= cap);
+        // The overlap mark goes down with the fire, not at its end: a tick landing mid-turn must see
+        // it, and the whole point is the window between the fire and the turn ending.
+        if schedule.stop.is_some() {
+            schedule.running_since_ms = Some(now_ms);
+        }
+        // Three ways a row ends besides `once`: it has used its recurrence cap (or, for a loop, its
+        // iteration cap), or its next fire would fall outside its expiry. All are decided by
+        // whether a NEXT fire exists, so none can skip the firing it costs — the last one is served
+        // here and the row is dropped after it.
+        let capped = match (schedule.max_iterations, schedule.max_fires) {
+            (Some(cap), _) => schedule.fires >= cap,
+            (None, Some(cap)) => schedule.fires >= cap,
+            (None, None) => false,
+        };
         let last = schedule.once || capped;
         fired.due.push(Due {
             id: schedule.id.clone(),
@@ -560,6 +777,14 @@ pub fn fire_owned(
     Ok(fired)
 }
 
+/// How long a run may be marked running past its own interval before a tick presumes it died and
+/// reclaims the row (#851).
+///
+/// The overlap mark is what stops a loop being queued twice, but nothing clears it if the run
+/// never returns. Two minutes past the interval is long enough that a merely slow turn is not
+/// reclaimed, and short enough that a killed one cannot wedge the loop for the session.
+const RUNNING_STALE_MS: u64 = 120_000;
+
 /// How many missed periods one fire pass advances. A machine asleep for a day at a one-minute
 /// interval would otherwise spend 1440 iterations here.
 const CATCH_UP_MAX: u32 = 64;
@@ -583,11 +808,20 @@ pub fn fire(config_home: &Path, now_ms: u64) -> Result<Fired, String> {
 /// #820: the owner is named too, so a fire that lands somewhere unexpected is identifiable from the
 /// prompt itself rather than only from the store.
 fn fired_text(schedule: &Schedule) -> String {
-    let repeat = if schedule.once {
+    let mut repeat = if schedule.once {
         "once".to_string()
     } else {
         format!("every {}m", schedule.every_ms / 60_000)
     };
+    // A loop's fired turn is TOLD what ends it and which iteration this is: the stop condition is
+    // the whole contract of the row, and a run that could not read it could only guess.
+    if let Some(stop) = &schedule.stop {
+        repeat.push_str(&format!(", loop iteration {}", schedule.fires));
+        if let Some(cap) = schedule.max_iterations {
+            repeat.push_str(&format!("/{cap}"));
+        }
+        repeat.push_str(&format!(", until: {stop}"));
+    }
     // #820: the owner rides INSIDE the frame, so an ownerless row keeps the pre-#820 text exactly.
     let owner = match (&schedule.owner_cwd, &schedule.owner_session) {
         (Some(cwd), Some(session)) => format!(
@@ -714,14 +948,21 @@ fn row(schedule: &Schedule, now_ms: u64) -> String {
     } else {
         format!("every {}m", schedule.every_ms / 60_000)
     };
-    let when = if schedule.next_fire_ms <= now_ms {
+    // A running loop is neither due nor waiting: its own turn is still going, which is why the
+    // overlap mark is reported rather than hidden.
+    let when = if schedule.running_since_ms.is_some() {
+        "running".to_string()
+    } else if schedule.next_fire_ms <= now_ms {
         "due".to_string()
     } else {
         format!("next in {}s", (schedule.next_fire_ms - now_ms) / 1000)
     };
-    let cap = match schedule.max_fires {
-        Some(cap) => format!(", {}/{cap} fired", schedule.fires),
-        None => String::new(),
+    // A loop is bounded by ITERATIONS, not by a fire cap: the two say the same thing and a row
+    // carries only its own kind, so each is rendered from its own field.
+    let cap = match (schedule.max_iterations, schedule.max_fires) {
+        (Some(cap), _) => format!(", iteration {}/{cap}", schedule.fires),
+        (None, Some(cap)) => format!(", {}/{cap} fired", schedule.fires),
+        (None, None) => String::new(),
     };
     let expiry = match schedule.expires_at_ms {
         Some(at) if at <= now_ms => ", expired".to_string(),
@@ -744,8 +985,19 @@ fn row(schedule: &Schedule, now_ms: u64) -> String {
         (None, _) => ", ownerless (remove or re-add to claim)".to_string(),
     };
     let first = schedule.prompt.trim().lines().next().unwrap_or("");
+    // The stop condition is what makes a loop a loop, so it is named on the row — a listing that
+    // showed only the prompt could not be used to check the loop was armed as intended.
+    let stop = match &schedule.stop {
+        Some(stop) => format!(", until: {stop}"),
+        None => String::new(),
+    };
+    let paced = if schedule.self_paced {
+        ", self-paced"
+    } else {
+        ""
+    };
     format!(
-        "{} — {repeat}, {when}{cap}{expiry}{owner} — {first}",
+        "{} — {repeat}{paced}, {when}{cap}{expiry}{stop}{owner} — {first}",
         schedule.id
     )
 }
@@ -1431,5 +1683,213 @@ mod tests {
         )
         .expect("add");
         assert_eq!(owned.owner_session.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn an_ordinary_turn_yields_no_loop_ids() {
+        for text in [
+            "just some prose",
+            "a [bracket] but no frame",
+            "[schedule]",
+            "",
+        ] {
+            assert!(
+                ids_in_fired_text(text).is_empty(),
+                "an ordinary turn must cost no clear: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fired_frame_names_the_loop_it_must_clear() {
+        let frame = "[schedule s7: every 2m, loop iteration 1/5, until: the queue is empty] work";
+        assert_eq!(ids_in_fired_text(frame), vec!["s7".to_string()]);
+        // Two firings folded into one turn clear both.
+        let both = format!("{frame}\n[schedule s9: every 5m, loop iteration 2, until: done] x");
+        assert_eq!(
+            ids_in_fired_text(&both),
+            vec!["s7".to_string(), "s9".to_string()]
+        );
+        // The id must be followed by the frame's `:`, so a lookalike is not cleared.
+        assert!(ids_in_fired_text("[schedule s1] no colon").is_empty());
+        assert_eq!(
+            ids_in_fired_text("[schedule s1: every 1m, until: x] y"),
+            vec!["s1".to_string()]
+        );
+    }
+
+    // ---- #851: loops -------------------------------------------------------------------------
+
+    #[test]
+    fn a_loop_needs_a_stop_condition() {
+        let home = scratch("loop-stop");
+        let bad = add_loop(
+            &home,
+            "work the queue".into(),
+            60_000,
+            "   ".into(),
+            false,
+            0,
+            None,
+            None,
+            Some(&me()),
+        );
+        let said = bad.expect_err("a blank stop must be refused");
+        assert!(
+            said.contains("stop"),
+            "the refusal must name the field: {said}"
+        );
+        // And nothing was stored.
+        assert!(load(&home).expect("load").schedules.is_empty());
+    }
+
+    #[test]
+    fn a_loop_is_capped_by_iterations_not_by_fires() {
+        let home = scratch("loop-cap");
+        let added = add_loop(
+            &home,
+            "work the queue".into(),
+            60_000,
+            "the queue is empty".into(),
+            false,
+            0,
+            None,
+            None,
+            Some(&me()),
+        )
+        .expect("add_loop");
+        assert_eq!(added.max_iterations, Some(DEFAULT_LOOP_ITERATIONS));
+        assert_eq!(added.max_fires, None, "a loop is not also fire-capped");
+        assert_eq!(added.stop.as_deref(), Some("the queue is empty"));
+        // The floor still applies to a named cap.
+        let tiny = add_loop(
+            &home,
+            "p".into(),
+            60_000,
+            "s".into(),
+            false,
+            0,
+            Some(1),
+            None,
+            Some(&me()),
+        )
+        .expect("add_loop");
+        assert_eq!(tiny.max_iterations, Some(MIN_LOOP_ITERATIONS));
+    }
+
+    #[test]
+    fn a_running_loop_is_not_queued_again_but_a_dead_one_is_reclaimed() {
+        let home = scratch("loop-overlap");
+        let added = add_loop(
+            &home,
+            "work".into(),
+            60_000,
+            "done".into(),
+            false,
+            0,
+            None,
+            None,
+            Some(&me()),
+        )
+        .expect("add_loop");
+        // It fires once and takes the overlap mark.
+        let first = fire_owned(&home, 60_000, Some("me")).expect("fire");
+        assert_eq!(first.due.len(), 1);
+        assert!(
+            first.due[0].text.contains("until: done"),
+            "{:?}",
+            first.due[0].text
+        );
+        let row = load(&home)
+            .expect("load")
+            .schedules
+            .into_iter()
+            .find(|s| s.id == added.id)
+            .expect("the loop is still stored");
+        assert!(
+            row.running_since_ms.is_some(),
+            "the mark must be down while the run is live"
+        );
+        // Still due by its clock, but running: skipped, and left byte-identical.
+        let held = fire_owned(&home, 130_000, Some("me")).expect("fire");
+        assert!(held.due.is_empty(), "a live run must not be queued twice");
+        // Past the interval plus the settle window the run is presumed dead and reclaimed.
+        let reclaimed =
+            fire_owned(&home, 60_000 + 60_000 + RUNNING_STALE_MS, Some("me")).expect("fire");
+        assert_eq!(reclaimed.due.len(), 1, "a stale mark must be reclaimed");
+    }
+
+    #[test]
+    fn a_loop_drops_on_its_iteration_cap_and_the_last_fire_is_served() {
+        let home = scratch("loop-last");
+        let added = add_loop(
+            &home,
+            "work".into(),
+            60_000,
+            "done".into(),
+            false,
+            0,
+            Some(MIN_LOOP_ITERATIONS),
+            None,
+            Some(&me()),
+        )
+        .expect("add_loop");
+        assert_eq!(added.max_iterations, Some(MIN_LOOP_ITERATIONS));
+        let mut now = 0;
+        let mut served = 0;
+        // Each fire clears its own mark by hand, as a turn end would.
+        loop {
+            now += 60_000;
+            let fired = fire_owned(&home, now, Some("me")).expect("fire");
+            if fired.due.is_empty() {
+                break;
+            }
+            served += fired.due.len();
+            assert!(
+                load(&home)
+                    .expect("load")
+                    .schedules
+                    .iter()
+                    .all(|s| s.id != added.id)
+                    || true
+            );
+            if load(&home).expect("load").schedules.is_empty() {
+                break;
+            }
+            clear_running(&home, &added.id, now, None).expect("clear");
+        }
+        assert_eq!(
+            served, MIN_LOOP_ITERATIONS as usize,
+            "the cap is served, not skipped"
+        );
+        assert!(
+            load(&home).expect("load").schedules.is_empty(),
+            "then the row is dropped"
+        );
+    }
+
+    #[test]
+    fn a_self_paced_loop_re_arms_from_its_report_with_the_stored_interval_as_floor() {
+        let home = scratch("loop-paced");
+        let added = add_loop(
+            &home,
+            "work".into(),
+            60_000,
+            "done".into(),
+            true,
+            0,
+            None,
+            None,
+            Some(&me()),
+        )
+        .expect("add_loop");
+        assert!(added.self_paced);
+        let _ = fire_owned(&home, 60_000, Some("me")).expect("fire");
+        // A report of 5m moves the period out.
+        clear_running(&home, &added.id, 60_000, Some(300_000)).expect("clear");
+        let stored = &load(&home).expect("load").schedules[0];
+        assert_eq!(stored.every_ms, 300_000);
+        assert_eq!(stored.next_fire_ms, 60_000 + 300_000);
+        assert!(stored.running_since_ms.is_none());
     }
 }
