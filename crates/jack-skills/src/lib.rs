@@ -177,6 +177,24 @@ pub fn parse(content: &str, path: &Path, source: SkillSource, fallback_name: &st
             }
             // body = the lines after the closing fence.
             body = lines[close + 1..].join("\n");
+        } else {
+            // Unterminated fence (spec §3(c)): the skill still loads and what the lines say is
+            // still read — the old reader set `name` here, and losing that would be a regression.
+            // The body stays the WHOLE document, since no fence ever closed it.
+            jack_provider::debug::log(&format!(
+                "skill frontmatter: {} has an unterminated `---`; using the line reader",
+                path.display()
+            ));
+            for line in &lines[1..] {
+                if let Some((k, v)) = line.split_once(':') {
+                    let value = v.trim().trim_matches('"').to_string();
+                    match k.trim() {
+                        "name" => name = Some(value),
+                        "description" => description = value,
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -463,7 +481,7 @@ mod tests {
     /// other: each must produce the string a YAML parser produces.
     #[test]
     fn every_scalar_form_parses_like_yaml() {
-        let raw = include_str!("../../../conformance/fixtures/skills/skill-frontmatter-yaml.json");
+        let raw = include_str!("../fixtures/skill-frontmatter-yaml.json");
         let fixture: serde_json::Value = serde_json::from_str(raw).expect("the fixture is JSON");
         let forms = fixture["forms"].as_array().expect("forms");
         assert!(
@@ -509,7 +527,7 @@ mod tests {
     /// loads (spec §3), and what it can still read is read.
     #[test]
     fn malformed_yaml_falls_back_to_the_tolerant_reader() {
-        let raw = include_str!("../../../conformance/fixtures/skills/skill-frontmatter-yaml.json");
+        let raw = include_str!("../fixtures/skill-frontmatter-yaml.json");
         let fixture: serde_json::Value = serde_json::from_str(raw).expect("the fixture is JSON");
         for case in fixture["malformed_falls_back"].as_array().expect("cases") {
             let frontmatter = case["frontmatter"].as_str().expect("frontmatter");
@@ -529,6 +547,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #883: the malformed path must NAME the file in its debug line, so a parse defect cannot be
+    /// mistaken for frontmatter that was merely absent — the shape #883 itself presented as.
+    #[test]
+    fn the_malformed_fallback_names_the_file() {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        struct Recorder(Mutex<Vec<String>>);
+        impl jack_provider::debug::DebugSink for Recorder {
+            fn log(&self, message: &str) {
+                self.0.lock().unwrap().push(message.to_string());
+            }
+        }
+        // Installation is first-wins process-wide and no other test in this binary installs one,
+        // so the first test to need it wins it and the rest reuse it.
+        static SINK: OnceLock<Arc<Recorder>> = OnceLock::new();
+        let sink = SINK
+            .get_or_init(|| Arc::new(Recorder(Mutex::new(Vec::new()))))
+            .clone();
+        let _ = jack_provider::debug::install(sink.clone());
+        sink.0.lock().unwrap().clear();
+
+        // An indented line with nothing open to continue it: the YAML reader refuses this. (It must
+        // be the FIRST line — after a `key: value` an indented line is a legal folded continuation,
+        // which is why `name: x` follows rather than precedes.)
+        let skill = parse(
+            "---\n  orphan: y\nname: x\n---\nbody\n",
+            Path::new("/x/malformed/SKILL.md"),
+            SkillSource::User,
+            "malformed",
+        );
+        assert_eq!(skill.name, "x", "the fallback still reads what it can");
+        assert!(!skill.body.is_empty(), "and the skill still loads");
+
+        let lines = sink.0.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("/x/malformed/SKILL.md") && line.contains("not YAML")),
+            "the debug line must name the file it gave up on: {lines:?}"
+        );
+    }
+
+    /// #883 (c): a description that is the LAST key of the block — the shape the issue was actually
+    /// reported in. Nothing follows the indented body, so only the closing fence can end it; a
+    /// reader that waits for a following top-level key swallows the fence and eats the real body.
+    #[test]
+    fn a_block_scalar_as_the_last_key_parses_and_keeps_the_body() {
+        let src =
+            "---\nname: last\ndescription: >-\n  first line\n  second line\n---\n# Real body\n";
+        let skill = parse(
+            src,
+            Path::new("/x/last/SKILL.md"),
+            SkillSource::User,
+            "last",
+        );
+        assert_eq!(
+            skill.description, "first line second line",
+            "the folded value is read, not the indicator"
+        );
+        assert!(skill.body.contains("# Real body"), "body={:?}", skill.body);
+        assert!(
+            !skill.body.contains("first line"),
+            "the scalar is not the body: {:?}",
+            skill.body
+        );
     }
 
     #[test]
