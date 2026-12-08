@@ -210,6 +210,15 @@ impl SessionScope {
             || self.gate.is_open()
     }
 
+    /// Whether `target` is a path this session's own tools wrote (see [`admits`], rule 2).
+    ///
+    /// Exposed on its own so a caller that already knows the path was ADMITTED can still say which
+    /// rule admitted it — the read ledger logs that reason for an out-of-scope record (#889).
+    #[must_use]
+    pub fn in_created(&self, target: &Path) -> bool {
+        ledger::created(&self.created, target)
+    }
+
     /// Whether `target` is inside the session's own scratch tree (the #604 remap, see [`admits`]).
     ///
     /// `false` when the session has no scratch dir, which keeps every pre-#604 context unchanged.
