@@ -2140,7 +2140,10 @@ mod tests {
             )
         });
         assert!(body.starts_with(PIN_ACK_MARKER), "state-marked: {body}");
-        assert!(body.contains("acme-v2-app"), "the decision survives: {body}");
+        assert!(
+            body.contains("acme-v2-app"),
+            "the decision survives: {body}"
+        );
         assert!(body.contains("the runner stays"), "both decisions: {body}");
         // Un-acknowledged, the same pin is the ask, byte for byte: nothing is generated.
         let fresh = pin_body(&pin("t1", "  Please build the  WIDGET  "));

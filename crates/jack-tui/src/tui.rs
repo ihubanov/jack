@@ -11937,11 +11937,7 @@ mod tests {
             let text = frame(&ui);
             // Each line that survives the row cap must START its own row: on one flattened row the
             // first would run into the second with no separator at all.
-            for line in [
-                "H=build-host-1",
-                "timeout 120 ssh",
-                "cd /data/isiran",
-            ] {
+            for line in ["H=build-host-1", "timeout 120 ssh", "cd /data/isiran"] {
                 assert!(
                     text.lines().any(|row| row.contains(line)),
                     "the command line {line:?} lost its own row at {width} cols: \n{text}"
