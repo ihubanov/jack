@@ -66,15 +66,27 @@ const TEXT_TURN: &str = concat!(
     "data: {\"type\":\"message_stop\"}\n",
 );
 
+/// #843: the request ids the transport saw, in order — one entry per attempt.
+type SeenIds = Arc<Mutex<Vec<Option<u64>>>>;
+
 /// A [`Transport`] that replays a queue of SSE bodies, one per `stream()` call, and counts them.
 struct ReplayTransport {
     bodies: Mutex<VecDeque<Vec<u8>>>,
     calls: Arc<AtomicUsize>,
+    /// #843: every request id the transport was handed, in order. The retry must DIFFER from the
+    /// request that produced the empty stream; a repeated id is a repeated request.
+    ids: SeenIds,
 }
 
 impl Transport for ReplayTransport {
-    fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+    fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let id = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "x-request-id")
+            .and_then(|(_, value)| value.parse().ok());
+        self.ids.lock().unwrap().push(id);
         let body = self.bodies.lock().unwrap().pop_front().unwrap_or_default();
         Ok(Box::new(Cursor::new(body)))
     }
@@ -82,10 +94,20 @@ impl Transport for ReplayTransport {
 
 /// Build an agent whose transport replays `bodies`, returning the shared call counter.
 fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsize>) {
+    let (agent, calls, _ids) = agent_over_with_ids(bodies);
+    (agent, calls)
+}
+
+/// [`agent_over`] that also hands back the request ids the transport saw, in order (#843).
+fn agent_over_with_ids(
+    bodies: impl IntoIterator<Item = String>,
+) -> (Agent, Arc<AtomicUsize>, SeenIds) {
     let calls = Arc::new(AtomicUsize::new(0));
+    let ids = Arc::new(Mutex::new(Vec::new()));
     let transport = ReplayTransport {
         bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),
         calls: Arc::clone(&calls),
+        ids: Arc::clone(&ids),
     };
     // Resolve the adapter BY NAME through the shipped selection path rather than naming the
     // concrete adapter type: this test ships in the publish export, and the wire name is not
@@ -100,7 +122,7 @@ fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsi
             ..Default::default()
         },
     );
-    (agent, calls)
+    (agent, calls, ids)
 }
 
 /// The prompt every case sends.
@@ -244,5 +266,74 @@ async fn the_empty_stream_retry_keeps_the_transcript_alternating() {
     assert!(
         nudged,
         "the retry instruction must reach the model: {roles:?}"
+    );
+}
+
+/// #843 acceptance (a): the retry must be a DIFFERENT request, not the same bytes re-sent.
+///
+/// The reported defect is a retry loop over an identical request: the endpoint answered an empty
+/// stream, and Jack asked again with the very same input, so a gateway that keyed anything on the
+/// request answered the same way. Every attempt must therefore carry its own `x-request-id`.
+#[tokio::test]
+async fn every_attempt_carries_a_fresh_request_id() {
+    // Two empty streams then an answer: enough attempts to see more than one retry.
+    let (agent, _calls, ids) = agent_over_with_ids([
+        EMPTY_NOREASON.to_string(),
+        EMPTY_NOREASON.to_string(),
+        TEXT_TURN.to_string(),
+    ]);
+
+    agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    let seen = ids.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "the fault must have been retried at least once: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(Option::is_some),
+        "every attempt must carry a request id: {seen:?}"
+    );
+    let mut unique = seen.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        seen.len(),
+        "a retried attempt must not reuse the id of the attempt before it: {seen:?}"
+    );
+}
+
+/// #843 acceptance (b): all retries failing reports a TRANSPORT failure, not an empty answer.
+///
+/// "The stream ended before a stop reason" is the wire saying nothing arrived — not a model that
+/// considered the prompt and declined. The two want different operator responses (re-run/continue
+/// vs. fix the model), so the ending must name the transport and say the turn can be continued.
+#[tokio::test]
+async fn an_exhausted_ladder_reports_a_transport_failure() {
+    let (agent, _calls) = agent_over((0..=TRIES).map(|_| EMPTY_NOREASON.to_string()));
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    let named = result
+        .last_turn
+        .empty_reply_error(Some("nvidia/DeepSeek-V4.1-Flash-NVFP4"));
+    assert!(
+        named.contains("transport failure"),
+        "the ending must name the transport, not the model's answer: {named}"
+    );
+    assert!(
+        named.contains("can be continued"),
+        "the ending must say the work survives, so the operator re-runs: {named}"
+    );
+    assert!(
+        !named.contains("declined"),
+        "a no-stop-reason stream is not a decline: {named}"
     );
 }

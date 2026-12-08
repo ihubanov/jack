@@ -1846,7 +1846,14 @@ impl LastTurnFacts {
             (None, n) if n > 0 => format!(
                 "the stream ended before a stop reason, carrying only {n} chars of hidden reasoning"
             ),
-            (None, _) => "the stream ended before a stop reason and carried no content".into(),
+            // #843: no stop reason is the TRANSPORT-failure shape, not an answer: the model never
+            // said how the turn ended, so the retries were spent on a broken stream rather than on a
+            // model that declined. Said as such here — this is the sentence the `action=end` line and
+            // the user-visible error both carry — and the turn is named as continuable, because the
+            // work (and the conversation) is intact: nothing about it was the model's answer.
+            (None, _) => "the stream ended before a stop reason and carried no content — a \
+                          transport failure, not an empty answer: the turn can be continued"
+                .into(),
         }
     }
 }
@@ -3235,6 +3242,14 @@ pub struct Agent {
     /// Not part of [`UsageTotals`]: that struct measures TOKENS, and its `calls`/
     /// `unreported_calls` invariants describe token reporting, which elapsed time does not share.
     api_ms_spent: Arc<AtomicU64>,
+    /// #843: the next `x-request-id` for a model call. A plain run-wide counter, so every request a
+    /// run sends carries a distinct id and a RETRY is a different request on the wire.
+    ///
+    /// It lives on the agent because the retry ladder ([`Self::stream_turn_with_retry`]) holds
+    /// `&self`, and the id must be fresh per ATTEMPT, not per logical call. One shared cell for the
+    /// same reason as `api_ms_spent`: a sub-agent's calls join the same sequence, so two concurrent
+    /// callers cannot mint the same id.
+    request_seq: Arc<AtomicU64>,
     /// #684: token totals the run's **sub-agents** reported, accumulated as each one finishes.
     ///
     /// Separate from [`Self::usage_spent`], which [`Self::mirror_progress`] assigns last-wins from
@@ -3594,6 +3609,7 @@ impl Agent {
             turns_spent: Arc::new(AtomicU32::new(0)),
             usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
             api_ms_spent: Arc::new(AtomicU64::new(0)),
+            request_seq: Arc::new(AtomicU64::new(0)),
             children_usage: Arc::new(Mutex::new(UsageTotals::default())),
             language_judge: None,
             consent_judge: None,
@@ -6449,12 +6465,21 @@ impl Agent {
                     // #725: counted where the retry is decided, so the number and the retry cannot
                     // disagree about whether one was spent.
                     self.empty_stream.note_retry();
-                    let wait = EMPTY_REPLY_RETRY_BASE_MS << empty_retries.min(4);
+                    // #843: jittered, so two lanes that hit the same gateway blip do not retry in
+                    // lockstep and re-converge on each other. The request SIZE is logged because
+                    // this fault looks identical from the reply side whether the request was empty
+                    // or 90k tokens of history: only the size tells an operator which they have.
+                    // The attempt's response status is the sibling `model request status=…` line
+                    // the transport writes for the same call — it never carries a header, so it is
+                    // not copied here.
+                    let request_tokens = crate::token_ledger::messages_tokens(&messages);
+                    let wait = (EMPTY_REPLY_RETRY_BASE_MS << empty_retries.min(4))
+                        .saturating_add(jitter_ms());
                     empty_retries += 1;
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} \
-                         reasoning_tokens={} cause={cause} action=retry \
-                         attempt={empty_retries}/{EMPTY_REPLY_RETRY_MAX} wait={wait}ms",
+                         reasoning_tokens={} request_tokens={request_tokens} cause={cause} \
+                         action=retry attempt={empty_retries}/{EMPTY_REPLY_RETRY_MAX} wait={wait}ms",
                         last_turn.stop_word(),
                         last_turn.thinking_chars,
                         last_turn.reasoning_tokens,
@@ -9113,10 +9138,19 @@ impl Agent {
         // round that would otherwise state nothing now states the drop, which is the whole point:
         // the session effort standing unchanged is exactly what overshot the cap.
         let effort = escape_effort.or(effort);
+        // #843: a FRESH request id on every attempt. The empty-stream retry used to re-send a
+        // byte-identical request, so a gateway that keyed anything on it (dedupe, a cached empty
+        // body, a sticky upstream) answered the retry exactly as it had the first try. The id is
+        // header-only, so the body — and therefore the cached prefix — is untouched.
+        let request_id = self
+            .request_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         let options = CallOptions {
             thinking: think_mode,
             effort,
             suppress_effort,
+            request_id: Some(request_id),
             ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {

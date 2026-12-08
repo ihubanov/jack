@@ -30,6 +30,10 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const ANTHROPIC_BETA: &str =
     "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24";
 
+/// #843: the header a per-call retry id rides. Both wires use it, so the empty-stream retry sends a
+/// request a gateway cannot mistake for the one that just came back empty.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
 /// Resolve the gateway base URL from the plan §4.4 chain — `JACK_BASE_URL` — never a hardcoded
 /// host. Routed through [`jack_config::env_first_set`] so the name is Jack's own; the legacy
 /// vendor-prefixed fallbacks were removed (#153 class 2). The wire
@@ -1137,7 +1141,10 @@ impl AnthropicWire {
         // [`Self::stream`] by construction, not by coincidence. A call that states its own knobs
         // goes through the same body builder with those knobs, so the two cannot drift into
         // different wire shapes.
-        let wire = if options == CallOptions::NONE {
+        // #843: the branch is on the BODY-deciding options, so a retry that carries only a fresh
+        // request id still takes the unchanged encoder and its body is byte-identical — the id
+        // lands in the header list (`finish_wire`) and nowhere in the JSON.
+        let wire = if options.body_key() == CallOptions::NONE {
             // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
             // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
             let sampling = self.sampling.clone().unwrap_or(Sampling::NONE);
@@ -1162,12 +1169,27 @@ impl AnthropicWire {
                 options.effort,
             )
         };
+        let wire = finish_wire(wire, options);
         let body = match attempt {
             Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
             None => self.transport.send(&wire)?,
         };
         Ok(Box::pin(SseStream::new(body)))
     }
+}
+
+/// #843: apply the per-call knobs that are HEADERS rather than body fields.
+///
+/// Today that is exactly one: `x-request-id`, set from [`CallOptions::request_id`] so a retry of an
+/// otherwise identical request is a different request on the wire. Done here rather than inside the
+/// body builders so neither encoder signature changes and every existing caller's body — and header
+/// list — stays byte-for-byte the same.
+fn finish_wire(mut wire: WireRequest, options: CallOptions) -> WireRequest {
+    if let Some(id) = options.request_id {
+        wire.headers
+            .push((REQUEST_ID_HEADER.into(), id.to_string()));
+    }
+    wire
 }
 
 #[cfg(test)]
