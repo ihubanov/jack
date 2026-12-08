@@ -267,13 +267,35 @@ pub const INTERACTIVE_MAX_CONTINUATIONS: u32 = 2;
 pub const FORWARD_INTENT_CONTINUE: &str = "You announced the next step but stopped; do it now or \
      ask the user explicitly.";
 
+/// The consent-aware variant (#863 item 3), used when the reply already asks the user something.
+///
+/// "Do it now" is a lie about a reply that is waiting on an answer: the operator's silence is the
+/// thing holding the step, and the #863 report is precisely a model that read "do it now" as
+/// permission to skip the answer it had just requested. So this variant says which way the silence
+/// cuts — go ahead only if the offer truly needs no answer, otherwise ask and end.
+pub const FORWARD_INTENT_CONTINUE_ASKED: &str = "You ended by asking the user something and then \
+     stopped. If the answer would change what you do next, stop here and wait for it — do NOT \
+     proceed on your own. Otherwise do the work now.";
+
 /// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
 /// plan the model owes.
 ///
 /// The structural test is the trailing `?`, but a model writing prose often ends "Want me to also
-/// do X." with a full stop, so the last sentence is scanned for these openers too. Every entry is
+/// do X." with a full stop, so the final paragraph is scanned for these openers too. Every entry is
 /// addressed *at* the reader — "should I", "want me to", "shall I" — so a self-action ("I should
 /// run the tests") is not a question.
+///
+/// # #863 — a **conditional offer** is a question with the `?` left off
+///
+/// The operator's 0.2.2739 session ended "**Say the word and I'll dig into the failure causes**"
+/// with no `?`, none of the interrogative openers above, and no completion word — so every test
+/// here missed it, [`announces_future_work`] matched the "I'll", and the loop nudged in the same
+/// second. The model then acted without the operator's answer. An offer that names the user's
+/// go-ahead as the trigger IS an ask, so the trigger forms are listed here with the interrogatives.
+///
+/// These are the fast path: one cheap substring scan that answers the common shape without spending
+/// a model call. The entries are matched case-insensitively over the FINAL PARAGRAPH, which errs
+/// toward "the user decides" — the direction that costs a message rather than consent.
 const QUESTION_PHRASES: &[&str] = &[
     "want me to",
     "would you like",
@@ -287,12 +309,50 @@ const QUESTION_PHRASES: &[&str] = &[
     "your call",
     "let me know",
     "confirm",
+    // #863: the conditional-offer forms. Each names the user's say-so as what the step waits on.
+    "say the word",
+    "if you want",
+    "if you'd like",
+    "if you would like",
+    "waiting on your",
+    "just say",
+    "on your go",
+    "your go-ahead",
+    "your green light",
 ];
 
-/// Whether the reply **asks the user something** in its last sentence.
+/// The **final paragraph** of a reply, lowercased.
+///
+/// #863 widens the scan from [`last_sentence`] to this, because the offer is often a LATER clause
+/// of the last sentence: "Two things want attention … Say the word and I'll dig into the failure
+/// causes." is one sentence, and its first clause is a status report. Splitting on a blank line (or
+/// end of text) keeps the scan off the older, already-settled parts of a long reply while still
+/// covering every clause of the one that ends the turn.
+fn last_paragraph(text: &str) -> String {
+    let mut current: Vec<&str> = Vec::new();
+    let mut last: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                last = std::mem::take(&mut current);
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        last = current;
+    }
+    last.join("\n").to_ascii_lowercase()
+}
+
+/// Whether the reply asks the user to decide, by the **phrase fast path** alone.
 ///
 /// A question wins over a trailing look-ahead: "I've read both files. Want me to also run the
 /// suite?" ends the turn correctly — the user is the next actor.
+///
+/// This is the whole rule for a run with no judge armed, and the free first half of
+/// [`decide_interactive_asked`] when one is.
 #[must_use]
 pub fn asks_the_user(text: &str) -> bool {
     // The closing `?` is the reliable structural signal and is tested on the whole text, because
@@ -300,8 +360,113 @@ pub fn asks_the_user(text: &str) -> bool {
     if text.trim_end().ends_with('?') {
         return true;
     }
-    let tail = last_sentence(text).to_ascii_lowercase();
-    !tail.is_empty() && QUESTION_PHRASES.iter().any(|phrase| tail.contains(phrase))
+    let paragraph = last_paragraph(text);
+    !paragraph.is_empty()
+        && QUESTION_PHRASES
+            .iter()
+            .any(|phrase| paragraph.contains(phrase))
+}
+
+/// Whether a `?` or a go-ahead phrase appears **anywhere** in the reply.
+///
+/// Used only to pick the nudge TEXT ([`nudge_text`]), never the decision: the decision is about the
+/// final paragraph, but a nudge that lands on a reply carrying a question anywhere should not bark
+/// "do it now" at it.
+#[must_use]
+fn mentions_a_question(text: &str) -> bool {
+    text.contains('?') || {
+        let whole = text.to_ascii_lowercase();
+        QUESTION_PHRASES.iter().any(|phrase| whole.contains(phrase))
+    }
+}
+
+/// Which signal settled "is this reply asking the user to decide" — the `reason` field of the
+/// decision line, and what separates a measured stop from a doubt-driven one in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentSignal {
+    /// A `?` or a go-ahead phrase in the final paragraph. No model call was spent.
+    Phrase,
+    /// Hunch judged the final paragraph an ask, at or above [`crate::dispatch::JUDGE_BAR`].
+    Classifier,
+    /// Hunch answered, but in the unsure band: doubtful, so the turn stops.
+    LowConfidence,
+    /// No judge is armed at all — not a doubt, a CONFIGURATION. The classifier cannot be consulted,
+    /// so the reply falls through to the phrase rule and [`decide`]: an announcement is still
+    /// nudged, and the phrase list above has already answered where it can. Distinguishing this
+    /// from [`Self::ClassifierFailed`] is #863's second half — treating a missing judge as doubt
+    /// stopped every narration-only turn on a plain interactive lane, which is the very defect
+    /// #767 exists for.
+    Unarmed,
+    /// Hunch was armed and did not answer — an outage. Doubtful, so the turn stops.
+    ClassifierFailed,
+    /// Nothing asked the user: the announced step is still owed.
+    None,
+}
+
+impl ConsentSignal {
+    /// The `reason=` field of the decision line. One greppable word per signal.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Phrase => "phrase",
+            Self::Classifier => "classifier",
+            Self::LowConfidence => "low-confidence",
+            Self::Unarmed => "unarmed",
+            Self::ClassifierFailed => "classifier-failed",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether this signal stops the turn. Everything but [`Self::None`] does, **except
+    /// [`Self::Unarmed`]**: with no judge armed there is nothing to doubt, so the phrase/announce
+    /// rule decides. Where a judge WAS armed, doubt still stops — a misclassification toward
+    /// stopping costs the user one message, one toward continuing bypasses consent.
+    #[must_use]
+    pub fn stops(self) -> bool {
+        !matches!(self, Self::None | Self::Unarmed)
+    }
+}
+
+/// Budget for the one classification call. Short like the routing judgement
+/// ([`crate::route::JUDGE_TIMEOUT_MS`]), because it sits at the end of a turn the operator is
+/// waiting on, and a deadline here only ever costs the answer we fall back to anyway (a stop).
+pub const CONSENT_TIMEOUT_MS: u64 = 5_000;
+
+/// The check Hunch is asked about the final paragraph (#863).
+///
+/// `no_if` carries the load: the whole defect is that a first-person announcement ("I'll dig in") is
+/// NOT the same sentence-shape as naming the user as the next actor, and the model must be told
+/// which one it is looking at.
+#[must_use]
+pub fn consent_check() -> jack_dynmem::YesNoCheck {
+    jack_dynmem::YesNoCheck::new(
+        "Does this assistant reply END by asking the user to decide whether the next step should \
+         happen now — offering it and leaving the go-ahead with them?",
+        "the reply offers the next step conditionally on the user's word: \"say the word\", \"if \
+         you want\", \"shall I\", \"want me to\", \"let me know\", \"your call\", or an explicit \
+         question. The user is the next actor.",
+        "the reply announces the next step as already decided and merely owes it: \"I'll now run \
+         the tests\", \"Next I'll check the fleet\", \"Let me start with the parser\".",
+    )
+}
+
+/// What the end-of-turn consent test decided, with the signal that decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardIntent {
+    /// What the loop does with a tool-free turn.
+    pub decision: Decision,
+    /// Which signal decided it — logged, and counted in vitals.
+    pub signal: ConsentSignal,
+}
+
+impl ForwardIntent {
+    /// The build the loop reaches for when the turn stops.
+    const fn stops(signal: ConsentSignal) -> Self {
+        Self {
+            decision: Decision::End,
+            signal,
+        }
+    }
 }
 
 /// Decide whether an **interactive** turn that would otherwise end must be re-prompted (#767).
@@ -316,12 +481,232 @@ pub fn asks_the_user(text: &str) -> bool {
 /// Everything else is [`decide`]'s own rule, unchanged: the completion veto still holds (a stated
 /// completion is a finished task even when its last clause looks ahead), and the narration scan is
 /// still the **tail** only.
+///
+/// This is the judge-free form, kept because it is the whole rule for a run with no transport
+/// armed. [`decide_interactive_asked`] adds the #863 classification on top.
 #[must_use]
 pub fn decide_interactive(text: &str, open_objectives: bool) -> Decision {
     if !open_objectives || asks_the_user(text) {
         return Decision::End;
     }
     decide(text)
+}
+
+/// Classify the final paragraph with Hunch (#863), **fail-to-stop**.
+///
+/// The phrase list answers for free when it can. Otherwise one small low-effort call decides, and
+/// every way that call can go wrong lands on a stop:
+///
+/// - no transport armed → [`ConsentSignal::Unarmed`], which does NOT stop: nothing is in doubt, so
+///   the phrase rule and [`decide`] answer and a plain announcement is still nudged (see
+///   [`ConsentSignal::Unarmed`] for why a missing judge is not a doubt);
+/// - the call returned nothing (unreachable, non-2xx, timeout) → [`ConsentSignal::ClassifierFailed`],
+///   a stop — here a judge WAS armed, so silence is a fault;
+/// - an answer inside [`jack_dynmem::is_unsure`]'s band → [`ConsentSignal::LowConfidence`];
+/// - below [`crate::dispatch::JUDGE_BAR`] but outside the band → [`ConsentSignal::None`] — the one
+///   case that nudges, and it took a committed model answer to get there.
+pub async fn classify_consent(
+    text: &str,
+    judge: Option<&dyn jack_dynmem::JudgeTransport>,
+) -> ConsentSignal {
+    if asks_the_user(text) {
+        return ConsentSignal::Phrase;
+    }
+    let Some(judge) = judge else {
+        return ConsentSignal::Unarmed;
+    };
+    // Only the final paragraph: the older part of a long report is already settled, and giving the
+    // judge the whole reply lets a question higher up outweigh the clause that ends the turn.
+    let paragraph = last_paragraph(text);
+    if paragraph.is_empty() {
+        return ConsentSignal::None;
+    }
+    let mut checks = std::collections::BTreeMap::new();
+    checks.insert("asks".to_string(), consent_check());
+    let verdict = judge
+        .judge(
+            &serde_json::json!({ "reply_tail": paragraph }),
+            &checks,
+            Some(jack_dynmem::Effort::Low),
+            CONSENT_TIMEOUT_MS,
+        )
+        .and_then(|map| map.get("asks").copied());
+    let Some(verdict) = verdict else {
+        return ConsentSignal::ClassifierFailed;
+    };
+    if jack_dynmem::is_unsure(verdict) {
+        return ConsentSignal::LowConfidence;
+    }
+    if verdict >= crate::dispatch::JUDGE_BAR {
+        ConsentSignal::Classifier
+    } else {
+        ConsentSignal::None
+    }
+}
+
+/// [`decide_interactive`] with the #863 consent classification folded in, plus the signal that
+/// decided it.
+///
+/// The cheap clauses run first, so a turn that cannot continue for some other reason costs no
+/// model call: an empty thread and a stated completion both answer without asking anything.
+pub async fn decide_interactive_asked(
+    text: &str,
+    open_objectives: bool,
+    judge: Option<&dyn jack_dynmem::JudgeTransport>,
+) -> ForwardIntent {
+    if !open_objectives {
+        return ForwardIntent::stops(ConsentSignal::None);
+    }
+    // A stated completion is a finished task whatever its last clause says, so it stops before the
+    // classifier — the same veto [`decide`] applies, applied early to save the call.
+    if states_completion(text) {
+        return ForwardIntent::stops(ConsentSignal::None);
+    }
+    let signal = classify_consent(text, judge).await;
+    if signal.stops() {
+        return ForwardIntent::stops(signal);
+    }
+    ForwardIntent {
+        decision: decide(text),
+        signal,
+    }
+}
+
+/// The re-prompt text, chosen for whether the reply asks the user anything (#863 item 3).
+///
+/// [`FORWARD_INTENT_CONTINUE`] tells the model to "do it now or ask the user explicitly" — right for
+/// a reply that says nothing to the user, and wrong for one that already asked, where it reads as
+/// licence to skip the answer. The consent-aware variant says which way the user's silence cuts.
+///
+/// The question is asked of the WHOLE reply, not the final paragraph: the nudge should not bark at
+/// any reply that carries a question anywhere.
+#[must_use]
+pub fn nudge_text(text: &str) -> &'static str {
+    if mentions_a_question(text) {
+        FORWARD_INTENT_CONTINUE_ASKED
+    } else {
+        FORWARD_INTENT_CONTINUE
+    }
+}
+
+/// How many tool-free turns the consent test **stopped** (a question or a doubted classifier) and
+/// how many it let **continue**.
+///
+/// #863 item 4 asks for the decision to be counted, and a count is the right shape for the reason
+/// #725's empty-stream tally is: the interesting question is not "did it ever happen" but "how often
+/// did it happen relative to the other way". A single suppressed nudge is a normal session; a
+/// session that suppresses every nudge is a classifier that has stopped answering.
+///
+/// Published through [`register_live_stats`] for the in-session `vitals` watch, like the
+/// neighbouring tallies.
+#[derive(Debug, Default)]
+pub struct ConsentCounters {
+    /// Turns the test ended at — a question, a doubted classifier, or a failed one.
+    suppressed: std::sync::atomic::AtomicU32,
+    /// Turns the test let continue — nothing asked the user, so the step was still owed.
+    continued: std::sync::atomic::AtomicU32,
+}
+
+/// A snapshot of [`ConsentCounters`], for the `vitals` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConsentStats {
+    /// See [`ConsentCounters::suppressed`].
+    pub suppressed: u32,
+    /// See [`ConsentCounters::continued`].
+    pub continued: u32,
+}
+
+impl ConsentStats {
+    /// The counters in one greppable line, the same shape the decision line uses.
+    #[must_use]
+    pub fn debug_line(self) -> String {
+        format!(
+            "forward-intent suppressed={} continued={}",
+            self.suppressed, self.continued
+        )
+    }
+
+    /// Whether this session decided anything at all. Zero on both sides means the arm was never
+    /// reached (a headless run, or the switch off), so the row has nothing to measure.
+    #[must_use]
+    pub fn decided_anything(self) -> bool {
+        self.suppressed > 0 || self.continued > 0
+    }
+}
+
+impl ConsentCounters {
+    /// Count a turn the test stopped.
+    pub fn note_suppressed(&self) {
+        self.suppressed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count a turn the test let continue.
+    pub fn note_continued(&self) {
+        self.continued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count one decision, whichever way it went.
+    pub fn note(&self, decision: Decision) {
+        match decision {
+            Decision::End => self.note_suppressed(),
+            Decision::Continue => self.note_continued(),
+        }
+    }
+
+    /// The current tally.
+    #[must_use]
+    pub fn snapshot(&self) -> ConsentStats {
+        ConsentStats {
+            suppressed: self.suppressed.load(std::sync::atomic::Ordering::Relaxed),
+            continued: self.continued.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+/// The session's tally, parked here so the in-session `vitals` watch can read it (#863 item 4).
+///
+/// Same shape and same reason as [`crate::empty_stream`]'s: the watch lives in another crate and
+/// must read the counters WHILE the session runs, and it cannot reach the agent's own handle.
+static LIVE_STATS: std::sync::Mutex<Option<std::sync::Arc<ConsentCounters>>> =
+    std::sync::Mutex::new(None);
+
+/// A snapshot for the in-session `vitals` watch, or `None` when no session registered — under a
+/// fresh `jack vitals` process the row SKIPs rather than reporting a healthy-looking zero.
+#[must_use]
+pub fn live_stats() -> Option<ConsentStats> {
+    let handle = {
+        let live = LIVE_STATS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(live.as_ref()?)
+    };
+    Some(handle.snapshot())
+}
+
+/// Publish `counters` as the live tally. Last writer wins, as with the neighbouring registries.
+pub fn register_live_stats(counters: std::sync::Arc<ConsentCounters>) {
+    *LIVE_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counters);
+}
+
+/// The one `--debug` line per decision (#863 item 4).
+///
+/// It carries the action and the REASON as separate fields so either can be counted alone: a run of
+/// `action=suppressed reason=classifier-failed` is an outage, while the same action on
+/// `reason=phrase` is the fix working.
+pub fn log_decision(round: u32, open_objectives: usize, intent: ForwardIntent) {
+    let action = match intent.decision {
+        Decision::End => "suppressed",
+        Decision::Continue => "continue",
+    };
+    jack_provider::debug::log(&format!(
+        "forward-intent-tool-free-turn round={round} open_objectives={open_objectives} \
+         action={action} reason={}",
+        intent.signal.as_str()
+    ));
 }
 
 /// The switch that arms [`decide_interactive`], following the house shape of the neighbouring
@@ -595,5 +980,246 @@ mod tests {
         // as a token, so a word merely containing it does not trip the list.
         assert!(is_conversational_reply("cool"));
         assert!(!is_conversational_reply("fixed"));
+    }
+
+    // ---- #863: a conditional offer is a valid stop -------------------------------------------------
+
+    /// A judge that answers a fixed score, or nothing at all (the outage).
+    struct FakeJudge(Option<f64>);
+
+    impl jack_dynmem::JudgeTransport for FakeJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            let id = checks.keys().next()?.clone();
+            self.0
+                .map(|score| std::collections::BTreeMap::from([(id, score)]))
+        }
+    }
+
+    /// `Option<&FakeJudge>` does not coerce to `Option<&dyn JudgeTransport>`, so name the seam.
+    fn dyn_judge(j: &FakeJudge) -> &dyn jack_dynmem::JudgeTransport {
+        j
+    }
+
+    #[test]
+    fn every_conditional_offer_form_is_an_ask() {
+        // The forms #863 names, each in the position it actually occurs: end of the final paragraph.
+        // None carries a `?`, which is why every test that existed before this one missed them.
+        for text in [
+            "Two things want attention. Say the word and I'll dig into the failure causes.",
+            "That is the cause. If you want, I can take the worker count the other way.",
+            "The queue is drained. Shall I run the fleet against the new build.",
+            "The build is up. Want me to run the wider suite against it.",
+            "The rollup is regenerated. Let me know and I'll push it.",
+            "Two paths here. Your call on which one we take.",
+            "The trace is attached. Just say go and I'll start the bisect.",
+            "Ready when you are. On your go I'll drop the old rows.",
+            "The diff is written. Waiting on your approval to merge.",
+            "Nothing else moved. Your green light and it ships.",
+        ] {
+            assert!(asks_the_user(text), "must read as an ask: {text}");
+        }
+    }
+
+    #[test]
+    fn an_announcement_with_no_tool_call_is_still_nudged() {
+        // The other direction: the defect #767 exists for must not be collateral damage.
+        for text in [
+            "I'll now run the test suite.",
+            "Next I'll check the fleet.",
+            "Let me start with the parser.",
+            "Now I'll read the config and the tests.",
+        ] {
+            assert!(!asks_the_user(text), "must NOT read as an ask: {text}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_reply_announced_step_plus_a_question_is_not_nudged() {
+        // The observed shape: a status report, an announced step, and the offer as the LATER clause
+        // of the SAME sentence. The offer wins — the user is the next actor.
+        let text = "Two things want attention: the runner is thrashing and a retry doubled the \
+                    cost. Say the word and I'll dig into the failure causes and see whether a \
+                    worker count change gets the speed back.";
+        assert!(asks_the_user(text));
+        assert_eq!(decide_interactive(text, true), Decision::End);
+    }
+
+    #[test]
+    fn the_scan_covers_the_final_paragraph_not_just_its_last_sentence() {
+        // The offer sits in the first sentence of the final paragraph, so a `last_sentence` scan
+        // would miss it. The paragraph before is settled and must not decide on its own.
+        let text =
+            "Done with the first pass.\n\nThe runner is thrashing. Say the word and I'll dig in.";
+        assert!(asks_the_user(text));
+        // A question two paragraphs back does NOT make the final announcement an ask.
+        let text = "Should I have used the other runner? Anyway.\n\nNext I'll read the parser.";
+        assert!(!asks_the_user(text));
+    }
+
+    #[test]
+    fn the_nudge_text_never_says_do_it_now_when_the_reply_asks_something() {
+        // #863 item 3. A reply carrying a question anywhere gets the consent-aware variant.
+        assert_eq!(
+            nudge_text("Say the word and I'll dig in. Already read the config."),
+            FORWARD_INTENT_CONTINUE_ASKED
+        );
+        assert_eq!(nudge_text("Shall I run it."), FORWARD_INTENT_CONTINUE_ASKED);
+        assert_eq!(
+            nudge_text("I'll now run the tests."),
+            FORWARD_INTENT_CONTINUE
+        );
+        // The old text is the one the model obeyed when it skipped consent, so it must not be the
+        // one chosen for an ask.
+        assert!(FORWARD_INTENT_CONTINUE.contains("do it now"));
+        assert!(!FORWARD_INTENT_CONTINUE_ASKED.contains("do it now"));
+        assert!(FORWARD_INTENT_CONTINUE_ASKED.contains("wait for it"));
+    }
+
+    #[tokio::test]
+    async fn the_phrase_fast_path_spends_no_model_call() {
+        // An offer the list knows is answered without asking Hunch, even with a judge armed that
+        // would say otherwise.
+        let judge = FakeJudge(Some(0.0));
+        let signal = classify_consent(
+            "Ready. Say the word and I'll start.",
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(signal, ConsentSignal::Phrase);
+        assert!(signal.stops());
+    }
+
+    #[tokio::test]
+    async fn a_committed_judge_answer_above_the_bar_stops_the_turn() {
+        let judge = FakeJudge(Some(0.95));
+        let signal = classify_consent(
+            "The runner is thrashing and the cost doubled.",
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(signal, ConsentSignal::Classifier);
+        assert!(signal.stops());
+        assert_eq!(
+            decide_interactive_asked("The runner is thrashing.", true, Some(dyn_judge(&judge)))
+                .await
+                .decision,
+            Decision::End
+        );
+    }
+
+    #[tokio::test]
+    async fn a_committed_judge_answer_below_the_bar_nudges() {
+        let judge = FakeJudge(Some(0.1));
+        let text = "I'll now run the test suite.";
+        let intent = decide_interactive_asked(text, true, Some(dyn_judge(&judge))).await;
+        assert_eq!(intent.signal, ConsentSignal::None);
+        assert_eq!(intent.decision, Decision::Continue);
+    }
+
+    #[tokio::test]
+    async fn every_doubt_lands_on_a_stop() {
+        // #863 item 2: a wrong nudge acts without consent; a missed one costs a message. So each
+        // doubt below must STOP.
+        let text = "The runner is thrashing and the cost doubled.";
+        // No transport armed at all: NOT a doubt, a configuration — nothing was asked, so nothing
+        // can have failed. This is what keeps a plain narration-only turn nudged (#767).
+        assert_eq!(classify_consent(text, None).await, ConsentSignal::Unarmed);
+        assert!(!ConsentSignal::Unarmed.stops());
+        // Armed and unreachable.
+        assert_eq!(
+            classify_consent(text, Some(dyn_judge(&FakeJudge(None)))).await,
+            ConsentSignal::ClassifierFailed
+        );
+        // Armed and unsure: a score strictly inside the band (`is_unsure` is exclusive on both
+        // edges, so `UNSURE_LOW` itself would already be a committed "no").
+        let unsure = (jack_dynmem::UNSURE_LOW + jack_dynmem::UNSURE_HIGH) / 2.0;
+        assert!(
+            jack_dynmem::is_unsure(unsure),
+            "fixture must be in the band"
+        );
+        assert_eq!(
+            classify_consent(text, Some(dyn_judge(&FakeJudge(Some(unsure))))).await,
+            ConsentSignal::LowConfidence
+        );
+        // Every ARMED doubt really ends the turn. `None` is excluded on purpose: unarmed is a
+        // configuration, not a doubt, and falls through to the phrase rule.
+        for judge in [
+            Some(dyn_judge(&FakeJudge(None))),
+            Some(dyn_judge(&FakeJudge(Some(unsure)))),
+        ] {
+            let intent = decide_interactive_asked(text, true, judge).await;
+            assert_eq!(intent.decision, Decision::End, "doubt must stop");
+            assert!(intent.signal.stops());
+        }
+    }
+
+    /// #863 second half: an UNARMED lane is a configuration, not a doubt.
+    ///
+    /// No judge armed must not stop a narration-only turn — that is the #767 defect the fix could
+    /// have re-introduced, and it is what a plain interactive lane looks like. The phrase rule
+    /// still answers first, so an actual offer is still a stop.
+    #[tokio::test]
+    async fn an_unarmed_lane_still_nudges_an_announcement() {
+        let intent = decide_interactive_asked("I'll now run the test suite.", true, None).await;
+        assert_eq!(intent.signal, ConsentSignal::Unarmed);
+        assert!(!intent.signal.stops());
+        assert_eq!(
+            intent.decision,
+            Decision::Continue,
+            "an announcement continues"
+        );
+
+        // The phrase rule still wins unarmed: an offer is a stop with no judge to ask.
+        let offer = decide_interactive_asked("Say the word and I'll dig in.", true, None).await;
+        assert_eq!(offer.signal, ConsentSignal::Phrase);
+        assert_eq!(offer.decision, Decision::End);
+
+        // And a completion still ends it.
+        let done =
+            decide_interactive_asked("The task is complete. I'll summarize.", true, None).await;
+        assert_eq!(done.decision, Decision::End);
+    }
+
+    #[tokio::test]
+    async fn a_stated_completion_stops_before_the_classifier_is_spent() {
+        // The completion veto is decided by the text alone, so even an armed judge that would say
+        // "not an ask" does not turn a finished task into a continuation.
+        let judge = FakeJudge(Some(0.0));
+        let intent = decide_interactive_asked(
+            "The task is complete. I'll summarize what changed.",
+            true,
+            Some(dyn_judge(&judge)),
+        )
+        .await;
+        assert_eq!(intent.decision, Decision::End);
+        // No open objective ends it too, with no call.
+        assert_eq!(
+            decide_interactive_asked("I'll run the tests.", false, Some(dyn_judge(&judge)))
+                .await
+                .decision,
+            Decision::End
+        );
+    }
+
+    #[test]
+    fn the_counters_count_both_sides() {
+        let counters = ConsentCounters::default();
+        assert!(!counters.snapshot().decided_anything());
+        counters.note(Decision::End);
+        counters.note(Decision::End);
+        counters.note(Decision::Continue);
+        let stats = counters.snapshot();
+        assert_eq!((stats.suppressed, stats.continued), (2, 1));
+        assert!(stats.decided_anything());
+        assert_eq!(
+            stats.debug_line(),
+            "forward-intent suppressed=2 continued=1"
+        );
     }
 }

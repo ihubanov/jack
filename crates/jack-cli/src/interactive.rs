@@ -2789,6 +2789,10 @@ pub async fn run_interactive(
     // #794: routing asks the SAME Hunch child every other judge site uses, and only when the
     // switch resolved ON — an off session keeps the field `None` and calls nothing.
     .with_route(route_settings, route_candidates, route_judge)
+    // #863: the end-of-turn consent classifier rides the same Hunch child. The phrase fast path
+    // answers most turns for free; the judge is asked only about a reply that reaches the arm with
+    // an offer the fast path does not know, and an outage makes it STOP rather than nudge.
+    .with_consent_judge(Some(judges.transport()))
     .with_session_judges(
         judges,
         &config_home,

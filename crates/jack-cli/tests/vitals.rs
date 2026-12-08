@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 17] = [
+const CHECK_IDS: [&str; 18] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -77,6 +77,9 @@ const CHECK_IDS: [&str; 17] = [
     "language-drift",
     "hook-commands-resolve",
     "empty-stream",
+    // #863: the consent counter, immediately before the memory row it survives a no-memory session
+    // beside — the row reports a RATIO, and a skip here is not a failure.
+    "forward-intent-consent",
     // #726: last, because it explains the SKIPs above it on a no-memory session.
     "memory-mode",
 ];
@@ -783,7 +786,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Fifteen SKIPs of seventeen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Sixteen SKIPs of eighteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `ceilings-clear-route` (#825)
@@ -798,8 +801,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `held-backlog` (#607) skips because there is no node to ask — and it must NEVER pass on that,
     // since a backlog nobody could read is exactly the silence #607 was filed about.
     // `gate-verdict-source` and `gate-verdict-rate` (#831) skip with it: both read the same node, so
-    // with no node there is no arm to name and no window to count.
-    assert_eq!(report["skipped"], json!(15));
+    // with no node there is no arm to name and no window to count. `forward-intent-consent` (#863)
+    // skips for `language-drift`'s reason: a fresh `jack vitals` process has armed no agent, so
+    // there are no consent counters to read.
+    assert_eq!(report["skipped"], json!(16));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
