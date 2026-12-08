@@ -187,6 +187,14 @@ pub enum Expectation {
     /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
     /// has a row that explains why.
     MemoryMode,
+    /// On the sqlite backend, the index exists, holds the store, and is not stale — #861.
+    ///
+    /// The index is derived, so it can be wrong in ways the flat store cannot: it can be missing
+    /// after the switch was set, or it can lag the JSONL that is still the source of truth. Both
+    /// read as recall simply being thinner, which is the Oct 18 shape this branch's other row
+    /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
+    /// backend because an install that has not switched has nothing to have built.
+    IndexFresh,
 }
 
 impl Expectation {
@@ -212,6 +220,7 @@ impl Expectation {
             Self::EmptyStream => "empty-stream",
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
+            Self::IndexFresh => "dynmem-index",
         }
     }
 
@@ -270,6 +279,10 @@ impl Expectation {
             Self::MemoryMode => {
                 "the memory tier is the one JACK_MEMORY selects, and an absent tier is by \
                  request (#726)"
+            }
+            Self::IndexFresh => {
+                "on the sqlite backend the index exists and is not behind the store it is built \
+                 from (#861)"
             }
         }
     }
@@ -353,6 +366,10 @@ impl Expectation {
                 "a continued count with no suppressions means replies are being nudged even when \
                  they ask: check JACK_FORWARD_INTENT_CONTINUE is not off and re-read the \
                  `forward-intent-tool-free-turn … reason=` debug line",
+            ),
+            Self::IndexFresh => Some(
+                "run `jack dynmem reindex` — the index is derived and is rebuilt from \
+                 chunks.jsonl, which the rebuild never touches",
             ),
         }
     }
@@ -522,6 +539,7 @@ pub fn run_all() -> Vec<Check> {
         check_empty_stream(),
         check_forward_intent_consent(),
         check_memory_mode(),
+        check_index_fresh(config_home.as_deref()),
     ]
 }
 
@@ -628,6 +646,7 @@ pub fn run_fast() -> Vec<Check> {
     let config_home = config_home();
     vec![
         check_transcript_vectors(config_home.as_deref()),
+        check_index_fresh(config_home.as_deref()),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1275,6 +1294,107 @@ pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
         expectation,
         format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
     )
+}
+
+/// #861: on the sqlite backend, is the index there, populated, and not behind its source?
+///
+/// The index is DERIVED, which is what makes it wrong in ways the flat store cannot be: it may be
+/// absent after the switch was set, and it may lag the JSONL that is still the source of truth.
+/// Both read as recall being quietly thinner — the Oct 18 shape the sibling `transcript-vectors`
+/// row exists for — so this row carries the index's own version of it.
+///
+/// The staleness test is a count, not a clock: the rebuild is the only writer of a timestamp, so a
+/// marker older than an append would be arithmetic on a number nothing else records. A row count
+/// actually moves when the transcripts move, and an index behind its source is exactly a count that
+/// is short.
+pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
+    index_fresh(
+        crate::dynmem_backend() == jack_dynmem::sqlite::Backend::Sqlite,
+        config_home,
+    )
+}
+
+/// The pure core of [`check_index_fresh`]: the backend arrives as a bool, so a test does not have to
+/// race the process environment to reach either arm.
+fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::IndexFresh;
+    if !on_sqlite {
+        return Check::skip(
+            expectation,
+            "JACK_DYNMEM_STORE is not sqlite, so there is no index to be fresh",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let dir = home.join("dynmem");
+    let index = dir.join(jack_dynmem::sqlite::INDEX_FILE);
+    if !index.is_file() {
+        return Check::fail(
+            expectation,
+            format!(
+                "the switch says sqlite but there is no index at {} — every recall is falling                  back to chunks.jsonl",
+                index.display()
+            ),
+        );
+    }
+    let db = match jack_dynmem::sqlite::open(&dir) {
+        jack_dynmem::sqlite::Open::Ok(db) => db,
+        jack_dynmem::sqlite::Open::FellBack(notice) => return Check::fail(expectation, notice),
+    };
+    let rows = match db.len() {
+        Ok(rows) => rows,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!(
+                    "the index at {} could not be counted: {err}",
+                    index.display()
+                ),
+            )
+        }
+    };
+    if rows == 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "the index at {} is empty while the switch says sqlite — recall cannot see the \
+                 transcripts",
+                index.display()
+            ),
+        );
+    }
+    // The flat store is the source of truth; an index with fewer rows than it is behind it.
+    let chunks =
+        count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default()).0;
+    if rows < chunks {
+        return Check::fail(
+            expectation,
+            format!(
+                "{rows} row(s) indexed against {chunks} in the store — the index is {} behind; \
+                 {}",
+                chunks - rows,
+                reindex_line(db.last_reindex().ok().flatten())
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{rows} row(s) indexed, level with the {chunks} in the store; {}",
+            reindex_line(db.last_reindex().ok().flatten())
+        ),
+    )
+}
+
+/// The last rebuild in operator words. Never a pass — a rebuild that never ran is the state an
+/// install migrates out of, and naming it is the point.
+#[must_use]
+fn reindex_line(last: Option<u64>) -> String {
+    match last {
+        Some(secs) => format!("last reindex {secs} (unix seconds)"),
+        None => "never reindexed".to_string(),
+    }
 }
 
 /// The persisted backfill resume cursor in operator words, e.g. `idle backfill resume cursor at row 412`.
@@ -2953,6 +3073,91 @@ mod tests {
         // internal-class value — the publish gate reds on those, and it is right to.
         assert!(!is_loopback("http://203.0.113.10:8791"));
         assert!(!is_loopback("not a url"));
+    }
+
+    /// Off the sqlite backend there is no index to be fresh, and saying so beats a silent pass.
+    #[test]
+    fn the_index_row_skips_on_the_jsonl_backend() {
+        let check = index_fresh(false, None);
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("JACK_DYNMEM_STORE"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// The switch on with no index is the state that reads as "recall is fine, just thinner" — it
+    /// has to FAIL and name the fallback, not skip.
+    #[test]
+    fn the_switch_on_with_no_index_fails_and_names_the_fallback() {
+        let home = std::env::temp_dir().join(format!("jack-861-noindex-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("dynmem")).unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("chunks.jsonl"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// An index that exists but is SHORT of the store is behind it — the case a reindex answers.
+    #[test]
+    fn an_index_behind_the_store_fails_and_points_at_reindex() {
+        let home = std::env::temp_dir().join(format!("jack-861-behind-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            concat!(
+                r#"{"id":"a","text":"one","vec":[]}"#,
+                "\n",
+                r#"{"id":"b","text":"two","vec":[]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        match jack_dynmem::sqlite::open(&dir) {
+            jack_dynmem::sqlite::Open::Ok(db) => {
+                db.insert(&jack_dynmem::sqlite::Row {
+                    id: "a".to_string(),
+                    session_id: None,
+                    producer: None,
+                    model: None,
+                    created_at: 0,
+                    meta: None,
+                    text: "one".to_string(),
+                    vec: Vec::new(),
+                    vec_dim: None,
+                })
+                .unwrap();
+            }
+            jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
+        }
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.evidence.contains("behind"), "{}", check.evidence);
+        assert!(
+            Expectation::IndexFresh.fix().unwrap().contains("reindex"),
+            "the fix line is what an operator acts on"
+        );
+    }
+
+    /// An empty index with the switch on cannot see the transcripts either.
+    #[test]
+    fn an_empty_index_on_the_switch_fails() {
+        let home = std::env::temp_dir().join(format!("jack-861-empty-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chunks.jsonl"), "").unwrap();
+        assert!(matches!(
+            jack_dynmem::sqlite::open(&dir),
+            jack_dynmem::sqlite::Open::Ok(_)
+        ));
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.evidence.contains("empty"), "{}", check.evidence);
     }
 
     #[test]

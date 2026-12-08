@@ -225,6 +225,7 @@ mod judge_verify_cmd;
 // resumable cursor. UNCONDITIONAL like `gc` above: it opens the store, embeds over plain HTTP and
 // prints, so the default build stays green. It is the one path that can spend hundreds of requests,
 // so it is an explicit command rather than anything on the turn path.
+mod dynmem_cmd;
 mod transcript_cmd;
 // #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
 // the live tail means. It lives here because this is the only crate that can reach the judge;
@@ -1222,6 +1223,17 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::transcript_cmd::TranscriptCommand,
     },
+    // #861: `dynmem reindex` ACTS — the rebuild of the derived sqlite index. A separate verb from
+    // `transcript` because it answers a different question (the index and the store disagree, not
+    // "vectors are missing"), and because the index is a dynmem concern rather than a transcript
+    // one. HIDDEN like the rest: an internal control surface, so the pinned visible-command list
+    // does not move.
+    /// Transcript-index maintenance
+    #[command(hide = true)]
+    Dynmem {
+        #[command(subcommand)]
+        cmd: crate::dynmem_cmd::DynmemCommand,
+    },
 }
 
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -1393,6 +1405,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             unreachable!(
                 "`transcript` acts; refused_reason is never called with TopSubcommand::Transcript"
             )
+        }
+        TopSubcommand::Dynmem { .. } => {
+            // #861: `dynmem` ACTS — `run()` handles it before this is ever called. Reaching here
+            // means the dispatch order regressed.
+            unreachable!("`dynmem` acts; refused_reason is never called with TopSubcommand::Dynmem")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1793,6 +1810,9 @@ async fn run(cli: Cli) -> ExitCode {
     // and this is the one-shot path for a store that is weeks behind on it.
     if let Some(TopSubcommand::Transcript { cmd }) = &cli.command {
         return transcript_cmd::run(cmd);
+    }
+    if let Some(TopSubcommand::Dynmem { cmd }) = &cli.command {
+        return dynmem_cmd::run(cmd);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
@@ -2623,6 +2643,10 @@ fn runs_interactive(cli: &Cli) -> bool {
 ///
 /// `pub(crate)` since #159/#160: the plugin store writes only inside this home, and it must resolve
 /// the home exactly as the rest of the binary does rather than inventing a second path rule.
+pub(crate) fn dynmem_backend() -> jack_dynmem::sqlite::Backend {
+    jack_dynmem::sqlite::Backend::from_env()
+}
+
 pub(crate) fn config_home() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
