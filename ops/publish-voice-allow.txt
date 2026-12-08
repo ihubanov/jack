@@ -150,3 +150,15 @@ crates/jack-cli/tests/herdr_chat_kind_853.rs	    // `claude.toml`, NOT `jack.tom
 crates/jack-cli/tests/herdr_chat_kind_853.rs	        .join("claude.toml");	Test: the asserted install path
 crates/jack-cli/tests/herdr_chat_kind_853.rs	        body.contains(r#"aliases = ["claude"]"#),	Test: asserts the installed file declares the alias
 crates/jack-cli/tests/herdr_chat_kind_853.rs	            .join("claude.toml")	Test: the XDG install path the file must land at
+# ---------------------------------------------------------------------------------------------
+# crates/jack-peer/src/official.rs — the official runtime's SEND RECEIPT (#844). This is the
+# OBSERVED-REALITY class, and it is why these four lines are pinned rather than scrubbed: a
+# captured wire payload has to stay byte-exact to be evidence, which is the one thing #153
+# preserved when it emptied the keep-list (the judgement is the PARSED payload, `success:true`
+# plus the queued phrase — reword the vendor in the literal and the fixture stops being what
+# the runtime actually answered). Lines 278/279 quote it in a doc block, 461/462 are the
+# test's concatenated literal; each occurrence needs its own pin (#431).
+crates/jack-peer/src/official.rs	/// {"success":true,"message":"“<summary>” → <target> (another Claude session on this machine; in	Wire receipt (doc block, #844): the `(another Claude session on this machine;` clause of the send receipt — an OBSERVED payload quoted byte-for-byte, not Jack's own prose (#153 keeps the observed-reality class as evidence).
+crates/jack-peer/src/official.rs	///  that session's inbox, not yet read by its Claude — a [Cross-session delivery notice] follows	Wire receipt (doc block, #844): continuation of the same quoted send receipt, `not yet read by its Claude` — the exact queued phrase that makes the receipt a delivery.
+crates/jack-peer/src/official.rs	            r#"{"success":true,"message":"“Answer six questions” → some-peer (another Claude session on this machine; "#,	Test (#844) `a_queued_send_receipt_is_delivered`: the FIRST line of the verbatim captured send-receipt wire literal (2026-12-07). The bytes are the fixture; renaming the vendor would stop it being the observed payload.
+crates/jack-peer/src/official.rs	            r#"it is also connected via Remote Control; in that session's inbox, not yet read by its Claude — "#,	Test (#844): the SECOND line of that same captured wire literal — carries the exact queued phrase `not yet read by its Claude` the test asserts on, so it is byte-exact by construction.

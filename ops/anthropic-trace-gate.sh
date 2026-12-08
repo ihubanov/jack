@@ -101,7 +101,24 @@ KEEP=()
 # path+line, went stale. An entry that matches nothing FAILS the gate (the stale-ratchet), so it is
 # removed here, in the same change that dropped the literal: removing the keep makes the GATE red, not
 # the test wrong.
-KEEP_STR=()
+#
+# TWO entries as of #844 — the FIRST since #153 emptied this list, and a deliberate EXTENSION of the
+# exempt class rather than a walk-back. #844's `crates/jack-peer/src/official.rs` carries the official
+# runtime's SEND RECEIPT as a `#[test]` wire literal, captured verbatim from a real session
+# (2026-12-07). The judgement: #153 scrubbed strings in JACK'S OWN VOICE, and this is not one — it is
+# a CAPTURED PAYLOAD, the vendor's own bytes, which stop being evidence the moment they are reworded.
+# The doc block above the test records that ("observed in a real session") and the assertion keys on
+# the receipt's phrase, so the exact bytes ARE the point. The #153 rationale still holds and is what
+# keeps this narrow: the OBSERVED-REALITY class is exempt, a "this fork" paraphrase is not (#153's own
+# 2c self-test arm below still proves that). One entry per line, because rule B is per-line, and the
+# two clauses are distinct so neither entry can cover the other's line. Dropping the literal while
+# leaving these here FAILS via the stale-ratchet, so they cannot outlive their justification silently.
+# The same four lines are pinned for the export in ops/publish-voice-allow.txt: the two gates judge
+# the same bytes and must move together.
+KEEP_STR=(
+  'crates/jack-peer/src/official.rs|another Claude session on this machine|#844 captured send-receipt literal (line 1): observed payload, byte-exact by construction'
+  'crates/jack-peer/src/official.rs|not yet read by its Claude|#844 captured send-receipt literal (line 2): the queued phrase the test asserts on, kept verbatim'
+)
 
 # Self-test seam ONLY: extra "path-suffix|line-regex|note" entries (newline-separated) appended to
 # keep-list A, so the stale-ratchet branch can still be exercised now the real list is empty.
@@ -289,6 +306,28 @@ do_self_test() {
     bad "rule-B seed: failed for the WRONG reason: $(cat "$OUT_FILE")"
   fi
 
+  # 2b2) THE KEEP_STR EXEMPTION WORKS (#844): the captured send-receipt clauses are GREEN at their
+  #      real path, but only there — the line-1 clause is still RED one directory over, which is what
+  #      makes the pin narrow rather than a path glob.
+  mkdir -p "$tmp/pt/crates/jack-peer/src" "$tmp/pt2/crates/jack-peer/src" "$tmp/pt2/other"
+  printf 'r#"{"success":true,"message":"(another Claude session on this machine; "#,\n' \
+    > "$tmp/pt/crates/jack-peer/src/official.rs"
+  run_copy "$tmp/pt"
+  if [ "$RC" -eq 0 ]; then
+    ok "keep-listed send-receipt clause GREEN at its pinned path"
+  else
+    bad "keep-listed clause: expected PASS, got FAIL: $(cat "$OUT_FILE")"
+  fi
+  cp "$tmp/pt/crates/jack-peer/src/official.rs" "$tmp/pt2/other/official.rs"
+  run_copy "$tmp/pt2"
+  if [ "$RC" -eq 0 ]; then
+    bad "keep-list path scope: expected FAIL away from the pinned path, got PASS"
+  elif grep -q 'VIOLATION .*other/official\.rs' "$OUT_FILE"; then
+    ok "the same clause is RED away from its pinned path (the pin is path-scoped)"
+  else
+    bad "keep-list path scope: RED for the WRONG reason: $(cat "$OUT_FILE")"
+  fi
+
   # 2c) RULE B after the #153 scrub: the lowercase protocol and the `AnthropicWire` identifier stay
   #     GREEN, and a COMMENT line naming a vendor is not a violation (rule B sees only EMITTED
   #     strings). But a "this fork"/"Claude Code" string in Jack's own voice is now RED — the
@@ -333,7 +372,7 @@ do_self_test() {
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: rule-A seeded read + rule-B seeded SHIPPED prompt + rule-B scrubbed 'this fork' string + stale ratchet RED; keep-listed protocol/identifier/comment + tests/ exclusion GREEN; the copy exercises itself."
+  echo "SELF-TEST PASS: rule-A seeded read + rule-B seeded SHIPPED prompt + rule-B scrubbed 'this fork' string + stale ratchet RED; keep-listed protocol/identifier/comment, the path-scoped #844 keep and the tests/ exclusion GREEN; the copy exercises itself."
   exit 0
 }
 
