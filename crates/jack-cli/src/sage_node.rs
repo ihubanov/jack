@@ -372,13 +372,78 @@ fn infer_runtime_dir(
 const OOM_POLICY_MIN_VERSION: u32 = 252;
 
 /// Set this to run the node in the attacher's cgroup, the pre-#603 behaviour. A named opt-out,
-/// not a silent fallback: on a host with no user systemd manager or no `systemd-run` the wrap is
-/// skipped LOUDLY (see [`spawn_and_wait`]), and this variable is how an operator who cannot use a
-/// scope states that up front instead of on every start.
+/// not a silent fallback: on a host with no `systemd-run`, or one whose `systemd-run` has no
+/// `--user` manager to reach, the wrap is skipped LOUDLY (see [`spawn_and_wait`]) and every
+/// fallback line names THIS variable — so an operator whose host cannot use a scope learns the
+/// switch from the start itself instead of having to be told it.
 ///
 /// NO `#[cfg(unix)]`: [`spawn_and_wait`] reads it on every target to decide WHICH fallback sentence
 /// to print, and that function is compiled for Windows too.
 const NODE_SCOPE_DISABLE_ENV: &str = "JACK_SAGE_NODE_NO_SCOPE";
+
+/// Why a node start could not be put in its own scope (#603), so the caller can say WHICH (#854).
+///
+/// An `Option` could only say "not scoped". These three reasons have different fixes — one is an
+/// operator decision and two are properties of the host — and one sentence covering all of them
+/// sent a host that HAD `systemd-run` off to look for `systemd-run`.
+///
+/// No `#[cfg(unix)]`: it is the error half of [`node_scope_command`]'s return type, and that
+/// function exists on every target so the caller has one shape to match on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeSkip {
+    /// The operator opted out ([`NODE_SCOPE_DISABLE_ENV`]).
+    OptedOut,
+    /// No `systemd-run` on `PATH`: no user systemd manager, or no systemd at all.
+    NoSystemdRun,
+    /// `systemd-run` is installed, but this host has no `--user` manager bus for it to reach — a
+    /// WSL2 distro with systemd off, a container, a chroot. Measured shape: `Failed to connect to
+    /// bus: No such file or directory`, exit 1, on every attempt (#854).
+    NoUserBus,
+}
+
+/// Does this host have a **user manager bus** for `systemd-run --user` to talk to? (#854)
+///
+/// `systemd-run --user` does not start a manager; it connects to the one already running for this
+/// uid over `/run/user/<uid>/bus`. A host can have the binary and still no bus — WSL2 with systemd
+/// off, a container, a chroot — and there `systemd-run` exits 1 with `Failed to connect to bus`
+/// **after** the payload command was handed to it, so the node never starts and the failure costs a
+/// full [`START_TIMEOUT`] per attempt. Three of those is 90 s of a session spent on a bus that was
+/// never there. So the absence is decided BEFORE the spawn.
+///
+/// The probe is a **file test**, not a `systemctl --user show-environment` call: it costs one
+/// `stat`, it cannot block, needs no child process and cannot inherit a `systemctl` that is present
+/// but whose own manager is down. Every runtime dir a session can legally use resolves to the same
+/// socket path, so `/run/user/<uid>/bus` is checked as well as the `XDG_RUNTIME_DIR` one — a sandbox
+/// (or a test) may point `XDG_RUNTIME_DIR` at a private dir while the real bus still sits on the
+/// default path. `DBUS_SESSION_BUS_ADDRESS` short-circuits it: a session that named a bus explicitly
+/// is not second-guessed here.
+///
+/// False is "no bus for THIS process", which is all `systemd-run --user` can be given.
+///
+/// Unix-only: its only caller is `node_scope_command`, which does not exist off unix.
+#[cfg(unix)]
+fn user_bus_present() -> bool {
+    // SAFETY: `geteuid` cannot fail; it reads the process's own credential.
+    let default_bus = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
+        .join("bus")
+        .exists();
+    let xdg_bus =
+        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).join("bus").exists());
+    bus_present(
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+        xdg_bus,
+        default_bus,
+    )
+}
+
+/// The decision half of [`user_bus_present`], pure so a unit test needs no environment and no
+/// `/run/user` of its own.
+#[cfg(unix)]
+fn bus_present(has_dbus_address: bool, xdg_bus: bool, default_bus: bool) -> bool {
+    // A session that NAMED a bus is not second-guessed: the address can be a socket anywhere, and
+    // `systemd-run` honours it over both paths checked here.
+    has_dbus_address || xdg_bus || default_bus
+}
 
 // --- #218 lifecycle state, process-global. ---
 
@@ -1047,6 +1112,11 @@ fn stop_scope_unit(unit: &str) {
         .stderr(std::process::Stdio::null())
         .status();
 }
+
+/// Windows: no cgroups, so nothing to stop. Present anyway so `spawn_and_wait`'s retry arms need no
+/// `cfg` of their own (they always compile, `scope_unit` is simply always `None` there).
+#[cfg(not(unix))]
+fn stop_scope_unit(_unit: &str) {}
 
 /// The real payload pid behind an `exec`ing-or-`fork`ing `systemd-run` wrapper (#749).
 ///
@@ -8089,34 +8159,71 @@ fn systemd_version() -> Option<u32> {
         .ok()
 }
 
-/// The node scope, or `None` when the node must be spawned the pre-#603 way (#603).
+/// The node scope, or the reason there is none, when the node must be spawned the pre-#603 way
+/// (#603, #854).
 ///
-/// `None` is returned for two reasons, and [`spawn_and_wait`] names which one on every start: the
-/// operator opted out ([`NODE_SCOPE_DISABLE_ENV`]), or there is no `systemd-run` on `PATH` — the
-/// case on a host with no user systemd manager (a container, a minimal CI image, a non-systemd
-/// init). Wrapping unconditionally would turn "no scope available" into "no node at all", so the
-/// fallback is to the old behaviour — but LOUDLY, because a silent fallback here is exactly the
-/// failure mode #603 exists to remove: the guarantee would be absent while every surface said
-/// otherwise. The sentinel records the unit name as `null` in that case, so the absence is
-/// machine-readable too.
+/// An `Err` here means "spawn unscoped", and [`spawn_and_wait`] names which reason on every start:
+/// the operator opted out ([`NODE_SCOPE_DISABLE_ENV`]), there is no `systemd-run` on `PATH` (a
+/// container, a minimal CI image, a non-systemd init), or the binary is there but this host has no
+/// `--user` manager bus to reach it on (#854 — a WSL2 distro with systemd off, a container set).
+/// Wrapping unconditionally would turn "no scope available" into "no node at all", so the fallback
+/// is to the old behaviour — but LOUDLY, because a silent fallback here is exactly the failure mode
+/// #603 exists to remove: the guarantee would be absent while every surface said otherwise. The
+/// sentinel records the unit name as `null` in that case, so the absence is machine-readable too.
+///
+/// The bus is tested here, BEFORE the spawn, and that ordering is the whole #854 fix: a host with
+/// `systemd-run` but no bus used to be discovered only when the scoped spawn died, three times, each
+/// after a full [`START_TIMEOUT`] — 90 s and then no node. It is now one `stat` and a line saying so.
 ///
 /// Path walking instead of `Command::new("systemd-run").spawn()`: an absolute path is chosen ONCE
 /// here, so the decision (`do we have it?`) and the use (the path in the command) cannot disagree,
 /// and a unit test can point `PATH` at a fixture directory to exercise both branches.
-///
-/// **Known limitation, stated rather than hidden.** This returns `None` only when `systemd-run` is
-/// ABSENT. A host that HAS the binary but no running `--user` manager (or a scope the manager
-/// refuses) is discovered later, when the spawn itself fails, and [`spawn_and_wait`] reports that
-/// as a start failure rather than retrying without the scope. Falling back at that point would mean
-/// spawning a process we could no longer trust to be unstarted — worse than a loud failure — so the
-/// fallback decision is deliberately made on a cheap, pre-spawn test only. A host in that state is
-/// exactly what [`NODE_SCOPE_DISABLE_ENV`] is for.
 #[cfg(unix)]
-fn node_scope_command(payload: &Command, _home: &Path, unit: &str) -> Option<Command> {
-    if std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some() {
-        return None;
+fn node_scope_command(payload: &Command, home: &Path, unit: &str) -> Result<Command, ScopeSkip> {
+    node_scope_command_with(payload, home, unit, user_bus_present())
+}
+
+/// The decision half of [`node_scope_command_with`]: opt-out, then binary, then bus (#854).
+///
+/// Split out purely so the three-way order is a unit test with no environment, no `PATH` and no
+/// `/run/user`: the order IS the contract. An opt-out outranks everything (an operator decision is
+/// not re-litigated against the host), and a missing binary is reported as a missing binary even
+/// when no bus exists too — a host without `systemd-run` should send the reader looking for
+/// `systemd-run`, not for a bus. `NoUserBus` is therefore the third and last reason, and can only
+/// be reached when there IS a binary to run and nothing for it to talk to.
+#[cfg(unix)]
+fn scope_binary(
+    opted_out: bool,
+    bin: Option<PathBuf>,
+    bus_present: bool,
+) -> Result<PathBuf, ScopeSkip> {
+    if opted_out {
+        return Err(ScopeSkip::OptedOut);
     }
-    let bin = find_on_path("systemd-run")?;
+    let bin = bin.ok_or(ScopeSkip::NoSystemdRun)?;
+    if !bus_present {
+        return Err(ScopeSkip::NoUserBus);
+    }
+    Ok(bin)
+}
+
+/// [`node_scope_command`] with the bus answer INJECTED, so a unit test can drive both branches
+/// without owning the process environment (two env-mutating tests would otherwise race).
+///
+/// Everything decided here is either a pure file/`PATH` fact or the injected `bus_present`; the
+/// only environment reads left are the operator overrides, which a test simply does not set.
+#[cfg(unix)]
+fn node_scope_command_with(
+    payload: &Command,
+    _home: &Path,
+    unit: &str,
+    bus_present: bool,
+) -> Result<Command, ScopeSkip> {
+    let bin = scope_binary(
+        std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some(),
+        find_on_path("systemd-run"),
+        bus_present,
+    )?;
     let cap = std::env::var(NODE_SCOPE_MEMORY_MAX_ENV)
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -8129,16 +8236,16 @@ fn node_scope_command(payload: &Command, _home: &Path, unit: &str) -> Option<Com
     if let Some(dir) = inferred_xdg_runtime_dir() {
         command.env("XDG_RUNTIME_DIR", dir);
     }
-    Some(command)
+    Ok(command)
 }
 
 /// Windows has no `systemd-run` and no cgroups, so there is nothing to move the node INTO: the
 /// node stays in the attacher's job object, which is the pre-#603 behaviour. Kept as an explicit
-/// `None` rather than a `cfg` around the call site so `spawn_and_wait` has one shape on every
+/// `Err` rather than a `cfg` around the call site so `spawn_and_wait` has one shape on every
 /// target and the fallback it reports is the same sentence everywhere.
 #[cfg(not(unix))]
-fn node_scope_command(_payload: &Command, _home: &Path, _unit: &str) -> Option<Command> {
-    None
+fn node_scope_command(_payload: &Command, _home: &Path, _unit: &str) -> Result<Command, ScopeSkip> {
+    Err(ScopeSkip::NoSystemdRun)
 }
 
 /// Find an executable on `PATH` without spawning a process, or `None` (#603).
@@ -8351,102 +8458,146 @@ fn spawn_and_wait(
     //
     // Every failure to scope is NAMED on stderr. A silent fallback would be this issue's defect
     // wearing a green light: the guarantee absent while every surface reads as if it were there.
-    let payload = spawn_command(
-        bin,
-        home,
-        ports,
-        rerank_max_candidates,
-        judge_library,
-        judge_model,
-        rerank,
-    );
+    //
     // ONE name for this start, shared by the wrap and the sentinel: the sentinel is what a later
     // teardown/restart reads to stop the unit, so the two must not be able to disagree.
     let start_unit = node_scope_unit_name(home);
-    let scoped = node_scope_command(&payload, home, &start_unit);
-    let scope_unit = scoped.as_ref().map(|_| start_unit.clone());
-    let mut node_cmd = scoped.unwrap_or(payload);
-    if scope_unit.is_none() {
-        // The two reasons are different problems with different fixes, so they are not conflated:
-        // an opt-out is an operator DECISION; a missing `systemd-run` is a host that cannot offer
-        // the guarantee at all (no user systemd manager: a container, a minimal image).
-        let line = if std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some() {
-            format!(
-                "jack: starting the SAGE node in THIS session's cgroup: {NODE_SCOPE_DISABLE_ENV} is set, so #603's own-scope isolation is OFF and a memory cap on this session can OOM the node"
-            )
-        } else {
-            // `.to_string()` and NOT `format!`: this arm has no interpolation, and
-            // `clippy::useless_format` would RED the `-D warnings` lint rows on a `format!` of a
-            // bare literal. The arm above keeps its `format!` because it really does interpolate
-            // `NODE_SCOPE_DISABLE_ENV`; both arms must still be one type, so both are `String`.
-            "jack: starting the SAGE node in THIS session's cgroup: no systemd-run on PATH (no user systemd manager?), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node".to_string()
-        };
-        jack_provider::debug::log(&line);
-        // Same discipline as `tier_line`: once the TUI owns the screen a new stderr row would
-        // overwrite what the operator is typing, so the line goes to the debug sink only.
-        if !SCREEN_OWNED.load(Ordering::Relaxed) {
-            eprintln!("{line}");
-        }
-    }
-    node_cmd.stdin(Stdio::null());
-    // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
-    // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
-    // A FILE is still not our pipe, so the #404 Windows-handle rule is untouched; if the log
-    // cannot be opened the old `null` behaviour is kept rather than failing the start.
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(home.join(NODE_LOG))
-    {
-        Ok(file) => {
-            let err = file
-                .try_clone()
-                .map(Stdio::from)
-                .unwrap_or_else(|_| Stdio::null());
-            node_cmd.stdout(Stdio::from(file)).stderr(err);
-        }
-        Err(_) => {
-            node_cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-    }
-    let child =
-        spawn_detached(&mut node_cmd).map_err(|e| format!("start {}: {e}", bin.display()))?;
-
-    // #749: under the scope wrapper the child pid is `systemd-run`, not the node, wherever
-    // `systemd-run` forks instead of exec'ing (systemd 249 here). Everything below is pid-based,
-    // so resolve the PAYLOAD now: on a failed start the kill must reach the node, or it survives
-    // holding the fixed unit name and every retry dies `Unit ... already exists`.
+    // #854: the scope is decided BEFORE the spawn — `node_scope_command` probes the user bus — so a
+    // host that cannot scope pays one `stat` and one line instead of three 30 s timeouts that each
+    // end in "did not become ready". A bus that passes the probe and then fails at the spawn still
+    // gets ONE unscoped retry below rather than three identical failures: the probe can race reality
+    // (the manager stopped), and falling back is always safe.
     //
-    // Bounded and short: the fork lands within a millisecond of the spawn, and a wrapper that
-    // never forks (the `exec` shape this was measured on) must not delay the ordinary start.
-    #[cfg(unix)]
-    let payload = {
-        let wrapper = u64::from(child.id());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        loop {
-            if let Some(pid) = payload_pid(wrapper) {
-                break Some(pid);
+    // The payload is REBUILT per attempt rather than reused: `Command` is not `Clone`, and the
+    // unscoped arm needs to take ownership of it.
+    // No initialiser: every path through the loop body assigns it before anything reads it.
+    let mut scope_unit: Option<String>;
+    let mut unscoped_retry_used = false;
+    // Set once a scope-decline line has been said, so the same reason is not repeated per attempt.
+    let mut skip_said = false;
+    // Set only by a retry arm: the loop must not re-decide the scope it just abandoned.
+    let mut force_unscoped = false;
+    let mut child;
+    let mut node_pid: Option<u32>;
+    loop {
+        let payload = spawn_command(
+            bin,
+            home,
+            ports,
+            rerank_max_candidates,
+            judge_library,
+            judge_model,
+            rerank,
+        );
+        // `node_scope_command` decides the reason as well as the command, so the message and the
+        // decision cannot disagree about WHICH fallback this is (#854).
+        //
+        // `force_unscoped` when the retry fired: without it the `continue` would simply re-decide
+        // the same scope and re-fail on the same dead bus, which is the defect the retry exists to
+        // remove. A forced arm takes the payload directly and reports no reason (it was already
+        // reported as a retry), so the two lines never both appear.
+        let mut node_cmd = if force_unscoped {
+            scope_unit = None;
+            payload
+        } else {
+            match node_scope_command(&payload, home, &start_unit) {
+                Ok(cmd) => {
+                    scope_unit = Some(start_unit.clone());
+                    cmd
+                }
+                Err(skip) => {
+                    scope_unit = None;
+                    // The reason is a property of the START, not of an attempt, so it is said
+                    // ONCE — otherwise a host with no bus prints the same sentence on all three
+                    // attempts and the operator reads it as three separate problems (#854).
+                    if !skip_said {
+                        skip_said = true;
+                        say_scope_skipped(skip);
+                    }
+                    payload
+                }
             }
-            // Not a `systemd-run` wrapper at all (an `exec` shape): resolved, nothing to find.
-            if std::fs::read_to_string(format!("/proc/{wrapper}/comm"))
-                .is_ok_and(|c| !c.trim().starts_with("systemd-run"))
-            {
-                break None;
+        };
+        node_cmd.stdin(Stdio::null());
+        // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
+        // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
+        // A FILE is still not our pipe, so the #404 Windows-handle rule is untouched; if the log
+        // cannot be opened the old `null` behaviour is kept rather than failing the start.
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join(NODE_LOG))
+        {
+            Ok(file) => {
+                let err = file
+                    .try_clone()
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
+                node_cmd.stdout(Stdio::from(file)).stderr(err);
             }
-            if std::time::Instant::now() >= deadline {
-                break None;
+            Err(_) => {
+                node_cmd.stdout(Stdio::null()).stderr(Stdio::null());
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-    };
-    #[cfg(not(unix))]
-    let payload: Option<u32> = None;
+        match spawn_detached(&mut node_cmd) {
+            Ok(c) => {
+                child = c;
+                node_pid = resolve_payload_pid(&child);
+            }
+            Err(e) => {
+                let msg = format!("start {}: {e}", bin.display());
+                // A scoped spawn that never even started its wrapper is a scope problem, not a node
+                // problem: retry once without it rather than spending the remaining attempts the
+                // same way.
+                if scope_unit.is_some() && !unscoped_retry_used {
+                    unscoped_retry_used = true;
+                    force_unscoped = true;
+                    stop_scope_unit(&start_unit);
+                    // `scope_unit` itself is cleared at the top of the retried attempt, by
+                    // `force_unscoped`; setting it here would only be overwritten.
+                    say_scope_retry();
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+        // #854: `systemd-run` exits 1 IMMEDIATELY when the user bus is gone (`Failed to connect to
+        // bus: No such file or directory`), so the readiness wait below would burn its full
+        // START_TIMEOUT on a node that was never exec'd — three times, since every attempt scopes
+        // the same way. The wrapper being already gone with a FAILURE status and no payload pid to
+        // point at IS that shape, and it is distinguishable from a slow-but-alive start, which
+        // still has its wrapper (or a running payload).
+        //
+        // Reaped by the `try_wait` in `scope_refused`, so nothing here needs a kill. One retry,
+        // unscoped, then the ordinary path: the probe in `node_scope_command` races reality (the
+        // manager may stop between the `stat` and the spawn) and falling back is always safe.
+        //
+        // BOUNDED rather than a single `try_wait`: the wrapper has only just forked, so one
+        // immediate call can read `Ok(None)` and miss an exit that lands a millisecond later. The
+        // window is short enough that a genuine `--scope` start (which EXECs and stays alive) is
+        // not delayed meaningfully.
+        #[cfg(unix)]
+        if scope_retry_eligible(
+            scope_unit.is_some(),
+            node_pid.is_some(),
+            unscoped_retry_used,
+        ) && scope_refused(&mut child)
+        {
+            unscoped_retry_used = true;
+            force_unscoped = true;
+            stop_scope_unit(&start_unit);
+            // Cleared by `force_unscoped` on re-entry, exactly as in the other retry arm.
+            say_scope_retry();
+            continue;
+        }
+        break;
+    }
 
     // The sentinel is the ownership record: only a node Jack started has one, and it records the
     // address Jack CHOSE — the source of truth for `node_url`/`addr_answers` thereafter. #218 adds
     // the node's `starttime` (pid-reuse safety) and an empty `attachers` list this Jack fills in.
     // #335 records `bootstrap_at` for a fresh chain so the startup-grace message is bounded.
-    let pid = payload.map_or_else(|| u64::from(child.id()), u64::from);
+    let pid = node_pid.map_or_else(|| u64::from(child.id()), u64::from);
     let mut record = serde_json::json!({
         "pid": pid,
         "starttime": proc_starttime(pid),
@@ -8480,7 +8631,7 @@ fn spawn_and_wait(
             // #749: if the node is known, kill IT first — it may have been forked away from the
             // wrapper and would otherwise outlive this attempt and keep the unit name.
             #[cfg(unix)]
-            if let Some(node) = payload {
+            if let Some(node) = node_pid {
                 // SAFETY: `kill` on a pid this process just spawned; a stale pid only gives ESRCH.
                 unsafe {
                     libc::kill(node as libc::pid_t, libc::SIGKILL);
@@ -8500,7 +8651,7 @@ fn spawn_and_wait(
             // The wrapper is gone but the node may take an instant to actually exit; the retry
             // reuses the unit name, so a lingering exit races it into `already exists`.
             #[cfg(unix)]
-            if let Some(node) = payload {
+            if let Some(node) = node_pid {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
                 while std::path::Path::new(&format!("/proc/{node}")).exists()
                     && std::time::Instant::now() < deadline
@@ -8510,6 +8661,119 @@ fn spawn_and_wait(
             }
             Err(e)
         }
+    }
+}
+
+/// Did this wrapper die within a heartbeat, unsuccessfully (#854)?
+///
+/// `systemd-run` exits 1 the instant the bus is gone, but it has only just forked, so a single
+/// `try_wait` can read `Ok(None)` and miss an exit that lands a moment later. Watch briefly and
+/// report a fast FAILED exit; a live process after the window is a start that took, and a SUCCESS
+/// is an `exec` shape that has already handed over to the payload.
+///
+/// The child is reaped here, so a caller that retries needs no kill.
+#[cfg(unix)]
+fn scope_refused(child: &mut Child) -> bool {
+    let deadline = std::time::Instant::now() + SCOPE_REFUSAL_WINDOW;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return !status.success(),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// How long a scoped wrapper is watched for an immediate bus refusal (#854).
+///
+/// Millisecond-scale: `systemd-run` fails before it can fork the payload, so the exit reaches us at
+/// once. Long enough to outlast forks and execs, far short of the [`START_TIMEOUT`] it replaces.
+#[cfg(unix)]
+const SCOPE_REFUSAL_WINDOW: Duration = Duration::from_millis(1200);
+
+/// Is a scoped start that died immediately one to retry unscoped (#854)?
+///
+/// Split out so the condition is a unit test rather than a claim in a comment. It must be BOTH
+/// scoped and not-retried-already and have no payload: `systemd-run` exits 1 the instant the bus is
+/// gone, so the wrapper is already reaped and there is no payload pid to point at. A slow-but-alive
+/// start still has its wrapper or a running payload, so it does not qualify.
+#[cfg(unix)]
+fn scope_retry_eligible(scoped: bool, has_payload: bool, retried: bool) -> bool {
+    scoped && !has_payload && !retried
+}
+
+/// The node's pid under a `systemd-run` wrapper (#749), or `None` when this already IS the node.
+///
+/// `systemd-run` FORKS on some versions and `exec`s on others: where it forks, the child pid is the
+/// wrapper, not the node, and everything downstream is pid-based. Bounded and short — the fork lands
+/// within a millisecond of the spawn, and an `exec` shape must not be delayed by the full window.
+#[cfg(unix)]
+fn resolve_payload_pid(child: &Child) -> Option<u32> {
+    let wrapper = u64::from(child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        if let Some(pid) = payload_pid(wrapper) {
+            return Some(pid);
+        }
+        // Not a `systemd-run` wrapper at all (an `exec` shape, or already gone): nothing to find.
+        if std::fs::read_to_string(format!("/proc/{wrapper}/comm"))
+            .is_ok_and(|c| !c.trim().starts_with("systemd-run"))
+        {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Windows: nothing wraps the node, so the child pid IS the node.
+#[cfg(not(unix))]
+fn resolve_payload_pid(_child: &Child) -> Option<u32> {
+    None
+}
+
+/// Say, on ONE line, that the scope was skipped and why — and name the opt-out, so an operator
+/// whose host cannot scope learns the switch from the start itself (#854).
+///
+/// The reasons are NOT conflated: an opt-out is an operator DECISION, no `systemd-run` is a host
+/// without systemd, and no bus is a host whose `systemd-run` has nothing to talk to (WSL2 with
+/// systemd off, a container). Each has a different fix, and the old single sentence sent a host
+/// that HAD the binary off to look for the binary.
+fn say_scope_skipped(skip: ScopeSkip) {
+    let line = match skip {
+        ScopeSkip::OptedOut => format!(
+            "jack: starting the SAGE node in THIS session's cgroup: {NODE_SCOPE_DISABLE_ENV} is set, so #603's own-scope isolation is OFF and a memory cap on this session can OOM the node"
+        ),
+        ScopeSkip::NoSystemdRun => format!(
+            "jack: starting the SAGE node in THIS session's cgroup: systemd-run is not on PATH (no systemd, or no user manager), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node; set {NODE_SCOPE_DISABLE_ENV}=1 to skip this check"
+        ),
+        ScopeSkip::NoUserBus => format!(
+            "jack: starting the SAGE node in THIS session's cgroup: systemd-run is installed but this host has no user manager bus (a WSL2 distro with systemd off, a container), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node; set {NODE_SCOPE_DISABLE_ENV}=1 to skip this check"
+        ),
+    };
+    say_once(&line);
+}
+
+/// Say that a scoped start actually failed on the bus and is being retried unscoped (#854).
+fn say_scope_retry() {
+    say_once(&format!(
+        "jack: the scoped start of the SAGE node failed (its user manager bus did not take it), retrying ONCE in THIS session's cgroup: #603's own-scope isolation is OFF for this start and a memory cap on this session can OOM the node; set {NODE_SCOPE_DISABLE_ENV}=1 to skip the attempt"
+    ));
+}
+
+/// Both sinks for a start line: the debug log always, stderr only while the TUI does not own the
+/// screen. Same discipline as the tier lines — after the screen grab a new stderr row would
+/// overwrite what the operator is typing.
+fn say_once(line: &str) {
+    jack_provider::debug::log(line);
+    if !SCREEN_OWNED.load(Ordering::Relaxed) {
+        eprintln!("{line}");
     }
 }
 
@@ -9541,6 +9805,127 @@ mod tests {
             again, a,
             "a new start must take a fresh unit name, got {again}"
         );
+    }
+
+    /// #854: the three ways a start is left unscoped are decided in a FIXED order, and the order is
+    /// the contract — an opt-out is an operator decision and outranks the host; a missing binary is
+    /// reported even when there is no bus either, so the reader is sent looking for `systemd-run`
+    /// rather than a bus. `NoUserBus` is third and last, reachable only on a host with a binary and
+    /// nothing to talk to.
+    #[cfg(unix)]
+    #[test]
+    fn the_scope_declines_in_order_and_no_user_bus_is_reachable_last() {
+        let bin = || Some(PathBuf::from("/usr/bin/systemd-run"));
+
+        // An opt-out wins over everything, including a healthy bus and a present binary.
+        assert_eq!(
+            scope_binary(true, bin(), true),
+            Err(ScopeSkip::OptedOut),
+            "the operator's decision must outrank the host"
+        );
+        // No binary: named as such, even with no bus — the two reasons must not be conflated.
+        assert_eq!(
+            scope_binary(false, None, false),
+            Err(ScopeSkip::NoSystemdRun),
+            "a host without systemd-run must be told so, not blamed for a bus"
+        );
+        // #854 itself: the binary is there and the bus is not.
+        assert_eq!(
+            scope_binary(false, bin(), false),
+            Err(ScopeSkip::NoUserBus),
+            "a binary with no user manager to talk to is the WSL2/container case"
+        );
+        // Non-vacuity guard: the happy path must actually reach the binary, or every arm above
+        // could be passing for the wrong reason.
+        assert_eq!(
+            scope_binary(false, bin(), true),
+            Ok(PathBuf::from("/usr/bin/systemd-run"))
+        );
+    }
+
+    /// #854 with a REAL wrapper stub: a fake `systemd-run` that exits 1 the way the reported host
+    /// does. This is the issue's own acceptance shape — the wrapper is refused, so the retry must be
+    /// taken, and it must be taken exactly once (a second refusal after the retry does not loop).
+    ///
+    /// Driven through `scope_refused`, which is the whole decision the call site makes; the spawn
+    /// around it is the same `spawn_detached` every other start uses.
+    #[cfg(unix)]
+    #[test]
+    fn a_stub_systemd_run_that_reports_a_bus_error_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("jack-854-stub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("systemd-run");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho 'Failed to connect to bus: No such file or directory' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new(&stub)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the stub spawns");
+        assert!(
+            scope_refused(&mut child),
+            "a wrapper that exits 1 is a refusal and must license the unscoped retry"
+        );
+
+        // The opposite arm, or the check could be passing for the wrong reason: a wrapper that
+        // stays alive is NOT a refusal, so a healthy `--scope` is left alone.
+        let mut alive = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep spawns");
+        assert!(
+            !scope_refused(&mut alive),
+            "a live wrapper must not trigger the retry"
+        );
+        let _ = alive.kill();
+        let _ = alive.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #854: the unscoped retry is for exactly one shape — a scoped start whose wrapper is already
+    /// gone with a failure and no payload — and it happens exactly once.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_dead_scoped_start_with_no_payload_is_retried_once() {
+        // The shape the retry exists for.
+        assert!(scope_retry_eligible(true, false, false));
+        // Already retried: never twice, or a host with a genuinely dead bus flappers.
+        assert!(!scope_retry_eligible(true, false, true));
+        // Nothing to fall back FROM when the start was already unscoped.
+        assert!(!scope_retry_eligible(false, false, false));
+        // A payload pid means the node really is running — leave the ordinary path alone.
+        assert!(!scope_retry_eligible(true, true, false));
+        // A payload does not license a second retry either.
+        assert!(!scope_retry_eligible(true, true, true));
+    }
+
+    /// #854: the probe's three inputs, in the order they short-circuit. A named bus address is
+    /// authoritative (it can point anywhere, and `systemd-run` honours it over the paths we check),
+    /// then the two socket paths a session can legally use.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_bus_is_found_by_address_or_by_either_socket_path() {
+        assert!(bus_present(true, false, false), "a named address is enough");
+        assert!(
+            bus_present(false, true, false),
+            "the XDG runtime socket counts"
+        );
+        assert!(bus_present(false, false, true), "the per-uid socket counts");
+        assert!(
+            bus_present(false, true, true),
+            "both sockets together are still one bus"
+        );
+        // The case the whole issue is about: systemd-run present, nothing answering.
+        assert!(!bus_present(false, false, false));
     }
 
     /// #436 S1: Jack does not spawn or pre-configure the reranker any more. It sets NO
