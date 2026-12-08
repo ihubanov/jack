@@ -236,7 +236,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TUI_ELAPSED_MS` | none | unset | The environment variable a capture harness sets to pin the live turn's elapsed time. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_EPOCH` | #758 | unset | #758: the INSTANT the live clock is read at, as an epoch second count. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_TEST_PANIC_THREAD` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
-| `JACK_VERIFY_CI_WAITING` | #833 | off | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | experimental |
+| `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_DONE_CHECK` | #646 | off | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_GATE` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
@@ -256,7 +256,7 @@ No default is flipped by this MR. This is the list the operator decides from: th
 first section is what the evidence supports today, the second is what evidence is
 still owed, the third is what should never carry a default at all.
 
-### Proposed for default-on (3)
+### Proposed for default-on (4)
 
 Each of these has a measurement in which the ON arm won. Flipping one is a
 default change and a policy decision, so it is proposed rather than done.
@@ -266,8 +266,9 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_CWD_JUDGE` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_CWD_SNAPSHOT` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
+| `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (70) — each needs ONE measurement
+### Experimental with no evidence yet (69) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -335,7 +336,6 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_TAKEOVER_AGENTIC` | takeovers completed vs abandoned |
 | `JACK_TOOL_DESC_CAP` | prompt bytes saved against tool-selection errors |
 | `JACK_TRANSCRIPT_DENSE` | recall hit rate, dense vs sparse transcript |
-| `JACK_VERIFY_CI_WAITING` | true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn |
 | `JACK_VERIFY_CONFIRM` | wrong verifications caught by the confirm pass |
 | `JACK_VERIFY_DONE_CHECK` | premature 'done' turns caught |
 | `JACK_VERIFY_GATE` | unverified turn ends reaching the operator |
