@@ -1090,7 +1090,7 @@ _STATUS_BAR_IRC = re.compile(r"^\s*(?:\[[^\]]*\]\s*){2,}")
 # speaker position — `[hh:mm] <nick> text`, so a reply quoting `<foo>` stays content — and only for
 # a nick that is NOT Jack's: `<jack>` is a product CONSTANT (`irc::JACK_NICK`), so leaving it
 # literal keeps the two speakers distinguishable and a wrong-speaker bug still diverges.
-_TRANSCRIPT_NICK = re.compile(r"^(\s*\[\d{1,2}:\d{2}\]\s)<(?!jack>)[^>]*>")
+_TRANSCRIPT_NICK = re.compile(r"^(\s*\[\d{1,2}:\d{2}\]\s)<(?!jack>)([^>]*)>")
 
 
 def _collapse_banner(lines: list[str]) -> list[str]:
@@ -6699,31 +6699,41 @@ def self_test():
         # operator's login swapped for another host's is still IDENTICAL, because the speaker nick
         # is masked on the way IN to the comparison (entries committed before the mask store the
         # literal recording login, and a runner would otherwise red every older entry for a reason
-        # that is not the render). This plants `sniffski` — the runner's actual login — over the
-        # `operator` the newest entry was recorded with.
+        # that is not the render). Newer entries store the mask's own `<n>` (the writer masks as it
+        # records, `_TRANSCRIPT_NICK` at line 3612), so the operand is READ OFF THE ROW rather than
+        # hardcoded: pinning one literal here silently loses the operand the day the writer starts
+        # masking, which is exactly how this arm broke (#795).
         with tempfile.TemporaryDirectory() as td:
             host = os.path.join(td, "other-host")
             shutil.copytree(newest, host)
             swapped = 0
+            operand = None
             for fn in sorted(os.listdir(host)):
                 if not fn.endswith(".txt") or fn.endswith(".raw.txt"):
                     continue
                 with open(os.path.join(host, fn)) as f:
                     body = f.read()
-                if "<operator>" not in body:
-                    continue
-                swapped += 1
+                rows = []
+                for row in body.split("\n"):
+                    m = _TRANSCRIPT_NICK.match(row)
+                    if m:
+                        operand = m.group(2)
+                        row = f"{m.group(1)}<{operand} swapped>{row[m.end():]}"
+                    rows.append(row)
                 with open(os.path.join(host, fn), "w") as f:
-                    f.write(body.replace("<operator>", "<sniffski>"))
+                    f.write("\n".join(rows))
+                if any(_TRANSCRIPT_NICK.match(r) for r in rows):
+                    swapped += 1
             got = io.StringIO()
             with contextlib.redirect_stdout(got):
                 rc_host = run_capture_diff(newest, host)
             same_host = got.getvalue()
             if not swapped:
-                bad(f"#795: no `<operator>` row in {chain[-1]} — the host-nick arm has no operand")
+                bad(f"#795: no `[hh:mm] <nick> ` row in {chain[-1]} — the host-nick arm has no "
+                    "operand")
             elif rc_host == 0 and "CAPTURE DIFF: IDENTICAL" in same_host:
                 ok("#795: the same capture under another host's login still reads IDENTICAL "
-                   f"({swapped} row(s) swapped `operator` -> `sniffski`)")
+                   f"({swapped} file(s), nick `<{operand}>` swapped)")
             else:
                 bad(f"#795: a host-login swap in {chain[-1]} must stay IDENTICAL: "
                     f"rc={rc_host} output={same_host[-300:]!r}")

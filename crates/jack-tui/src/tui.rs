@@ -4312,8 +4312,13 @@ impl<B: Backend> TuiUi<B> {
         // blank indent of the same width. Every other theme keeps the `[jack] <clock>` header and
         // its accent gutter, byte-for-byte.
         let irc = theme.is_irc();
-        if irc {
-            out.push(Line::from(vec![
+        // #790: an `irc` header is not a row of its OWN — it is the PREFIX of the reply's first
+        // row, exactly as the operator's own turn puts the text beside the nick (`<nick> text`),
+        // so the nick can never sit alone with the reply starting on the row below it. `header` is
+        // taken by the first row the loop below emits, and `cont` is what every later row hangs
+        // under. The default theme still pushes its header as a standalone row, verbatim.
+        let mut header: Option<Vec<Span<'static>>> = irc.then(|| {
+            vec![
                 Span::styled(
                     crate::irc::stamp(&clock),
                     Style::default().fg(theme.resolve(Token::Timestamp)),
@@ -4324,8 +4329,13 @@ impl<B: Backend> TuiUi<B> {
                         .fg(theme.resolve(Token::NickJack))
                         .add_modifier(Modifier::BOLD),
                 ),
-            ]));
-        } else {
+            ]
+        });
+        // #790: the reply's continuation indent is the SAME one the operator's own continuation
+        // rows already use (`prompt_cont`), so both speakers keep one left edge instead of Jack
+        // getting a second, invented indent.
+        let cont = crate::irc::prompt_cont(&self.nick.lock().unwrap());
+        if !irc {
             out.push(Line::from(vec![
                 Span::styled(
                     JACK_LABEL,
@@ -4344,7 +4354,11 @@ impl<B: Backend> TuiUi<B> {
         // record which rows are fold continuations in lockstep with `out`. The header row is not a
         // fold; within a reply row the first piece is the line itself and the rest are folds.
         let mut folds: Vec<FoldKind> = Vec::with_capacity(out.len() + lines.len());
-        folds.push(FoldKind::Line);
+        // #790: an `irc` header rides the first body row, so only the default theme still owns a
+        // header fold entry of its own.
+        if !irc {
+            folds.push(FoldKind::Line);
+        }
         // #584: the fold budget is the CONTENT width of the pane this frame will draw into, not
         // the bare constant. At an 80-column window the gutter leaves ~78 cells, so a 96-cell fold
         // row soft-wrapped inside the paragraph and was cut mid-word at column 80 anyway.
@@ -4356,20 +4370,41 @@ impl<B: Backend> TuiUi<B> {
             // wrapped reply hangs under its own lead-in instead of restarting at column 0
             // (#295/U8). The fold breaks at a word boundary where there is one (#584).
             for (row, kind) in fold_answer_spans(&line.spans, budget) {
-                // #738: `irc` hangs a reply under a blank indent so the words align with the
-                // first row's text; the default theme keeps its accent gutter.
-                let lead = if irc {
-                    Span::styled(
-                        crate::irc::assistant_cont(&clock),
+                // #738/#790: the `irc` reply's FIRST row carries `[hh:mm] <jack> ` itself and every
+                // later row (a fold, or a new paragraph line) hangs under `cont`; the default theme
+                // keeps its accent gutter on every row.
+                let mut spans = match header.take() {
+                    Some(head) => head,
+                    None if irc => vec![Span::styled(
+                        cont.clone(),
                         Style::default().fg(theme.resolve(Token::Timestamp)),
-                    )
-                } else {
-                    Span::styled(JACK_GUTTER, gutter)
+                    )],
+                    None => vec![Span::styled(JACK_GUTTER, gutter)],
                 };
-                let mut spans: Vec<Span<'static>> = vec![lead];
                 spans.extend(row);
                 out.push(Line::from(spans));
                 folds.push(kind);
+            }
+        }
+        // #790: a body that folded to nothing still owes the nick row — the header is only
+        // consumed by a row that exists, so this covers the empty-body reply rather than losing
+        // the speaker entirely.
+        if let Some(head) = header.take() {
+            out.push(Line::from(head));
+            folds.push(FoldKind::Line);
+        }
+        // #790: the irc block may not END on an empty row — the `[hh:mm] <jack>` header already
+        // separates a reply from the next one, and a trailing indent-only row is a second gap the
+        // operator pays for under the composer rule. `normalise_block_text` drops the block's own
+        // trailing newlines; this covers a blank row the markdown layer itself can emit (a closed
+        // fence, a bare table gap). `folds` is extended in lockstep with `out` above, so the pops
+        // keep the two tables the same length. INTERIOR blank rows (a paragraph break) are kept.
+        if irc {
+            let blank = |l: &Line<'static>| l.spans.iter().all(|s| s.content.trim().is_empty());
+            while out.len() > 1 && out.last().is_some_and(blank) {
+                // `FoldKind` is `Copy`, so `drop(..)` on its `Option` would be a no-op.
+                let _ = out.pop();
+                let _ = folds.pop();
             }
         }
         let mut t = self.transcript.lock().unwrap();
