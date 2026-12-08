@@ -8837,15 +8837,7 @@ mod slash_commands_tests {
         // Parse the text the user actually sees (like the #512 test), so a `/help` that stopped
         // naming an implemented command fails here too.
         let help = crate::slash::help_text(&[]);
-        let listed = help
-            .split_once("implemented:")
-            .and_then(|(_, rest)| rest.split_once(", plus loaded"))
-            .map(|(names, _)| names)
-            .expect("the /help reply names its implemented commands");
-        let advertised: BTreeSet<String> = listed
-            .split(',')
-            .map(|name| name.trim().to_string())
-            .collect();
+        let advertised = crate::slash::advertised_commands(&help);
         assert_eq!(
             wire_set, advertised,
             "the stream-json wire and /help disagree: {help}"

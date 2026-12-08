@@ -21,6 +21,11 @@ pub struct Command {
     pub name: &'static str,
     /// A one-line description of what the command does.
     pub description: &'static str,
+    /// The IRC name this row aliases (#866), or `None` for a command under its own name.
+    ///
+    /// An alias row carries its OWN name and the canonical one here, and the dispatcher matches
+    /// the canonical — so an alias is never a second handler, only a second name for the first.
+    pub alias_of: Option<&'static str>,
 }
 
 /// The commands Jack serves, in the order `/help` advertises them. THE single registry: the
@@ -29,32 +34,52 @@ pub struct Command {
 /// `/model` (#507) is served: no argument opens the model picker, `/model <name>` switches the
 /// session's model.
 pub const COMMANDS: &[Command] = &[
+    // #866: the IRC/BitchX names sit directly ABOVE the command they rename, so `/help` and the
+    // menu read as one pair per line with the IRC name first. Each is an ALIAS: the plain name
+    // keeps working and no handler is duplicated — the dispatcher matches `alias_of`'s target.
+    // `session` is the channel and an agent/peer is a user, which is what makes `/join` read right.
     Command {
         name: "/help",
         description: "show the commands Jack serves",
+        alias_of: None,
     },
     Command {
         name: "/effort",
         description: "show the session's reasoning effort",
+        alias_of: None,
+    },
+    Command {
+        name: "/server",
+        description: "pick or switch the model endpoint (alias of /model)",
+        alias_of: Some("/model"),
     },
     Command {
         name: "/model",
         description: "pick or switch the session model",
+        alias_of: None,
     },
     Command {
         name: "/review-queue",
         description: "list and decide memories the gate holds (formerly /review)",
+        alias_of: None,
     },
     // #708: Jack's built-in self-check — the same registry `jack vitals` runs. It belongs in the
     // registry because it is SERVED: an entry that does nothing is the fabrication this module's
     // note forbids (T-51), and `/vitals` runs the real checks and shows the real lines.
     Command {
+        name: "/stats",
+        description: "check Jack's own subsystems (alias of /vitals)",
+        alias_of: Some("/vitals"),
+    },
+    Command {
         name: "/vitals",
         description: "check Jack's own subsystems and report what is broken",
+        alias_of: None,
     },
     Command {
         name: "/rewind",
         description: "restore the files of an earlier turn",
+        alias_of: None,
     },
     // #587: the importer as a slash command, so the operator need not leave the session. It ACTS
     // — it runs the same `takeover` code the CLI runs, with its two streams captured instead of
@@ -62,56 +87,88 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/takeover",
         description: "import agents, skills and sessions from an upstream install",
+        alias_of: None,
     },
     // #693: the session picker as a command, and a name the picker can address it by. Both are
     // registry entries rather than hidden words, so `/help` and the completion menu advertise the
     // surface the operator can actually reach.
     Command {
+        name: "/join",
+        description: "join a session: the picker, or one by id or name (alias of /resume)",
+        alias_of: Some("/resume"),
+    },
+    Command {
         name: "/resume",
         description: "switch to another session in this folder",
+        alias_of: None,
+    },
+    Command {
+        name: "/topic",
+        description: "show or set this session's name (alias of /rename)",
+        alias_of: Some("/rename"),
     },
     Command {
         name: "/rename",
         description: "name this session, for /resume and the window title",
+        alias_of: None,
     },
     // #737: the full identity of the session this terminal is in — the whole id and the
     // transcript path, which the one-row header cannot carry.
     Command {
         name: "/status",
         description: "show this session's full id and transcript path",
+        alias_of: None,
     },
     // #819: the footer run cell says HOW MANY timers are armed; this says which they are, and is
     // the only way to cancel them without a model turn.
     Command {
         name: "/schedules",
         description: "list this session's armed schedules; `/schedules cancel <id>|all`",
+        alias_of: None,
+    },
+    Command {
+        name: "/part",
+        description: "leave this session for the picker (alias of /quit)",
+        alias_of: Some("/quit"),
     },
     Command {
         name: "/quit",
         description: "end the session",
+        alias_of: None,
     },
     Command {
         name: "/exit",
         description: "end the session (same as /quit)",
+        alias_of: None,
     },
     // #739: the four listings of what the session actually loads, each row with its source layer
     // and file path. They belong in the registry for the same reason `/vitals` does — they are
     // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
     Command {
+        name: "/list",
+        description:
+            "the agents, skills, commands, hooks, tools and MCP listings (alias of /agents)",
+        alias_of: Some("/agents"),
+    },
+    Command {
         name: "/agents",
         description: "list the agents this session can spawn and where each came from",
+        alias_of: None,
     },
     Command {
         name: "/skills",
         description: "list the skills this session loads and where each came from",
+        alias_of: None,
     },
     Command {
         name: "/commands",
         description: "list the slash commands this session serves and where each came from",
+        alias_of: None,
     },
     Command {
         name: "/hooks",
         description: "list the hook entries this session runs and where each came from",
+        alias_of: None,
     },
     // #847: the two listings that are not on the filesystem, and therefore had no command. Both
     // open the same full-frame menu as the four above — tools from the live roster, MCP servers with
@@ -129,6 +186,20 @@ pub const COMMANDS: &[Command] = &[
 /// The command names in registry order, leading `/` included.
 pub fn names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|command| command.name)
+}
+
+/// The command a registry name DISPATCHES to, leading `/` included: the name itself for a plain
+/// command, or its row's `alias_of` for an IRC alias (#866).
+///
+/// This is the one place an alias is resolved, so neither a handler nor a match arm is duplicated:
+/// the dispatcher resolves its word once and matches the result. `None` for a name the registry
+/// does not carry, which lets the caller fall through to the skill registry.
+#[must_use]
+pub fn canonical(name: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|command| command.name == name)
+        .map(|command| command.alias_of.unwrap_or(command.name))
 }
 
 /// Commands fuzzy-matching `input`, merging the ONE static registry with SESSION-SUPPLIED names
@@ -241,6 +312,50 @@ mod tests {
         assert_eq!(complete("/q").as_deref(), Some("/quit"));
     }
 
+    /// #866: an IRC name is an ALIAS. It resolves to the command it renames, and the plain name
+    /// resolves to ITSELF — so the alias can never drift into being its own command.
+    #[test]
+    fn an_irc_alias_resolves_to_the_command_it_renames() {
+        assert_eq!(canonical("/join"), Some("/resume"));
+        assert_eq!(canonical("/list"), Some("/agents"));
+        assert_eq!(canonical("/resume"), Some("/resume"));
+        assert_eq!(canonical("/help"), Some("/help"));
+        assert_eq!(canonical("/notacommand"), None);
+    }
+
+    /// Every canonical target is itself a registry row, so an alias can never point at a name the
+    /// menu does not offer (a typo in the table would otherwise resolve to nothing at dispatch).
+    #[test]
+    fn every_alias_points_at_a_registered_command() {
+        for command in COMMANDS {
+            if let Some(target) = command.alias_of {
+                assert!(
+                    names().any(|name| name == target),
+                    "{name} aliases {target}, which the registry does not carry",
+                    name = command.name
+                );
+                // and the target is not itself an alias: one hop, never a chain to resolve.
+                let target_row = COMMANDS
+                    .iter()
+                    .find(|c| c.name == target)
+                    .expect("checked just above");
+                assert!(
+                    target_row.alias_of.is_none(),
+                    "{target} is an alias itself; aliases must point at a plain command"
+                );
+            }
+        }
+    }
+
+    /// The completion menu offers BOTH names (#866): the alias is a registry row like any other, so
+    /// typing `/jo` can reach `/join` and `/resu` still reaches `/resume`.
+    #[test]
+    fn completion_offers_the_alias_and_the_plain_name() {
+        assert!(matches("/jo").contains(&"/join"));
+        assert!(matches("/resu").contains(&"/resume"));
+        assert_eq!(complete("/joi").as_deref(), Some("/join"));
+    }
+
     #[test]
     fn a_lone_slash_offers_everything_and_tab_is_a_noop() {
         // Every command matches a bare `/` (the empty needle is a subsequence of anything), and the
@@ -283,6 +398,10 @@ mod tests {
                 "/rename",
                 "/resume",
                 "/rewind",
+                // #866 added `/server` (s-`e`-r-v-e-r), which the same #512 rule obliges the
+                // matcher to offer. Seven characters like `/rename`, `/resume` and `/rewind`, so
+                // it sorts into that group, after all three.
+                "/server",
                 "/takeover",
                 // #819 added `/schedules` (s-ch-`e`-d-u-l-e-s), which the same #512 rule
                 // obliges the matcher to offer. Ten characters, so it sorts after

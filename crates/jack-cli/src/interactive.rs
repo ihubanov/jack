@@ -3892,6 +3892,12 @@ pub async fn run_interactive(
                     text = block;
                 } else if let Some(cmd) = trimmed.strip_prefix('/') {
                     let word = cmd.split_whitespace().next().unwrap_or("");
+                    // #866: an IRC name is an ALIAS — resolve it to the command it renames and
+                    // match THAT, so a second name never needs a second handler. `word` stays the
+                    // typed name because the argument offset is its length, and `coded` stays
+                    // the target because `/join 3f2a` has to slice `3f2a`, not `join`.
+                    let coded = jack_tui::slash_menu::canonical(word)
+                        .map_or(word, |name| name.trim_start_matches('/'));
                     // #171 S9: with `--disable-slash-commands` the registry is empty, so every
                     // built-in resolves as an unknown name. The wording is the observed unknown
                     // result (§1.2); "not implemented" would claim Jack lacks a command the user
@@ -3913,18 +3919,21 @@ pub async fn run_interactive(
                     // `slash` module (itself fed by `jack_tui::slash_menu`), so the generated
                     // self-map, the menu and `/help` all read the same source; this site is a
                     // consumer, not a second copy.
-                    let is_builtin = crate::slash::interactive_builtins().any(|name| name == word);
+                    // An alias is in the registry, so it intercepts exactly as its target does
+                    // (#866) — otherwise `/join` would fall through to the model as a skill.
+                    let is_builtin = crate::slash::interactive_builtins()
+                        .any(|name| name == word || name == coded);
                     let is_skill = slash_skills.iter().any(|s| s.as_str() == word);
                     if is_builtin || !is_skill {
                         // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
                         // restores, Esc cancels) and restores the chosen checkpoint; `/rewind <n>`
                         // restores that turn directly, no picker. Handled out of the match below
                         // because it can emit several lines and it drives a modal.
-                        if word == "rewind" {
+                        if coded == "rewind" {
                             rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
                             continue;
                         }
-                        let reply = match word {
+                        let reply = match coded {
                             "quit" | "exit" => {
                                 ui.emit(UiEvent::Notice {
                                     level: jack_tui::NoticeLevel::Info,
@@ -4036,7 +4045,11 @@ pub async fn run_interactive(
                                 // #847: the four MENU tabs open the interactive surface; commands
                                 // and hooks have no tab (they are a flat list with nothing to act
                                 // on), so they keep the block listing below.
-                                if let Some(tab) = jack_tui::asset_menu::Tab::from_command(word) {
+                                //
+                                // #866: keyed on `coded`, not `word`, so an IRC alias reaches the
+                                // same tab and the same kind — `/list` must open Agents rather than
+                                // fall through to the Hooks default below.
+                                if let Some(tab) = jack_tui::asset_menu::Tab::from_command(coded) {
                                     let disabled = crate::assets::mcp_disabled();
                                     let rows = crate::assets::menu_rows_for(
                                         tab,
@@ -4054,7 +4067,12 @@ pub async fn run_interactive(
                                     ui.render_menu(tab, rows, counts);
                                     continue;
                                 }
-                                let kind = match word {
+                                // #866: `coded`, not `word`: `/list` is an alias of `/agents`
+                                // and must land in the Agents arm rather than the `_` (Hooks)
+                                // fallback.
+                                let kind = match coded {
+                                    "agents" => crate::assets::Kind::Agents,
+                                    "skills" => crate::assets::Kind::Skills,
                                     "commands" => crate::assets::Kind::Commands,
                                     _ => crate::assets::Kind::Hooks,
                                 };
