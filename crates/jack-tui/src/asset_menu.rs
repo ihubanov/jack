@@ -105,6 +105,31 @@ impl Tab {
         }
     }
 
+    /// The index of this tab's source column, when it has one that a group heading can replace.
+    ///
+    /// Only the two listing tabs group; `tools` and `mcp` do not, so their source-ish column
+    /// (`From`, `Server`) stays in the grid.
+    #[must_use]
+    pub fn source_column(self) -> Option<usize> {
+        match self {
+            Tab::Agents | Tab::Skills => Some(1),
+            Tab::Tools | Tab::Mcp => None,
+        }
+    }
+
+    /// The index of this tab's descriptive column — the only one the width budget may squeeze.
+    ///
+    /// Shrinking the last column instead would squeeze `Model` (always empty on this listing) to
+    /// one cell and leave the description too wide, which is what pushed a long `What it's for`
+    /// past the pane on a narrow terminal.
+    #[must_use]
+    pub fn flexible_column(self) -> usize {
+        match self {
+            Tab::Agents | Tab::Skills | Tab::Tools => 2,
+            Tab::Mcp => 4,
+        }
+    }
+
     /// The status-line hints for this tab. The MCP tab's extra chords are the reason it is a
     /// separate string: every hint must be a key that does something on THIS tab.
     #[must_use]
@@ -144,6 +169,12 @@ pub struct MenuRow {
     pub detail: String,
     /// What Enter does here.
     pub action: RowAction,
+    /// The source heading this row is listed under, when the tab groups by source (#796).
+    ///
+    /// A grouped table drops its `Source` column and prints this once above the group instead, so
+    /// 22 rows of one plugin do not each repeat `plugin:kai-project` — which is also what lets the
+    /// NAME column carry the short name rather than the qualified one.
+    pub group: Option<String>,
 }
 
 impl MenuRow {
@@ -155,6 +186,7 @@ impl MenuRow {
             cells,
             detail: detail.into(),
             action: RowAction::Details,
+            group: None,
         }
     }
 
@@ -162,6 +194,13 @@ impl MenuRow {
     #[must_use]
     pub fn acting(mut self, action: RowAction) -> Self {
         self.action = action;
+        self
+    }
+
+    /// List this row under `group` (builder). See [`MenuRow::group`].
+    #[must_use]
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
         self
     }
 
@@ -330,15 +369,20 @@ impl AssetMenu {
         self.detail = None;
     }
 
-    /// The summary line beside the title: `6 agents · 5 skills · 41 tools · 2 mcp`.
+    /// The summary line beside the title: `agents: 6 · skills: 5 · tools: 41 · mcp: 2`.
     ///
     /// Built from the per-tab counts the driver supplies, because this module holds only the open
     /// tab's rows — a summary counted from `self` would report the other three tabs as zero.
+    ///
+    /// #739: the shape is `kind: n`, not `n kind`. The `kind:` token is what the text listing's own
+    /// census uses (`assets::summary_line`, `skills: 5 total (built-in 4 · user 1)`) and what a
+    /// reader — and the in-session gates — scan for, so the tabbed header keeps that shape rather
+    /// than inventing a second one.
     #[must_use]
     pub fn summary(counts: &[(Tab, usize)]) -> String {
         counts
             .iter()
-            .map(|(tab, n)| format!("{n} {}", tab.title()))
+            .map(|(tab, n)| format!("{}: {n}", tab.title()))
             .collect::<Vec<_>>()
             .join(" \u{b7} ")
     }
@@ -390,31 +434,69 @@ impl AssetMenu {
             .collect()
     }
 
-    /// The table: a headings row, a rule, then the rows.
+    /// The table: a headings row, a rule, then the rows — under a source heading when the tab
+    /// groups (#796).
     ///
     /// The columns are sized to their own widest cell across headings AND rows, so the `|` rules
     /// line up — an IRC list is a grid, and a grid whose rules wander is not one.
     fn table(&self, width: usize) -> Vec<String> {
         let visible = self.visible();
-        let headings: Vec<String> = self
-            .tab
-            .columns()
-            .iter()
-            .map(|c| (*c).to_string())
+        // A grouped tab prints its source as a heading once per group, so the `Source` column is
+        // dropped from the grid — otherwise all 22 rows of one plugin repeat `plugin:kai-project`
+        // and push the name and the description off a narrow pane.
+        let grouped = visible.iter().any(|row| row.group.is_some());
+        let hidden = if grouped {
+            self.tab.source_column()
+        } else {
+            None
+        };
+        // A column with no cell anywhere (Agents' `Tools`/`Model`, an unfilled `Shadowed by`) is
+        // dropped too: its heading is a fact the listing does not have, it takes width from the
+        // description, and it leaves every row ending in a dangling ` | `. With no rows there is
+        // nothing to measure, so the tab's own column count is kept.
+        let kept: Vec<usize> = (0..self.tab.columns().len())
+            .filter(|i| Some(*i) != hidden)
+            .filter(|i| {
+                visible.is_empty()
+                    || *i == 0
+                    || visible
+                        .iter()
+                        .any(|row| !row.all_cells().get(*i).copied().unwrap_or("").is_empty())
+            })
             .collect();
-        // Widest cell per column, over the heading and every visible row. A column is never
+        let headings: Vec<String> = kept
+            .iter()
+            .map(|i| self.tab.columns()[*i].to_string())
+            .collect();
+        // Widest cell per drawn column, over the heading and every visible row. A column is never
         // narrower than its own heading, so the rule under it always fits.
         let mut widths: Vec<usize> = headings.iter().map(|h| h.chars().count()).collect();
         for row in &visible {
-            for (i, cell) in row.all_cells().iter().enumerate() {
-                if let Some(w) = widths.get_mut(i) {
-                    *w = (*w).max(cell.chars().count());
+            let cells = row.all_cells();
+            for (drawn, col) in kept.iter().enumerate() {
+                if let Some(w) = widths.get_mut(drawn) {
+                    *w = (*w).max(cells.get(*col).map_or(0, |c| c.chars().count()));
                 }
             }
         }
-        shrink_to_fit(&mut widths, width);
+        // The flexible column is named in SOURCE indices; translate it to the drawn one, and drop
+        // it if the group heading removed that column.
+        let flexible = kept
+            .iter()
+            .position(|col| *col == self.tab.flexible_column());
+        shrink_to_fit(&mut widths, width, flexible);
 
-        let mut out = vec![join_cells(&headings, &widths), rule_line(&widths)];
+        // The rule spans every column whole, but `join_cells` leaves the LAST cell unpadded (rows
+        // have no trailing space), so the headings row is padded to the rule's width here. Without
+        // this the rule outruns its own headings whenever the last drawn column is not the widest.
+        let rule = rule_line(&widths);
+        let mut headings_line = join_cells(&headings, &widths);
+        let pad = rule
+            .chars()
+            .count()
+            .saturating_sub(headings_line.chars().count());
+        headings_line.push_str(&" ".repeat(pad));
+        let mut out = vec![headings_line, rule];
         if visible.is_empty() {
             out.push(if self.filter.is_empty() {
                 format!("  nothing to list under {}", self.tab.title())
@@ -423,17 +505,34 @@ impl AssetMenu {
             });
             return out;
         }
+        let mut current: Option<&str> = None;
         for (i, row) in visible.iter().enumerate() {
-            let cells: Vec<String> = row
-                .all_cells()
+            // The heading is a row of its own, above its members, and carries the count — the same
+            // `source (n):` census the text listing prints (assets::render), so a group reads the
+            // same on both surfaces.
+            if let Some(group) = row.group.as_deref() {
+                if current != Some(group) {
+                    if current.is_some() {
+                        out.push(String::new());
+                    }
+                    let n = visible
+                        .iter()
+                        .filter(|r| r.group.as_deref() == Some(group))
+                        .count();
+                    out.push(truncate(&format!("{group} ({n}):"), width));
+                    current = Some(group);
+                }
+            }
+            let cells = row.all_cells();
+            let drawn: Vec<String> = kept
                 .iter()
                 .enumerate()
-                .map(|(col, cell)| {
+                .map(|(col, source)| {
                     let budget = widths.get(col).copied().unwrap_or(0);
-                    truncate(cell, budget)
+                    truncate(cells.get(*source).copied().unwrap_or_default(), budget)
                 })
                 .collect();
-            let line = join_cells(&cells, &widths);
+            let line = join_cells(&drawn, &widths);
             // The cursor is the `>` in the left gutter, the IRC list idiom — no box around it.
             out.push(if i == self.selected {
                 format!("> {line}")
@@ -592,20 +691,33 @@ fn truncate(text: &str, width: usize) -> String {
 
 /// Shrink the column widths until the joined row fits `width` (minus the two-cell gutter).
 ///
-/// The LAST column is the flexible one — it is the description-ish cell on every tab — so the
-/// identifying columns keep their width even in a narrow pane. A column never shrinks below one
-/// cell, so the rules stay visible.
-fn shrink_to_fit(widths: &mut [usize], width: usize) {
+/// `flexible` is the descriptive column — the only one that may be squeezed. The identifying
+/// columns keep their width even in a narrow pane, so a truncated cell is always the long prose
+/// rather than a name, and a row is never cut mid-name. When `flexible` runs out the remaining
+/// columns give way from the last, and a column never shrinks below one cell, so the rules stay
+/// visible.
+fn shrink_to_fit(widths: &mut [usize], width: usize, flexible: Option<usize>) {
     let budget = width.saturating_sub(2);
     // Rules and padding: ` | ` between columns.
     let fixed = widths.len().saturating_sub(1) * 3;
     let mut total: usize = widths.iter().sum::<usize>() + fixed;
-    let Some(last) = widths.len().checked_sub(1) else {
+    if widths.is_empty() {
         return;
-    };
-    while total > budget && widths[last] > 1 {
-        widths[last] -= 1;
-        total -= 1;
+    }
+    // The last column on a tab whose description is already last would otherwise be shrunk by the
+    // fallback below before the prose is, so the flexible column is drained to its floor FIRST.
+    let order = flexible
+        .into_iter()
+        .chain((0..widths.len()).rev())
+        .collect::<Vec<_>>();
+    for index in order {
+        while total > budget && widths[index] > 1 {
+            widths[index] -= 1;
+            total -= 1;
+        }
+        if total <= budget {
+            return;
+        }
     }
 }
 
@@ -665,7 +777,7 @@ mod tests {
         assert!(h.starts_with("-!- "), "the IRC notice mark: {h}");
         assert!(h.contains("JACK"), "the mark rides the header: {h}");
         assert!(h.contains("agents"), "{h}");
-        assert!(h.contains("6 agents"), "the summary counts: {h}");
+        assert!(h.contains("agents: 6"), "the summary counts: {h}");
     }
 
     #[test]
@@ -857,6 +969,6 @@ mod tests {
     #[test]
     fn a_summary_renders_every_tab_it_is_given() {
         let s = AssetMenu::summary(&[(Tab::Agents, 6), (Tab::Skills, 5), (Tab::Mcp, 2)]);
-        assert_eq!(s, "6 agents \u{b7} 5 skills \u{b7} 2 mcp");
+        assert_eq!(s, "agents: 6 \u{b7} skills: 5 \u{b7} mcp: 2");
     }
 }

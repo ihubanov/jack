@@ -143,7 +143,20 @@ pub(crate) fn menu_rows_for(
                 Tab::Agents => Kind::Agents,
                 _ => Kind::Skills,
             };
-            rows_for(kind, config_home, cwd, plugin_dirs)
+            let rows = rows_for(kind, config_home, cwd, plugin_dirs);
+            // #796: the source becomes a heading of its own and the NAME column carries the short
+            // name, exactly as the text listing renders it. Printing `plugin:kai-project` on all
+            // 22 rows of one plugin is what put three names on one wrapped line at 80 columns.
+            let clashing = clashing_bare_names(&rows);
+            // Group-contiguous order, so one source is never split by another and a heading is
+            // printed once.
+            let mut ordered: Vec<&Row> = rows.iter().collect();
+            ordered.sort_by(|a, b| {
+                a.source
+                    .cmp(&b.source)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            ordered
                 .into_iter()
                 .map(|row| {
                     // The cells follow the tab's columns: Name, Source, description, then the
@@ -155,7 +168,12 @@ pub(crate) fn menu_rows_for(
                         Tab::Agents => cells.extend([String::new(), String::new()]),
                         _ => cells.push(row.shadowed_by.clone().unwrap_or_default()),
                     }
-                    MenuRow::new(row.name, cells, row.path.to_string_lossy().into_owned())
+                    MenuRow::new(
+                        display_name(row, &clashing),
+                        cells,
+                        row.path.to_string_lossy().into_owned(),
+                    )
+                    .in_group(row.source.clone())
                 })
                 .collect()
         }
@@ -683,6 +701,23 @@ pub(crate) fn counts_by_source(rows: &[Row]) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// The bare names carried by MORE than one source — those keep their qualified spelling in the
+/// NAME column, because the short form would put two identical rows under two headings.
+///
+/// Shared by the text listing and the overlay table so the two surfaces cannot disagree about
+/// which names are ambiguous.
+#[must_use]
+fn clashing_bare_names(rows: &[Row]) -> std::collections::HashSet<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows {
+        *seen.entry(split_plugin_name(&row.name).1).or_insert(0) += 1;
+    }
+    seen.into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(bare, _)| bare)
+        .collect()
+}
+
 /// The one-line per-source count summary, e.g. `skills: 5 total (built-in 4 · user 1)`.
 ///
 /// This is the tail `/takeover config` prints so the operator sees what landed where. #796 picked
@@ -796,16 +831,7 @@ pub(crate) fn render(kind: Kind, rows: &[Row], width: usize) -> String {
         return out;
     }
     // A bare name carried by more than one source falls back to its qualified spelling.
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for row in rows {
-        *seen.entry(split_plugin_name(&row.name).1).or_insert(0) += 1;
-    }
-    let clashing: std::collections::HashSet<String> = seen
-        .into_iter()
-        .filter(|(_, n)| *n > 1)
-        .map(|(bare, _)| bare)
-        .collect();
-
+    let clashing = clashing_bare_names(rows);
     // One column width for the whole listing, so descriptions line up; at least one cell, so a
     // single-letter name still gets its separator.
     let name_col = rows
