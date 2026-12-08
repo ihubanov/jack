@@ -28,6 +28,9 @@ What it does that the others don't:
 Install: [Linux](docs/install.md) · [macOS](docs/install-macos.md) · [Windows](docs/install-windows.md) ·
 [the settings we actually run with](docs/recommended-settings.md)
 
+Status: it works great on the author's machine, which is also the only thing he talks to.
+It runs fine elsewhere too, it's just less emotionally involved.
+
 ## Quick start
 
 Grab the release for your platform and follow the guide:
@@ -75,7 +78,8 @@ refuses to run the command instead of quietly running it unconfined.
 
 ## Contributing
 
-PRs welcome. Inbound = outbound under the project licence, DCO sign-off, no CLA.
+PRs welcome. Honestly, he could use the company. Inbound = outbound under the project licence,
+DCO sign-off, no CLA.
 Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
