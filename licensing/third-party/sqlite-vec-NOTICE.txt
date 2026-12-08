@@ -1,0 +1,12 @@
+sqlite-vec — https://github.com/asg017/sqlite-vec
+Dual-licensed **MIT OR Apache-2.0**, Copyright (c) Alex Garcia. Jack takes it
+under the Apache-2.0 half, so the patent grant applies.
+
+It supplies the `vec0` virtual table: the per-dimension KNN index the dynmem
+store's dense half searches (<config_home>/dynmem/index.sqlite). Registered once
+per process through `sqlite3_auto_extension`, statically linked (no loadable
+extension is shipped, so nothing has to be found at runtime).
+
+Full licence texts travel with the artifact as
+`THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-MIT` and
+`THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-APACHE`. Pin of record: `Cargo.lock`.

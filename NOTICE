@@ -49,6 +49,19 @@ The pin of record for every component is `bundle.lock` (SAGE's own pin stays in
   `lib/libpython3.12.so` (the interpreter statically links libpython). The PSF
   licence text is never pruned.
 
+- **SQLite** — the transcript index engine, statically linked through
+  `rusqlite`'s `bundled` feature. Source: https://sqlite.org. **Public domain**
+  (the authors dedicate it to the public domain); no attribution is required, and
+  this line records the provenance anyway. The amalgamation is compiled in, so no
+  file travels beside the binary. See `licensing/third-party/sqlite-NOTICE.txt`.
+- **sqlite-vec** — the `vec0` KNN virtual table inside that same index. Source:
+  https://github.com/asg017/sqlite-vec. Dual-licensed **MIT OR Apache-2.0**,
+  Copyright (c) Alex Garcia; Jack takes the Apache-2.0 half. Statically linked and
+  registered once per process. Full texts travel as
+  `THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-MIT` and
+  `THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-APACHE`; see
+  `licensing/third-party/sqlite-vec-NOTICE.txt`.
+
 Interoperability note
 ---------------------
 Jack speaks several wire protocols (a Messages HTTP API, the Model Context

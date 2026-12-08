@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-208 switches.
+209 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -79,6 +79,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_DELIVERABLE_CHECK` | #604 | off | The one switch. | none | experimental |
 | `JACK_DIRECTIVE_NAME_MAP` | #721 | off | #721 phase 2: the BEHAVIOUR switch for the kind-name fallback — accept an option's KIND NAME where the grammar wants its letter. | none | experimental |
 | `JACK_DYNMEM_SCOPE` | #220 | unset | The env name for the dynmem recall scope opt-out (#220 slice 4): JACK_DYNMEM_SCOPE. | none | experimental |
+| `JACK_DYNMEM_STORE` | #861 | jsonl | The env name for the dynmem store backend switch (#861): JACK_DYNMEM_STORE. | none | experimental |
 | `JACK_DYN_MEM_CUELESS_BOUND` | #707 | off | The env name for the cue-less bound switch (#707): JACK_DYN_MEM_CUELESS_BOUND. | none | experimental |
 | `JACK_DYN_MEM_DEBUG` | #225 | unset | The env name for the dynmem debug-sink master switch (#225): JACK_DYN_MEM_DEBUG. | none | experimental |
 | `JACK_DYN_MEM_DEBUG_FILE` | #225 | unset | The env name for the dynmem debug-sink file (#225): JACK_DYN_MEM_DEBUG_FILE. | none | run-ending or operator-only (never default) |
@@ -266,7 +267,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_CWD_SNAPSHOT` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 
-### Experimental with no evidence yet (69) — each needs ONE measurement
+### Experimental with no evidence yet (70) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -282,6 +283,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_DELIVERABLE_CHECK` | deliverable misses per run, judged vs unjudged |
 | `JACK_DIRECTIVE_NAME_MAP` | dropped directives per run, fallback on vs off |
 | `JACK_DYNMEM_SCOPE` | recall precision by scope, narrow vs wide |
+| `JACK_DYNMEM_STORE` | turn latency and recall precision on the operator's store, sqlite vs jsonl |
 | `JACK_DYN_MEM_CUELESS_BOUND` | cue-less hijacks caught vs false positives |
 | `JACK_DYN_MEM_DEBUG` | sink writes vs turn latency with the sink armed |
 | `JACK_DYN_MEM_QEXPAND` | recall hit rate, query expansion on vs off |

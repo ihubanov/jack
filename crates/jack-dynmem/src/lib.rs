@@ -117,6 +117,7 @@ pub mod resident;
 /// function of a record list or of configuration, which is why §10's claims are testable without a
 /// live Google (§9.1).
 pub mod search_pick;
+pub mod sqlite;
 pub mod thread;
 pub mod thread_judge;
 pub mod vector;
