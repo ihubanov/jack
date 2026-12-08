@@ -20583,7 +20583,7 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
         }
     }
 }
-/// GATE 160 (#846) — a resumed transcript replays the harness's own injected turns as notices, not
+/// GATE 161 (#846) — a resumed transcript replays the harness's own injected turns as notices, not
 /// as turns the operator typed.
 ///
 /// A done-check refusal and the `[empty-reply]` re-ask are `is_meta` user turns. LIVE they are
@@ -20632,10 +20632,10 @@ fn seed_transcript_846(home: &std::path::Path) {
 }
 
 #[test]
-fn gate160_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
+fn gate161_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
     let _serial = pty_lock();
     let home = short_root().join(format!("jack-tui-pty-meta846-{}", std::process::id()));
-    std::fs::create_dir_all(&home).expect("scratch home (gate160)");
+    std::fs::create_dir_all(&home).expect("scratch home (gate161)");
     seed_transcript_846(&home);
     let base = serve_sse("REPLY_846");
     let sess = Session::start_with(&base, &home, &["--resume", SID_846]);
