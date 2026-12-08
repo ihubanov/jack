@@ -9034,6 +9034,7 @@ mod tests {
         events: std::sync::Mutex<Vec<UiEvent>>,
     }
 
+    #[async_trait::async_trait]
     impl Ui for RecordingUi {
         async fn emit(&self, event: UiEvent) {
             self.events.lock().unwrap().push(event);
@@ -9045,7 +9046,7 @@ mod tests {
             &self,
             _request: jack_tui::PermissionRequest,
         ) -> PermissionDecision {
-            PermissionDecision::Deny { message: None }
+            PermissionDecision::Deny { feedback: None }
         }
         async fn request_rewind(&self, _checkpoints: &[Checkpoint]) -> RewindChoice {
             RewindChoice::Cancel
