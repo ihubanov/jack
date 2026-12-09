@@ -23,6 +23,10 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// Refused when the file changed on disk after it was read (#887). The same string as `Edit`'s,
+/// from the one definition, so the two tools cannot drift.
+const STALE: &str = crate::edit::STALE;
+
 /// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
 const DESCRIPTION: &str = include_str!("descriptions/Write.txt");
 
@@ -112,6 +116,14 @@ impl Tool for Write {
         if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
             return Outcome::error(refusal);
         }
+        // #887: an existing file that changed on disk since the read. A `Write` replaces the whole
+        // file, so nothing here can "still match" — but the model's view of what it is overwriting
+        // is just as stale, and the re-read is the same. A NEW file has no prior state to be stale
+        // against, which is why this is inside the `existed` case.
+        if existed && !ledger::unchanged(&self.ledger, &path) {
+            crate::edit::refuse_stale(&path);
+            return Outcome::error(STALE);
+        }
 
         let original = if existed {
             std::fs::read_to_string(&path).unwrap_or_default()
@@ -166,6 +178,8 @@ impl Tool for Write {
 mod tests {
     use super::*;
     use crate::ledger::new_ledger;
+    // Aliased: the bare name would shadow the `Write` tool this module tests.
+    use std::io::Write as _;
 
     fn ctx() -> ToolContext {
         ToolContext {
@@ -224,6 +238,49 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
+    }
+
+    /// #887: a `Write` OVER an existing file whose bytes changed since the read. A `Write` replaces
+    /// the whole file, so the model cannot "see" the change the way `Edit` fails to find its needle
+    /// — but what it believes it is overwriting is just as stale, and the remedy is the same.
+    #[tokio::test]
+    async fn a_write_over_a_file_changed_since_the_read_is_refused() {
+        let p = path("stale-over");
+        std::fs::write(&p, "old\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &p);
+        // An external append after the read.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"external\n").unwrap();
+        drop(f);
+
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "overwrite" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("expected the stale refusal, got {other:?}"),
+        }
+        // Untouched: the external append survives.
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old\nexternal\n");
+    }
+
+    /// A NEW file has no prior state to be stale against, so the gate must not touch the create
+    /// path — a session writes a file it has never read constantly.
+    #[tokio::test]
+    async fn a_new_file_is_never_stale() {
+        let p = path("stale-new");
+        let _ = std::fs::remove_file(&p);
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "fresh" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
     }
 
     #[tokio::test]

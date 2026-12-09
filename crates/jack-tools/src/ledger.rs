@@ -28,20 +28,50 @@
 //! everything under it ([`created`]). What the scan misses costs a read that still needs the
 //! switch; what it never does is admit a path the command did not create.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// A shared, mutable set of file paths that have been `Read` this session.
-pub type ReadLedger = Arc<Mutex<HashSet<PathBuf>>>;
+/// The state a `Read` left a path in — its size and modification time at record time (#887).
+///
+/// **mtime + size, deliberately not a content hash.** The gate runs on every `Read` and every
+/// refusal, so it must be cheap: hashing would add a second full pass over a file the `Read` has
+/// just streamed, and the largest files in a session are exactly the ones a hash punishes.
+/// `metadata` costs one syscall for both halves. The limit is stated rather than hidden: a
+/// same-size edit landing inside the filesystem's timestamp granularity (a coarse-timestamp mount,
+/// or two very fast writes) leaves the stamp equal and is NOT caught — that is the pre-#887
+/// behaviour. So this can only ever *add* refusals; it never turns a caught change into a passed
+/// one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The stamp `path` carries right now, or `None` when it cannot be read (deleted, or unstat-able).
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+/// A shared, mutable map of the files `Read` this session, each with the stamp it carried then.
+///
+/// A map rather than a set because the stamp is the whole point of #887: the ledger does not only
+/// say *that* a file was read, it says what the file looked like when it was, and refuses a write
+/// when the two disagree.
+pub type ReadLedger = Arc<Mutex<HashMap<PathBuf, Option<Stamp>>>>;
 
 /// A fresh, empty ledger.
 #[must_use]
 pub fn new_ledger() -> ReadLedger {
-    Arc::new(Mutex::new(HashSet::new()))
+    Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Record `path` as read. A poisoned lock is recovered (the set is trivial).
+/// Record `path` as read, with the stamp it carries NOW. A poisoned lock is recovered (the map is
+/// trivial).
 ///
 /// Both sides canonicalise, exactly as [`record_created`]/[`created`] do for the written set
 /// (#780). Without it the key is the SPELLING a caller happened to hold: a read through a
@@ -49,10 +79,14 @@ pub fn new_ledger() -> ReadLedger {
 /// the edit was refused for a file the session had just read. A path that cannot be canonicalised
 /// (it was deleted between the read and the check) is stored in its textual form, which is also
 /// what [`has`] falls back to.
+///
+/// Re-recording REPLACES the stamp, and that is what makes a re-`Read` the fix (#887): afterwards
+/// the file is unchanged again by definition and the next write proceeds.
 pub fn record(ledger: &ReadLedger, path: &std::path::Path) {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let stamp = stamp(path);
     let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(key);
+    guard.insert(key, stamp);
 }
 
 /// Whether `path` has been read this session.
@@ -61,9 +95,38 @@ pub fn record(ledger: &ReadLedger, path: &std::path::Path) {
 /// which spelling the read and the check happened to use (#780).
 #[must_use]
 pub fn has(ledger: &ReadLedger, path: &std::path::Path) -> bool {
+    lookup(ledger, path).is_some()
+}
+
+/// The record for `path`, under either spelling — the outer `None` only when it was never read.
+///
+/// The double option is load-bearing: "never read" and "read but unstampable" are different
+/// answers, and flattening them would either refuse every unstampable file or admit every unread
+/// one.
+fn lookup(ledger: &ReadLedger, path: &Path) -> Option<Option<Stamp>> {
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.contains(path) || guard.contains(&target)
+    guard.get(path).or_else(|| guard.get(&target)).copied()
+}
+
+/// Whether the file is still exactly as it was when it was `Read` (#887).
+///
+/// `true` for a path with no stamp and for one never read at all — the §1 `NOT_READ` gate already
+/// owns that case and its string is byte-pinned, so it must not be shadowed here. `false` once the
+/// file changed, including if it has since been DELETED: the caller has to `Read` it again before
+/// a write can mean anything.
+///
+/// Both halves are compared, and that is what makes this a guard rather than a nuisance. The
+/// motivating failure is an append OUTSIDE the licensed read window — it moves nothing inside the
+/// window, so the edit's `old_string` is still found and the patch lands cleanly on content the
+/// model never saw. Size alone would miss a same-size in-place rewrite; the mtime alone would miss
+/// an append on a coarse-timestamp mount.
+#[must_use]
+pub fn unchanged(ledger: &ReadLedger, path: &Path) -> bool {
+    match lookup(ledger, path) {
+        Some(Some(recorded)) => stamp(path).is_some_and(|now| now == recorded),
+        Some(None) | None => true,
+    }
 }
 
 /// The paths recorded in `ledger`, sorted, for a refusal's self-diagnosing `--debug` line (#780).
@@ -73,7 +136,7 @@ pub fn has(ledger: &ReadLedger, path: &std::path::Path) -> bool {
 #[must_use]
 pub fn recorded(ledger: &ReadLedger) -> Vec<PathBuf> {
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<PathBuf> = guard.iter().cloned().collect();
+    let mut out: Vec<PathBuf> = guard.keys().cloned().collect();
     out.sort();
     out
 }

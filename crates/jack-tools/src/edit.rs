@@ -23,6 +23,16 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// Refused when the file moved underneath the model after it was read (#887).
+///
+/// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is
+/// Jack's own. It names the remedy (re-read) and says plainly why, because "your edit was applied
+/// to something else" is the fact the model needs and cannot infer from a bare refusal.
+pub(crate) const STALE: &str =
+    "<tool_use_error>File has changed on disk since it was read (an external edit or append). Read \
+     it again, then re-apply this change — the text you based it on is no longer what is there.\
+     </tool_use_error>";
+
 /// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
 ///
 /// The refusal itself is byte-pinned, so the evidence cannot live in it. This names the path the
@@ -53,6 +63,34 @@ pub(crate) fn refuse_not_read(ledger: &ReadLedger, path: &std::path::Path) {
         path.display(),
         recorded.len(),
         listing.join(", ")
+    );
+    jack_provider::debug::log(&line);
+}
+
+/// Emit the `--debug` line for a stale-file refusal (#887).
+///
+/// Same reason as [`refuse_not_read`]: the refusal is byte-pinned to a shape, so the evidence of
+/// WHICH file and WHAT changed lives in the debug log. Size and mtime are printed for the read-time
+/// stamp and the current one, so a report of this class can say whether the gate fired on a real
+/// change or on a timestamp that moved for another reason (a checkout, a touch).
+///
+/// `pub(crate)` for the same reason as its neighbour: `Write` and `NotebookEdit` refuse identically.
+pub(crate) fn refuse_stale(path: &std::path::Path) {
+    let now = std::fs::metadata(path)
+        .map(|m| {
+            format!(
+                "len={} mtime={:?}",
+                m.len(),
+                m.modified().ok().map(|t| t
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0))
+            )
+        })
+        .unwrap_or_else(|e| format!("<unstat-able: {e}>"));
+    let line = format!(
+        "Edit/Write refused (changed on disk since Read): asked={} now={now}",
+        path.display()
     );
     jack_provider::debug::log(&line);
 }
@@ -163,6 +201,15 @@ impl Tool for Edit {
         if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
             return Outcome::error(refusal);
         }
+        // #887: a file that changed on disk after the read. An append OUTSIDE the licensed read
+        // window moves nothing inside it, so the `old_string` below would still match and the patch
+        // would land cleanly on content the model never saw. Deliberately last of the three refusal
+        // gates: `NOT_READ` (#41) and the `#460`/`#504` reasons are more specific, and a stale
+        // generated artifact must still be told to run its script rather than to re-read.
+        if !ledger::unchanged(&self.ledger, &path) {
+            refuse_stale(&path);
+            return Outcome::error(STALE);
+        }
         let original = match std::fs::read_to_string(&path) {
             Ok(original) => original,
             Err(err) => return Outcome::error(format!("Edit: {file_path}: {err}")),
@@ -199,6 +246,8 @@ impl Tool for Edit {
         // already existed (it was read above), which is exactly why this record is about *writes*
         // rather than about existence: the session's own edit is the claim.
         crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
+        // #887: re-stamp, or this session's OWN write makes the next edit of the file look stale.
+        ledger::record(&self.ledger, &path);
 
         // Best-effort single-hunk patch (exact multi-hunk `lines` are un-pinned, spec §5).
         let line_no = original
@@ -315,6 +364,150 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "now-present\n");
+    }
+
+    /// #887: an append OUTSIDE the read window. The `old_string` still matches — the append moved
+    /// nothing inside the window — which is exactly why the pre-#887 Edit accepted it and patched
+    /// content the model never saw. The append is 5 lines, as in the issue's probe.
+    #[tokio::test]
+    async fn an_append_outside_the_read_window_is_refused() {
+        let path = file("stale-append", "present\nkeep\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        // The external change: appended at the END, so `present` (line 1) is untouched.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&*path)
+            .unwrap();
+        f.write_all(b"one\ntwo\nthree\nfour\nfive\n").unwrap();
+        drop(f);
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("expected the stale refusal, got {other:?}"),
+        }
+        // Refused means UNWRITTEN: the append is intact and the edit did not land.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "present\nkeep\none\ntwo\nthree\nfour\nfive\n"
+        );
+    }
+
+    /// The gate must not fire on a file nobody touched: an unchanged file still edits (#887 is a
+    /// refusal to add, not a refusal to work).
+    #[tokio::test]
+    async fn an_unchanged_file_still_edits() {
+        let path = file("stale-unchanged", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    }
+
+    /// The remedy the refusal names actually works: re-`Read` stamps the file again and the same
+    /// edit then applies. This is the half that keeps the gate from being a dead end.
+    #[tokio::test]
+    async fn a_reread_refreshes_the_stamp_and_the_edit_then_works() {
+        let path = file("stale-reread", "present\nkeep\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        std::fs::write(&path, "present\nkeep\nappended\n").unwrap();
+
+        // First attempt: stale.
+        let out = Edit::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Error { .. }),
+            "the stale gate must fire first"
+        );
+
+        // Re-read, exactly as the message says, then the SAME edit succeeds.
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "changed\nkeep\nappended\n"
+        );
+    }
+
+    /// The stamp and the staleness survive a **fold**, and this is the reason the ledger is
+    /// process-wide rather than a field on the tool: after a transcript fold the agent is rebuilt
+    /// and a NEW `Edit` instance is constructed, but the session — and therefore what it has read —
+    /// is continuous. A per-tool stamp would forget the read at exactly the moment the model's
+    /// context was compacted, and reinstate the bug.
+    #[tokio::test]
+    async fn the_stamp_survives_a_fold() {
+        let path = file("stale-fold", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        std::fs::write(&path, "present\nappended\n").unwrap();
+
+        // The fold: a brand-new tool over the SAME ledger, no state carried on the instance.
+        let folded = Edit::new(ledger.clone());
+        let out = folded
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("a folded tool must still refuse a stale file, got {other:?}"),
+        }
+    }
+
+    /// A deleted file is stale too: the bytes the model saw are gone, so an edit still has nothing
+    /// to land on. (The `old_string` lookup would refuse anyway; this pins the stamp's answer.)
+    #[test]
+    fn a_deleted_file_is_not_unchanged() {
+        let path = file("stale-deleted", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        assert!(
+            ledger::unchanged(&ledger, &path),
+            "freshly read is unchanged"
+        );
+        std::fs::remove_file(&*path).unwrap();
+        assert!(
+            !ledger::unchanged(&ledger, &path),
+            "a deleted file is stale"
+        );
+    }
+
+    /// Adding a line changes the size, and changing the size alone must be enough — the size half
+    /// is what catches a real append even where the timestamp cannot be trusted.
+    #[test]
+    fn the_stamp_catches_a_size_change_on_its_own() {
+        let path = file("stale-size", "present\n");
+        let ledger = new_ledger();
+        // Stamp it while it is one size, then grow it: mtime may or may not differ by the clock,
+        // but the length always does.
+        ledger::record(&ledger, &path);
+        let before = std::fs::read_to_string(&*path).unwrap();
+        std::fs::write(&*path, format!("{before}more\n")).unwrap();
+        assert!(!ledger::unchanged(&ledger, &path));
     }
 
     #[tokio::test]
