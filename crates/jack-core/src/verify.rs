@@ -3804,7 +3804,7 @@ pub fn unverified_summary(items: &[Unverified]) -> String {
 
 // --- #768: ONE goal list per user task, and a budget that belongs to the task ------------------
 //
-// The measured failure (issue #768, KAIv2 `pptp-fix`): a stuck background monitor re-woke the agent
+// The measured failure (issue #768, a downstream deployment's `pptp-fix` fleet): a stuck background monitor re-woke the agent
 // every one to two minutes, and **every wake was a fresh `run`**. Two per-RUN facts therefore reset
 // on every wake —
 //
@@ -8884,10 +8884,9 @@ mod tests {
     fn a_glab_pipeline_url_is_recognised() {
         // The GitLab shape the lane in the issue actually used — a pipeline URL, not a `gh run`
         // row. The id detection must not be GitHub-only or this green result stays invisible.
-        let observed = ci_observation(
-            "https://gitlab.example/dreamteam/jack/-/pipelines/12345\nstatus: success",
-        )
-        .expect("a pipeline URL carries an id");
+        let observed =
+            ci_observation("https://gitlab.example/grp/proj/-/pipelines/12345\nstatus: success")
+                .expect("a pipeline URL carries an id");
         assert_eq!(observed.state, CiState::Completed);
         assert_eq!(observed.green, Some(true));
     }
@@ -8899,7 +8898,7 @@ mod tests {
             0,
             &format!("glab ci get --sha {HEAD}"),
             &format!(
-                "https://gitlab.example/dreamteam/jack/-/pipelines/12345\nhead_sha {HEAD}\nstatus: failed"
+                "https://gitlab.example/grp/proj/-/pipelines/12345\nhead_sha {HEAD}\nstatus: failed"
             ),
         )];
         let out = prove_goal_in_waiting(
@@ -9008,7 +9007,7 @@ mod tests {
         // gate refused it anyway.
         let calls = vec![ToolCall::new("Skill", false, "ok").with_effect(0, false)];
         let unverified = prove_goal_in(
-            &[asserted("the kai-prod-ops skill loads", 0)],
+            &[asserted("the prod-ops skill loads", 0)],
             &TaskStatement::from_text("what does the prod skill say"),
             &calls,
         );
@@ -9022,7 +9021,7 @@ mod tests {
     fn a_readability_shell_test_counts_as_verification() {
         let calls = vec![check_call(
             0,
-            "[ -r /opt/kai/prod.md ] && wc -l /opt/kai/prod.md",
+            "[ -r /opt/skills/prod.md ] && wc -l /opt/skills/prod.md",
             "148",
         )];
         let unverified = prove_goal_in(
@@ -9173,14 +9172,13 @@ mod tests {
         // Review, medium. The Skill name was accepted before the failure scan, so a skill that
         // loaded and printed an error admitted the criterion anyway. `failed` stayed false — which is
         // exactly why the scan cannot be skipped for this tool.
-        let calls = vec![ToolCall::new(
-            "Skill",
-            false,
-            "error: the kai-prod-ops skill has no SKILL.md",
-        )
-        .with_effect(0, false)];
+        let calls =
+            vec![
+                ToolCall::new("Skill", false, "error: the prod-ops skill has no SKILL.md")
+                    .with_effect(0, false),
+            ];
         let unverified = prove_goal_in(
-            &[asserted("the kai-prod-ops skill loads", 0)],
+            &[asserted("the prod-ops skill loads", 0)],
             &TaskStatement::from_text("what does the prod skill say"),
             &calls,
         );

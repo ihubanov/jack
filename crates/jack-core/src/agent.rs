@@ -2422,7 +2422,7 @@ fn rung_four(
     // NOT a missing authority: the call got through, the server answered, and the answer carried no
     // verdict (a reasoning model spending its whole budget before emitting a content token:
     // `finish_reason=length` with `content=null`). Treating that as "no judge could settle this"
-    // is what turned EVERY turn in the KAI-online container into `stop_reason=error`.
+    // is what turned EVERY turn in the downstream deployment container into `stop_reason=error`.
     //
     // The turn's answer already exists — the model produced it and it is in `messages`. So the turn
     // CONCLUDES here and is recorded unverified, reusing the rung-1 mechanism (`*code_unjudged`
@@ -11800,7 +11800,7 @@ impl Agent {
     /// `trim_tail_to_cap` evicts whole units oldest-first and refuses at `tail.len() > 1`, so it
     /// cannot shrink **one** item that carries the window — measured on build 3f634fea as a tail of
     /// 11 messages holding 348,321 tokens against `cap=50000`. Evicting instead is not an option:
-    /// dropping a `tool_result` strands the `tool_use` it answers, and Ivo's rule forbids dropping
+    /// dropping a `tool_result` strands the `tool_use` it answers, and the operator's rule forbids dropping
     /// it silently anyway.
     ///
     /// So each oversized block keeps its **place and its pairing**, and only its bulk is replaced
@@ -29374,7 +29374,7 @@ mod tests {
     /// the tail cap (p50 49,849, max 357,802 tokens against `cap=50000`), because `trim_tail_to_cap`
     /// evicts whole units and refuses at `tail.len() > 1` — so ONE tool result holding the window
     /// rode every following request. Nothing in the text said it had been cut, which is the
-    /// silent-cut-off case Ivo ruled out.
+    /// silent-cut-off case the operator ruled out.
     ///
     /// This fixture makes that shape: one tool result alone is several times the cap. The gate is
     /// that a folded request stays within its cap **and** the model is told, by name, that the
@@ -29509,7 +29509,7 @@ mod tests {
             folded.len()
         );
 
-        // Ivo's rule, first half: the model must SEE that it was cut, and by how much, and where the
+        // The operator's rule, first half: the model must SEE that it was cut, and by how much, and where the
         // rest is — never a silently truncated result it would answer from.
         let cut_text = requests
             .iter()
@@ -29539,7 +29539,7 @@ mod tests {
             "the marker forbids treating the cut as complete: {cut_text}"
         );
 
-        // Ivo's rule, second half: the full payload really is recoverable from the path named.
+        // The operator's rule, second half: the full payload really is recoverable from the path named.
         let path_start = cut_text
             .find("the full text is at ")
             .expect("a written spill names its path")

@@ -80,7 +80,7 @@ impl Provider for SharedProvider {
     // call has a 32-token cap, a thinking reply spends all 32 on `reasoning_content` and returns
     // EMPTY content with `finish_reason=length`, and `parse_directive` then reads that empty string
     // as `NotRelevant`. The A/B reports "the reasoning agent is inert here" while the model never
-    // had a chance to answer. Measured on jetson-agx-orin (Qwen3.6-35B-A3B), the identical directive
+    // had a chance to answer. Measured on an arm64 CI host (Qwen3.6-35B-A3B), the identical directive
     // prompt at max_tokens=32: thinking on -> content '' / reasoning 127 chars / finish=length;
     // thinking off -> content 'PREFER A: retry the failed call once before changing approach' /
     // reasoning 0 / finish=stop.
@@ -97,7 +97,7 @@ impl Provider for SharedProvider {
     //
     // Missing this forward is the same silent failure the block above documents, one seam further
     // on: the trait's default calls `stream_attempt` and DROPS the options, so Lever B's decision
-    // was made correctly and then discarded here. Measured on jetson-agx-orin — the probe printed
+    // was made correctly and then discarded here. Measured on an arm64 CI host — the probe printed
     // `policy=Adaptive wants=false` for the continuation while that same request's body carried no
     // `thinking` key at all, with the classifier's unit and loop tests green throughout. Every
     // shipped `-p` and TUI turn goes through this wrapper, so without this line
@@ -3306,7 +3306,7 @@ mod tests {
     /// per-step budget is classified correctly, the decision is right, and nothing is ever emitted.
     /// The run looks like the switch did nothing rather than like a wiring bug.
     ///
-    /// Found exactly that way on jetson-agx-orin: `think_budget_661`'s cap arm sent
+    /// Found exactly that way on an arm64 CI host: `think_budget_661`'s cap arm sent
     /// `[Some("high"), Some("high")]` on both rounds with the classifier's own tests green.
     #[test]
     fn shared_provider_forwards_accepts_effort() {

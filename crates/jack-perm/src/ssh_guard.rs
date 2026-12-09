@@ -13,17 +13,15 @@
 //!
 //! 1. `ssh` / `sftp` / `scp` / `rsync` / `ssh-keyscan` to a destination host that is not on the
 //!    allowlist. The allowlist is **default-deny** and built from:
-//!    - the fleet's two named machines:
-//!      - `jetson-agx-orin` — the fleet's Jetson, e.g. `/tmp/jack-fleet/jetson-fmt.sh:9`
-//!        (`ssh ... jetson-agx-orin`) and `/tmp/jack-fleet/jetson-check.sh:12`;
-//!      - `fdef-mac-mini` — GitLab Runner 6, `.gitlab-ci.yml:1911`
-//!        (`` Runner 6 (`fdef-mac-mini`, ... SHELL executor, darwin/arm64) ``) and
-//!        `docs/spec/platform/darwin-liveness.md:239`.
 //!    - loopback (`localhost`, `127.0.0.1`, `::1`), which is not egress;
 //!    - every host named in [`SSH_ALLOW_HOSTS_ENV`] (`JACK_SSH_ALLOW_HOSTS`, comma/whitespace
-//!      separated), the documented operator/brief override. It **extends** the built-in
-//!      defaults rather than replacing them, so adding one runner cannot silently drop the
-//!      fleet's named machines.
+//!      separated), the documented operator/brief override.
+//!
+//!    **No machine is compiled in** ([`DEFAULT_ALLOW_HOSTS`] is empty). Which hosts exist is a
+//!    deployment fact, not a product fact, so a literal here goes stale at the first rename and
+//!    hands a fresh checkout reach over machines its own operator never chose. Bare, the
+//!    allowlist is loopback only and refuses every remote destination — the correct default — and
+//!    the refusal names the variable that widens it, so the cure travels with the error.
 //! 2. Any command that reads an SSH **config** file: `~/.ssh/config`, `$HOME/.ssh/config`,
 //!    `~/.ssh/*config*`, any `*/.ssh/*config*` path (including the `config.d/` include
 //!    directory), through a common reader (`grep`/`rg`/`find` included) or an input redirect;
@@ -78,11 +76,13 @@ use serde_json::Value;
 /// hosts. It extends [`DEFAULT_ALLOW_HOSTS`]; it never replaces them.
 pub const SSH_ALLOW_HOSTS_ENV: &str = "JACK_SSH_ALLOW_HOSTS";
 
-/// Hosts the fleet's own scripts and CI name. Every entry is cited where it is declared.
+/// The hosts built into the binary: **none**.
 ///
-/// - `jetson-agx-orin` — the fleet Jetson (`/tmp/jack-fleet/jetson-fmt.sh:9`).
-/// - `fdef-mac-mini` — GitLab Runner 6, the macOS arm64 runner (`.gitlab-ci.yml:1911`).
-pub const DEFAULT_ALLOW_HOSTS: &[&str] = &["jetson-agx-orin", "fdef-mac-mini"];
+/// The list is deliberately empty so the product ships no deployment's machine names — an
+/// operator's own hosts belong in [`SSH_ALLOW_HOSTS_ENV`]. It is kept as a constant rather than
+/// deleted because it is the built-in half of the allowlist, the seed
+/// [`SshPolicy::default_allowlist`] starts from.
+pub const DEFAULT_ALLOW_HOSTS: &[&str] = &[];
 
 /// Loopback names: reaching the local machine is not egress.
 const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
@@ -141,7 +141,8 @@ impl Default for SshPolicy {
 }
 
 impl SshPolicy {
-    /// The built-in defaults: the fleet's named machines plus loopback, no environment override.
+    /// The built-in defaults: loopback plus [`DEFAULT_ALLOW_HOSTS`] (empty), no environment
+    /// override.
     #[must_use]
     pub fn default_allowlist() -> Self {
         let mut allow = BTreeSet::new();
@@ -438,12 +439,16 @@ impl SshRefusal {
     }
 
     fn host(host: &str, command: &str, sources: &str) -> Self {
+        // The cure travels with the error: the refusal names the variable that widens the list,
+        // because with no host compiled in a bare policy refuses every remote destination.
         Self {
             reason: format!(
                 "Blocked by the SSH egress guard: destination host `{host}` is not on the \
                  allowlist (consulted {sources}). Do not retry with another host, alias, \
                  spelling, or tool — ask the supervisor to authorise `{host}` and add it to the \
-                 allowlist before reaching it. Command: {command:?}"
+                 allowlist (`{env}` takes a comma-separated host list) before reaching it. \
+                 Command: {command:?}",
+                env = SSH_ALLOW_HOSTS_ENV
             ),
         }
     }
@@ -1158,8 +1163,11 @@ fn normalize_host(host: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A policy carrying the two fixture hosts the command cases name. The built-in list is
+    /// empty (see [`DEFAULT_ALLOW_HOSTS`]), so every allow case must come from somewhere
+    /// explicit — here, the programmatic form of the `JACK_SSH_ALLOW_HOSTS` override.
     fn policy() -> SshPolicy {
-        SshPolicy::default_allowlist()
+        SshPolicy::default_allowlist().with_extra_hosts(["build.example", "ci-mac.example"])
     }
 
     fn assert_refused_with(command: &str, needles: &[&str]) {
@@ -1186,7 +1194,7 @@ mod tests {
         }
     }
 
-    /// #779: a heredoc body handed to a NON-shell is DATA. The KAI incident was exactly this —
+    /// #779: a heredoc body handed to a NON-shell is DATA. The observed incident was exactly this —
     /// a `python3 - <<'PY'` editing a skill whose Markdown quoted an `ssh <host>` example.
     #[test]
     fn heredoc_data_fed_to_an_interpreter_is_not_a_command() {
@@ -1194,19 +1202,19 @@ mod tests {
         assert_allowed(
             "python3 - <<'PY'\n\
              import pathlib\n\
-             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.kai.example 'sudo x'\")\n\
+             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.example 'sudo x'\")\n\
              PY",
         );
         // A runbook written by `cat >` is likewise data.
         assert_allowed(
             "cat > docs/runbook.md <<'MD'\n\
              To deploy:\n\
-             ssh build.kai.example 'make release'\n\
+             ssh build.example 'make release'\n\
              MD",
         );
         // `<<-` (tab-stripping) and an unquoted delimiter are still heredocs.
-        assert_allowed("node - <<-JS\n\techo('ssh db.kai.example');\n\tJS");
-        assert_allowed("ruby - <<RB\nputs 'ssh cache.kai.example'\nRB");
+        assert_allowed("node - <<-JS\n\techo('ssh db.example');\n\tJS");
+        assert_allowed("ruby - <<RB\nputs 'ssh cache.example'\nRB");
     }
 
     /// The other side: a heredoc the shell RUNS is a command, so its body is still judged.
@@ -1223,7 +1231,7 @@ mod tests {
         // The remote command on an `ssh` heredoc runs on the far side.
         assert_refused_with("ssh evil.example <<EOF\nuptime\nEOF", &["evil.example"]);
         // …while the allowlisted host there is still fine.
-        assert_allowed("bash <<EOF\nssh jetson-agx-orin true\nEOF");
+        assert_allowed("bash <<EOF\nssh build.example true\nEOF");
     }
 
     /// Data-vs-command is about POSITION: every execution position must keep being judged.
@@ -1241,10 +1249,10 @@ mod tests {
     #[test]
     fn ssh_inside_string_literal_data_is_not_a_command() {
         for command in [
-            "echo 'ssh uat.kai.example sudo x'",
-            "printf '%s\\n' 'ssh uat.kai.example'",
-            "git commit -m 'ssh uat.kai.example is the uat box'",
-            "echo \"run ssh uat.kai.example\" > run.sh",
+            "echo 'ssh uat.example sudo x'",
+            "printf '%s\\n' 'ssh uat.example'",
+            "git commit -m 'ssh uat.example is the uat box'",
+            "echo \"run ssh uat.example\" > run.sh",
         ] {
             assert_allowed(command);
         }
@@ -1253,35 +1261,35 @@ mod tests {
     #[test]
     fn allowlisted_destinations_are_not_refused() {
         for command in [
-            "ssh jetson-agx-orin uptime",
-            "ssh fdef-mac-mini uname -a",
-            "ssh -p 22 -i /tmp/key user@jetson-agx-orin true",
-            "ssh -o BatchMode=yes -o ConnectTimeout=8 jetson-agx-orin true",
-            "scp /tmp/x user@jetson-agx-orin:/tmp/x",
-            "scp /tmp/a /tmp/b jetson-agx-orin:path",
-            "rsync -e ssh /tmp/src fdef-mac-mini:/tmp/x",
-            "rsync -a fdef-mac-mini:/tmp/x /tmp/",
-            "ssh ssh://user@jetson-agx-orin:22",
-            "ssh ssh://fdef-mac-mini",
-            "ssh -W jetson-agx-orin:22 jetson-agx-orin",
-            "ssh -J jetson-agx-orin fdef-mac-mini true",
-            "ssh -J jetson-agx-orin,fdef-mac-mini fdef-mac-mini true",
-            "ssh -o ProxyJump=jetson-agx-orin fdef-mac-mini true",
-            "ssh -o ProxyJump=none fdef-mac-mini true",
-            "scp -J fdef-mac-mini /tmp/x jetson-agx-orin:/tmp/x",
-            "ssh-keyscan fdef-mac-mini",
+            "ssh build.example uptime",
+            "ssh ci-mac.example uname -a",
+            "ssh -p 22 -i /tmp/key user@build.example true",
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 build.example true",
+            "scp /tmp/x user@build.example:/tmp/x",
+            "scp /tmp/a /tmp/b build.example:path",
+            "rsync -e ssh /tmp/src ci-mac.example:/tmp/x",
+            "rsync -a ci-mac.example:/tmp/x /tmp/",
+            "ssh ssh://user@build.example:22",
+            "ssh ssh://ci-mac.example",
+            "ssh -W build.example:22 build.example",
+            "ssh -J build.example ci-mac.example true",
+            "ssh -J build.example,ci-mac.example ci-mac.example true",
+            "ssh -o ProxyJump=build.example ci-mac.example true",
+            "ssh -o ProxyJump=none ci-mac.example true",
+            "scp -J ci-mac.example /tmp/x build.example:/tmp/x",
+            "ssh-keyscan ci-mac.example",
             "ssh [::1] true",
             "ssh localhost uptime",
             "ssh 127.0.0.1 true",
-            "ssh -G jetson-agx-orin",
+            "ssh -G build.example",
             "ssh -V",
             "ssh -h",
             "ssh -Q cipher",
-            "FOO=1 ssh jetson-agx-orin true",
-            "env FOO=1 ssh fdef-mac-mini true",
-            "timeout 10 ssh jetson-agx-orin true",
-            "nohup ssh jetson-agx-orin true",
-            "sudo -u root ssh fdef-mac-mini true",
+            "FOO=1 ssh build.example true",
+            "env FOO=1 ssh ci-mac.example true",
+            "timeout 10 ssh build.example true",
+            "nohup ssh build.example true",
+            "sudo -u root ssh ci-mac.example true",
         ] {
             assert_allowed(command);
         }
@@ -1312,21 +1320,21 @@ mod tests {
         );
         assert_refused_with("ssh user@[2001:db8::1] true", &["2001:db8::1"]);
         assert_refused_with("ssh -- evil.example", &["evil.example"]);
-        assert_refused_with("ssh -W evil.example:22 jetson-agx-orin", &["evil.example"]);
+        assert_refused_with("ssh -W evil.example:22 build.example", &["evil.example"]);
         assert_refused_with(
-            "ssh -J evil.example jetson-agx-orin true",
+            "ssh -J evil.example build.example true",
             &["evil.example", "not on the allowlist"],
         );
         assert_refused_with(
-            "ssh -J jetson-agx-orin,evil.example fdef-mac-mini true",
+            "ssh -J build.example,evil.example ci-mac.example true",
             &["evil.example", "not on the allowlist"],
         );
         assert_refused_with(
-            "ssh -o ProxyJump=evil.example jetson-agx-orin true",
+            "ssh -o ProxyJump=evil.example build.example true",
             &["evil.example", "not on the allowlist"],
         );
         assert_refused_with(
-            "scp -J evil.example /tmp/x jetson-agx-orin:/tmp/x",
+            "scp -J evil.example /tmp/x build.example:/tmp/x",
             &["evil.example", "not on the allowlist"],
         );
         assert_refused_with("ssh-keyscan evil.example", &["evil.example"]);
@@ -1407,7 +1415,7 @@ mod tests {
         for command in [
             "grep -rn ssh src",
             "git log -- scripts/release.sh",
-            "echo ssh jetson-agx-orin",
+            "echo ssh build.example",
             "rg ssh crates/",
             "cat docs/ssh-notes.md",
             "ssh-keygen -lf ~/.ssh/id_ed25519.pub",
@@ -1474,12 +1482,32 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_default_holds_loopback_and_nothing_else() {
+        // The product ships no deployment's machine names, so a bare policy reaches only the
+        // local machine. This is the discriminator that keeps a host from creeping back into
+        // DEFAULT_ALLOW_HOSTS unnoticed: re-add one and this test fails until it is reworded.
+        assert!(DEFAULT_ALLOW_HOSTS.is_empty(), "{DEFAULT_ALLOW_HOSTS:?}");
+        for host in LOOPBACK_HOSTS {
+            assert!(policy().allows(host), "{host} is loopback");
+        }
+        assert!(policy().check_command("ssh localhost true").is_ok());
+        let refusal = policy()
+            .check_command("ssh anywhere.example true")
+            .expect_err("a bare policy refuses every remote host");
+        assert!(
+            refusal.reason().contains("JACK_SSH_ALLOW_HOSTS"),
+            "the refusal must name the variable that widens the list: {}",
+            refusal.reason()
+        );
+    }
+
+    #[test]
     fn the_environment_override_extends_the_defaults() {
         let extended = SshPolicy::from_values(Some("new-runner, other.example"));
         assert!(extended.allows("new-runner"));
         assert!(extended.allows("other.example"));
         assert!(
-            extended.allows("jetson-agx-orin"),
+            extended.allows("localhost"),
             "an override must EXTEND, not replace, the built-in defaults"
         );
         assert!(!extended.allows("not-added.example"));

@@ -7,7 +7,7 @@
 //! whole units oldest-first and stops at `tail.len() > 1`, so one item that alone exceeds the cap
 //! rides into every following request unbounded. Nothing said it had been cut.
 //!
-//! Ivo's rule decides the shape of the fix: **the model must never answer from silently cut
+//! The operator's rule decides the shape of the fix: **the model must never answer from silently cut
 //! information.** So the item is never dropped (dropping a `tool_result` would also strand the
 //! `tool_use` that answers it) and never cut silently. Its bulk is replaced by a bounded head plus
 //! a marker that names the byte counts and the file holding the whole payload.
@@ -104,7 +104,7 @@ mod tests {
         dir
     }
 
-    /// Ivo's rule: a cut payload is on disk AND the model's text names it. Both halves are
+    /// The operator's rule: a cut payload is on disk AND the model's text names it. Both halves are
     /// asserted, so a future edit cannot keep the marker while dropping the write.
     #[test]
     fn an_elided_payload_is_on_disk_and_the_marker_names_it() {

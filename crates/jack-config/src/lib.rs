@@ -334,7 +334,7 @@ pub const EMBED_MAX_TOKENS_KEYS: &[&str] = &["JACK_EMBED_MAX_TOKENS"];
 /// (#153 class 2). **Opt-in only**: absent means today's behaviour is untouched — no remote
 /// reranker is probed and no local engine behaves any differently. When set (to a non-empty
 /// value) Jack starts **no local reranking engine** and hands the node this endpoint instead, so
-/// one remote reranker can serve many per-user nodes (the KAI-online shape).
+/// one remote reranker can serve many per-user nodes (the downstream deployment shape).
 ///
 /// The value is a BASE URL (`http://host:8082`), never a `/v1/rerank` path: the node appends the
 /// path, and `jack_sage::configured_rerank_target` normalises a supplied path away rather than

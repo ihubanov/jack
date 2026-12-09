@@ -7,7 +7,7 @@
 //! `--timeout` is inert — and that is exactly what shipped: `run_held` passed `None` where `-p`
 //! passed `timeout.map(Duration::from_secs)`, so `AgentConfig::run_budget` was `None` on the held
 //! path, `budget_pressure` was false by construction, and no run could ever steer. Measured on
-//! jetson-agx-orin: `JACK_STAGNATION=1 --timeout 30` over four identical `sleep 10` rounds and six
+//! an arm64 CI host: `JACK_STAGNATION=1 --timeout 30` over four identical `sleep 10` rounds and six
 //! answered requests produced no steer at all.
 //!
 //! ## The three arms
@@ -340,7 +340,7 @@ fn run_arm(label: &str, stagnation: Option<&str>, timeout: Option<u32>, session:
     // NOT inside the scratch home. A unix socket path is capped at `SUN_LEN` (108 bytes), and the
     // per-arm home is `$TMPDIR/jack-606-held-<label>-<pid>-<seq>-<nanos>` — already near the cap, so
     // the longest label overran it and the child died before its first request with
-    // `peer inbox: path must be shorter than SUN_LEN` (measured on jetson-agx-orin: `positive` fit by
+    // `peer inbox: path must be shorter than SUN_LEN` (measured on an arm64 CI host: `positive` fit by
     // two bytes, `switch-off` did not). That is a test-harness failure, not a product one, and it
     // read as a behavioural difference between arms. Built straight from `$TMPDIR` instead.
     let socket = std::env::temp_dir().join(format!("j606h-{}-{label}.sock", std::process::id()));

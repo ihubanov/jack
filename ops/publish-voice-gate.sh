@@ -183,7 +183,7 @@ has_hits() {
 # workflow rewritten into a supplier-free sense), and SAGE's child env names changed UPSTREAM so no
 # external contract depends on the word. Until then `vendor` stays out, and the self-test keeps a
 # `vendor-neutral prose` GREEN control so a later lane cannot add it silently.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)'
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)|jetson-agx-orin|fdef-|(^|[^[:alnum:]])kai([^[:alnum:]]|$)|gitlab[[:space:]._-]*runner|gitlab-ci\.yml:[0-9]|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)|kaiv2|demobaza|dreamteam|beast-sage'
 
 # #588 — a file above this size is scanned for its FIRST match only (see the SCOPE note above).
 VOICE_MAX_BYTES=8388608
@@ -692,6 +692,68 @@ do_self_test() {
     else bad "bare-noun scoping: REDDENED a legitimate line: $t_line -> $out"; fi
   done
   rm -rf "$t5"
+
+  # 5f. OPERATOR-SPECIFIC NAMES (#860). A clean-room product must not ship the fleet it was written
+  #     on: operator host names, "GitLab Runner N" and `.gitlab-ci.yml:NNNN` comment references, the
+  #     operator's own name, internal/client project names, and the GitLab group. Each case is the
+  #     exact shape the 2026-12-07 scrub found in the export, one file each, and MUST red at `f:1`.
+  #     The neutral rewrites ("an arm64 CI host", "the operator's rule") are the intended landing
+  #     place, so the negative block below keeps them GREEN — a later widen that reds the cure is a
+  #     gate nobody can satisfy.
+  #
+  #     THE NICK IS NOT EXCUSED (supervisor ruling on !2055, 2026-12-07). "Keep the IRC look" means
+  #     keep the FORMAT — `[nick] > `, `<nick>`, `nick(+jack)`, the timestamp column — not the
+  #     operator's personal name: the product renders whatever nick the user configures, so the
+  #     fixtures carry a neutral one (`bob`/`alice`) and the format assertions stay exactly as
+  #     strict. An allowlist pin would silently re-adopt the personal name, so the name is a DENY
+  #     term and the fixture-shaped case below proves it.
+  local t6="$tmp/names"; mkdir -p "$t6"
+  for t_case in \
+    'a.rs|// Measured on jetson-agx-orin at `0ed5cb571`.|operator host (arm64 CI host)|jetson-agx-orin' \
+    'b.rs|// runner `fdef-mac-mini` (`macos-arm64`), `status=failed`.|operator host (macOS CI runner)|fdef-mac-mini' \
+    'b2.rs|const CMD: &str = "H=FDEF-kai-base-camp-AD\\n\\.|operator host, UPPERCASE + different suffix (case-blind family match)|fdef-' \
+    'c.rs|// Runner 6 (`fdef-mac-mini`, GitLab Runner 18.11, SHELL executor, darwin/arm64).|"GitLab Runner 6"|gitlab[[:space:]._-]*runner' \
+    'd.rs|// the macOS arm64 runner (`.gitlab-ci.yml:1911`).|`.gitlab-ci.yml:NNNN` comment ref|gitlab-ci\.yml:[0-9]' \
+    'e.rs|//! Ivo'"'"'s rule: Jack never answers from cut information.|the operator'"'"'s name|ivo' \
+    'f.rs|// The measured failure (issue #768, KAIv2 `pptp-fix`).|internal deployment name|kai' \
+    'f2.rs|        const TURN: &str = "the plugin goes under kai-v2-app, and the runner stays";|internal deployment name, HYPHENATED (the `kaiv2` form missed it)|kai' \
+    'g.rs|// (`bin/` in squire, demobaza and thedotmack).|internal project name|demobaza' \
+    'h.rs|// https://gitlab.example.com/dreamteam/jack/-/merge_requests/1150|the GitLab group|dreamteam' \
+    'i.rs|pub const OBSERVED_PROVIDER: &str = "beast-sage";|the internal downstream name (wire VALUE)|beast-sage' \
+    'j.rs|        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");|the operator nick in a TEST FIXTURE|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)'
+  do
+    local f6="${t_case%%|*}"; local rest6="${t_case#*|}"
+    t_line="${rest6%%|*}"; rest6="${rest6#*|}"
+    local why6="${rest6%%|*}"; local pat6="${rest6##*|}"
+    rm -f "$t6"/*; printf '%s\n' "$t_line" > "$t6/$f6"
+    if out="$(run "$t6")"; then bad "name class '$why6': expected RED, got GREEN"
+    elif out_has "$f6:1"; then ok "name class '$why6' -> RED ($f6:1)"
+    else bad "name class '$why6': RED for the WRONG reason: $out"; fi
+    # the branch that must catch it: assert DENY itself judges this line, so a case that only
+    # matches by accident (or a declared pattern that is not in DENY) cannot pass as coverage.
+    printf '%s\n' "$t_line" | grep -qiE -- "$DENY" \
+      || bad "name class '$why6' is not covered by DENY (claimed pattern: $pat6)"
+  done
+  # THE NEGATIVES: the neutral rewrites this scrub lands on, plus ordinary English that merely
+  # resembles a term. Each MUST stay GREEN.
+  for t_line in \
+    '// Measured on an arm64 CI host at `0ed5cb571`.' \
+    '        const CMD: &str = "H=build-host-1\\n\\.' \
+    '// Runner 6 on a macOS CI runner, SHELL executor, darwin/arm64.' \
+    '//! The operator'"'"'s rule: Jack never answers from cut information.' \
+    '// The measured failure (issue #768, a downstream deployment'"'"'s `pptp-fix` fleet).' \
+    '// https://gitlab.example.com/example-org/example-repo/-/merge_requests/1150' \
+    '// the divisor is recomputed' \
+    '// a survivor row' \
+    '        assert_eq!(nick(Some("bob"), Some("alice")), "bob");' \
+    '        assert_eq!(prompt_label("bob"), "[bob] > ");' \
+    '// the archive is pruned'
+  do
+    rm -f "$t6"/*; printf '%s\n' "$t_line" > "$t6/ok.rs"
+    if out="$(run "$t6")"; then ok "name scoping: stays GREEN: ${t_line:0:56}"
+    else bad "name scoping: REDDENED a legitimate line: $t_line -> $out"; fi
+  done
+  rm -rf "$t6"
 
   # 6. a denylisted DIRECTORY/name in the path is caught through the file content path
   printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-beast-marker.rs"

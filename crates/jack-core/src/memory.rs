@@ -1422,7 +1422,7 @@ mod tests {
             tool_result(
                 "c1",
                 serde_json::json!(
-                    "https://gitlab.example.com/dreamteam/jack/-/merge_requests/1150"
+                    "https://gitlab.example.com/example-org/example-repo/-/merge_requests/1150"
                 ),
                 false,
             ),

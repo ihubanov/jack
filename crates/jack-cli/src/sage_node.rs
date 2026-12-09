@@ -1475,8 +1475,9 @@ fn node_operator_key_path(home: &Path) -> PathBuf {
     home.join("agent.key")
 }
 
-/// The first-party companion's home domain in the genesis-only bootstrap (#335). The node grants
-/// only this ONE domain; others need a Root-signed grant.
+/// The companion agent's home domain in the genesis-only bootstrap (#335). The node grants only
+/// this ONE domain; others need a Root-signed grant. Wire value of the node, kept verbatim:
+/// a node already bootstrapped knows this string, so renaming it would strand that node.
 const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
 
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
@@ -8989,7 +8990,7 @@ mod tests {
     ///
     /// It is NOT a speed assertion: the peer (`serve_one`) runs on the test thread, so a healthy
     /// exchange returns as soon as the peer answers and only a wedged one reaches this bound. The
-    /// old design spawned the PEER and gave the client a 2 s read window; on the throttled KAI
+    /// old design spawned the PEER and gave the client a 2 s read window; on the throttled CI
     /// runner the scheduler could starve that sibling past the window and the probe returned
     /// `None` (#532 job 187324, `left: None`/`right: Some(...)`). A sibling can be starved at any
     /// width, so the fix is the role split, not a larger number. A genuine hang still fails here,

@@ -109,11 +109,11 @@ pub const LOCAL_BUILD_DENIAL_PREFIX: &str = "local-build-guard";
 /// Where the work belongs instead — named in every refusal.
 ///
 /// These are the fleet's own remote path for this repository: the wrappers under `/tmp/jack-fleet`
-/// used throughout `docs/provenance/`. Each copies the worktree to `jetson-agx-orin` over SSH and
+/// used throughout `docs/provenance/`. Each copies the worktree to an arm64 CI host over SSH and
 /// builds there on an NVMe target directory, so nothing compiles on the laptop. A test run has no
 /// wrapper — it goes through CI.
 pub const LOCAL_BUILD_REMOTE_PATH: &str =
-    "`bash /tmp/jack-fleet/jetson-check.sh` from the worktree (syncs the tree to jetson-agx-orin \
+    "`bash /tmp/jack-fleet/jetson-check.sh` from the worktree (syncs the tree to the CI host \
      and runs clippy `-D warnings` plus an `--all-features` check there, on an NVMe target), and \
      `bash /tmp/jack-fleet/jetson-fmt.sh` for formatting. For a test run, push the branch and let \
      the runner run `cargo test` in the pipeline — the artifact downloads from the job. Read-only \

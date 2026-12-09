@@ -238,7 +238,7 @@ pub fn configured_servers(jack_home: &Path, cwd: &Path) -> BTreeSet<String> {
 
 /// The server an `mcp__<server>__<tool>` entry names, or `None` for a built-in tool.
 ///
-/// The split is on the SECOND separator: a server name may carry a hyphen (`pgsql-kai`) but not a
+/// The split is on the SECOND separator: a server name may carry a hyphen (`pgsql-acme`) but not a
 /// doubled underscore.
 #[must_use]
 pub fn mcp_server_of(tool: &str) -> Option<&str> {
@@ -803,7 +803,7 @@ mod tests {
     const AGENT: &str = "\
 ---
 name: example
-tools: Read, Edit, mcp__pgsql-kai__query, mcp__absent__do, mcp__absent__see
+tools: Read, Edit, mcp__pgsql-acme__query, mcp__absent__do, mcp__absent__see
 ---
 
 <!-- RUNTIME-MODE: do not remove; read before acting -->
@@ -885,13 +885,13 @@ You are the example specialist; the procedure follows this heading.
     #[test]
     fn a_built_in_tool_has_no_server() {
         assert_eq!(mcp_server_of("Read"), None);
-        assert_eq!(mcp_server_of("mcp__pgsql-kai__query"), Some("pgsql-kai"));
+        assert_eq!(mcp_server_of("mcp__pgsql-acme__query"), Some("pgsql-acme"));
         assert_eq!(mcp_server_of("mcp__no-separator"), None);
     }
 
     #[test]
     fn tools_from_an_unconfigured_server_are_dropped_and_counted() {
-        let configured: BTreeSet<String> = ["pgsql-kai".to_string()].into_iter().collect();
+        let configured: BTreeSet<String> = ["pgsql-acme".to_string()].into_iter().collect();
         let (out, dropped) = audit_tools(AGENT, &configured);
         assert_eq!(
             dropped,
@@ -899,7 +899,7 @@ You are the example specialist; the procedure follows this heading.
             "one row per server"
         );
         assert!(
-            out.contains("tools: Read, Edit, mcp__pgsql-kai__query"),
+            out.contains("tools: Read, Edit, mcp__pgsql-acme__query"),
             "the configured server and the built-ins survive: {out}"
         );
         assert!(
@@ -910,7 +910,7 @@ You are the example specialist; the procedure follows this heading.
 
     #[test]
     fn an_agent_with_every_server_configured_is_unchanged() {
-        let configured: BTreeSet<String> = ["pgsql-kai".to_string(), "absent".to_string()]
+        let configured: BTreeSet<String> = ["pgsql-acme".to_string(), "absent".to_string()]
             .into_iter()
             .collect();
         let (out, dropped) = audit_tools(AGENT, &configured);

@@ -2003,7 +2003,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // monitor's wall clock (its own contract: it ends when stdin closes), but the declared
         // budget is a different thing and must still reach the loop. Without it, `budget_pressure`
         // is false for an undeclared budget by construction, so `--timeout` on this path could
-        // never steer — measured on jetson-agx-orin: `JACK_STAGNATION=1 --timeout 30` over four
+        // never steer — measured on an arm64 CI host: `JACK_STAGNATION=1 --timeout 30` over four
         // identical `sleep 10` rounds and six answered requests produced no steer at all. That is
         // the "armed but unreachable" shape the bench queue exists to catch, and the bench adapter
         // drives jack through THIS path, so every in-container `--timeout` was inert.

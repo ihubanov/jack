@@ -737,7 +737,7 @@ impl JudgeTransport for SilentJudge {
 #[tokio::test]
 async fn an_armed_judge_that_never_answers_concludes_the_turn_unverified() {
     // #679 SUPERSEDES part of #445. `SilentJudge` is an ARMED judge (it is installed on this agent)
-    // that never produces a verdict — the shape the KAI-online container hit, where
+    // that never produces a verdict — the shape the downstream deployment container hit, where
     // `JACK_JUDGE_URL` pointed at a gateway that answers 404 on `/v1/judge`.
     //
     // #445 made this refuse the turn: one correction, then `BudgetExhausted`. #679 changes the
@@ -1556,7 +1556,7 @@ async fn a_reached_but_unusable_judge_completes_the_turn_and_holds_only_the_writ
 #[tokio::test]
 async fn a_judge_lost_mid_session_holds_the_write_but_still_completes_the_turn() {
     // #679 — the second required scenario: the judge WORKS, then stops producing usable verdicts
-    // partway through a session. This is the shape the KAI-online container actually hit: nothing
+    // partway through a session. This is the shape the downstream deployment container actually hit: nothing
     // was wrong at start-up, and a run that had been judged fine suddenly began answering with an
     // expensive reasoning pass and no content token.
     //

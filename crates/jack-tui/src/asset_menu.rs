@@ -172,7 +172,7 @@ pub struct MenuRow {
     /// The source heading this row is listed under, when the tab groups by source (#796).
     ///
     /// A grouped table drops its `Source` column and prints this once above the group instead, so
-    /// 22 rows of one plugin do not each repeat `plugin:kai-project` — which is also what lets the
+    /// 22 rows of one plugin do not each repeat `plugin:<project>` — which is also what lets the
     /// NAME column carry the short name rather than the qualified one.
     pub group: Option<String>,
 }
@@ -442,7 +442,7 @@ impl AssetMenu {
     fn table(&self, width: usize) -> Vec<String> {
         let visible = self.visible();
         // A grouped tab prints its source as a heading once per group, so the `Source` column is
-        // dropped from the grid — otherwise all 22 rows of one plugin repeat `plugin:kai-project`
+        // dropped from the grid — otherwise all 22 rows of one plugin repeat `plugin:<project>`
         // and push the name and the description off a narrow pane.
         let grouped = visible.iter().any(|row| row.group.is_some());
         let hidden = if grouped {

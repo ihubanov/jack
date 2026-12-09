@@ -421,12 +421,12 @@ mod tests {
     #[test]
     fn a_dotted_setting_key_walks_into_its_nested_object() {
         let v: serde_json::Value = serde_json::from_str(
-            r#"{"model":"top","ui":{"theme":"irc","nick":"ivo"},"keybindings":{"composer":{}}}"#,
+            r#"{"model":"top","ui":{"theme":"irc","nick":"bob"},"keybindings":{"composer":{}}}"#,
         )
         .unwrap();
         assert_eq!(lookup(&v, "model").and_then(|x| x.as_str()), Some("top"));
         assert_eq!(lookup(&v, "ui.theme").and_then(|x| x.as_str()), Some("irc"));
-        assert_eq!(lookup(&v, "ui.nick").and_then(|x| x.as_str()), Some("ivo"));
+        assert_eq!(lookup(&v, "ui.nick").and_then(|x| x.as_str()), Some("bob"));
         // A missing group, a missing leaf and an over-long path are all simply "not set here".
         assert!(lookup(&v, "ui.absent").is_none());
         assert!(lookup(&v, "absent.theme").is_none());

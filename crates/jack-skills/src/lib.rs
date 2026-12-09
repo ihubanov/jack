@@ -795,7 +795,7 @@ mod tests {
             );
         }
         // ...and it must not hard-code a project, host or stack-specific path.
-        for foreign in ["gitlab.com", "github.com", "dreamteam"] {
+        for foreign in ["gitlab.com", "github.com", "example-org"] {
             assert!(
                 !skill.body.contains(foreign),
                 "`{foreign}` is a host/project name; the skill should stay generic"

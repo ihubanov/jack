@@ -16507,7 +16507,7 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
 
 /// GATE 209 (#888) — the LITERAL multi-line brief: no bracketed wrapper, newlines as bytes.
 ///
-/// gate203 is literal but single-line, gate208 is multi-line but bracketed. A KAI session driven
+/// gate203 is literal but single-line, gate208 is multi-line but bracketed. A session driven
 /// by `herdr pane send-text` is BOTH: the brief's newlines reach the pty as plain bytes, so each
 /// one is read as an Enter rather than as literal text. The first line then submits on its own;
 /// every later line is typed into a fresh composer and submits INTO the turn the first line
@@ -18040,7 +18040,7 @@ fn gate158_the_splash_animates_during_the_load_and_settles_after() {
 const SID_765: &str = "76576576-5765-4765-8765-765765765765";
 /// The session's recorded `/rename` name (#693) — the refusal and the exit hint both show it, and a
 /// bare uuid is exactly the unreadable thing the issue complains about.
-const NAME_765: &str = "kai-agentic-fleet";
+const NAME_765: &str = "acme-agentic-fleet";
 
 /// `<home>/projects/<slug>` for a session started in the test runner's own cwd.
 ///
@@ -19764,7 +19764,7 @@ fn gate152_a_stray_stderr_line_becomes_a_notice_rather_than_wrecking_the_frame()
 /// than the pane.
 ///
 /// The operator's screenshot showed `/agents` collapsed into ONE wrapped `-!-` notice: the group
-/// headers ran inline, and every agent appeared three times (`kai-project:kai-ops`, `kai-ops.md`,
+/// headers ran inline, and every agent appeared three times (`acme-project:acme-ops`, `acme-ops.md`,
 /// plus the qualified name) across the width. At 27 agents it was unreadable.
 ///
 /// The cause was the one-row `Notice` reply, which welds `\n` into spaces, plus a renderer that put
@@ -19784,7 +19784,7 @@ fn gate155_agents_is_a_table_of_one_row_per_agent_fitting_the_pane() {
     std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
     std::fs::write(
         manifest.join("plugin.json"),
-        "{\"name\":\"kai-project\",\"version\":\"0.0.1\"}",
+        "{\"name\":\"acme-project\",\"version\":\"0.0.1\"}",
     )
     .expect("plugin.json");
     let agents = root.join("agents");
@@ -19792,9 +19792,9 @@ fn gate155_agents_is_a_table_of_one_row_per_agent_fitting_the_pane() {
     for i in 0..22 {
         // A description long enough to need truncation on a narrow pane.
         std::fs::write(
-            agents.join(format!("kai-{i:02}.md")),
+            agents.join(format!("acme-{i:02}.md")),
             format!(
-                "---\nname: kai-{i:02}\ndescription: the kai project's number {i} helper, which \
+                "---\nname: acme-{i:02}\ndescription: the acme project's number {i} helper, which \
 does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
             ),
         )
@@ -19821,7 +19821,7 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
 
     submit(&sess, "/agents");
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("kai-00")),
+        sess.wait_until(|s| s.grid_text().contains("acme-00")),
         "`/agents` never rendered the plugin's roster:\n{}",
         sess.grid_text()
     );
@@ -19843,7 +19843,7 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
     };
     let agent_rows: Vec<&str> = grid
         .lines()
-        .filter(|line| line.contains("kai-"))
+        .filter(|line| line.contains("acme-"))
         .filter(|line| {
             let t = body(line);
             !t.starts_with("agents:") && !t.starts_with("built-in (") && !t.contains("(22):")
@@ -19856,27 +19856,27 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
         agent_rows.len()
     );
     for row in &agent_rows {
-        // The bare name appears once. Counting `kai-` (not `kai-0`) is what covers the whole
-        // roster: `kai-10`..`kai-21` carry no `kai-0` at all. The description says "kai project's"
+        // The bare name appears once. Counting `acme-` (not `acme-0`) is what covers the whole
+        // roster: `acme-10`..`acme-21` carry no `acme-0` at all. The description says "acme project's"
         // — no dash — so it cannot be counted as a second name.
-        let names = row.matches("kai-").count();
+        let names = row.matches("acme-").count();
         assert!(
             names == 1,
             "row carries {names} agent names — rows are running together: {row:?}"
         );
     }
 
-    // #796: the names are SHORT — the group heading carries the plugin, so `kai-project:` must not
+    // #796: the names are SHORT — the group heading carries the plugin, so `acme-project:` must not
     // be repeated on all 22 rows.
     assert!(
-        !agent_rows.iter().any(|row| row.contains("kai-project:")),
+        !agent_rows.iter().any(|row| row.contains("acme-project:")),
         "an agent row still prints its plugin-qualified name:\n{grid}"
     );
 
     // The group header is on a row of its own, above its members.
     assert!(
         grid.lines()
-            .any(|line| body(line).starts_with("plugin:kai-project (22):")),
+            .any(|line| body(line).starts_with("plugin:acme-project (22):")),
         "the plugin group has no heading row of its own:\n{grid}"
     );
 
@@ -20300,7 +20300,7 @@ fn gate159_a_running_command_is_separated_from_its_output_by_a_labelled_divider(
     // The trailing `sleep` is the headroom: the gate spends a flat 8s in its dump loop BEFORE it
     // starts waiting, so the command has to outlive that plus the wait. At 15s a cold runner could
     // tear the card down underneath the read and fail on a card that had actually been right.
-    let cmd = "H=FDEF-live-832\n\
+    let cmd = "H=build-host-1\n\
                echo OUT_'832_DISTINCT'\n\
                rm -f state/stop\n\
                cat > /tmp/n832 <<'EOF'\n\

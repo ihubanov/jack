@@ -349,7 +349,7 @@ fn install_one(store: &Store, plugin: &SourcePlugin) -> Applied {
 ///
 /// A plugin's skills are the ones a takeover most easily loses sight of: the payload IS copied, but
 /// install is inert (§7), so none of them loads until the plugin is enabled. This names them, so the
-/// operator is told each skill that will stay invisible until they do that — the kai-online-dev
+/// operator is told each skill that will stay invisible until they do that — the project that lost
 /// case lost a whole plugin's skills exactly this way.
 #[must_use]
 pub fn payload_skills(root: &Path) -> Vec<String> {
