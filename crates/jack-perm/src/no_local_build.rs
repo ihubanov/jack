@@ -60,7 +60,7 @@
 //!
 //! A refusal that only says "no" teaches the model to retry; a refusal that names the route
 //! changes the route. Every refusal names the fleet's remote path for this repository — the
-//! `jetson-check.sh` / `jetson-fmt.sh` wrappers, which sync the worktree to the Jetson and run
+//! `fleet-check.sh` / `fleet-fmt.sh` wrappers, which sync the worktree to the fleet host and run
 //! there — plus the runner that tests the branch, and the two operator switches.
 //!
 //! ## Declared limits
@@ -113,9 +113,9 @@ pub const LOCAL_BUILD_DENIAL_PREFIX: &str = "local-build-guard";
 /// builds there on an NVMe target directory, so nothing compiles on the laptop. A test run has no
 /// wrapper — it goes through CI.
 pub const LOCAL_BUILD_REMOTE_PATH: &str =
-    "`bash /tmp/jack-fleet/jetson-check.sh` from the worktree (syncs the tree to the CI host \
+    "`bash /tmp/jack-fleet/fleet-check.sh` from the worktree (syncs the tree to the CI host \
      and runs clippy `-D warnings` plus an `--all-features` check there, on an NVMe target), and \
-     `bash /tmp/jack-fleet/jetson-fmt.sh` for formatting. For a test run, push the branch and let \
+     `bash /tmp/jack-fleet/fleet-fmt.sh` for formatting. For a test run, push the branch and let \
      the runner run `cargo test` in the pipeline — the artifact downloads from the job. Read-only \
      cargo (metadata / tree / locate-project / pkgid / search / --version) still runs here; it \
      never invokes rustc. The escape is the operator's, set at launch, not a word in the command: \
@@ -1173,7 +1173,7 @@ mod tests {
             panic!("an armed floor must deny a container build");
         };
         assert!(reason.contains(LOCAL_BUILD_DENIAL_PREFIX), "got {reason:?}");
-        assert!(reason.contains("jetson-check.sh"), "got {reason:?}");
+        assert!(reason.contains("fleet-check.sh"), "got {reason:?}");
         assert!(reason.contains(LOCAL_BUILD_REMOTE_PATH), "got {reason:?}");
         // The same prefix and route as the bare form, so the two read as one rule.
         let bare = local_build_denial_reason("cargo test");
@@ -1235,8 +1235,8 @@ mod tests {
         assert!(reason.starts_with(LOCAL_BUILD_DENIAL_PREFIX), "{reason}");
         assert!(reason.contains("cargo test"), "{reason}");
         // The fleet's actual wrappers, named so the reader can run one.
-        assert!(reason.contains("jetson-check.sh"), "{reason}");
-        assert!(reason.contains("jetson-fmt.sh"), "{reason}");
+        assert!(reason.contains("fleet-check.sh"), "{reason}");
+        assert!(reason.contains("fleet-fmt.sh"), "{reason}");
         // …and the test route, which has no wrapper.
         assert!(reason.contains("pipeline"), "{reason}");
         assert!(reason.contains(LOCAL_BUILD_REMOTE_PATH), "{reason}");
@@ -1268,7 +1268,7 @@ mod tests {
         };
         assert!(reason.contains(LOCAL_BUILD_DENIAL_PREFIX), "got {reason:?}");
         assert!(reason.contains("cargo test"), "got {reason:?}");
-        assert!(reason.contains("jetson-check.sh"), "got {reason:?}");
+        assert!(reason.contains("fleet-check.sh"), "got {reason:?}");
 
         assert_eq!(
             armed.evaluate(&bash("git status"), &ctx()).await,

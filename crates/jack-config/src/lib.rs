@@ -368,7 +368,7 @@ pub const RERANK_API_KEY_KEYS: &[&str] = &["JACK_RERANK_API_KEY"];
 
 /// The ONE canonical namespace for the gte-Qwen2 1.5B embedding space (#475).
 ///
-/// Measured, not assumed: the Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
+/// Measured, not assumed: the fleet host serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's
 /// `llama-server` serves the Q8_0 GGUF as `gte-Qwen2-1.5B-instruct`, and the two agree at cosine
 /// 0.999+ on plain text (#475 notes 24991/25004). They are the SAME space, so they must share ONE
 /// namespace — otherwise a vector written by the remote would never match a locally embedded query
@@ -389,7 +389,7 @@ pub const CANONICAL_GTE_NAMESPACE: &str = "gte-Qwen2-1.5B-instruct";
 /// anything absent stays its own namespace. Extending it means measuring, not guessing.
 pub const GTE_SAME_SPACE_MODELS: &[&str] = &[
     CANONICAL_GTE_NAMESPACE,
-    // The Q8_0 GGUF this laptop's `llama-server` serves; measured at cosine 0.999+ vs the Jetson.
+    // The Q8_0 GGUF this laptop's `llama-server` serves; measured at cosine 0.999+ vs the fleet host.
     "gte-Qwen2-1.5B-instruct-Q8_0",
 ];
 
@@ -397,7 +397,7 @@ pub const GTE_SAME_SPACE_MODELS: &[&str] = &[
 /// to (#475).
 ///
 /// Two normalisations, both narrow and named:
-/// - a leading org/user segment is dropped (`org/model` → `model`): the Jetson's vLLM serves the
+/// - a leading org/user segment is dropped (`org/model` → `model`): the fleet host's vLLM serves the
 ///   HuggingFace id, the laptop's `llama-server` the bare name;
 /// - a stem listed in [`GTE_SAME_SPACE_MODELS`] maps to it — the measured same-space list, so the
 ///   Q8_0 GGUF stays in the same space as the canonical name.

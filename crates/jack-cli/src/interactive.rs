@@ -211,7 +211,7 @@ fn paste_placeholder(id: u32, blob: &str) -> String {
 
 /// #718: how long the input loop waits for a key before it re-checks the terminal.
 ///
-/// MEASURED, on the Jetson pty harness, with a 2300-byte literal `send-text` brief: the reader
+/// MEASURED, on the fleet host pty harness, with a 2300-byte literal `send-text` brief: the reader
 /// consumes exactly ONE of crossterm's 1024-byte tty chunks (the composer freezes at 1023 chars)
 /// and then stops, although the remaining bytes are still queued on the terminal — a single further
 /// byte from the writer resumes it and unlocks exactly one more chunk. That is a missed wakeup, not

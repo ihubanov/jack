@@ -961,7 +961,7 @@ elif [ "$REQUIRE_BUNDLE" = 1 ] && { [ "$ARTIFACT_SLUG" = linux-x64 ] || [ "$ARTI
     # #691: linux-arm64 carries hunch.pyz too, so it is held to the same rule as linux-x64. Naming
     # only linux-x64 here would let the arm64 bundle ship a judge with NO interpreter while
     # `--require-bundle` reported success — the failure would surface as a runtime "no interpreter"
-    # on the Jetson instead of as a red build.
+    # on the fleet host instead of as a red build.
     echo "release: ERROR: --require-bundle: no python runtime bundled, but the $ARTIFACT_SLUG bundle" >&2
     echo "         carries hunch.pyz and must run it without the host's python3 (#516)." >&2
     echo "         Pass --python-runtime <pinned install_only tarball>." >&2

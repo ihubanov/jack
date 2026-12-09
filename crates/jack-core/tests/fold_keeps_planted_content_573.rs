@@ -1,6 +1,6 @@
 //! #573 slice 2: a fold that drops history must leave what it dropped still reachable.
 //!
-//! Measured on the Jetson, build `e41acc28` (main after !1425), `JACK_CONTEXT_WINDOW=60000`:
+//! Measured on the fleet host, build `e41acc28` (main after !1425), `JACK_CONTEXT_WINDOW=60000`:
 //! a session planted a key, drove thirteen 20k-line tool rounds across the 20000-token trigger,
 //! and folded repeatedly —
 //!

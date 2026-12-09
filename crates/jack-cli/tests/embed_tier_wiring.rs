@@ -185,7 +185,7 @@ server.serve_forever()
 ///
 /// #644: the old `fn scratch` removed the directory only at the END of a passing test — a failed
 /// assertion (or any `panic!` before that last line) left a ~795 MB `jack227-*` dir behind carrying
-/// a copy of the embed model. On the Jetson `/tmp` IS the root filesystem, so hundreds of those
+/// a copy of the embed model. On the fleet host `/tmp` IS the root filesystem, so hundreds of those
 /// filled it. The directory is now owned by a guard whose `Drop` runs during unwinding too, and the
 /// same guard owns every spawned `Child`, so a panicking test leaves neither a directory nor an
 /// orphaned process behind.
@@ -905,7 +905,7 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
 /// The first Jack starts the node and its local `gpu` tier, which the sentinel records. A second
 /// Jack then attaches to that SAME node with a remote endpoint configured. The adopt path is the
 /// defect: it re-exported the node's recorded local URL over the operator's choice, so two live
-/// sessions held connections to `127.0.0.1:42351` while their environment named the Jetson
+/// sessions held connections to `127.0.0.1:42351` while their environment named the fleet host
 /// embedder. The log is the witness because the adopted/kept decision is exactly what it prints:
 /// before #489 the second Jack says "joined the running SAGE node's embedding tier gpu at <local>";
 /// after it, "keeping the configured embedding tier at <remote>".

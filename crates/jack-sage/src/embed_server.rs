@@ -39,13 +39,13 @@
 //! ## The order is REMOTE first (#475)
 //!
 //! #227 shipped **local GPU → local CPU → configured remote**. #475 inverts the remote: when the
-//! operator configured one it is the **first** candidate, because the Jetson's gte embedder is
+//! operator configured one it is the **first** candidate, because the fleet host's gte embedder is
 //! faster than this laptop's GPU and the laptop card is wanted for SAGE's judge later. The local
 //! tier is the **automatic fallback**, taken when the remote is unreachable, answers the wrong
 //! width, or misses the bounded probe deadline ([`crate::embed_tier::PROBE_TIMEOUT`]) — a *slow*
 //! remote is a failed remote, so a wedged endpoint cannot hang the node start.
 //!
-//! Interchangeability is measured, not assumed: the Jetson serves
+//! Interchangeability is measured, not assumed: the fleet host serves
 //! `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and the laptop `gte-Qwen2-1.5B-instruct`, both answering
 //! 1536-dim vectors at cosine 0.999+ against each other (#475 notes 24991/25004), so both are
 //! mapped to ONE canonical namespace (`jack_dynmem::canonical_namespace`) and the producing
@@ -97,7 +97,7 @@ pub const CPU_LAYERS: &str = "0";
 /// the recall queries and memory statements this server embeds. A longer input is **truncated**
 /// to this many tokens by `llama-server` (it logs `truncated = N`); it is never silently widened.
 ///
-/// Measured on the Jetson (2026-11-03, pinned `gte-Qwen2-1.5B-instruct-Q8_0`, CPU `-ngl 0`):
+/// Measured on the fleet host (2026-11-03, pinned `gte-Qwen2-1.5B-instruct-Q8_0`, CPU `-ngl 0`):
 /// 2048→512 with the batch pinned reclaimed ~47 MB of resident memory on a build without the
 /// ARM weight-repack copy. With `--repack` on (the ARM default) that 1.5 GB copy dominates and
 /// the delta is inside run-to-run noise — the ~2 GB floor is the Q8_0 weights themselves.

@@ -523,10 +523,10 @@ mod tests {
     /// The parsed origin is what the pin record is looked up by, so a path must not leak into it.
     #[test]
     fn https_urls_parse_to_an_origin_without_their_path() {
-        let url = parse_url("https://jetson:45245/v1/memory/query?x=1").unwrap();
+        let url = parse_url("https://fleet:45245/v1/memory/query?x=1").unwrap();
         assert!(url.tls);
         assert_eq!(url.port, 45245);
-        assert_eq!(url.origin, "https://jetson:45245");
+        assert_eq!(url.origin, "https://fleet:45245");
         assert_eq!(url.path, "/v1/memory/query?x=1");
 
         let local = parse_url("http://127.0.0.1:37607/v1/memory/query").unwrap();

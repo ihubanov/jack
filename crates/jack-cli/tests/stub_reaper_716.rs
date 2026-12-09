@@ -1,7 +1,7 @@
 //! #716: a stand-in spawned through [`common::StubChild`] must not outlive the scope that owns it,
 //! on the PASSING path or on a PANIC.
 //!
-//! The leak this pins was measured on the Jetson: 29 python stand-ins from #436 fixture runs,
+//! The leak this pins was measured on the fleet host: 29 python stand-ins from #436 fixture runs,
 //! reparented to init, nine to ten hours old, each still holding its port. Their tests returned a
 //! bare `Child` in a local, so nothing tied the stub to a teardown path — and on a panic not even
 //! the rest of the test body ran. The guard's `Drop` is what covers the second case, because

@@ -93,7 +93,7 @@ pub(crate) fn refusal_for(path: &Path, workspace_root: &Path) -> Option<String> 
     Some(format!(
         "<tool_use_error>refusing to modify a GENERATED file: {} is produced by `{script}`, \
          not written by hand (#460). Run that script (in a full `--workspace --all-features` \
-         build — on the Jetson, or from the CI job's artifact) and commit its output. If you \
+         build — on the fleet host, or from the CI job's artifact) and commit its output. If you \
          cannot run it, stop and ask the operator: do not hand-apply the expected diff, even \
          when it is byte-identical.</tool_use_error>",
         rel.display()

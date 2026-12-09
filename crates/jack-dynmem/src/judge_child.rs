@@ -629,9 +629,9 @@ pub(crate) fn inherited_backend_env(
 ///
 /// The in-tree measured cold tail is **18.6 s** (`COLD_TAIL_MEASURED_MS` below;
 /// `docs/spec/sage/sage-memory-gate.md` §2.2, one judge call on a fresh create+load), with a
-/// further **5.5-7.4 s** observed for a cold child over an unloaded model on the Jetson
+/// further **5.5-7.4 s** observed for a cold child over an unloaded model on the fleet host
 /// (2026-11-14, the real `hunch.pyz`). #735 then measured cold starts of **26-118 s** on a
-/// laptop-class CPU and on tonight's Jetson node — far past the 20 s the two timers used to grant.
+/// laptop-class CPU and on tonight's fleet host node — far past the 20 s the two timers used to grant.
 /// A legitimate 25 s cold judge was therefore cut at 20 s and reported as `JudgeUnreachable`.
 ///
 /// 60 s clears every measured cold number with headroom, including the upper end of the #735 range
@@ -657,7 +657,7 @@ pub const JUDGE_COLD_WINDOW_MS: u64 = 60_000;
 /// startup: the child process starting *and* the model's first (possibly cold-loaded) reply. The
 /// measured tail for that window is **18.6 s** — `docs/spec/sage/sage-memory-gate.md` §2.2, one
 /// judge call on a fresh create+load — and it is **5.5-7.4 s** for a cold child over an unloaded
-/// model on the Jetson (2026-11-14, the real `hunch.pyz`), against **1.0-1.7 s** warm.
+/// model on the fleet host (2026-11-14, the real `hunch.pyz`), against **1.0-1.7 s** warm.
 ///
 /// The former 10 s was below every one of those cold numbers but the 3.4 s idle startup, so it cut
 /// the first judgement of a session while the caller had already granted more: the session's first
@@ -3098,7 +3098,7 @@ done"#
     /// The **measured cold tail** a cold child's first answer must be allowed to finish in (#569).
     ///
     /// `docs/spec/sage/sage-memory-gate.md` §2.2 records 18.6 s for one judge call on a fresh
-    /// create+load; the Jetson measured 5.5-7.4 s for a cold child over an unloaded model on
+    /// create+load; the fleet host measured 5.5-7.4 s for a cold child over an unloaded model on
     /// 2026-11-14, against 1.0-1.7 s warm. The largest recorded number is the one that binds, so
     /// this constant is the 18.6 s tail rather than the journal's lower observations.
     const COLD_TAIL_MEASURED_MS: u64 = 18_600;

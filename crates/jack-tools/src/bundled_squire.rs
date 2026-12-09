@@ -1,10 +1,10 @@
 //! The bundled browser host: Squire started by Jack, on Jack's own machine (#555).
 //!
 //! **This is the default, and the correction that put it here matters.** An earlier draft of §7 said
-//! the browser lived on the Jetson and the laptop only sent requests. That is backwards for the
+//! the browser lived on the fleet host and the laptop only sent requests. That is backwards for the
 //! product: WebSearch must work on any machine Jack runs on, with no tunnel, no second host and no
 //! configuration. So the default is a Squire that Jack **starts itself**, on the machine Jack runs
-//! on. A remote Squire is an *option* ([`crate::websearch::SETTING`]), and our Jetson is only the
+//! on. A remote Squire is an *option* ([`crate::websearch::SETTING`]), and our fleet host is only the
 //! live test host that exercises it.
 //!
 //! ## Why a child process and not an in-process browser

@@ -217,7 +217,7 @@ pub fn write_executable_with_guard<T>(
 ///
 /// The #436 fixtures used to return a bare `Child`, which left the stub alive on every path that
 /// did not reach an explicit teardown — most importantly a PANIC, where no `Drop` in the test body
-/// runs but this type's does, because unwinding drops locals. On the Jetson that accumulated 29
+/// runs but this type's does, because unwinding drops locals. On the fleet host that accumulated 29
 /// `remote-embedder`/`sage-gui serve`/`answering-ollama` stubs orphaned under init, each holding a
 /// port for tens of hours.
 ///

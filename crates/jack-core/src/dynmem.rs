@@ -147,7 +147,7 @@ pub fn max_output_tokens_from_env() -> Option<u32> {
 
 /// The §5.1 threshold as a **percentage of the effective window** (#573).
 ///
-/// The absolute form (`effective − 13_000`) is unusable for this call site: at the Jetson's pinned
+/// The absolute form (`effective − 13_000`) is unusable for this call site: at the fleet host's pinned
 /// 60k window it yields 7k, and at 32k it goes **negative**, which would fold a fresh session on
 /// its first turn and destroy the "byte-identical below the budget" invariant. The percentage form
 /// is a sanctioned §5.1 tuning knob and scales sanely at every window size.
@@ -2879,10 +2879,10 @@ mod tests {
         );
     }
 
-    /// The Jetson's pinned window: 60k gives a 20k trigger, still above the 15k tail, so it is
+    /// The fleet host's pinned window: 60k gives a 20k trigger, still above the 15k tail, so it is
     /// adopted rather than falling back.
     #[test]
-    fn the_jetson_window_adopts_a_trigger_it_can_actually_satisfy() {
+    fn the_fleet_window_adopts_a_trigger_it_can_actually_satisfy() {
         let limits = fold_limits_with_threshold(60_000, 32_000);
         assert_eq!(limits.budget, 20_000, "50% of the effective 40k window");
         assert_eq!(limits.tail_token_cap, 15_000);

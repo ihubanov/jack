@@ -1577,7 +1577,7 @@ test:
   # #884 — ONE RUN, ONE VERDICT. `cargo test --workspace --features jack-tui/tui,jack-cli/tui`
   # above IS the run: under that union feature set it executes every target in the workspace
   # exactly once — the pty and startup gates, the sharded transport targets, the provider and judge
-  # suites, and the `jack` bin's own unit tests. Verified on the Jetson against this branch, not
+  # suites, and the `jack` bin's own unit tests. Verified on the fleet host against this branch, not
   # assumed: that command reports `running 204 tests` for `tui_pty`. The old `test` job ran the
   # same file at 0 tests, because it passed only `jack-tui/tui` — jack-CLI's own `tui` feature was
   # absent, so the target compiled to nothing and these gates lived solely in `feature-tui`.
@@ -1622,7 +1622,7 @@ test:
       #     grep -cE '^#\[test\]' crates/jack-cli/tests/tui_pty.rs   # 146 defined, 1 `#[ignore]`d
       # The floor guards the summary's `N passed`, so it counts what libtest EXECUTED: 146 test fns
       # minus the one `#[ignore]`d row is 145. (`process_is_gone` at tui_pty.rs:9965 is a helper.)
-      # Observed on this branch under the union feature set, Jetson: `203 passed; 1 ignored`. It
+      # Observed on this branch under the union feature set, fleet host: `203 passed; 1 ignored`. It
       # is HIGHER than on main because the union also enables jack-cli's own `tui`, which main's
       # `test` job never passed — so the 145 floor is now conservative rather than tight, and 145
       # (not 203) is kept so a partial cfg change cannot red on a number main itself never ran.
@@ -3318,7 +3318,7 @@ windows-msvc-check:
     # `mingw-w64`'s `gcc` rather than `clang-cl`: it is a plain apt package (no MSVC install), and
     # cc-rs already treats a set `CC_<target>` as authoritative and stops reaching for a toolchain
     # of its own. `llvm-ar` rather than the mingw `ar` because cc-rs drives the archiver with MSVC
-    # syntax (`-out:`, `-nologo`), which GNU ar rejects — proven both ways on the Jetson before
+    # syntax (`-out:`, `-nologo`), which GNU ar rejects — proven both ways on the fleet host before
     # either was written here.
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 llvm
     - |
@@ -4856,7 +4856,7 @@ build:
 # chain — the sha256sum below, release.sh's re-verify, install.sh's PYTHON_RUNTIME_STAGED_SHA256 —
 # proves BYTES-IDENTITY of a downloaded file. None asks whether that ELF can run on the CPU it ships
 # to. An arm64 bundle holding the x86_64 interpreter would verify green, satisfy install.sh's `-x`
-# test, and die on the Jetson at the first Hunch call with "Exec format error". So the interpreter is
+# test, and die on the fleet host at the first Hunch call with "Exec format error". So the interpreter is
 # pinned PER ARCH in bundle.lock (PYTHON_RUNTIME_ARM64_*), selected by build target, and the
 # `bundle-smoke-arm64` gate below installs the tarball and runs the judge on the bundled interpreter
 # NATIVELY — the one check the emulated `build` structurally cannot make.
@@ -4967,7 +4967,7 @@ build-arm64:
 # BUNDLE'S OWN pinned interpreter. `bundle-smoke.sh` runs the tarball's own install.sh under `env -i`
 # with a PATH that carries no python3, then the TARBALL'S OWN ops/bundle-health-check.sh — whose
 # judge step execs python/bin/python3. On a native arm64 host a wrong-arch interpreter goes RED here
-# instead of on a user's Jetson, which is the failure mode the emulated `build` physically cannot see.
+# instead of on a user's fleet host, which is the failure mode the emulated `build` physically cannot see.
 bundle-smoke-arm64:
   image: arm64v8/rust:1-bookworm
   stage: build

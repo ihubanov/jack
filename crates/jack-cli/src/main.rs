@@ -1285,7 +1285,7 @@ enum SageCommand {
 enum SageRemoteCommand {
     /// Pin a remote node's TLS identity, after showing its fingerprint
     Add {
-        /// The node's origin, e.g. `https://jetson:45245`
+        /// The node's origin, e.g. `https://fleet:45245`
         #[arg(long)]
         url: String,
         /// Confirm the fingerprint and write the pin

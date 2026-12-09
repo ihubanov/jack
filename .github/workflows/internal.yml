@@ -9,14 +9,14 @@
 #
 # RUNNERS. Hosted-runner minutes are blocked on billing, so every job targets a self-hosted
 # runner the operator registers:
-#   [self-hosted, linux, ARM64]   the Jetson   - every job except the .macos-job twins
+#   [self-hosted, linux, ARM64]   the fleet host   - every job except the .macos-job twins
 #   [self-hosted, macOS, ARM64]   the mac mini - the .macos-job twins ONLY
 # There is no `container:` block: a self-hosted runner ignores GitLab's `image:`, and many
 # jobs need host state (the built binary, a PTY, docker, the git tree). Each job's comment
 # names its toolchain need; the hosts are PROVISIONED and the jobs now run.
 #
 # X86_64 EMULATION IS A HOST FACT, NOT A STEP. `build` emits x86_64 on purpose and the jobs
-# after it EXEC that binary on an ARM64 Jetson, so the host carries a qemu-x86_64 binfmt handler,
+# after it EXEC that binary on an ARM64 fleet host, so the host carries a qemu-x86_64 binfmt handler,
 # provisioned once by hand (`sudo apt-get install -y qemu-user-static`); ops/ci-runner-env.sh only
 # CHECKS for it. See docs/ci/709-x86_64-emulation-prerequisite.md.
 #
@@ -1468,7 +1468,7 @@ jobs:
     #
     # #709 TOOLCHAIN SELECTION. On GitLab this job ran in a `rust:1.86-bookworm` CONTAINER, so the
     # compiler was pinned for free. A self-hosted runner ignores `image:` (header, line 14) and runs
-    # the HOST's default rustc — on the Jetson that is `stable` (1.100.x) — so the gate below
+    # the HOST's default rustc — on the fleet host that is `stable` (1.100.x) — so the gate below
     # asserted 1.86 against 1.100 and failed on every run. Nothing was wrong with the gate; the
     # selection it silently relied on was missing. It is now explicit and un-loseable: job-level
     # `RUSTUP_TOOLCHAIN` (an env var, so it applies to every step and cannot be dropped by a later
@@ -1583,7 +1583,7 @@ jobs:
 
   msrv-tightness:
     # GitLab stage `test`. Needs on the host: rustup toolchain 1.85 (one below the pin, to prove
-    # 1.86 is the MINIMUM). The jetson has no 1.85, so this job INSTALLS it itself idempotently — see
+    # 1.86 is the MINIMUM). The fleet has no 1.85, so this job INSTALLS it itself idempotently — see
     # the select step. No host-side action is needed.
     #
     # #709 TOOLCHAIN SELECTION, same defect and same remedy as `msrv-floor` (read the note there).
@@ -3182,7 +3182,7 @@ jobs:
     # GitLab stage `build`. Needs on the host: rustup target x86_64-unknown-linux-musl, zig +
     # cargo-zigbuild, curl, sha256sum.
     #
-    # #709 item 3: the artifact stays x86_64-unknown-linux-musl, but the runner is an ARM64 Jetson
+    # #709 item 3: the artifact stays x86_64-unknown-linux-musl, but the runner is an ARM64 fleet host
     # and the native `musl-gcc` REJECTS `-m64`, so a plain native build cannot produce it. GitLab
     # escaped this by pinning an amd64 image and paying full emulation; with no container here the
     # equivalent is to CROSS-COMPILE: cargo-zigbuild drives zig's `cc`, which knows every triple,

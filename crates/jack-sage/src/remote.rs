@@ -4,7 +4,7 @@
 //! # Why this exists
 //!
 //! `sage_node::owns_url` admits a `JACK_SAGE_URL` only when a **live local sentinel** records that
-//! exact loopback address, so a node on the Jetson is refused by design (#207). That refusal is
+//! exact loopback address, so a node on the fleet host is refused by design (#207). That refusal is
 //! correct and stays: a URL alone must never be authority to read a brain. What was missing is a way
 //! for the operator to say *which* remote node is theirs, once, and have every later attach prove it.
 //!
@@ -871,33 +871,33 @@ mod tests {
     #[test]
     fn origin_normalisation_compares_the_same_tuple() {
         assert_eq!(
-            normalise_origin("https://Jetson:45245"),
-            "https://jetson:45245"
+            normalise_origin("https://fleet host:45245"),
+            "https://fleet:45245"
         );
         assert_eq!(
-            normalise_origin("https://jetson:45245/"),
-            "https://jetson:45245"
+            normalise_origin("https://fleet:45245/"),
+            "https://fleet:45245"
         );
         assert_eq!(
-            normalise_origin("https://jetson:45245/v1/memory/query"),
-            "https://jetson:45245"
+            normalise_origin("https://fleet:45245/v1/memory/query"),
+            "https://fleet:45245"
         );
-        assert_eq!(normalise_origin("HTTPS://jetson:443"), "https://jetson:443");
-        assert_eq!(normalise_origin("https://jetson"), "https://jetson:443");
-        assert_eq!(normalise_origin("http://jetson"), "http://jetson:80");
+        assert_eq!(normalise_origin("HTTPS://fleet:443"), "https://fleet:443");
+        assert_eq!(normalise_origin("https://fleet"), "https://fleet:443");
+        assert_eq!(normalise_origin("http://fleet"), "http://fleet:80");
     }
 
     #[test]
     fn a_different_address_is_a_different_claim() {
         let pin = RemotePin {
-            url: "https://jetson:45245".to_string(),
+            url: "https://fleet:45245".to_string(),
             pin_sha256: "ab".repeat(32),
             spki_der_hex: String::new(),
             added_at: 0,
         };
-        assert!(pin.matches_origin("https://jetson:45245"));
-        assert!(pin.matches_origin("https://JETSON:45245/v1/x"));
-        assert!(!pin.matches_origin("https://jetson:9999"));
+        assert!(pin.matches_origin("https://fleet:45245"));
+        assert!(pin.matches_origin("https://FLEET:45245/v1/x"));
+        assert!(!pin.matches_origin("https://fleet:9999"));
         assert!(!pin.matches_origin("https://other-host:45245"));
     }
 
@@ -922,10 +922,10 @@ mod tests {
         ];
         for verdict in cases {
             let text = verdict
-                .refusal("https://jetson:45245")
+                .refusal("https://fleet:45245")
                 .expect("must be refused");
             assert!(
-                text.contains("https://jetson:45245"),
+                text.contains("https://fleet:45245"),
                 "refusal must name the address: {text}"
             );
             assert!(!verdict.is_admitted());
@@ -938,14 +938,14 @@ mod tests {
     fn no_pin_record_means_not_opted_in() {
         let dir = temp_home("nopin");
         assert_eq!(read_pin(&dir).unwrap(), None);
-        assert_eq!(verify("https://jetson:45245", &dir), RemoteVerdict::NoPin);
+        assert_eq!(verify("https://fleet:45245", &dir), RemoteVerdict::NoPin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_plaintext_url_is_refused_before_any_pin_lookup() {
         let dir = temp_home("plaintext");
-        assert_eq!(verify("http://jetson:37607", &dir), RemoteVerdict::NotTls);
+        assert_eq!(verify("http://fleet:37607", &dir), RemoteVerdict::NotTls);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -955,7 +955,7 @@ mod tests {
         std::fs::write(record_path(&dir), b"{ not json").unwrap();
         assert!(read_pin(&dir).is_err());
         assert!(matches!(
-            verify("https://jetson:45245", &dir),
+            verify("https://fleet:45245", &dir),
             RemoteVerdict::BadRecord { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -965,7 +965,7 @@ mod tests {
     fn a_pin_round_trips_and_clears() {
         let dir = temp_home("roundtrip");
         let pin = RemotePin {
-            url: "https://jetson:45245".to_string(),
+            url: "https://fleet:45245".to_string(),
             pin_sha256: "cd".repeat(32),
             spki_der_hex: "300102".to_string(),
             added_at: 1,
@@ -1005,8 +1005,8 @@ mod tests {
     #[test]
     fn the_data_plane_config_fails_closed_without_a_pin() {
         let dir = temp_home("dataclosed");
-        let err = tls_config_for("https://jetson:45245", &dir).unwrap_err();
-        assert!(err.contains("https://jetson:45245"), "{err}");
+        let err = tls_config_for("https://fleet:45245", &dir).unwrap_err();
+        assert!(err.contains("https://fleet:45245"), "{err}");
         assert!(err.contains("no pinned node identity"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

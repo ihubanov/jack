@@ -1,7 +1,7 @@
 //! #505 — the local reranker install is INDEPENDENT of the local embedder install.
 //!
 //! Observed: a fresh-prefix / fresh-HOME run with the laptop config `JACK_EMBED_LOCAL=skip`
-//! (Jetson embeddings, local reranker) installed NO reranker at all — no GGUF, no engines, no
+//! (fleet host embeddings, local reranker) installed NO reranker at all — no GGUF, no engines, no
 //! CUDA fetch. The reranker block was nested inside the embedder branch, so it only ran after
 //! the embedder GGUF verified. Anyone on a remote embedder therefore got no GPU reranker.
 //!

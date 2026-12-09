@@ -157,7 +157,7 @@ while True:
 "#;
 
 /// A stub node under a guard, so neither a failing assertion nor a panic leaves a listener behind
-/// (#716 measured 29 such leaks on the Jetson).
+/// (#716 measured 29 such leaks on the fleet host).
 struct StubNode {
     child: Child,
     pid: u64,
