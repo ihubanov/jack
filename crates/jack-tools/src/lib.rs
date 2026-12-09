@@ -682,7 +682,7 @@ pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
 pub use home::{expand_tilde, expand_tilde_in, home_dir};
-pub use ledger::{new_ledger, ReadLedger};
+pub use ledger::{new_ledger, session_ledger, License, ReadLedger};
 pub use mcp_resources::{
     resources_tool_set, ListMcpResources, McpResourceContent, McpResourceEntry, McpResourceServers,
     ReadMcpResource, ResourcePayload, LIST_MCP_RESOURCES_DESCRIPTION, LIST_MCP_RESOURCES_TOOL_NAME,
@@ -742,7 +742,11 @@ pub fn default_set_with_history_in(
     history: Option<Arc<SessionHistory>>,
     env: &description::DescriptionEnv,
 ) -> ToolSet {
-    let ledger = ledger::new_ledger();
+    // #780 note 44197: the SESSION's read ledger, not a fresh one. A set is rebuilt (a spawned
+    // child's, a `/resume`, a re-registration), and a fresh ledger each time made the file the
+    // session had just read unread again — the re-read loop by another route. A fresh PROCESS
+    // (a test binary, `--invoke-tool`) still starts empty, which the spec's §6 relies on.
+    let ledger = ledger::session_ledger();
     // #680: ONE created-path set for the whole session, shared by every tool that can observe a
     // write (`Bash`, `Write`, `Edit`, `NotebookEdit`) and by the two tools that read it back
     // (`Read`, `Grep`). The gate starts CLOSED here because a default set is built before a
@@ -887,6 +891,52 @@ mod tests {
         let out = tool.call(serde_json::json!({ "text": "hi" }), &ctx()).await;
         assert_eq!(out, Outcome::ok("c1:hi"));
         assert!(set.get("nope").is_none());
+    }
+
+    /// #780 note 44197: a set is REBUILT in the life of one session (a spawned child, a
+    /// re-registration, `/resume`). While the ledger lived on the tools, the rebuild handed `Edit`
+    /// an empty one and a file read a moment earlier was refused `File has not been read yet` —
+    /// the same re-read loop as a fold, by a different route. Both sets must share one ledger.
+    #[tokio::test]
+    async fn a_read_licenses_an_edit_through_a_rebuilt_set() {
+        let dir = std::env::temp_dir().join(format!("jack-rebuilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let file = dir.join("f.md");
+        std::fs::write(&file, "present\n").expect("write");
+        let path = file.display().to_string();
+
+        let first = default_set();
+        let second = default_set();
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "rebuilt".into(),
+            ..ctx()
+        };
+
+        let read = first.get("Read").expect("Read is registered");
+        assert!(matches!(
+            read.call(serde_json::json!({ "file_path": &path }), &ctx)
+                .await,
+            Outcome::Ok { .. }
+        ));
+
+        // The OTHER set — as if the tool set had been rebuilt after the read.
+        let edit = second.get("Edit").expect("Edit is registered");
+        let out = edit
+            .call(
+                serde_json::json!({ "file_path": &path, "old_string": "present", "new_string": "changed" }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "a read must license an edit through a rebuilt set, got {out:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed\n");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

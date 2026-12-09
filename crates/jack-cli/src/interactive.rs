@@ -1693,28 +1693,6 @@ pub async fn run_interactive(
     if let Some(journal) = graph_journal.as_ref() {
         set.register_with_journal(journal.clone());
     }
-    // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
-    // capture talk through the same client.
-    let sage_surface = crate::sage::session_surface();
-    crate::sage::register_with(&mut set, sage_surface.clone());
-    // #680: same withholding as the `--print` launcher, from the same session surface.
-    let withheld = crate::surface::withhold_unavailable_backends(
-        &mut set,
-        sage_surface.is_live(),
-        jack_tools::availability::websearch_backend_available(),
-    );
-    for (name, reason) in withheld {
-        jack_provider::debug::log(&format!("tool withheld (#680): {name} — {reason}"));
-    }
-    // #697: same launch notice as `--print`, but the TUI owns the screen — a line written to
-    // stderr here would land on the composer row, so it goes to the debug log.
-    if let Some(line) = crate::sage::memory_tier_notice() {
-        jack_provider::debug::log(&line);
-    }
-    // #726: the memory switch takes the same route for the same reason — the TUI owns the screen.
-    if let Some(line) = jack_config::memory_mode_notice() {
-        jack_provider::debug::log(&line);
-    }
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
@@ -1760,22 +1738,6 @@ pub async fn run_interactive(
     // to the DEBUG SINK, which nobody reads before a turn runs. The Hunch spawn further down stays
     // on the path — the deferred selector is armed from its transport, so the tool surface the
     // first request advertises needs it resolved first.
-    let setup_overlap = jack_config::session_setup_overlap_from_env();
-    let deferred_notices = crate::startup_overlap::DeferredNotices::start(setup_overlap, || {
-        [
-            crate::sage::startup_notice(),
-            crate::sage::review_notice(),
-            crate::sage_node::first_setup_notice(),
-            crate::sage_node::embed_notice(),
-            crate::sage_node::rerank_notice(),
-            // #436 S3: an ENABLED gate whose judge did not start would otherwise commit facts
-            // unjudged in silence. `None` whenever the gate is off or the judge is healthy.
-            crate::sage_node::judge_notice(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    });
     // #431: the `Monitor` tool. `default_set` registers it UNWIRED (advertised, but every call
     // refused) because the sink that turns a script's output into a wake belongs to a session;
     // this is that sink. The registration sits BEFORE the `--disallowed-tools` removal below, so
@@ -2226,9 +2188,11 @@ pub async fn run_interactive(
             ui.splash_start();
             // The startup frames come from here, not from the turn loop: the loop is entered long
             // after this and only ticks while a turn is live, while the animation belongs to the
-            // LOAD that runs between this frame and `set_input_live`. The task is self-terminating —
-            // it exits as soon as `splash_loaded` clears the flag — so nothing has to hold a handle,
-            // and an idle session afterwards runs no timer at all.
+            // LOAD between this frame and `splash_loaded`. #881 does not shorten that load — the
+            // composer simply goes live partway through it — so the task runs on across
+            // `set_input_live` and exits only when the load is actually over. It is
+            // self-terminating, so nothing has to hold a handle, and an idle session afterwards
+            // runs no timer at all.
             let ui_frames = Arc::clone(&ui);
             tokio::spawn(async move {
                 let mut step = tokio::time::interval(std::time::Duration::from_millis(
@@ -2244,950 +2208,6 @@ pub async fn run_interactive(
             });
         }
     }
-
-    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
-    // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
-    let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
-    // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
-    let mut config_eager: Vec<String> = Vec::new();
-    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
-        None => (Vec::new(), Vec::new(), Vec::new()),
-        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok(connected) => {
-                config_eager.extend(crate::turn::config_eager_specs(cfg));
-                mcp_sessions.extend(connected.sessions);
-                (connected.tools, connected.defs, connected.instructions)
-            }
-            Err(msg) => {
-                eprintln!("error: --mcp-config: {msg}");
-                return ExitCode::from(1);
-            }
-        },
-    };
-    // #315: the built-in roster, resolved from the settings layers read above (local → project →
-    // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
-    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
-    let mut builtin_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
-    match crate::builtin_mcp::setting(&settings_layers) {
-        crate::builtin_mcp::Setting::Disabled => {}
-        crate::builtin_mcp::Setting::Overridden(entry) => {
-            let mut servers = serde_json::Map::new();
-            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
-            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
-            match crate::turn::connect_mcp_servers(&cfg).await {
-                Ok(connected) => {
-                    // #694: a settings-level squire entry honours the same `"eager": true` key.
-                    config_eager.extend(crate::turn::config_eager_specs(&cfg));
-                    mcp_tools.extend(connected.tools);
-                    mcp_defs.extend(connected.defs);
-                    mcp_instructions.extend(connected.instructions);
-                    mcp_sessions.extend(connected.sessions);
-                }
-                Err(msg) => {
-                    eprintln!("error: mcpServers.squire: {msg}");
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        crate::builtin_mcp::Setting::Default => {
-            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
-            builtin_defs = lazy.defs().to_vec();
-            builtin_mcp = Some(lazy);
-        }
-    }
-    // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
-    crate::surface::without_removed(&mut mcp_defs, denied.removed());
-    crate::surface::without_removed(&mut builtin_defs, denied.removed());
-    // #431: the MCP resource tools, present only when a server actually connected. Registered into
-    // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
-    // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
-    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
-    tools.extend(builtin_defs.iter().cloned());
-    tools.extend(mcp_defs.iter().cloned());
-    // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
-    // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
-    // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
-    // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
-    // Hunch child instead of one per site.
-    let judges = jack_dynmem::SessionJudge::resolve(
-        jack_dynmem::judge_config(),
-        jack_dynmem::JudgeProvision::from_env(),
-        Some(model.as_str()),
-        jack_dynmem::sink(),
-    );
-    // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
-    // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
-    if let Some(reason) = judges.unavailable_reason() {
-        crate::sage_node::hunch_unavailable_notice(reason);
-    }
-    // #764: fill the `WatchOutput` judge slot taken at registration (it is empty only until here).
-    // Same transport as every other judge, and one `Arc` clone of it: the slot is what the tool
-    // already holds, so a watcher armed on any later turn is judged.
-    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
-        judges.transport(),
-    )));
-    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
-    // #696 item 1: attach the session's output observer to the `Bash` this set already holds — the
-    // same wiring as the `-p`/held path, through the shared slot so `Bash` keeps its #680 ledger.
-    // Off unless `JACK_BASH_OBSERVE` is truthy; an unfilled slot means every look is `Continue`.
-    if jack_config::bash_observe_from_env() {
-        set.set_output_observer(Arc::new(crate::observe_hunch::HunchObserver::new(
-            judges.transport(),
-        )));
-    }
-    // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
-    set.disallow(denied.removed());
-    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
-    // #431: the re-advertise already emitted everything registered in the set — including the MCP
-    // resource tools — so the vectors are re-appended without re-adding a name the request carries.
-    crate::surface::extend_absent(&mut tools, mcp_defs);
-    crate::surface::extend_absent(&mut tools, builtin_defs);
-    // #315: the built-in squire roster is only known once its server has started, so the
-    // deferred catalogue is widened from it at the top of each later turn.
-    if let Some(lazy) = &builtin_mcp {
-        selector.with_live_roster(Arc::clone(lazy) as Arc<dyn crate::deferred::LiveRoster>);
-    }
-    // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
-    // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
-    // tools the request does not carry (a default build has no `Grep`).
-    crate::deferred::sync_catalogue(&selector, &tools);
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
-
-    let mut agent_config = AgentConfig {
-        // Cloned, not moved: the `prompt` hook transport below names this same resolved model
-        // (#572 §5), and it is built after this struct.
-        model: model.clone(),
-        max_turns: None,
-        ..Default::default()
-    };
-    // #167: the resolved `--effort` level (default `high`) rides to the provider as
-    // `output_config.effort` on the interactive path too — same value the TUI could read back.
-    agent_config.effort = Some(effort.to_string());
-    // #220: the lead is the session's MAIN thread; the fold's per-thread caches key to it. The one
-    // `Agent` is reused across turns, so the stable prefix survives between folds within a session.
-    agent_config.session_id = Some(plan.id.clone());
-    // #220 slice 4: session-scoped recall by default (two sessions in one cwd/store never recall
-    // each other); `JACK_DYNMEM_SCOPE=project` opts back into whole-cwd recall.
-    agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
-    // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
-    // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
-    agent_config.context_window = jack_core::dynmem::context_window_from_env();
-    // #680 Lever A: the output token cap, when the deployment declares it
-    // (`JACK_MAX_OUTPUT_TOKENS`); absent, the shipped `DEFAULT_MAX_TOKENS` stands. Resolved once
-    // here for the same reason the window is: it is the `max_tokens` sent on every request AND
-    // the reservation the fold's engagement ruler is computed against.
-    agent_config.max_tokens =
-        jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
-    // #680 Lever B: the per-round thinking policy, when the deployment declares it
-    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
-    // what it was before the policy existed. Resolved once per run, like the window above.
-    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
-    // #431 (T2-5): hand the renderer the SAME declared window so the live status row can paint the
-    // payload's `context_window.used_percentage`. Undeclared ⇒ `None`: the shipped 200k default is
-    // a fold assumption, not a measurement (provenance #385), so the row paints no percentage
-    // rather than one derived from an unmeasured window.
-    ui.set_context_window(agent_config.context_window.map(|window| window as u64));
-    // §11.5 auto-dispatch (#303 S1/#390): the trial settings file can pin the enforcement gate
-    // (`autoDispatchGate`), explicit settings outranking the environment; the directive switch and
-    // the cap keep the env/default resolution. The interactive session is not headless;
-    // `--permission-mode plan` is read-only reasoning and never dispatches.
-    let mut dispatch_settings = jack_core::DispatchSettings::resolve(
-        crate::session_facts::auto_dispatch_gate(&settings_layers),
-        |key| std::env::var(key).ok(),
-    );
-    dispatch_settings.plan_mode = permission_mode == Some("plan");
-    agent_config.dispatch = dispatch_settings.clone();
-    // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
-    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
-    // runs it ON; an explicit `JACK_VERIFY_GATE=0` (or another falsy spelling) is the off switch,
-    // and an explicit `=1` from an existing launcher keeps it on.
-    let verify_settings = jack_core::VerificationSettings::from_env();
-    agent_config.verify = verify_settings.clone();
-    // #658: the same resolution the `-p` turn makes, so an interactive session and a headless run
-    // answer a malformed tool call the same way. `JACK_MALFORMED_TOOL_CALL_ROUNDS` sets the number
-    // of corrective rounds; the loop reads it from `self.config.malformed`.
-    agent_config.malformed = jack_core::malformed::MalformedSettings::from_env();
-    // #767: the interactive forward-intent re-prompt. ON by default — a session that announces
-    // "Next is the health check" and stops used to sit idle with open objectives — with
-    // `JACK_FORWARD_INTENT_CONTINUE=0` as the operator's off switch.
-    agent_config.narration = jack_core::narration::NarrationSettings::from_env();
-    // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
-    // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
-    // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
-    agent_config.resident_stats_kib = resident_stats;
-    // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
-    // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
-    // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
-    let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
-        cwd: cwd.clone(),
-        config_home: config_home.clone(),
-        layers: settings_layers.clone(),
-        model: agent_config.model.clone(),
-        extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
-        connected_mcp: mcp_instructions,
-        memory_tier: crate::sage::SageSurface::memory_tier_is_live(),
-    });
-    agent_config.system = Some(crate::session_facts::compose(
-        system,
-        system_append,
-        &facts,
-        &config_home,
-        &cwd,
-        plugin_dirs,
-    ));
-    // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
-    // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
-    agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
-    // #615: the configured language, restated at the ABSOLUTE tail of the last user message — see
-    // `session_facts::response_language`. The anchor above is the last *system* byte, read before the
-    // conversation begins; the final user message follows it and carries the recall and cue blocks
-    // on its own tail, which is the seat recency actually rewards.
-    agent_config.response_language = crate::session_facts::response_language(system, &facts);
-    // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
-    // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
-    //
-    // #295 gap 2: the same wake carries the live detached-children count to the status row. It is
-    // the SAME callback, not a second `on_change` — `TaskRegistry::on_change` REPLACES the previous
-    // callback, so installing a second one here would silently drop the report wake above and
-    // completions would stop being delivered. The registry is reached through a `Weak`: holding an
-    // `Arc` in its own callback would make the registry own itself and leak the session.
-    // #295 gap 2b: the same wake also carries the live detached children as ROWS, so the count the
-    // status row draws has a list behind it. Same callback again, for the same reason — a second
-    // `on_change` would replace this one and drop both the report wake and the count. The count is
-    // passed as the row count from the ONE registry read, so the figure and the list cannot
-    // disagree even if a child finishes between the two.
-    {
-        let wake = Arc::clone(&report_wake);
-        let tasks_weak = Arc::downgrade(&tasks);
-        let count_tx = tree_tx.clone();
-        tasks.on_change(move || {
-            if let Some(tasks) = tasks_weak.upgrade() {
-                let now = std::time::Instant::now();
-                let live: Vec<jack_tui::BackgroundTaskRow> = tasks
-                    .live_background()
-                    .iter()
-                    .map(|entry| jack_tui::BackgroundTaskRow {
-                        id: entry.id.clone(),
-                        label: entry.label().to_string(),
-                        agent_type: entry.agent_type.clone(),
-                        activity: entry.activity.clone(),
-                        status: entry.status.as_str().to_string(),
-                        // #772: name the kind, so the panel can open the right view — a shell
-                        // row is a stdout/stderr tail, an agent row the #387 agent view. The
-                        // mapping is one function, so the stamp and its test cannot drift.
-                        kind: background_row_kind(entry).to_string(),
-                        elapsed_secs: entry.elapsed_secs(now),
-                        // #772 §2: a shell row opens as a stdout/stderr tail, so it carries the
-                        // file the job already writes — the registry's own side table, the same
-                        // path `TaskOutput` reads, so the pane and the report cannot diverge. An
-                        // agent row has no such file (its view is the #387 transcript), so the
-                        // lookup comes back `None` for it.
-                        output_path: tasks.output_path(&entry.id),
-                    })
-                    .collect();
-                let _ = count_tx.send(UiEvent::BackgroundTasksChanged {
-                    count: live.len(),
-                    rows: live,
-                });
-            }
-            wake.notify_one();
-        });
-    }
-    // #306 S2: the one PRODUCTION caller of `mark_stalled`. A child that goes silent emits no
-    // lifecycle event, so the registry's wake alone can never surface a stall; a timer asks the
-    // two-clock predicate and renders each transition. The line names the cause, so "no first
-    // chunk" and "wedged mid-stream" are distinguishable in the transcript (and in `--debug`).
-    {
-        let ui = Arc::clone(&ui);
-        crate::stall_watch::spawn(Arc::clone(&tasks), move |notice| {
-            let line = notice.line();
-            jack_provider::debug::log(&line);
-            let ui = Arc::clone(&ui);
-            tokio::spawn(async move {
-                ui.emit(UiEvent::Notice {
-                    level: jack_tui::NoticeLevel::Warn,
-                    message: line,
-                })
-                .await;
-            });
-        });
-    }
-    // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
-    // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
-    // settles, drains it to give it its own turn).
-    let queued_prompts = jack_core::PromptQueue::new();
-    // #319: the per-turn UI sender, published here so the runner can stream a running tool's
-    // output into the live card. The turn loop installs the channel it creates for the turn and
-    // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
-    let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
-    // #371: the sub-agent tree's events outlive a turn BY DESIGN — a background child started in
-    // one turn finishes in another, and its row must update there (and its stop must be seen). A
-    // session-long channel, drained by whichever loop is running, keeps the listing truthful
-    // instead of frozen on "running"; the per-turn `live_output` slot stays for tool output.
-    // #431: created above the toolset, because the worktree tools' announcement rides it too.
-    // #346: one store handle for the session — the lead arms the write seam, each spawned child
-    // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
-    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
-        .with_workspace(cwd.to_string_lossy().into_owned());
-    // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
-    // here because `dynmem` itself is moved into the agent's builder far below
-    // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
-    // its state is behind `Arc`s — and the once-guard lives beside it, so a session end that
-    // fires twice still emits one line.
-    let dense_exit = std::sync::Arc::new(jack_core::dynmem::DenseExitLine::default());
-    let dense_exit_store = dynmem.clone();
-    // #801: the vectors a finished backfill parked must reach disk when the session ends. A drop
-    // guard rather than a call at the tail, because this function has a dozen early `return
-    // ExitCode` arms below (a session that will not open, an unreadable transcript, a peer that
-    // fails to bind) and a call written at the end would miss every one of them. Dropping in
-    // reverse declaration order also means it runs after the store handle is gone.
-    let _dense_flush = jack_core::dynmem::DynmemFlush::arm(dynmem.clone());
-    // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
-    // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
-    // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
-    // a plugin guard that refuses a command is never consulted.
-    // #572 §5: the interactive host asks this session's own provider and model for a
-    // `prompt` hook's verdict, exactly as `-p` does.
-    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
-        jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
-    );
-    // #572 §5: an `agent` hook runs a read-only sub-run on this session's own model and engine,
-    // exactly as `-p` does. Same seat as the prompt transport, for the same reason: this is where
-    // the provider, model, cwd, engine and trust are all still in scope.
-    let hook_agent: Arc<dyn jack_hooks::agent::AgentTransport> =
-        Arc::new(crate::hooks_agent_driver::AgentHookDriver::new(
-            provider.clone(),
-            model.clone(),
-            cwd.clone(),
-            engine.clone(),
-            trust,
-        ));
-    let hook_seam = jack_core::hooks::open_session_seam(
-        &config_home,
-        &cwd,
-        plugin_dirs,
-        &plan.id,
-        Some(hook_prompt),
-        Some(hook_agent),
-    );
-    // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
-    // toggle is a later change and is not snapshotted into the payload.
-    let hook_permission_mode = if skip_permissions || permission_mode == Some("bypassPermissions") {
-        Some("bypassPermissions".to_owned())
-    } else {
-        permission_mode.map(str::to_owned)
-    };
-    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
-    // resolves to that agent's own body and tools. Empty without the flag.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
-    // #794: the routing posture over the SAME discovery and roster the tools above resolve
-    // against. Off unless `JACK_ROUTE_ENFORCE`, and an empty catalogue when off — the control
-    // arm's request is then byte-identical to the pre-#794 one.
-    let (route_settings, route_candidates) =
-        crate::skills::route_posture(&discovered, &plugin_agents);
-    // #341: the interactive lead advertises `SendMessage`, so this path wires its runner and the
-    // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
-    // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
-    // continues, and nothing is recorded unless something can continue it.
-    let spawned = Arc::new(jack_core::SpawnedAgents::new());
-    // #609 (3): ONE cell for this session's write-set violations, shared by the lead and every
-    // graph subtask's guard, so a refusal inside a child is counted where the frame reads it.
-    let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    // #684: the session's model-time cell and its sub-agent token total, shared on the same rule as
-    // the counter above — a sub-agent's model calls happen in the child, so without these the
-    // frame's `duration_api_ms` and `usage` reported the lead alone.
-    let api_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let children_usage = Arc::new(Mutex::new(jack_core::UsageTotals::default()));
-    let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
-        provider.clone(),
-        agent_config.clone(),
-        cwd.clone(),
-        engine.clone(),
-        add_dir.to_vec(),
-        trust,
-        // The session facts the lead's own assembled prompt renders from. `ChildFactory::build`
-        // derives the sub-agent trailer's `# Environment` block from them (P-22), so an interactive
-        // child carries the same §2.11 text the lead does.
-        facts.clone(),
-        // #356: thread the session's deny decision into the child factory, so an interactive
-        // spawn inherits the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
-        denied.clone(),
-        // #491: the same session sink the lead's own `Monitor` reports through, shared with every
-        // spawned child, so a child's monitor is deposited on the same report channel and fires the
-        // same `report_wake` Notify the idle loop already selects on.
-        Some(monitor_sink.clone()),
-        reports_inbox.clone(),
-        // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
-        // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).
-        Some(hook_seam.clone()),
-        // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
-        tasks.clone(),
-        // #319 / #371: spawns feed the sub-agent tree through the SESSION-long channel, so a
-        // background child that finishes after its turn still updates its row and shows as done.
-        Some(Arc::new(AgentTreeObserver {
-            tx: tree_tx.clone(),
-        })),
-        // #346: the same handle the lead arms below — children fold against this session's store.
-        Some(dynmem.clone()),
-        // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
-        // body/tools through the child factory. The reminder below re-derives the same list.
-        plugin_agents,
-        // #744: the skill catalog names, so an `Agent` call naming a skill is redirected to the
-        // `Skill` tool rather than refused as an unknown agent type.
-        crate::skills::skill_names(&discovered),
-        // #823: the session's resolved local-build posture, so a spawned child arms the same floor
-        // — the interactive host's children are refused a build exactly as the `-p` ones are.
-        local_build_forbidden,
-        // …and inherit the operator's per-command exemptions for the same reason.
-        local_build_allow.clone(),
-        // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
-        // `Agent` tool spawned is continuable from this surface too (#341).
-        Some(Arc::clone(&spawned)),
-        // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
-        // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
-        Some(judges.transport()),
-        // #609 (3): the same counter the session reports from — the child's guard increments it.
-        Arc::clone(&write_set_violations),
-        // #684: the same two cells the session reports from — a child's model time and tokens land
-        // there, so the frame reports the run tree's totals rather than the lead's alone.
-        Arc::clone(&api_ms),
-        Arc::clone(&children_usage),
-        Box::new(SessionRunner {
-            runtime,
-            mcp: mcp_tools,
-            builtin: builtin_mcp,
-            // The SAME cell the worktree tools write (#431): one cwd for the session, so a switch
-            // made inside a turn is what every later tool call is scoped to.
-            cwd: Arc::clone(&session_cwd),
-            // #492: the SAME cell the worktree pair widens — read per call, so a checkout the
-            // session entered is scoped for every later tool call, not only the ones after a
-            // restart with `--add-dir`.
-            allowed_roots: Arc::clone(&allowed_roots),
-            live_output: Arc::clone(&live_output),
-            // #431: the same registry + INBOX channel a background subagent reports through, so a
-            // finished shell job wakes this lead exactly like a finished teammate.
-            background: Some(Arc::new(crate::shell_jobs::ShellJobs::new(
-                tasks.clone(),
-                reports_inbox.clone(),
-                config_home.join("jobs").join(&plan.id),
-            ))),
-            // #551: `None` for an unattended lane, so `AskUserQuestion` takes the same refusal
-            // path `-p` already takes. `.clone()` on an `Option` — the asker is an `Arc`, so an
-            // attended session still shares the one instance the question channel is bound to.
-            interviewer: interviewer.clone(),
-        }),
-    );
-    // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
-    // `to: <name>` continues the child `Agent` spawned under that name, and every other tool falls
-    // through unchanged.
-    //
-    // #534: this launch now binds the same peer inbox the held path does, so the `uds:` transport
-    // is wired too. The identity is resolved once the inbox binds below; until then a `uds:` target
-    // still fails with the bus's named refusal rather than pretending to deliver.
-    let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
-    // #756: the data-egress policy for sends whose target's traffic LEAVES the machine. Resolved
-    // here, once, from the same `settings_layers` the rest of this launch reads — so a project's
-    // `.jack/settings.json` governs the interactive session exactly as it governs a held run. The
-    // deny gate below stays OUTERMOST (#348), so a `PreToolUse` hook that refuses `SendMessage`
-    // still refuses it first: this layer adds a rule, it does not displace one.
-    let bus = jack_core::TeammateBus::new(
-        config_home.clone(),
-        jack_core::DEFAULT_SENDER,
-        jack_core::DEFAULT_TEAM,
-    )
-    .with_egress(
-        jack_core::egress_resolve_policy(&settings_layers),
-        crate::peer::classify_egress,
-    )
-    .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(Arc::clone(
-        &peer_identity,
-    ))));
-    // `StopWorkerRunner::with_inner` takes `Box<dyn ToolRunner>`, so the send layer is boxed here
-    // rather than passed by value.
-    let runner: Box<dyn jack_core::ToolRunner> = Box::new(
-        jack_core::SendMessageRunner::new(bus)
-            .with_spawned(Arc::clone(&spawned))
-            .with_inner(runner),
-    );
-    // #534: the discovery tool the `SendMessage` description names. Its registry lives in
-    // `jack-peer`; this runner reads this session's config home and drops the session's own entry
-    // unless `include_self` was asked for. #749: it also reads the configured foreign locations,
-    // resolved once here rather than mid-turn.
-    let runner: Box<dyn jack_core::ToolRunner> = Box::new(
-        crate::peer::ListPeersRunner::new(config_home.clone())
-            .with_locations(crate::peer::peer_locations())
-            .with_identity(Arc::clone(&peer_identity))
-            .with_inner(runner),
-    );
-    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage` or MCP call is
-    // refused before the by-name intercept can run it. The live `shift+tab` bypass makes
-    // `JACK_PERM_DENY` inert mid-session; a removal made at launch stays removed.
-    let runner: Box<dyn jack_core::ToolRunner> = {
-        let inner = runner;
-        let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);
-        // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
-        // label; every other tool falls through unchanged.
-        // #431: the same registry answers `TaskOutput` and `TaskStop` — read a background task's
-        // output, or stop exactly one task by id.
-        let output = jack_core::TaskOutputRunner::new(tasks.clone()).with_inner(Box::new(stop));
-        let task_stop = jack_core::TaskStopRunner::new(tasks.clone()).with_inner(Box::new(output));
-        // #431: the team lifecycle, inside the deny gate (a removed `TeamCreate` is refused before
-        // it writes) and outside the `SendMessage` layer, which mails into the same two directories
-        // this owns. The lead's own type is the documented `general-purpose` default: this session
-        // names no type, and an omitted one selects exactly that built-in.
-        let teams = jack_core::TeamToolRunner::new(
-            jack_core::TeamStore::new(config_home.clone()),
-            jack_core::TeamMember::new(
-                jack_core::DEFAULT_SENDER,
-                plan.id.clone(),
-                "general-purpose",
-            ),
-        )
-        .with_tasks(tasks.clone())
-        .with_inner(Box::new(task_stop));
-        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
-            .with_live_bypass(bypass.clone());
-        Box::new(denied_runner)
-    };
-    // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
-    // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
-    // #600: the general done-check's deriver — one bounded side-call on this session's provider and
-    // model, over the run's call log. Armed unconditionally and INERT until `done_check` is on, so a
-    // session that has not opted in behaves exactly as before. Taken before `agent_config` moves.
-    //
-    // #651 (A.5): held to the task's own stated acceptance — an unspanned criterion is dropped, not
-    // judged. The same wrapper as the headless path, so both shipped entry points apply the rule.
-    let criteria_deriver = Arc::new(jack_core::verify::SpannedDeriver::new(Arc::new(
-        jack_core::verify::ProviderDeriver::new(provider.clone(), agent_config.model.clone()),
-    )));
-    // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
-    // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
-    // truthy. Taking the model here rather than
-    // re-resolving it keeps the planner on the session's own model, so a planner turn is never
-    // charged to a model the session was not configured to run.
-    let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
-        .is_some()
-        && jack_core::planner::PlannerSettings::from_env().planner)
-        .then(|| {
-            Arc::new(jack_core::planner_spend::ModelPlanner::new(
-                provider.clone(),
-                agent_config.model.clone(),
-            )) as Arc<dyn jack_core::planner::PlannerSplit>
-        });
-    // #640 item 1: arm the reasoning agent's producer on the INTERACTIVE path too. The two drivers
-    // must arm it identically — a window built in one and not the other is how the switch came to
-    // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
-    // the session's own.
-    let reasoning = crate::turn::reasoning_window(
-        // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
-        // shares its provider across consults and so takes an `Arc`. Converting here keeps the
-        // `SharedProvider` wrapper (which forwards the attempt tag) instead of unwrapping it.
-        Arc::from(crate::subagents::shared_provider(provider.clone())),
-        agent_config.model.clone(),
-        &config_home,
-    );
-    // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
-    // Same announcement as the `-p` driver, at the same moment, for the same reason.
-    //
-    // #746: the screen is already owned here (the renderer attached above), so stderr would paint
-    // this over the composer row and leave it there.
-    if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
-        crate::notice_sink::emit(&format!("reasoning agent: {problem}"));
-    }
-    // #794: routing travels as LOCALS, not through `AgentConfig` — `agent_config` is moved into
-    // `Agent::new` below and `with_route` runs after it. Armed only when the switch resolved ON.
-    let route_enforce = route_settings.enforce;
-    let route_candidates = if route_enforce {
-        route_candidates
-    } else {
-        Vec::new()
-    };
-    let route_judge = route_enforce.then(|| judges.transport());
-    let agent = Agent::new(
-        crate::subagents::shared_provider(provider.clone()),
-        agent_config,
-    )
-    .with_tools(tools, runner)
-    // §7 (#305): the live session's advertised set is chosen per turn — semantic shortlist →
-    // judge gate — and ages between turns so a tool that stopped being relevant drops out.
-    .with_tool_selector(selector)
-    .with_background_reports(relay_reports.clone())
-    .with_queued_prompts(queued_prompts.clone())
-    // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
-    // the fold recalls what this session has written (#235). Fail-open until memory exists.
-    .with_dynmem_store(dynmem)
-    // #699 stage 1: arm the memory prefetch for this session. Two gates are required and
-    // both are unchanged — this call, and the `JACK_MEMORY_PREFETCH` switch resolved at
-    // construction (default OFF). Without this line the switch could never arm anything:
-    // `prefetch_armed` would stay false for every Agent the CLI builds, so the arm would be
-    // unreachable from the binary and the A/B could only ever be driven from a unit test.
-    .with_memory_prefetch()
-    // #699 stage 2: arm the turn-scoped hot set. Same two gates as above — this call and the
-    // `JACK_MEMORY_HOTSET` switch resolved at construction (default OFF) — because stage 2 is the
-    // first stage that can change WHAT the model is told, so an environment variable alone must
-    // never select it for every Agent the process builds.
-    .with_memory_hotset()
-    // #711 S2: the companion's memory duty. Same two-gate shape as the #699 pair above — the
-    // `JACK_COMPANION_MEMORY` switch AND this call — but the OWNER is the observation bus: the
-    // warm set lives on it, so a write by any agent (the lead's or a sub-agent's) invalidates it
-    // through the bus consumer. With the switch off, or no bus, this is `None` and the agent keeps
-    // its own #699 hot set exactly as before.
-    .with_companion_memory(
-        jack_config::companion_memory_from_env()
-            .then(jack_core::companion::armed_bus)
-            .flatten()
-            .map(|bus| bus.memory()),
-    )
-    // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
-    // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
-    // bounds the wire call so an unreachable node can never stall the turn.
-    // #221 arming: build the active-thread tier (its done file beside the dynmem store,
-    // restored for this session) and the live judge, then arm it. Fail-open.
-    //
-    // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
-    // verification gate from the SAME transport the deferred selector above holds, so the session
-    // runs one Hunch child rather than one per call site.
-    // #794: routing asks the SAME Hunch child every other judge site uses, and only when the
-    // switch resolved ON — an off session keeps the field `None` and calls nothing.
-    .with_route(route_settings, route_candidates, route_judge)
-    // #863: the end-of-turn consent classifier rides the same Hunch child. The phrase fast path
-    // answers most turns for free; the judge is asked only about a reply that reaches the arm with
-    // an offer the fast path does not know, and an outage makes it STOP rather than nudge.
-    .with_consent_judge(Some(judges.transport()))
-    .with_session_judges(
-        judges,
-        &config_home,
-        &plan.id,
-        dispatch_settings,
-        verify_settings,
-    )
-    .with_task_registry(tasks.clone())
-    // #611 Stage 2: arm the branch-triggered planner split — the same three arms as the `-p`
-    // launcher, over the same one journal value.
-    //
-    // **The root goal is seeded when the first prompt arrives**, not here: the interactive host has
-    // no task prompt at build time (the operator types it), and RFC #609 §2 makes the goal the
-    // prompt. The turn loop seeds it at the first submitted prompt, via
-    // `turn::seed_planner_goal` — the same helper the `-p` driver calls.
-    //
-    // Every arm is gated on the graph pilot's one switch (`JACK_GRAPH`, ON by default since #609),
-    // and the split additionally on a persisted session
-    // (no graph on disk ⇒ nothing to plan over), so a launch with nothing to plan over builds the
-    // linear loop: no planner, no inference.
-    .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
-    // #612 Stage 3: the SAME journal `TodoWrite` mirrors into (armed above) and the SAME sub-agent
-    // dispatch the `Agent` tool uses, so the worker pool runs a ready subtask as a normal child.
-    // Persisted sessions only — an unpersisted run has no graph on disk and no id to name a claims
-    // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless the switch
-    // is on AND the deprecated size parse is above its default of 1.
-    .with_graph_journal(graph_journal.clone())
-    .with_graph_workers(
-        graph_spawner,
-        store.graph_path(&plan.id).with_extension("claims"),
-    )
-    .with_planner_split(planner_split)
-    // #609 (3): the counter the children's guards increment — the same cell this session reports
-    // through `graph_counts`, so a refused write is visible in the terminal frame.
-    .with_write_set_violations(Arc::clone(&write_set_violations))
-    // #684: the two cells every child adopts — the lead's own calls land here and its children's
-    // are summed from here, so `duration_api_ms` and `usage` are the run tree's totals.
-    .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage))
-    // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
-    .with_criteria_deriver(Some(criteria_deriver))
-    // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
-    // `JACK_REASONING_AGENT` is off, so the shipped interactive path is unchanged.
-    .with_reasoning(reasoning.clone());
-    // #201 + #697: the cross-session decisions tier — a short (below-budget) session still sees
-    // SAGE recall. Wraps the transcript store armed above; the adapter is fail-open and bounds the
-    // wire call so an unreachable node can never stall the turn.
-    //
-    // #697 arms it AFTER the chain on purpose: `decision_tier` answers `None` when the memory tier
-    // is off (`JACK_SAGE_MEMORY_TIER=off`), and then `with_decision_tier` is never called —
-    // deliberately no tier-shaped object is left behind for a refresh to talk to. Splitting the
-    // chain to express that is what rustfmt rejected, and the shipped chain reads better whole.
-    let agent = match crate::sage::decision_tier(sage_surface.clone()) {
-        Some(tier) => agent.with_decision_tier(tier),
-        None => agent,
-    };
-    // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
-    // node leaves it off — the startup notice printed before the screen is the only warning, and
-    // the turn path stays byte-identical.
-    let memory = crate::sage::memory_capture(&sage_surface).ok();
-    let agent = match &memory {
-        Some(capture) => agent.with_memory_capture(capture.clone()),
-        None => agent,
-    };
-    let agent = Arc::new(agent);
-
-    // Open (or copy, or create) the transcript before the first model call, as `-p` does.
-    // #290: the transcript handle is shared with the turn's observer, which journals each completed
-    // tool round from the TURN thread (synchronously, before the next model call). A `Mutex` keeps
-    // the single append handle's chain state coherent across the driver and that seam.
-    // #693: `mut` because `/resume` REBINDS this to the session it switches into. Everything
-    // downstream already reads it per turn (`session.as_ref()` at the journal seam below), so the
-    // rebinding takes effect on the next turn with no other wiring.
-    let mut session: Option<Arc<Mutex<Session>>> = if plan.persist {
-        // The session being opened, which is the one a refusal has to name: the parent on a
-        // resume/fork, the new id on a create.
-        let opening = plan.resume_from.as_deref().unwrap_or(&plan.id);
-        let opened = match &plan.resume_from {
-            Some(parent) if plan.fork => store.fork(parent, &plan.id),
-            Some(parent) => store.resume(parent),
-            None => store.create(&plan.id),
-        };
-        match opened {
-            Ok(session) => {
-                // #765: the transcript is open, so the exit hint is now true — from here on this
-                // run owns a session a later `--resume` can really return to.
-                resume_hint_armed.store(true, std::sync::atomic::Ordering::Relaxed);
-                Some(Arc::new(Mutex::new(session)))
-            }
-            // #753: a session open elsewhere is not a generic I/O failure — say who holds it and
-            // what to do, rather than the bare error text.
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                // #765: give the terminal back BEFORE the sentence is written. The pre-screen
-                // check above already refuses the ordinary case; this arm catches a lock taken in
-                // the race between that check and this open, and a refusal printed into the
-                // alternate buffer is the invisible-exit bug this issue is about.
-                drop(screen);
-                crate::sage_node::set_screen_owned(false);
-                eprintln!("error: {}", store.refused_message(opening));
-                return ExitCode::from(1);
-            }
-            Err(err) => {
-                eprintln!("error: session: {err}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        None
-    };
-    let mut history = match session.as_ref() {
-        Some(session) => match session.lock_ok().history() {
-            Ok(history) => history,
-            Err(err) => {
-                eprintln!("error: session: {err}");
-                return ExitCode::from(1);
-            }
-        },
-        None => Vec::new(),
-    };
-    // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
-    // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
-    // agent inline, so it keeps its own copies of the same two things and calls the bare
-    // `task_end_lessons` instead.
-    //
-    // `reasoning` is cloned rather than moved so the exit path still holds the SAME window the
-    // agent was armed with — one store, one live set, exactly as `Prepared.reasoning` is documented.
-    // The graph path names the plan's journal, which is the `Some` case only: an unpersisted
-    // session has no file, and `task_graph_facts` answers the empty facts for `None`.
-    //
-    // `last_ending` is a REPLACE and not an append, for the reason the held driver gives: a
-    // multi-turn session's task is the session, and the ending that matters is the one it stopped
-    // on. It stays `None` for a session that never completed a turn, which teaches nothing.
-    let lesson_graph_path = plan.persist.then(|| store.graph_path(&plan.id));
-    let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
-
-    // #839: a FRESH session already painted its first frame and started the animation far above,
-    // before the SAGE/MCP load. This site is what remains: a RESUMED session reaches it with its
-    // history now read, so it can collapse to the mark and paint the one frame it is owed. `#839`
-    // `first_frame` is idempotent, so the fresh path costs nothing by leaving this in place.
-    if plan.resume_from.is_some() || !history.is_empty() {
-        if !history.is_empty() {
-            ui.begin_replay();
-        }
-        ui.first_frame();
-    }
-
-    // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
-    // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
-    // attribution as live ones.
-    //
-    // #753: only the TAIL is painted. A 32 MB transcript is tens of thousands of messages, and
-    // painting all of them made resume slow enough to look hung. `history` is untouched and the
-    // next turn is built from all of it, so this bounds the screen, not the context.
-    replay_restored(&*ui, &history, 0).await;
-
-    // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph, exactly as the
-    // `-p` and held drivers do. Pushed AFTER the restored history is rendered for the same reason
-    // the reminder below is: the restored plan is harness context for the next turn, not a prior
-    // user turn, so `--continue` must not replay it as one.
-    crate::turn::restore_todos_from_graph(
-        &mut history,
-        plan.persist.then(|| store.graph_path(&plan.id)).as_deref(),
-    );
-    // #304: the `Agent` description is a static pointer; the agent-type list arrives once per
-    // session as a meta `<system-reminder>` turn. Pushed AFTER the restored history is rendered
-    // (it is harness context, not a prior user turn) and only when the transcript does not already
-    // carry it, so a `--continue` never shows or sends it twice. #388d: the `--plugin-dir` agents
-    // join the same reminder (a stale one is replaced, so a resume still advertises them).
-    // #762 item 3: the reminder is capped like the skill catalogue, and the tail moves behind
-    // `find_agents`. Under the cap the bytes are the pre-#762 ones.
-    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
-    let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
-        &cwd,
-        &config_home,
-    ));
-    jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
-    // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
-    // commonly reached-for tools this environment has. Off (the default) this returns without
-    // probing, so the interactive start is byte-identical to the pre-#680 path.
-    jack_core::tool_inventory::ensure_tool_inventory(&mut history, &cwd);
-
-    // #534: the interactive launch now carries the held session's fleet runtime. A named launch
-    // publishes `<config-home>/sessions/<pid>.json` with its `name`, binds the unix-socket inbox
-    // (`ping`/`message`, #83) and journals every inbound frame as the observed `<peer-message …>`
-    // user record (#104). The body is also queued for the next turn (#464) — journaling alone
-    // reaches the transcript, not the model context. All of this reuses the held path's
-    // primitives; only the launch site is new.
-    //
-    // The transcript writer is a second append handle, because the inbox is served on a
-    // background thread while the turn loop owns the session mutex.
-    // #763: a SWAPPABLE slot, not a fixed `Option`. This handle is a second `dup` of the
-    // transcript fd AND holds its own `Arc` onto the session's lock, so it would keep the
-    // previous session's file open and its `flock` held after an in-place switch even once the
-    // session itself had released. A slot lets the switch drop it and install the new session's
-    // handle in the same step.
-    let peer_journal: Arc<std::sync::Mutex<Option<Session>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    match session.as_ref() {
-        Some(session) => match session.lock_ok().peer_writer() {
-            Ok(writer) => *peer_journal.lock_ok() = Some(writer),
-            Err(err) => {
-                eprintln!("error: peer journal: cannot open transcript for writing: {err}");
-            }
-        },
-        None => {
-            eprintln!("warning: peer messages will not be journaled (session persistence is off)");
-        }
-    }
-    // #464: the inbox thread hands each inbound body here; the turn loop folds it into the next
-    // turn's `history` (the same seam `run_held` uses).
-    //
-    // #799: it carries the SENDER too. The fold only ever needed the rendered body, but a wake has
-    // to attribute the turn (`<peer:name>`) and to remember who said what for the loop guard, and
-    // the body alone cannot say which peer it came from.
-    let peer_inbox: Arc<std::sync::Mutex<Vec<crate::peer_wake::PeerMsg>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    // #799 §4: both wake guards, session-scoped — a ping-pong between two lanes must stop after one
-    // exchange rather than waking forever, and one loud sender must not spend the whole budget.
-    let peer_guards = Arc::new(std::sync::Mutex::new(crate::peer_wake::Guards::new()));
-    // #799 §5: resolved once at start (a mid-session flip would make the pane's behaviour depend
-    // on when it was read). ON unless the setting or `JACK_PEER_WAKE` says otherwise.
-    let peer_wake_on = crate::peer_wake::enabled(
-        crate::session_facts::resolved_setting(&settings_layers, crate::peer_wake::WAKE_SETTING)
-            .as_ref(),
-        jack_config::env_first_set(crate::peer_wake::WAKE_KEYS).as_deref(),
-    );
-    // #749: the SAME inbound gate the held path uses — one type, one set of constants, so a
-    // foreign peer and a Jack peer are limited identically (asserted in `turn.rs`'s tests).
-    let peer_inbound_gate = Arc::new(std::sync::Mutex::new(
-        jack_core::session::PeerInboundGate::new(),
-    ));
-    // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
-    // socket a peer can see must already have an armed owner that unlinks it.
-    let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path);
-    // #799: the idle REPL is parked in a `select!`, so an arrival has to announce itself or it would
-    // wait for the next keystroke — which is the very "nudge by hand" defect #799 measures. Like
-    // `report_wake`, a `Notify` stores one permit, so an arrival between two waits is never missed.
-    let peer_arrival_wake = Arc::new(tokio::sync::Notify::new());
-    let peer_arrival = Arc::clone(&peer_arrival_wake);
-    // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
-    crate::turn::spawn_peer_cleanup(peer.clone(), None);
-    let peer_queue = Arc::clone(&peer_inbox);
-    // #763: the inbox thread reads the journal through its own `Arc` onto the slot, so the turn
-    // loop can still swap the handle underneath it on a switch.
-    let peer_journal_thread = Arc::clone(&peer_journal);
-    let bound = peer.bind(
-        &config_home,
-        &plan.id,
-        &cwd,
-        name.map(str::to_string),
-        move |frame| {
-            let jack_peer::Frame::Message {
-                from,
-                text,
-                reply_to,
-                ..
-            } = frame
-            else {
-                return;
-            };
-            // #749: the SAME inbound gate the held path uses, applied to every peer regardless of
-            // which runtime it claims to come from. A refusal is reported, not silently swallowed.
-            if !jack_core::session::admit_peer_message(
-                &peer_inbound_gate,
-                std::time::SystemTime::now(),
-            ) {
-                crate::notice_sink::emit(&format!(
-                    "error: peer inbound limit: dropped a message from `{from}` (more than {} in {}s)",
-                    jack_core::session::PEER_INBOUND_MAX_PER_WINDOW,
-                    jack_core::session::PEER_INBOUND_WINDOW_SECS
-                ));
-                return;
-            }
-            match peer_journal_thread.lock_ok().as_ref() {
-                Some(journal) => {
-                    if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
-                        // #746: this runs on the inbox thread at an arbitrary moment, including
-                        // mid-turn. It never owns the renderer, so it must not write the tty.
-                        crate::notice_sink::emit(&format!("error: peer journal: {err}"));
-                    }
-                }
-                None => crate::notice_sink::emit(
-                    "error: peer journal: no transcript to write the message to",
-                ),
-            }
-            peer_queue
-                .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
-            // #799: queued before the wake, so the turn the wake opens already has the body. A wake
-            // while a turn runs is harmless — the branch re-checks the composer and the guards.
-            peer_arrival.notify_one();
-        },
-    );
-    let peer: Option<crate::peer::SessionPeer> = match bound {
-        Ok(peer) => Some(peer),
-        // The inbox is unix-only (#365). A platform without AF_UNIX keeps launching; it simply
-        // has no peer channel, and says so — it is not silently reported as bound.
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            eprintln!("warning: peer inbox unavailable on this platform: {err}");
-            None
-        }
-        Err(err) => {
-            eprintln!("error: peer inbox: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    // A normal exit runs destructors; SIGTERM/SIGINT do not, and `spawn_peer_cleanup` above owns
-    // those. Both unlink the socket and the discovery entry.
-    let _peer_guard = peer.clone().map(PeerCleanup);
-    if let Some(peer) = peer.as_ref() {
-        // The outbound identity `SendMessage to:"uds:…"` uses: this session's reported name and
-        // its own reply socket.
-        let _ = peer_identity.set(crate::peer::PeerIdentity {
-            name: crate::turn::peer_name(&cwd, &plan.id, name),
-            socket_path: peer.socket_path().to_path_buf(),
-        });
-    }
-
-    // #737/#761: which session this window is -- `<name> · <short id>`, on the header and (in its
-    // own shape) the `irc` bar. Set HERE, below the bind, because all four sources of the answer
-    // exist only now: the launch `--name`, the transcript's recorded title, the restored history's
-    // first ask, and the plan id -- and #755's registry entry, which only exists once the peer is
-    // bound. Every later switch (`/resume`, the picker, `/rename`) goes through the same helper.
-    active_session_changed(
-        &*ui,
-        peer.as_ref(),
-        name,
-        session.as_ref(),
-        &plan.id,
-        &history,
-    );
-
-    // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
-    // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
-    // control, not just a label.
 
     // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below. Each
     //    edit echoes the composer through the shared renderer so the user sees what they type.
@@ -3528,14 +2548,1030 @@ pub async fn run_interactive(
         move || background_open_ui.open_background_row(),
         move || tail_query.tail_view_open(),
     );
-    // #513: the reader thread now owns the tty. Everything from the first paint to here — the
-    // SAGE node, hunch judge, MCP servers and the tool set — ran while the composer painted
-    // inert; clear that state so the screen stops saying `starting…` the instant keys are read.
+    // #513 + #881: the reader thread now owns the tty, so the composer takes keys from HERE.
+    // Clearing the state is what stops the screen saying `starting…` the instant keys are read.
+    //
+    // #881 is why this moved up: the SAGE node, the hunch judge, the MCP servers and the tool set
+    // now run BELOW this line, so a slow node or judge can no longer hold the operator unable to
+    // type (the 180 s cold start). The splash is deliberately NOT frozen here — it belongs to the
+    // load that follows, so `splash_loaded` is called at the end of it (#839/#870, gate158).
     ui.set_input_live(true);
-    // #809: the session is ready — the composer reads keys and the startup work above (SAGE,
-    // judge, MCP, tools) has finished. Freeze the wordmark and stop the timer, so an idle session
-    // repaints nothing for a mark already read.
-    ui.splash_loaded();
+    let setup_overlap = jack_config::session_setup_overlap_from_env();
+    let deferred_notices = crate::startup_overlap::DeferredNotices::start(setup_overlap, || {
+        [
+            crate::sage::startup_notice(),
+            crate::sage::review_notice(),
+            crate::sage_node::first_setup_notice(),
+            crate::sage_node::embed_notice(),
+            crate::sage_node::rerank_notice(),
+            // #436 S3: an ENABLED gate whose judge did not start would otherwise commit facts
+            // unjudged in silence. `None` whenever the gate is off or the judge is healthy.
+            crate::sage_node::judge_notice(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    });
+    // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
+    // capture talk through the same client.
+    let sage_surface = crate::sage::session_surface();
+    crate::sage::register_with(&mut set, sage_surface.clone());
+    // #680: same withholding as the `--print` launcher, from the same session surface.
+    //
+    // #885: the names are KEPT, not consumed by the logging loop below — they are the session's
+    // record of what it took away, and the set the turn boundary re-reads to hand back exactly
+    // those when the node comes up. A `WebSearch` with no backend stays withheld for the session:
+    // the browser is a launch-time fact, unlike the node, which can start late.
+    let withheld = crate::surface::withhold_unavailable_backends(
+        &mut set,
+        sage_surface.is_live(),
+        jack_tools::availability::websearch_backend_available(),
+    );
+    let mut withheld_names: std::collections::BTreeSet<String> =
+        withheld.iter().map(|(name, _)| name.clone()).collect();
+    for (name, reason) in withheld {
+        jack_provider::debug::log(&format!("tool withheld (#680): {name} — {reason}"));
+    }
+    // #697: same launch notice as `--print`, but the TUI owns the screen — a line written to
+    // stderr here would land on the composer row, so it goes to the debug log.
+    if let Some(line) = crate::sage::memory_tier_notice() {
+        jack_provider::debug::log(&line);
+    }
+    // #726: the memory switch takes the same route for the same reason — the TUI owns the screen.
+    if let Some(line) = jack_config::memory_mode_notice() {
+        jack_provider::debug::log(&line);
+    }
+    // #851: an unreadable local-build switch value, said once for the same reason.
+    if let Some(line) = jack_config::no_local_build_notice() {
+        jack_provider::debug::log(&line);
+    }
+    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
+    // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
+    let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
+    // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
+    let mut config_eager: Vec<String> = Vec::new();
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
+        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
+            Ok(connected) => {
+                config_eager.extend(crate::turn::config_eager_specs(cfg));
+                mcp_sessions.extend(connected.sessions);
+                (connected.tools, connected.defs, connected.instructions)
+            }
+            Err(msg) => {
+                eprintln!("error: --mcp-config: {msg}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    // #315: the built-in roster, resolved from the settings layers read above (local → project →
+    // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
+    let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
+    let mut builtin_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
+    match crate::builtin_mcp::setting(&settings_layers) {
+        crate::builtin_mcp::Setting::Disabled => {}
+        crate::builtin_mcp::Setting::Overridden(entry) => {
+            let mut servers = serde_json::Map::new();
+            servers.insert(crate::builtin_mcp::SQUIRE.to_string(), entry);
+            let cfg = serde_json::json!({ "mcpServers": servers }).to_string();
+            match crate::turn::connect_mcp_servers(&cfg).await {
+                Ok(connected) => {
+                    // #694: a settings-level squire entry honours the same `"eager": true` key.
+                    config_eager.extend(crate::turn::config_eager_specs(&cfg));
+                    mcp_tools.extend(connected.tools);
+                    mcp_defs.extend(connected.defs);
+                    mcp_instructions.extend(connected.instructions);
+                    mcp_sessions.extend(connected.sessions);
+                }
+                Err(msg) => {
+                    eprintln!("error: mcpServers.squire: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        crate::builtin_mcp::Setting::Default => {
+            let lazy = Arc::new(crate::builtin_mcp::Lazy::new(crate::builtin_mcp::squire()));
+            builtin_defs = lazy.defs().to_vec();
+            builtin_mcp = Some(lazy);
+        }
+    }
+    // #348: a removed tool is neither advertised nor POOLED — `find_tools` loads from the pool.
+    crate::surface::without_removed(&mut mcp_defs, denied.removed());
+    crate::surface::without_removed(&mut builtin_defs, denied.removed());
+    // #431: the MCP resource tools, present only when a server actually connected. Registered into
+    // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
+    // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
+    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
+    tools.extend(builtin_defs.iter().cloned());
+    tools.extend(mcp_defs.iter().cloned());
+    // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
+    // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
+    // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
+    // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
+    // Hunch child instead of one per site.
+    let judges = jack_dynmem::SessionJudge::resolve(
+        jack_dynmem::judge_config(),
+        jack_dynmem::JudgeProvision::from_env(),
+        Some(model.as_str()),
+        jack_dynmem::sink(),
+    );
+    // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
+    // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
+    if let Some(reason) = judges.unavailable_reason() {
+        crate::sage_node::hunch_unavailable_notice(reason);
+    }
+    // #764: fill the `WatchOutput` judge slot taken at registration (it is empty only until here).
+    // Same transport as every other judge, and one `Arc` clone of it: the slot is what the tool
+    // already holds, so a watcher armed on any later turn is judged.
+    watch_judge.set(Arc::new(crate::watch_hunch::HunchWatchJudge::new(
+        judges.transport(),
+    )));
+    let selector = crate::deferred::arm_shared(&mut set, &tools, judges.transport(), &config_eager);
+    // #696 item 1: attach the session's output observer to the `Bash` this set already holds — the
+    // same wiring as the `-p`/held path, through the shared slot so `Bash` keeps its #680 ledger.
+    // Off unless `JACK_BASH_OBSERVE` is truthy; an unfilled slot means every look is `Continue`.
+    if jack_config::bash_observe_from_env() {
+        set.set_output_observer(Arc::new(crate::observe_hunch::HunchObserver::new(
+            judges.transport(),
+        )));
+    }
+    // `arm` registers `find_tools` AFTER the removal ran; re-apply it (#348).
+    set.disallow(denied.removed());
+    tools = crate::surface::advertised_tool_definitions(&set, denied.removed());
+    // #431: the re-advertise already emitted everything registered in the set — including the MCP
+    // resource tools — so the vectors are re-appended without re-adding a name the request carries.
+    crate::surface::extend_absent(&mut tools, mcp_defs.clone());
+    crate::surface::extend_absent(&mut tools, builtin_defs.clone());
+    // #315: the built-in squire roster is only known once its server has started, so the
+    // deferred catalogue is widened from it at the top of each later turn.
+    if let Some(lazy) = &builtin_mcp {
+        selector.with_live_roster(Arc::clone(lazy) as Arc<dyn crate::deferred::LiveRoster>);
+    }
+    // #341: the eager/loaded split is bounded by the catalogue this launch actually advertises —
+    // `arm` ran before `find_tools` existed in it. Without this the `--debug` preload line claims
+    // tools the request does not carry (a default build has no `Grep`).
+    crate::deferred::sync_catalogue(&selector, &tools);
+    // #885: the set is shared, so the turn boundary below can re-register a withheld tool and have
+    // the runtime dispatch it — over the SAME cell rather than a rebuilt runtime, which would lose
+    // the engine, cwd and trust resolved above.
+    let shared_set = Arc::new(std::sync::RwLock::new(set));
+    let runtime = jack_tools::ToolRuntime::over_shared(
+        Arc::clone(&shared_set),
+        engine.clone(),
+        cwd.clone(),
+        trust,
+    );
+
+    let mut agent_config = AgentConfig {
+        // Cloned, not moved: the `prompt` hook transport below names this same resolved model
+        // (#572 §5), and it is built after this struct.
+        model: model.clone(),
+        max_turns: None,
+        ..Default::default()
+    };
+    // #167: the resolved `--effort` level (default `high`) rides to the provider as
+    // `output_config.effort` on the interactive path too — same value the TUI could read back.
+    agent_config.effort = Some(effort.to_string());
+    // #220: the lead is the session's MAIN thread; the fold's per-thread caches key to it. The one
+    // `Agent` is reused across turns, so the stable prefix survives between folds within a session.
+    agent_config.session_id = Some(plan.id.clone());
+    // #220 slice 4: session-scoped recall by default (two sessions in one cwd/store never recall
+    // each other); `JACK_DYNMEM_SCOPE=project` opts back into whole-cwd recall.
+    agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
+    // #385: the model's window, when the deployment declares it (`JACK_CONTEXT_WINDOW`); absent,
+    // the fold keeps the shipped assumption. The in-turn token limits are derived from it.
+    agent_config.context_window = jack_core::dynmem::context_window_from_env();
+    // #680 Lever A: the output token cap, when the deployment declares it
+    // (`JACK_MAX_OUTPUT_TOKENS`); absent, the shipped `DEFAULT_MAX_TOKENS` stands. Resolved once
+    // here for the same reason the window is: it is the `max_tokens` sent on every request AND
+    // the reservation the fold's engagement ruler is computed against.
+    agent_config.max_tokens =
+        jack_core::dynmem::max_output_tokens_from_env().unwrap_or(AgentConfig::DEFAULT_MAX_TOKENS);
+    // #680 Lever B: the per-round thinking policy, when the deployment declares it
+    // (`JACK_THINK_POLICY=adaptive`); absent, no round states a mode and every request is exactly
+    // what it was before the policy existed. Resolved once per run, like the window above.
+    agent_config.think_policy = jack_core::think_policy::ThinkPolicy::from_env();
+    // #431 (T2-5): hand the renderer the SAME declared window so the live status row can paint the
+    // payload's `context_window.used_percentage`. Undeclared ⇒ `None`: the shipped 200k default is
+    // a fold assumption, not a measurement (provenance #385), so the row paints no percentage
+    // rather than one derived from an unmeasured window.
+    ui.set_context_window(agent_config.context_window.map(|window| window as u64));
+    // §11.5 auto-dispatch (#303 S1/#390): the trial settings file can pin the enforcement gate
+    // (`autoDispatchGate`), explicit settings outranking the environment; the directive switch and
+    // the cap keep the env/default resolution. The interactive session is not headless;
+    // `--permission-mode plan` is read-only reasoning and never dispatches.
+    let mut dispatch_settings = jack_core::DispatchSettings::resolve(
+        crate::session_facts::auto_dispatch_gate(&settings_layers),
+        |key| std::env::var(key).ok(),
+    );
+    dispatch_settings.plan_mode = permission_mode == Some("plan");
+    agent_config.dispatch = dispatch_settings.clone();
+    // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
+    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
+    // runs it ON; an explicit `JACK_VERIFY_GATE=0` (or another falsy spelling) is the off switch,
+    // and an explicit `=1` from an existing launcher keeps it on.
+    let verify_settings = jack_core::VerificationSettings::from_env();
+    agent_config.verify = verify_settings.clone();
+    // #658: the same resolution the `-p` turn makes, so an interactive session and a headless run
+    // answer a malformed tool call the same way. `JACK_MALFORMED_TOOL_CALL_ROUNDS` sets the number
+    // of corrective rounds; the loop reads it from `self.config.malformed`.
+    agent_config.malformed = jack_core::malformed::MalformedSettings::from_env();
+    // #767: the interactive forward-intent re-prompt. ON by default — a session that announces
+    // "Next is the health check" and stops used to sit idle with open objectives — with
+    // `JACK_FORWARD_INTENT_CONTINUE=0` as the operator's off switch.
+    agent_config.narration = jack_core::narration::NarrationSettings::from_env();
+    // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
+    // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
+    // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
+    agent_config.resident_stats_kib = resident_stats;
+    // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
+    // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
+    // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
+    let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
+        cwd: cwd.clone(),
+        config_home: config_home.clone(),
+        layers: settings_layers.clone(),
+        model: agent_config.model.clone(),
+        extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
+        connected_mcp: mcp_instructions,
+        memory_tier: crate::sage::SageSurface::memory_tier_is_live(),
+    });
+    agent_config.system = Some(crate::session_facts::compose(
+        system,
+        system_append,
+        &facts,
+        &config_home,
+        &cwd,
+        plugin_dirs,
+    ));
+    // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
+    // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
+    agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
+    // #615: the configured language, restated at the ABSOLUTE tail of the last user message — see
+    // `session_facts::response_language`. The anchor above is the last *system* byte, read before the
+    // conversation begins; the final user message follows it and carries the recall and cue blocks
+    // on its own tail, which is the seat recency actually rewards.
+    agent_config.response_language = crate::session_facts::response_language(system, &facts);
+    // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
+    // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
+    //
+    // #295 gap 2: the same wake carries the live detached-children count to the status row. It is
+    // the SAME callback, not a second `on_change` — `TaskRegistry::on_change` REPLACES the previous
+    // callback, so installing a second one here would silently drop the report wake above and
+    // completions would stop being delivered. The registry is reached through a `Weak`: holding an
+    // `Arc` in its own callback would make the registry own itself and leak the session.
+    // #295 gap 2b: the same wake also carries the live detached children as ROWS, so the count the
+    // status row draws has a list behind it. Same callback again, for the same reason — a second
+    // `on_change` would replace this one and drop both the report wake and the count. The count is
+    // passed as the row count from the ONE registry read, so the figure and the list cannot
+    // disagree even if a child finishes between the two.
+    {
+        let wake = Arc::clone(&report_wake);
+        let tasks_weak = Arc::downgrade(&tasks);
+        let count_tx = tree_tx.clone();
+        tasks.on_change(move || {
+            if let Some(tasks) = tasks_weak.upgrade() {
+                let now = std::time::Instant::now();
+                let live: Vec<jack_tui::BackgroundTaskRow> = tasks
+                    .live_background()
+                    .iter()
+                    .map(|entry| jack_tui::BackgroundTaskRow {
+                        id: entry.id.clone(),
+                        label: entry.label().to_string(),
+                        agent_type: entry.agent_type.clone(),
+                        activity: entry.activity.clone(),
+                        status: entry.status.as_str().to_string(),
+                        // #772: name the kind, so the panel can open the right view — a shell
+                        // row is a stdout/stderr tail, an agent row the #387 agent view. The
+                        // mapping is one function, so the stamp and its test cannot drift.
+                        kind: background_row_kind(entry).to_string(),
+                        elapsed_secs: entry.elapsed_secs(now),
+                        // #772 §2: a shell row opens as a stdout/stderr tail, so it carries the
+                        // file the job already writes — the registry's own side table, the same
+                        // path `TaskOutput` reads, so the pane and the report cannot diverge. An
+                        // agent row has no such file (its view is the #387 transcript), so the
+                        // lookup comes back `None` for it.
+                        output_path: tasks.output_path(&entry.id),
+                    })
+                    .collect();
+                let _ = count_tx.send(UiEvent::BackgroundTasksChanged {
+                    count: live.len(),
+                    rows: live,
+                });
+            }
+            wake.notify_one();
+        });
+    }
+    // #306 S2: the one PRODUCTION caller of `mark_stalled`. A child that goes silent emits no
+    // lifecycle event, so the registry's wake alone can never surface a stall; a timer asks the
+    // two-clock predicate and renders each transition. The line names the cause, so "no first
+    // chunk" and "wedged mid-stream" are distinguishable in the transcript (and in `--debug`).
+    {
+        let ui = Arc::clone(&ui);
+        crate::stall_watch::spawn(Arc::clone(&tasks), move |notice| {
+            let line = notice.line();
+            jack_provider::debug::log(&line);
+            let ui = Arc::clone(&ui);
+            tokio::spawn(async move {
+                ui.emit(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Warn,
+                    message: line,
+                })
+                .await;
+            });
+        });
+    }
+    // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
+    // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
+    // settles, drains it to give it its own turn).
+    let queued_prompts = jack_core::PromptQueue::new();
+    // #319: the per-turn UI sender, published here so the runner can stream a running tool's
+    // output into the live card. The turn loop installs the channel it creates for the turn and
+    // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
+    let live_output: LiveOutputSlot = Arc::new(std::sync::Mutex::new(None));
+    // #371: the sub-agent tree's events outlive a turn BY DESIGN — a background child started in
+    // one turn finishes in another, and its row must update there (and its stop must be seen). A
+    // session-long channel, drained by whichever loop is running, keeps the listing truthful
+    // instead of frozen on "running"; the per-turn `live_output` slot stays for tool output.
+    // #431: created above the toolset, because the worktree tools' announcement rides it too.
+    // #346: one store handle for the session — the lead arms the write seam, each spawned child
+    // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
+    let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
+        .with_workspace(cwd.to_string_lossy().into_owned());
+    // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
+    // here because `dynmem` itself is moved into the agent's builder far below
+    // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
+    // its state is behind `Arc`s — and the once-guard lives beside it, so a session end that
+    // fires twice still emits one line.
+    let dense_exit = std::sync::Arc::new(jack_core::dynmem::DenseExitLine::default());
+    let dense_exit_store = dynmem.clone();
+    // #801: the vectors a finished backfill parked must reach disk when the session ends. A drop
+    // guard rather than a call at the tail, because this function has a dozen early `return
+    // ExitCode` arms below (a session that will not open, an unreadable transcript, a peer that
+    // fails to bind) and a call written at the end would miss every one of them. Dropping in
+    // reverse declaration order also means it runs after the store handle is gone.
+    let _dense_flush = jack_core::dynmem::DynmemFlush::arm(dynmem.clone());
+    // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with this
+    // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
+    // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
+    // a plugin guard that refuses a command is never consulted.
+    // #572 §5: the interactive host asks this session's own provider and model for a
+    // `prompt` hook's verdict, exactly as `-p` does.
+    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
+        jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
+    );
+    // #572 §5: an `agent` hook runs a read-only sub-run on this session's own model and engine,
+    // exactly as `-p` does. Same seat as the prompt transport, for the same reason: this is where
+    // the provider, model, cwd, engine and trust are all still in scope.
+    let hook_agent: Arc<dyn jack_hooks::agent::AgentTransport> =
+        Arc::new(crate::hooks_agent_driver::AgentHookDriver::new(
+            provider.clone(),
+            model.clone(),
+            cwd.clone(),
+            engine.clone(),
+            trust,
+        ));
+    let hook_seam = jack_core::hooks::open_session_seam(
+        &config_home,
+        &cwd,
+        plugin_dirs,
+        &plan.id,
+        Some(hook_prompt),
+        Some(hook_agent),
+    );
+    // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
+    // toggle is a later change and is not snapshotted into the payload.
+    let hook_permission_mode = if skip_permissions || permission_mode == Some("bypassPermissions") {
+        Some("bypassPermissions".to_owned())
+    } else {
+        permission_mode.map(str::to_owned)
+    };
+    // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
+    // resolves to that agent's own body and tools. Empty without the flag.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
+    // #794: the routing posture over the SAME discovery and roster the tools above resolve
+    // against. Off unless `JACK_ROUTE_ENFORCE`, and an empty catalogue when off — the control
+    // arm's request is then byte-identical to the pre-#794 one.
+    let (route_settings, route_candidates) =
+        crate::skills::route_posture(&discovered, &plugin_agents);
+    // #341: the interactive lead advertises `SendMessage`, so this path wires its runner and the
+    // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
+    // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
+    // continues, and nothing is recorded unless something can continue it.
+    let spawned = Arc::new(jack_core::SpawnedAgents::new());
+    // #609 (3): ONE cell for this session's write-set violations, shared by the lead and every
+    // graph subtask's guard, so a refusal inside a child is counted where the frame reads it.
+    let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // #684: the session's model-time cell and its sub-agent token total, shared on the same rule as
+    // the counter above — a sub-agent's model calls happen in the child, so without these the
+    // frame's `duration_api_ms` and `usage` reported the lead alone.
+    let api_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let children_usage = Arc::new(Mutex::new(jack_core::UsageTotals::default()));
+    let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
+        provider.clone(),
+        agent_config.clone(),
+        cwd.clone(),
+        engine.clone(),
+        add_dir.to_vec(),
+        trust,
+        // The session facts the lead's own assembled prompt renders from. `ChildFactory::build`
+        // derives the sub-agent trailer's `# Environment` block from them (P-22), so an interactive
+        // child carries the same §2.11 text the lead does.
+        facts.clone(),
+        // #356: thread the session's deny decision into the child factory, so an interactive
+        // spawn inherits the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
+        denied.clone(),
+        // #491: the same session sink the lead's own `Monitor` reports through, shared with every
+        // spawned child, so a child's monitor is deposited on the same report channel and fires the
+        // same `report_wake` Notify the idle loop already selects on.
+        Some(monitor_sink.clone()),
+        reports_inbox.clone(),
+        // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
+        // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).
+        Some(hook_seam.clone()),
+        // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
+        tasks.clone(),
+        // #319 / #371: spawns feed the sub-agent tree through the SESSION-long channel, so a
+        // background child that finishes after its turn still updates its row and shows as done.
+        Some(Arc::new(AgentTreeObserver {
+            tx: tree_tx.clone(),
+        })),
+        // #346: the same handle the lead arms below — children fold against this session's store.
+        Some(dynmem.clone()),
+        // #388d: the plugin agents the session advertises; a spawn by name resolves to its own
+        // body/tools through the child factory. The reminder below re-derives the same list.
+        plugin_agents,
+        // #744: the skill catalog names, so an `Agent` call naming a skill is redirected to the
+        // `Skill` tool rather than refused as an unknown agent type.
+        crate::skills::skill_names(&discovered),
+        // #823: the session's resolved local-build posture, so a spawned child arms the same floor
+        // — the interactive host's children are refused a build exactly as the `-p` ones are.
+        local_build_forbidden,
+        // …and inherit the operator's per-command exemptions for the same reason.
+        local_build_allow.clone(),
+        // #420: the registry the `SendMessage` runner wrapped just below also holds, so a name the
+        // `Agent` tool spawned is continuable from this surface too (#341).
+        Some(Arc::clone(&spawned)),
+        // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
+        // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
+        Some(judges.transport()),
+        // #609 (3): the same counter the session reports from — the child's guard increments it.
+        Arc::clone(&write_set_violations),
+        // #684: the same two cells the session reports from — a child's model time and tokens land
+        // there, so the frame reports the run tree's totals rather than the lead's alone.
+        Arc::clone(&api_ms),
+        Arc::clone(&children_usage),
+        Box::new(SessionRunner {
+            runtime,
+            mcp: mcp_tools,
+            builtin: builtin_mcp,
+            // The SAME cell the worktree tools write (#431): one cwd for the session, so a switch
+            // made inside a turn is what every later tool call is scoped to.
+            cwd: Arc::clone(&session_cwd),
+            // #492: the SAME cell the worktree pair widens — read per call, so a checkout the
+            // session entered is scoped for every later tool call, not only the ones after a
+            // restart with `--add-dir`.
+            allowed_roots: Arc::clone(&allowed_roots),
+            live_output: Arc::clone(&live_output),
+            // #431: the same registry + INBOX channel a background subagent reports through, so a
+            // finished shell job wakes this lead exactly like a finished teammate.
+            background: Some(Arc::new(crate::shell_jobs::ShellJobs::new(
+                tasks.clone(),
+                reports_inbox.clone(),
+                config_home.join("jobs").join(&plan.id),
+            ))),
+            // #551: `None` for an unattended lane, so `AskUserQuestion` takes the same refusal
+            // path `-p` already takes. `.clone()` on an `Option` — the asker is an `Arc`, so an
+            // attended session still shares the one instance the question channel is bound to.
+            interviewer: interviewer.clone(),
+        }),
+    );
+    // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
+    // `to: <name>` continues the child `Agent` spawned under that name, and every other tool falls
+    // through unchanged.
+    //
+    // #534: this launch now binds the same peer inbox the held path does, so the `uds:` transport
+    // is wired too. The identity is resolved once the inbox binds below; until then a `uds:` target
+    // still fails with the bus's named refusal rather than pretending to deliver.
+    let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
+    // #876: the inbox state — the same one reaches the listener, the bus and the agent: the
+    // listener records arrivals and writes each receipt, the bus closes a peer's items when a
+    // reply reaches it, and the agent presents unpresented items as their own block.
+    let peer_inbox_state = jack_core::peer_inbox::PeerInboxState::new();
+    // #756: the data-egress policy for sends whose target's traffic LEAVES the machine. Resolved
+    // here, once, from the same `settings_layers` the rest of this launch reads — so a project's
+    // `.jack/settings.json` governs the interactive session exactly as it governs a held run. The
+    // deny gate below stays OUTERMOST (#348), so a `PreToolUse` hook that refuses `SendMessage`
+    // still refuses it first: this layer adds a rule, it does not displace one.
+    let bus = jack_core::TeammateBus::new(
+        config_home.clone(),
+        jack_core::DEFAULT_SENDER,
+        jack_core::DEFAULT_TEAM,
+    )
+    .with_egress(
+        jack_core::egress_resolve_policy(&settings_layers),
+        crate::peer::classify_egress,
+    )
+    .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(Arc::clone(
+        &peer_identity,
+    ))))
+    // #876: a reply that reaches a peer answers its open items; a content-free reply to a peer
+    // with nothing open is refused rather than written again.
+    .with_peer_inbox(peer_inbox_state.clone());
+    // `StopWorkerRunner::with_inner` takes `Box<dyn ToolRunner>`, so the send layer is boxed here
+    // rather than passed by value.
+    let runner: Box<dyn jack_core::ToolRunner> = Box::new(
+        jack_core::SendMessageRunner::new(bus)
+            .with_spawned(Arc::clone(&spawned))
+            .with_inner(runner),
+    );
+    // #534: the discovery tool the `SendMessage` description names. Its registry lives in
+    // `jack-peer`; this runner reads this session's config home and drops the session's own entry
+    // unless `include_self` was asked for. #749: it also reads the configured foreign locations,
+    // resolved once here rather than mid-turn.
+    let runner: Box<dyn jack_core::ToolRunner> = Box::new(
+        crate::peer::ListPeersRunner::new(config_home.clone())
+            .with_locations(crate::peer::peer_locations())
+            .with_identity(Arc::clone(&peer_identity))
+            .with_inner(runner),
+    );
+    // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage` or MCP call is
+    // refused before the by-name intercept can run it. The live `shift+tab` bypass makes
+    // `JACK_PERM_DENY` inert mid-session; a removal made at launch stays removed.
+    let runner: Box<dyn jack_core::ToolRunner> = {
+        let inner = runner;
+        let stop = jack_core::StopWorkerRunner::new(tasks.clone()).with_inner(inner);
+        // #399: inside the deny gate, `StopWorker` stops exactly one live child, named by its
+        // label; every other tool falls through unchanged.
+        // #431: the same registry answers `TaskOutput` and `TaskStop` — read a background task's
+        // output, or stop exactly one task by id.
+        let output = jack_core::TaskOutputRunner::new(tasks.clone()).with_inner(Box::new(stop));
+        let task_stop = jack_core::TaskStopRunner::new(tasks.clone()).with_inner(Box::new(output));
+        // #431: the team lifecycle, inside the deny gate (a removed `TeamCreate` is refused before
+        // it writes) and outside the `SendMessage` layer, which mails into the same two directories
+        // this owns. The lead's own type is the documented `general-purpose` default: this session
+        // names no type, and an omitted one selects exactly that built-in.
+        let teams = jack_core::TeamToolRunner::new(
+            jack_core::TeamStore::new(config_home.clone()),
+            jack_core::TeamMember::new(
+                jack_core::DEFAULT_SENDER,
+                plan.id.clone(),
+                "general-purpose",
+            ),
+        )
+        .with_tasks(tasks.clone())
+        .with_inner(Box::new(task_stop));
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
+            .with_live_bypass(bypass.clone());
+        Box::new(denied_runner)
+    };
+    // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
+    // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
+    // #600: the general done-check's deriver — one bounded side-call on this session's provider and
+    // model, over the run's call log. Armed unconditionally and INERT until `done_check` is on, so a
+    // session that has not opted in behaves exactly as before. Taken before `agent_config` moves.
+    //
+    // #651 (A.5): held to the task's own stated acceptance — an unspanned criterion is dropped, not
+    // judged. The same wrapper as the headless path, so both shipped entry points apply the rule.
+    let criteria_deriver = Arc::new(jack_core::verify::SpannedDeriver::new(Arc::new(
+        jack_core::verify::ProviderDeriver::new(provider.clone(), agent_config.model.clone()),
+    )));
+    // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
+    // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
+    // truthy. Taking the model here rather than
+    // re-resolving it keeps the planner on the session's own model, so a planner turn is never
+    // charged to a model the session was not configured to run.
+    let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
+        .is_some()
+        && jack_core::planner::PlannerSettings::from_env().planner)
+        .then(|| {
+            Arc::new(jack_core::planner_spend::ModelPlanner::new(
+                provider.clone(),
+                agent_config.model.clone(),
+            )) as Arc<dyn jack_core::planner::PlannerSplit>
+        });
+    // #640 item 1: arm the reasoning agent's producer on the INTERACTIVE path too. The two drivers
+    // must arm it identically — a window built in one and not the other is how the switch came to
+    // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
+    // the session's own.
+    let reasoning = crate::turn::reasoning_window(
+        // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
+        // shares its provider across consults and so takes an `Arc`. Converting here keeps the
+        // `SharedProvider` wrapper (which forwards the attempt tag) instead of unwrapping it.
+        Arc::from(crate::subagents::shared_provider(provider.clone())),
+        agent_config.model.clone(),
+        &config_home,
+    );
+    // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
+    // Same announcement as the `-p` driver, at the same moment, for the same reason.
+    //
+    // #746: the screen is already owned here (the renderer attached above), so stderr would paint
+    // this over the composer row and leave it there.
+    if let Some(problem) = reasoning.as_ref().and_then(|window| window.seed_problem()) {
+        crate::notice_sink::emit(&format!("reasoning agent: {problem}"));
+    }
+    // #794: routing travels as LOCALS, not through `AgentConfig` — `agent_config` is moved into
+    // `Agent::new` below and `with_route` runs after it. Armed only when the switch resolved ON.
+    let route_enforce = route_settings.enforce;
+    let route_candidates = if route_enforce {
+        route_candidates
+    } else {
+        Vec::new()
+    };
+    let route_judge = route_enforce.then(|| judges.transport());
+    let agent = Agent::new(
+        crate::subagents::shared_provider(provider.clone()),
+        agent_config,
+    )
+    // Cloned, not moved: the turn boundary re-advertises into this same binding when a node comes
+    // up (#885), and `with_tools` takes ownership.
+    .with_tools(tools.clone(), runner)
+    // §7 (#305): the live session's advertised set is chosen per turn — semantic shortlist →
+    // judge gate — and ages between turns so a tool that stopped being relevant drops out.
+    // Cloned: the turn boundary widens this same selector when a node comes up (#885), and
+    // `with_tool_selector` takes ownership.
+    .with_tool_selector(Arc::clone(&selector) as Arc<dyn jack_core::ToolSelector>)
+    .with_background_reports(relay_reports.clone())
+    .with_queued_prompts(queued_prompts.clone())
+    // #876: peer messages are presented as their own block, with their own marks and item list.
+    .with_peer_inbox(peer_inbox_state.clone())
+    // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
+    // the fold recalls what this session has written (#235). Fail-open until memory exists.
+    .with_dynmem_store(dynmem)
+    // #699 stage 1: arm the memory prefetch for this session. Two gates are required and
+    // both are unchanged — this call, and the `JACK_MEMORY_PREFETCH` switch resolved at
+    // construction (default OFF). Without this line the switch could never arm anything:
+    // `prefetch_armed` would stay false for every Agent the CLI builds, so the arm would be
+    // unreachable from the binary and the A/B could only ever be driven from a unit test.
+    .with_memory_prefetch()
+    // #699 stage 2: arm the turn-scoped hot set. Same two gates as above — this call and the
+    // `JACK_MEMORY_HOTSET` switch resolved at construction (default OFF) — because stage 2 is the
+    // first stage that can change WHAT the model is told, so an environment variable alone must
+    // never select it for every Agent the process builds.
+    .with_memory_hotset()
+    // #711 S2: the companion's memory duty. Same two-gate shape as the #699 pair above — the
+    // `JACK_COMPANION_MEMORY` switch AND this call — but the OWNER is the observation bus: the
+    // warm set lives on it, so a write by any agent (the lead's or a sub-agent's) invalidates it
+    // through the bus consumer. With the switch off, or no bus, this is `None` and the agent keeps
+    // its own #699 hot set exactly as before.
+    .with_companion_memory(
+        jack_config::companion_memory_from_env()
+            .then(jack_core::companion::armed_bus)
+            .flatten()
+            .map(|bus| bus.memory()),
+    )
+    // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
+    // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
+    // bounds the wire call so an unreachable node can never stall the turn.
+    // #221 arming: build the active-thread tier (its done file beside the dynmem store,
+    // restored for this session) and the live judge, then arm it. Fail-open.
+    //
+    // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
+    // verification gate from the SAME transport the deferred selector above holds, so the session
+    // runs one Hunch child rather than one per call site.
+    // #794: routing asks the SAME Hunch child every other judge site uses, and only when the
+    // switch resolved ON — an off session keeps the field `None` and calls nothing.
+    .with_route(route_settings, route_candidates, route_judge)
+    // #863: the end-of-turn consent classifier rides the same Hunch child. The phrase fast path
+    // answers most turns for free; the judge is asked only about a reply that reaches the arm with
+    // an offer the fast path does not know, and an outage makes it STOP rather than nudge.
+    .with_consent_judge(Some(judges.transport()))
+    .with_session_judges(
+        judges,
+        &config_home,
+        &plan.id,
+        dispatch_settings,
+        verify_settings,
+    )
+    .with_task_registry(tasks.clone())
+    // #611 Stage 2: arm the branch-triggered planner split — the same three arms as the `-p`
+    // launcher, over the same one journal value.
+    //
+    // **The root goal is seeded when the first prompt arrives**, not here: the interactive host has
+    // no task prompt at build time (the operator types it), and RFC #609 §2 makes the goal the
+    // prompt. The turn loop seeds it at the first submitted prompt, via
+    // `turn::seed_planner_goal` — the same helper the `-p` driver calls.
+    //
+    // Every arm is gated on the graph pilot's one switch (`JACK_GRAPH`, ON by default since #609),
+    // and the split additionally on a persisted session
+    // (no graph on disk ⇒ nothing to plan over), so a launch with nothing to plan over builds the
+    // linear loop: no planner, no inference.
+    .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
+    // #612 Stage 3: the SAME journal `TodoWrite` mirrors into (armed above) and the SAME sub-agent
+    // dispatch the `Agent` tool uses, so the worker pool runs a ready subtask as a normal child.
+    // Persisted sessions only — an unpersisted run has no graph on disk and no id to name a claims
+    // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless the switch
+    // is on AND the deprecated size parse is above its default of 1.
+    .with_graph_journal(graph_journal.clone())
+    .with_graph_workers(
+        graph_spawner,
+        store.graph_path(&plan.id).with_extension("claims"),
+    )
+    .with_planner_split(planner_split)
+    // #609 (3): the counter the children's guards increment — the same cell this session reports
+    // through `graph_counts`, so a refused write is visible in the terminal frame.
+    .with_write_set_violations(Arc::clone(&write_set_violations))
+    // #684: the two cells every child adopts — the lead's own calls land here and its children's
+    // are summed from here, so `duration_api_ms` and `usage` are the run tree's totals.
+    .with_tree_accounting(Arc::clone(&api_ms), Arc::clone(&children_usage))
+    // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
+    .with_criteria_deriver(Some(criteria_deriver))
+    // #640 item 1: the reasoning producer built above. Armed unconditionally and INERT while
+    // `JACK_REASONING_AGENT` is off, so the shipped interactive path is unchanged.
+    .with_reasoning(reasoning.clone());
+    // #201 + #697: the cross-session decisions tier — a short (below-budget) session still sees
+    // SAGE recall. Wraps the transcript store armed above; the adapter is fail-open and bounds the
+    // wire call so an unreachable node can never stall the turn.
+    //
+    // #697 arms it AFTER the chain on purpose: `decision_tier` answers `None` when the memory tier
+    // is off (`JACK_SAGE_MEMORY_TIER=off`), and then `with_decision_tier` is never called —
+    // deliberately no tier-shaped object is left behind for a refresh to talk to. Splitting the
+    // chain to express that is what rustfmt rejected, and the shipped chain reads better whole.
+    let agent = match crate::sage::decision_tier(sage_surface.clone()) {
+        Some(tier) => agent.with_decision_tier(tier),
+        None => agent,
+    };
+    // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
+    // node leaves it off — the startup notice printed before the screen is the only warning, and
+    // the turn path stays byte-identical.
+    let memory = crate::sage::memory_capture(&sage_surface).ok();
+    let agent = match &memory {
+        Some(capture) => agent.with_memory_capture(capture.clone()),
+        None => agent,
+    };
+    let agent = Arc::new(agent);
+
+    // Open (or copy, or create) the transcript before the first model call, as `-p` does.
+    // #290: the transcript handle is shared with the turn's observer, which journals each completed
+    // tool round from the TURN thread (synchronously, before the next model call). A `Mutex` keeps
+    // the single append handle's chain state coherent across the driver and that seam.
+    // #693: `mut` because `/resume` REBINDS this to the session it switches into. Everything
+    // downstream already reads it per turn (`session.as_ref()` at the journal seam below), so the
+    // rebinding takes effect on the next turn with no other wiring.
+    let mut session: Option<Arc<Mutex<Session>>> = if plan.persist {
+        // The session being opened, which is the one a refusal has to name: the parent on a
+        // resume/fork, the new id on a create.
+        let opening = plan.resume_from.as_deref().unwrap_or(&plan.id);
+        let opened = match &plan.resume_from {
+            Some(parent) if plan.fork => store.fork(parent, &plan.id),
+            Some(parent) => store.resume(parent),
+            None => store.create(&plan.id),
+        };
+        match opened {
+            Ok(session) => {
+                // #765: the transcript is open, so the exit hint is now true — from here on this
+                // run owns a session a later `--resume` can really return to.
+                resume_hint_armed.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Arc::new(Mutex::new(session)))
+            }
+            // #753: a session open elsewhere is not a generic I/O failure — say who holds it and
+            // what to do, rather than the bare error text.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                // #765: give the terminal back BEFORE the sentence is written. The pre-screen
+                // check above already refuses the ordinary case; this arm catches a lock taken in
+                // the race between that check and this open, and a refusal printed into the
+                // alternate buffer is the invisible-exit bug this issue is about.
+                drop(screen);
+                crate::sage_node::set_screen_owned(false);
+                eprintln!("error: {}", store.refused_message(opening));
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+    let mut history = match session.as_ref() {
+        Some(session) => match session.lock_ok().history() {
+            Ok(history) => history,
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+    // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
+    // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
+    // agent inline, so it keeps its own copies of the same two things and calls the bare
+    // `task_end_lessons` instead.
+    //
+    // `reasoning` is cloned rather than moved so the exit path still holds the SAME window the
+    // agent was armed with — one store, one live set, exactly as `Prepared.reasoning` is documented.
+    // The graph path names the plan's journal, which is the `Some` case only: an unpersisted
+    // session has no file, and `task_graph_facts` answers the empty facts for `None`.
+    //
+    // `last_ending` is a REPLACE and not an append, for the reason the held driver gives: a
+    // multi-turn session's task is the session, and the ending that matters is the one it stopped
+    // on. It stays `None` for a session that never completed a turn, which teaches nothing.
+    let lesson_graph_path = plan.persist.then(|| store.graph_path(&plan.id));
+    let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
+
+    // #839: a FRESH session already painted its first frame and started the animation far above,
+    // before the SAGE/MCP load. This site is what remains: a RESUMED session reaches it with its
+    // history now read, so it can collapse to the mark and paint the one frame it is owed. `#839`
+    // `first_frame` is idempotent, so the fresh path costs nothing by leaving this in place.
+    if plan.resume_from.is_some() || !history.is_empty() {
+        if !history.is_empty() {
+            ui.begin_replay();
+        }
+        ui.first_frame();
+    }
+
+    // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
+    // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
+    // attribution as live ones.
+    //
+    // #753: only the TAIL is painted. A 32 MB transcript is tens of thousands of messages, and
+    // painting all of them made resume slow enough to look hung. `history` is untouched and the
+    // next turn is built from all of it, so this bounds the screen, not the context.
+    replay_restored(&*ui, &history, 0).await;
+
+    // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph, exactly as the
+    // `-p` and held drivers do. Pushed AFTER the restored history is rendered for the same reason
+    // the reminder below is: the restored plan is harness context for the next turn, not a prior
+    // user turn, so `--continue` must not replay it as one.
+    crate::turn::restore_todos_from_graph(
+        &mut history,
+        plan.persist.then(|| store.graph_path(&plan.id)).as_deref(),
+    );
+    // #304: the `Agent` description is a static pointer; the agent-type list arrives once per
+    // session as a meta `<system-reminder>` turn. Pushed AFTER the restored history is rendered
+    // (it is harness context, not a prior user turn) and only when the transcript does not already
+    // carry it, so a `--continue` never shows or sends it twice. #388d: the `--plugin-dir` agents
+    // join the same reminder (a stale one is replaced, so a resume still advertises them).
+    // #762 item 3: the reminder is capped like the skill catalogue, and the tail moves behind
+    // `find_agents`. Under the cap the bytes are the pre-#762 ones.
+    let plugin_agents = crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs);
+    let agents_cap = crate::catalog::agents_inline_cap(&jack_config::SettingsLayers::resolve(
+        &cwd,
+        &config_home,
+    ));
+    jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
+    // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
+    // commonly reached-for tools this environment has. Off (the default) this returns without
+    // probing, so the interactive start is byte-identical to the pre-#680 path.
+    jack_core::tool_inventory::ensure_tool_inventory(&mut history, &cwd);
+
+    // #534: the interactive launch now carries the held session's fleet runtime. A named launch
+    // publishes `<config-home>/sessions/<pid>.json` with its `name`, binds the unix-socket inbox
+    // (`ping`/`message`, #83) and journals every inbound frame as the observed `<peer-message …>`
+    // user record (#104). The body is also queued for the next turn (#464) — journaling alone
+    // reaches the transcript, not the model context. All of this reuses the held path's
+    // primitives; only the launch site is new.
+    //
+    // The transcript writer is a second append handle, because the inbox is served on a
+    // background thread while the turn loop owns the session mutex.
+    // #763: a SWAPPABLE slot, not a fixed `Option`. This handle is a second `dup` of the
+    // transcript fd AND holds its own `Arc` onto the session's lock, so it would keep the
+    // previous session's file open and its `flock` held after an in-place switch even once the
+    // session itself had released. A slot lets the switch drop it and install the new session's
+    // handle in the same step.
+    let peer_journal: Arc<std::sync::Mutex<Option<Session>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    match session.as_ref() {
+        Some(session) => match session.lock_ok().peer_writer() {
+            Ok(writer) => *peer_journal.lock_ok() = Some(writer),
+            Err(err) => {
+                eprintln!("error: peer journal: cannot open transcript for writing: {err}");
+            }
+        },
+        None => {
+            eprintln!("warning: peer messages will not be journaled (session persistence is off)");
+        }
+    }
+    // #464: the inbox thread hands each inbound body here; the turn loop folds it into the next
+    // turn's `history` (the same seam `run_held` uses).
+    //
+    // #799: it carries the SENDER too. The fold only ever needed the rendered body, but a wake has
+    // to attribute the turn (`<peer:name>`) and to remember who said what for the loop guard, and
+    // the body alone cannot say which peer it came from.
+    let peer_inbox: Arc<std::sync::Mutex<Vec<crate::peer_wake::PeerMsg>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    // #799 §4: both wake guards, session-scoped — a ping-pong between two lanes must stop after one
+    // exchange rather than waking forever, and one loud sender must not spend the whole budget.
+    let peer_guards = Arc::new(std::sync::Mutex::new(crate::peer_wake::Guards::new()));
+    // #799 §5: resolved once at start (a mid-session flip would make the pane's behaviour depend
+    // on when it was read). ON unless the setting or `JACK_PEER_WAKE` says otherwise.
+    let peer_wake_on = crate::peer_wake::enabled(
+        crate::session_facts::resolved_setting(&settings_layers, crate::peer_wake::WAKE_SETTING)
+            .as_ref(),
+        jack_config::env_first_set(crate::peer_wake::WAKE_KEYS).as_deref(),
+    );
+    // #749: the SAME inbound gate the held path uses — one type, one set of constants, so a
+    // foreign peer and a Jack peer are limited identically (asserted in `turn.rs`'s tests).
+    let peer_inbound_gate = Arc::new(std::sync::Mutex::new(
+        jack_core::session::PeerInboundGate::new(),
+    ));
+    // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
+    // socket a peer can see must already have an armed owner that unlinks it.
+    let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path)
+        .with_peer_inbox(peer_inbox_state.clone());
+    // #799: the idle REPL is parked in a `select!`, so an arrival has to announce itself or it would
+    // wait for the next keystroke — which is the very "nudge by hand" defect #799 measures. Like
+    // `report_wake`, a `Notify` stores one permit, so an arrival between two waits is never missed.
+    let peer_arrival_wake = Arc::new(tokio::sync::Notify::new());
+    let peer_arrival = Arc::clone(&peer_arrival_wake);
+    // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
+    crate::turn::spawn_peer_cleanup(peer.clone(), None);
+    let peer_queue = Arc::clone(&peer_inbox);
+    // #763: the inbox thread reads the journal through its own `Arc` onto the slot, so the turn
+    // loop can still swap the handle underneath it on a switch.
+    let peer_journal_thread = Arc::clone(&peer_journal);
+    let bound = peer.bind(
+        &config_home,
+        &plan.id,
+        &cwd,
+        name.map(str::to_string),
+        move |frame| {
+            let jack_peer::Frame::Message {
+                from,
+                text,
+                reply_to,
+                ..
+            } = frame
+            else {
+                return;
+            };
+            // #749: the SAME inbound gate the held path uses, applied to every peer regardless of
+            // which runtime it claims to come from. A refusal is reported, not silently swallowed.
+            if !jack_core::session::admit_peer_message(
+                &peer_inbound_gate,
+                std::time::SystemTime::now(),
+            ) {
+                crate::notice_sink::emit(&format!(
+                    "error: peer inbound limit: dropped a message from `{from}` (more than {} in {}s)",
+                    jack_core::session::PEER_INBOUND_MAX_PER_WINDOW,
+                    jack_core::session::PEER_INBOUND_WINDOW_SECS
+                ));
+                return;
+            }
+            match peer_journal_thread.lock_ok().as_ref() {
+                Some(journal) => {
+                    if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
+                        // #746: this runs on the inbox thread at an arbitrary moment, including
+                        // mid-turn. It never owns the renderer, so it must not write the tty.
+                        crate::notice_sink::emit(&format!("error: peer journal: {err}"));
+                    }
+                }
+                None => crate::notice_sink::emit(
+                    "error: peer journal: no transcript to write the message to",
+                ),
+            }
+            peer_queue
+                .lock_ok()
+                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
+            // #799: queued before the wake, so the turn the wake opens already has the body. A wake
+            // while a turn runs is harmless — the branch re-checks the composer and the guards.
+            peer_arrival.notify_one();
+        },
+    );
+    let peer: Option<crate::peer::SessionPeer> = match bound {
+        Ok(peer) => Some(peer),
+        // The inbox is unix-only (#365). A platform without AF_UNIX keeps launching; it simply
+        // has no peer channel, and says so — it is not silently reported as bound.
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("warning: peer inbox unavailable on this platform: {err}");
+            None
+        }
+        Err(err) => {
+            eprintln!("error: peer inbox: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // A normal exit runs destructors; SIGTERM/SIGINT do not, and `spawn_peer_cleanup` above owns
+    // those. Both unlink the socket and the discovery entry.
+    let _peer_guard = peer.clone().map(PeerCleanup);
+    if let Some(peer) = peer.as_ref() {
+        // The outbound identity `SendMessage to:"uds:…"` uses: this session's reported name and
+        // its own reply socket.
+        let _ = peer_identity.set(crate::peer::PeerIdentity {
+            name: crate::turn::peer_name(&cwd, &plan.id, name),
+            socket_path: peer.socket_path().to_path_buf(),
+        });
+    }
+
+    // #737/#761: which session this window is -- `<name> · <short id>`, on the header and (in its
+    // own shape) the `irc` bar. Set HERE, below the bind, because all four sources of the answer
+    // exist only now: the launch `--name`, the transcript's recorded title, the restored history's
+    // first ask, and the plan id -- and #755's registry entry, which only exists once the peer is
+    // bound. Every later switch (`/resume`, the picker, `/rename`) goes through the same helper.
+    active_session_changed(
+        &*ui,
+        peer.as_ref(),
+        name,
+        session.as_ref(),
+        &plan.id,
+        &history,
+    );
+
+    // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
+    // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
+    // control, not just a label.
+
     // #696 item 1: the notices deferred above are DELIVERED here. Off, that is the same
     // collect-then-write loop in place as before; on, the join moves onto a printer thread, so the
     // slow node is awaited while the loop below already holds a live composer and a submitted prompt
@@ -3603,6 +3639,13 @@ pub async fn run_interactive(
             ui.set_memory_health(crate::vitals::memory_health_line())
         });
     }
+
+    // #809/#839/#870: the load is OVER — SAGE, the judge, the MCP connects and the tool set all
+    // ran between the live switch and here, which is exactly the window the splash animation
+    // belongs to. Freeze the wordmark and stop its timer, so an idle session repaints nothing for
+    // a mark already read. It cannot sit at the live switch: the composer being live is #881,
+    // which is independent of a load that #839 requires to stay animated.
+    ui.splash_loaded();
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
@@ -4063,13 +4106,23 @@ pub async fn run_interactive(
                             // FAIL is folded into the reply so the operator sees the cause and its
                             // fix without leaving the session. The probes are std-only and
                             // time-bounded, so this does not need the async runtime.
+                            // #796: the report is a TABLE, so it renders as a block like the
+                            // listings above. As a one-row `Notice` its newlines were welded and
+                            // the columns were lost, which is unreadable at 30+ checks.
                             "vitals" => {
                                 let checks = crate::vitals::run_all();
-                                let mut text = crate::vitals::render_lines(&checks).join("\n");
+                                let mut message = crate::vitals::render_table(
+                                    &checks,
+                                    match ui.pane_width() as usize {
+                                        0 => crate::assets::cli_width().saturating_sub(7),
+                                        w => w.saturating_sub(7),
+                                    },
+                                );
                                 if crate::vitals::exit_code(&checks) != 0 {
-                                    text.push_str("\n\nvitals: at least one check FAILED");
+                                    message.push_str("\nvitals: at least one check FAILED\n");
                                 }
-                                Some(text)
+                                ui.emit(UiEvent::NoticeBlock { message }).await;
+                                None
                             }
                             // #507: `/model` with no argument opens the picker; `/model <name>`
                             // switches the session's model for the following turns. The choices
@@ -4769,6 +4822,70 @@ pub async fn run_interactive(
                             // the model call. stderr here lands in the composer row and stays.
                             crate::notice_sink::emit(&format!("error: session: {err}"));
                         }
+                    }
+                }
+
+                // #885: the turn boundary is the ONE place a withheld memory tool may come back.
+                // A launch whose node was not up yet withheld `sage_recall`/`sage_reflect`/
+                // `sage_turn` (#680) and, before this, nothing ever lifted it — the tools stayed
+                // gone for the whole session even after recall started working. Probe here, not
+                // mid-turn, so the request that follows carries the tool instead of a capability
+                // advertised after it was already sent.
+                //
+                // `promote_if_possible` backs off and re-applies the ownership test, so a lane with
+                // no node pays one connect attempt every half minute, never one per turn, and a
+                // foreign node answering on the port is still refused.
+                if sage_surface.promote_if_possible() {
+                    // Re-register first, then re-advertise from the SAME set the runtime
+                    // dispatches: a name advertised but not dispatchable is the #680 defect in
+                    // reverse, and `find_tools` loads from the rebuilt list.
+                    let readmitted = if let Ok(mut guard) = shared_set.write() {
+                        let readmitted = crate::surface::reoffer_node_backed_tools(
+                            &mut guard,
+                            &withheld_names,
+                            true,
+                            &sage_surface,
+                        );
+                        if !readmitted.is_empty() {
+                            // #885: registering makes a name DISPATCHABLE; widening makes it
+                            // VISIBLE. `agent.run` filters the advertised list by the selector's
+                            // loaded set (`jack-core/src/agent.rs:5265`), and the selector was
+                            // armed from a catalogue built AFTER the withhold, so `sage_*` is in
+                            // neither its pool nor its loaded set — registered alone, the rebuilt
+                            // list below would be filtered straight back out. `widen_with` goes
+                            // through `add_pool`, and an eager-prefix name (`sage_`) is recorded
+                            // as loaded rather than as a stub, so the tool reaches the request.
+                            let defs: Vec<jack_provider::ToolDefinition> = readmitted
+                                .iter()
+                                .filter_map(|name| guard.get(name))
+                                .map(|tool| jack_provider::ToolDefinition {
+                                    name: tool.name().to_string(),
+                                    description: tool.description().to_string(),
+                                    input_schema: tool.schema(),
+                                })
+                                .collect();
+                            selector.widen_with(&defs);
+                            let mut rebuilt = crate::surface::advertised_tool_definitions(
+                                &guard,
+                                denied.removed(),
+                            );
+                            crate::surface::extend_absent(&mut rebuilt, mcp_defs.clone());
+                            crate::surface::extend_absent(&mut rebuilt, builtin_defs.clone());
+                            tools = rebuilt;
+                        }
+                        readmitted
+                    } else {
+                        Vec::new()
+                    };
+                    if !readmitted.is_empty() {
+                        agent.set_tools(tools.clone());
+                        for name in &readmitted {
+                            withheld_names.remove(name);
+                        }
+                        crate::notice_sink::emit(&format!(
+                            "memory node is up — re-offered: {}",
+                            readmitted.join(", ")
+                        ));
                     }
                 }
 
@@ -6833,19 +6950,22 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                 }
             }
             Role::User => {
-                // #846: an `is_meta` turn is the harness's own injected nudge (a done-check
-                // refusal, the `[empty-reply]` re-ask, a folded report, a memory attachment) — LIVE
-                // it is painted as a notice, and the operator never typed it. Replaying those as
-                // `UserTurn` put the operator's nick on harness words, so they replay as a
-                // `MetaTurn` and draw the same `-!-` row live did. Read once for the message so
-                // every block of one meta turn takes the same shape.
-                let is_meta = message.is_meta;
-                for block in &message.content {
+                // #846: an injected nudge is the harness's own words — a done-check refusal, the
+                // `[empty-reply]` re-ask, a folded report — and LIVE it is painted as a notice, so
+                // the operator never typed it. Replaying it as `UserTurn` put their nick on harness
+                // text and crowded the real exchange off the tail, so it replays as a `MetaTurn`
+                // and draws the same `-!-` row live did.
+                //
+                // Asked PER BLOCK, not per message: a retry seam merges its continuation into the
+                // turn already open (two consecutive user turns are what the adapters reject), so
+                // the operator's ask and a nudge share one non-meta message. Checking `is_meta`
+                // once per message re-attributed every merged nudge (#846's live shape).
+                for (index, block) in message.content.iter().enumerate() {
                     match block {
                         // The user's own turn, attributed (#145, #149) — needed so a RESTORED
                         // session shows the prior prompt, not just the reply.
                         ContentBlock::Text { text } => {
-                            let event = if is_meta {
+                            let event = if jack_core::is_harness_block(message, index) {
                                 UiEvent::MetaTurn {
                                     turn,
                                     text: text.clone(),
@@ -9272,6 +9392,170 @@ mod tests {
         assert!(meta_text[0].contains("refusal 1 of 5"));
     }
 
+    /// #846, the shape the first fix missed: a nudge MERGED into the operator's own turn.
+    ///
+    /// The retry seams append the continuation to the message already open — two consecutive user
+    /// turns are what the adapters reject — so the operator's ask and the `[empty-reply]` re-ask are
+    /// blocks of ONE non-meta message. `is_meta` is false for that message, so a replay that decided
+    /// once per message gave the operator's nick to every `[empty-reply]` after the first: the three
+    /// the issue reports live, on a screen where they crowd out the real exchange.
+    ///
+    /// The operator's own block must keep their attribution — the merge appends, so it is block 0.
+    #[tokio::test]
+    async fn a_nudge_merged_into_the_operators_turn_still_replays_as_a_notice() {
+        let history = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "check the eight workers".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "[empty-reply] Your last message came back empty.".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "[empty-reply] Your last message came back empty again.".to_string(),
+                },
+            ],
+            is_meta: false,
+        }];
+
+        let ui = RecordingUi::default();
+        emit_messages(&ui, &history, 1).await;
+
+        let events = ui.events.lock().unwrap().clone();
+        let user_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::UserTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let meta_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::MetaTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            user_text,
+            vec!["check the eight workers"],
+            "a merged nudge is the harness's, not the operator's (#846)"
+        );
+        assert_eq!(
+            meta_text.len(),
+            2,
+            "both merged nudges replay as notices: {meta_text:?}"
+        );
+    }
+
+    /// #846: a queued prompt merged into the turn is the HUMAN's words, so it stays attributed.
+    ///
+    /// The predicate matches markers, and a queued prompt carries none — this is the arm that keeps
+    /// the fix from sweeping up text the operator did type.
+    #[tokio::test]
+    async fn a_queued_prompt_merged_into_the_turn_keeps_the_operators_attribution() {
+        let history = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "first ask".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "second ask typed while busy".to_string(),
+                },
+            ],
+            is_meta: false,
+        }];
+
+        let ui = RecordingUi::default();
+        emit_messages(&ui, &history, 1).await;
+
+        let events = ui.events.lock().unwrap().clone();
+        let user_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::UserTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_text,
+            vec!["first ask", "second ask typed while busy"],
+            "both blocks are the operator's own (#846)"
+        );
+    }
+
+    /// #846, the case the block-0 rule got wrong: an inbound PEER message.
+    ///
+    /// `drain_peer_messages` builds it as a lone block in its own message and `is_meta` stays false
+    /// on purpose (#464 — it is a user turn so the adapters accept it, and `queued_peer_bodies_fold_
+    /// into_the_next_turn_once` pins that). So it is block 0, and a predicate that returns early at
+    /// index 0 never consulted the markers: the peer's words replayed under the operator's nick,
+    /// which is the very defect #846 is about, just arriving by another door.
+    ///
+    /// The peer is not the operator: live it is an inbound `-!-` row, so on resume it is a notice.
+    /// The operator's own ask in the same transcript keeps their attribution — index 0 is now
+    /// decided by the markers, not by position, and their words match none of them.
+    #[tokio::test]
+    async fn a_peer_message_replays_as_a_notice_not_the_operator() {
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "run the eight workers".to_string(),
+                }],
+                is_meta: false,
+            },
+            // Exactly what the drain queues: one block, non-meta, at index 0.
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "<peer-message from=\"jack-core\" identity=\"unverified\">\n\
+                           review-request — !2087\n\
+                           </peer-message>"
+                        .to_string(),
+                }],
+                is_meta: false,
+            },
+        ];
+
+        let ui = RecordingUi::default();
+        emit_messages(&ui, &history, 1).await;
+
+        let events = ui.events.lock().unwrap().clone();
+        let user_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::UserTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let meta_text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::MetaTurn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            user_text,
+            vec!["run the eight workers"],
+            "a peer message is not the operator's: {user_text:?}"
+        );
+        assert_eq!(
+            meta_text.len(),
+            1,
+            "the peer message replays as a notice: {meta_text:?}"
+        );
+        assert!(
+            meta_text[0].contains("review-request"),
+            "the peer's own words ride the notice: {meta_text:?}"
+        );
+    }
+
     /// The minimum a `Ui` double needs for a replay: it records what was emitted and answers the
     /// interactive prompts with the fail-safe default (no choice, decline, interrupt).
     #[derive(Default)]
@@ -9279,7 +9563,7 @@ mod tests {
         events: std::sync::Mutex<Vec<UiEvent>>,
     }
 
-    #[async_trait::async_trait]
+    #[async_trait]
     impl Ui for RecordingUi {
         async fn emit(&self, event: UiEvent) {
             self.events.lock().unwrap().push(event);

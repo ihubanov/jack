@@ -28,9 +28,24 @@
 //! everything under it ([`created`]). What the scan misses costs a read that still needs the
 //! switch; what it never does is admit a path the command did not create.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// How much of a file a `Read` actually showed — the licence an `Edit` is gated on (#780 note
+/// 44197).
+///
+/// The ledger used to record only the PATH, so ONE 40-line window licensed an edit at line 5 000
+/// of a file the model had never seen. A read is not one thing: an `offset`/`limit` read shows a
+/// window, and the default 2,000-line cap cuts a large file even when no window was asked for. So
+/// the record carries what was shown, and an edit of a line outside it is still refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum License {
+    /// The whole file was shown; any later edit of it is licensed.
+    Whole,
+    /// Only these 1-based, inclusive line ranges were shown.
+    Ranges(Vec<(usize, usize)>),
+}
 
 /// The state a `Read` left a path in — its size and modification time at record time (#887).
 ///
@@ -62,7 +77,25 @@ fn stamp(path: &Path) -> Option<Stamp> {
 /// A map rather than a set because the stamp is the whole point of #887: the ledger does not only
 /// say *that* a file was read, it says what the file looked like when it was, and refuses a write
 /// when the two disagree.
-pub type ReadLedger = Arc<Mutex<HashMap<PathBuf, Option<Stamp>>>>;
+/// One file's ledger record: what was SHOWN of it (#780) and how it looked when last read (#887).
+///
+/// The two are one record rather than two maps because they are written by the same act and read
+/// by the same gates — a `Read` both widens the licence and refreshes the stamp, so splitting them
+/// would let a half-recorded state exist between two locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// How much of the file the read showed.
+    pub license: License,
+    /// Its size and mtime then, or `None` when it could not be stat-ed at record time.
+    pub stamp: Option<Stamp>,
+}
+
+/// A shared, mutable map of the files `Read` this session, each with its licence AND the stamp it
+/// carried then.
+///
+/// A map rather than a set because both halves are load-bearing: the licence stops an edit outside
+/// what was shown, and the stamp stops a write over content that moved since (#887).
+pub type ReadLedger = Arc<Mutex<HashMap<PathBuf, Entry>>>;
 
 /// A fresh, empty ledger.
 #[must_use]
@@ -70,8 +103,23 @@ pub fn new_ledger() -> ReadLedger {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Record `path` as read, with the stamp it carries NOW. A poisoned lock is recovered (the map is
-/// trivial).
+/// The **session's** ledger: the same handle for the whole process.
+///
+/// A `ToolSet` is not permanent — a spawned child's set is rebuilt from `default_set`, and a
+/// launcher may build one per invocation, each constructing new tools. While the ledger lived only
+/// on the tools, every rebuild handed `Edit` an empty one and the file the session had just read
+/// became unread again: the same re-read loop as a fold, by a different route. So the file tools a
+/// default set is built from are wired to THIS handle, and a rebuild rejoins the session instead of
+/// restarting it. A fresh PROCESS (`--invoke-tool`, a test binary) still starts empty, which is
+/// what `docs/spec/tools/edit-write.md` §6 relies on.
+#[must_use]
+pub fn session_ledger() -> ReadLedger {
+    static LEDGER: OnceLock<ReadLedger> = OnceLock::new();
+    LEDGER.get_or_init(new_ledger).clone()
+}
+
+/// Record `path` as read WHOLE, with the stamp it carries NOW. A poisoned lock is recovered (the
+/// map is trivial).
 ///
 /// Both sides canonicalise, exactly as [`record_created`]/[`created`] do for the written set
 /// (#780). Without it the key is the SPELLING a caller happened to hold: a read through a
@@ -86,27 +134,185 @@ pub fn record(ledger: &ReadLedger, path: &std::path::Path) {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let stamp = stamp(path);
     let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(key, stamp);
+    guard.insert(
+        key,
+        Entry {
+            license: License::Whole,
+            stamp,
+        },
+    );
 }
 
-/// Whether `path` has been read this session.
+/// Re-stamp an existing entry in place, KEEPING the licence it carries (#887 after #780).
 ///
-/// Matches on either the canonical form or the textual one, so the answer does not depend on
-/// which spelling the read and the check happened to use (#780).
+/// [`record`] records a file as read WHOLE, which is right for a `Write` (it replaces the file) but
+/// wrong for an `Edit`: an edit does not show the rest of the file, so an edit of one line inside a
+/// window must not upgrade the licence to `Whole`. Doing that was invisible until [#780 note 44197]
+/// because nothing read the licence after a write — but [`rebase`] matches `License::Ranges` only,
+/// so a `record` here made every rebase hit its `else { return }` and silently do nothing. The
+/// window then stayed at its pre-edit lines while the file moved under it: the next edit inside the
+/// window was refused, and the line one past it was licensed when it should not have been.
+///
+/// So: stamp refreshed (this session's own write must not read as #887 stale), licence untouched.
+/// A path with no entry has no licence to keep — an `Edit` cannot reach one — so it inserts
+/// `Whole` exactly as [`record`] would.
+pub fn restamp(ledger: &ReadLedger, path: &std::path::Path) {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let now = stamp(path);
+    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get_mut(&key) {
+        Some(entry) => entry.stamp = now,
+        None => {
+            guard.insert(
+                key,
+                Entry {
+                    license: License::Whole,
+                    stamp: now,
+                },
+            );
+        }
+    }
+}
+
+/// Record that the read showed only lines `start..=end` (1-based) of `path`.
+///
+/// A file already recorded [`License::Whole`] stays whole — the session has seen all of it, and
+/// demoting it to a window would narrow a licence that was wider.
+pub fn record_lines(ledger: &ReadLedger, path: &std::path::Path, start: usize, end: usize) {
+    if start == 0 || end < start {
+        return;
+    }
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.entry(key) {
+        hash_map::Entry::Occupied(mut seen) => {
+            if let License::Ranges(ranges) = &mut seen.get_mut().license {
+                if !ranges.contains(&(start, end)) {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        hash_map::Entry::Vacant(slot) => {
+            slot.insert(Entry {
+                license: License::Ranges(vec![(start, end)]),
+                stamp: stamp(path),
+            });
+        }
+    }
+}
+
+/// The record for `path`, under whichever spelling it was stored.
+fn entry_for<'a>(guard: &'a HashMap<PathBuf, Entry>, path: &std::path::Path) -> Option<&'a Entry> {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    guard.get(&target).or_else(|| guard.get(path))
+}
+
+/// Whether `path` has been read this session — AT ALL, at any range.
+///
+/// This is the `Write` answer: a `Write` replaces the whole file, so any read of it licenses the
+/// write. `Edit` needs the sharper [`licenses`].
+///
+/// Matches on either the canonical form or the textual one, so the answer does not depend on which
+/// spelling the read and the check happened to use (#780).
 #[must_use]
 pub fn has(ledger: &ReadLedger, path: &std::path::Path) -> bool {
-    lookup(ledger, path).is_some()
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    entry_for(&guard, path).is_some()
 }
 
-/// The record for `path`, under either spelling — the outer `None` only when it was never read.
+/// How many lines `text` OCCUPIES.
 ///
-/// The double option is load-bearing: "never read" and "read but unstampable" are different
-/// answers, and flattening them would either refuse every unstampable file or admit every unread
-/// one.
-fn lookup(ledger: &ReadLedger, path: &Path) -> Option<Option<Stamp>> {
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+/// A trailing newline TERMINATES its last line rather than opening another, so `"foo\n"` is one
+/// line and `"foo\nbar"` is two. Getting this wrong by one is what made an edit of a window's last
+/// line (`"…\n"`, the ordinary shape) look like it reached into the unshown line after it.
+#[must_use]
+pub fn line_span(text: &str) -> usize {
+    text.matches('\n').count() + usize::from(!text.ends_with('\n'))
+}
+
+/// Whether an `Edit` replacing `needle` in `path` (whose current bytes are `content`) is licensed
+/// (#780 note 44197).
+///
+/// A whole-file read licenses any needle. A ranged read licenses it only when EVERY occurrence lies
+/// inside a range that was shown: `replace_all` rewrites all of them, and a needle spanning a range
+/// boundary has an end that was never shown. A needle that occurs nowhere is still licensed by any
+/// read of the file — `String to replace not found` is the more useful refusal and it comes after
+/// this gate.
+///
+/// The lines of a match are counted from the CONTENT, the same text the read window was measured
+/// against, so the two cannot disagree about what line 400 is.
+#[must_use]
+pub fn licenses(ledger: &ReadLedger, path: &std::path::Path, content: &str, needle: &str) -> bool {
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(path).or_else(|| guard.get(&target)).copied()
+    let ranges = match entry_for(&guard, path).map(|entry| &entry.license) {
+        Some(License::Whole) => return true,
+        Some(License::Ranges(ranges)) => ranges,
+        None => return false,
+    };
+    // An empty needle sits at every position and names no line; the caller refuses it as
+    // non-unique after this gate, so the read of the FILE is the whole of the claim.
+    if needle.is_empty() {
+        return true;
+    }
+    content.match_indices(needle).all(|(index, _)| {
+        let start = content[..index].matches('\n').count() + 1;
+        let end = start + line_span(needle) - 1;
+        ranges.iter().any(|(from, to)| *from <= start && end <= *to)
+    })
+}
+
+/// Re-base the recorded ranges after an edit that SUCCEEDED, and license the rewritten text
+/// (#780 note 44197).
+///
+/// Without this the record describes the file as it was BEFORE the edit: replacing line 12 with
+/// four lines moves everything after line 12 down by three, so the very next edit inside the window
+/// is refused as "not read" — the re-read loop again, one edit later, and only for the multi-line
+/// replacements a model makes in a window it has just read.
+///
+/// `start` is the 1-based line of the first match, `removed`/`added` the line counts of the old and
+/// new strings. A range entirely after the match shifts with it; a range the match overlaps keeps
+/// its start and its end follows the delta. The rewritten text then licenses its own new range — the
+/// needle WAS shown (that is how the model could write it), so the lines it now occupies are shown
+/// too.
+///
+/// Only `License::Ranges` needs this: a `Whole` entry stays whole, and an unread file gains nothing
+/// because an `Edit` cannot reach one.
+pub fn rebase(
+    ledger: &ReadLedger,
+    path: &std::path::Path,
+    start: usize,
+    removed: usize,
+    added: usize,
+) {
+    if start == 0 {
+        return;
+    }
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Entry {
+        license: License::Ranges(ranges),
+        ..
+    }) = guard.get_mut(&key)
+    else {
+        return;
+    };
+    let end = start + removed.saturating_sub(1);
+    // Signed: a replacement can shrink the file, and every following line then moves UP.
+    let delta = added as isize - removed as isize;
+    for (from, to) in ranges.iter_mut() {
+        if *from > end {
+            *from = (*from as isize + delta).max(1) as usize;
+            *to = (*to as isize + delta).max(1) as usize;
+        } else if *to >= start {
+            *to = (*to as isize + delta).max(start as isize) as usize;
+        }
+    }
+    if added > 0 {
+        let new_end = start + added - 1;
+        if !ranges.contains(&(start, new_end)) {
+            ranges.push((start, new_end));
+        }
+    }
 }
 
 /// Whether the file is still exactly as it was when it was `Read` (#887).
@@ -123,16 +329,20 @@ fn lookup(ledger: &ReadLedger, path: &Path) -> Option<Option<Stamp>> {
 /// an append on a coarse-timestamp mount.
 #[must_use]
 pub fn unchanged(ledger: &ReadLedger, path: &Path) -> bool {
-    match lookup(ledger, path) {
-        Some(Some(recorded)) => stamp(path).is_some_and(|now| now == recorded),
-        Some(None) | None => true,
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    match entry_for(&guard, path) {
+        Some(Entry {
+            stamp: Some(recorded),
+            ..
+        }) => stamp(path).is_some_and(|now| now == *recorded),
+        Some(Entry { stamp: None, .. }) | None => true,
     }
 }
 
 /// The paths recorded in `ledger`, sorted, for a refusal's self-diagnosing `--debug` line (#780).
 ///
-/// Sorted so two runs of the same session produce comparable evidence, and read under the same
-/// lock as [`has`] so a concurrent `Read` cannot tear the snapshot.
+/// Sorted so two runs of the same session produce comparable evidence, and read under the same lock
+/// as [`has`] so a concurrent `Read` cannot tear the snapshot.
 #[must_use]
 pub fn recorded(ledger: &ReadLedger) -> Vec<PathBuf> {
     let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -269,6 +479,134 @@ mod tests {
         assert!(has(&ledger, &read_file));
         assert!(!has(&ledger, &other));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #780 note 44197: a ranged read licenses an edit INSIDE the window and refuses one outside
+    /// it — otherwise a 40-line window licensed a rewrite 5 000 lines away.
+    #[test]
+    fn a_ranged_read_licenses_only_its_own_lines() {
+        let dir = scratch("ranged");
+        let file = dir.join("big.md");
+        let text: String = (1..=400).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, &text).expect("write");
+
+        let ledger = new_ledger();
+        record_lines(&ledger, &file, 100, 139);
+
+        assert!(
+            licenses(&ledger, &file, &text, "line 100\n"),
+            "an edit at the first shown line must be licensed"
+        );
+        assert!(
+            licenses(&ledger, &file, &text, "line 139\n"),
+            "an edit at the last shown line must be licensed"
+        );
+        assert!(
+            !licenses(&ledger, &file, &text, "line 140\n"),
+            "an edit past the window must be refused"
+        );
+        assert!(
+            !licenses(&ledger, &file, &text, "line 99\n"),
+            "an edit before the window must be refused"
+        );
+        // A needle spanning the boundary has an end that was never shown.
+        assert!(!licenses(&ledger, &file, &text, "line 139\nline 140\n"));
+        // A whole-file read still licenses anything, and widens a narrow entry rather than
+        // being narrowed by it.
+        record(&ledger, &file);
+        assert!(licenses(&ledger, &file, &text, "line 400\n"));
+        record_lines(&ledger, &file, 1, 1);
+        assert!(
+            licenses(&ledger, &file, &text, "line 400\n"),
+            "a window after a whole read must not narrow it"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two windows accumulate, and an unread file licenses nothing at all.
+    #[test]
+    fn ranges_accumulate_and_an_unread_file_licenses_nothing() {
+        let dir = scratch("accumulate");
+        let file = dir.join("a.md");
+        let text = "one\ntwo\nthree\nfour\n";
+        std::fs::write(&file, text).expect("write");
+
+        let ledger = new_ledger();
+        assert!(!licenses(&ledger, &file, text, "one"));
+        record_lines(&ledger, &file, 1, 2);
+        record_lines(&ledger, &file, 4, 4);
+        assert!(licenses(&ledger, &file, text, "one\n"));
+        assert!(licenses(&ledger, &file, text, "four"));
+        assert!(
+            !licenses(&ledger, &file, text, "three"),
+            "the unshown middle stays unlicensed"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #780 note 44197: a successful edit MOVES the lines after it, so the recorded ranges must move
+    /// with it — otherwise the next edit inside the window it just licensed is refused as unread,
+    /// and a long session loops re-reading exactly as it did before the fix.
+    #[test]
+    fn an_edit_shifts_the_ranges_after_it_and_licenses_its_own_text() {
+        let dir = scratch("rebase");
+        let file = dir.join("b.md");
+        let before: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, &before).expect("write");
+
+        let ledger = new_ledger();
+        record_lines(&ledger, &file, 10, 30);
+        // Replace line 20 (one line) with three: everything after it moves DOWN by two.
+        rebase(&ledger, &file, 20, 1, 3);
+
+        let after = before.replace("line 20\n", "line 20\nnew a\nnew b\n");
+        assert!(
+            licenses(&ledger, &file, &after, "line 30\n"),
+            "the window's old last line has moved with the text and stays licensed"
+        );
+        assert!(
+            licenses(&ledger, &file, &after, "new b\n"),
+            "the text this edit wrote is licensed"
+        );
+        assert!(
+            !licenses(&ledger, &file, &after, "line 9\n"),
+            "the line before the window is still unlicensed"
+        );
+        assert!(
+            !licenses(&ledger, &file, &after, "line 33\n"),
+            "the shifted tail beyond the window is still unlicensed"
+        );
+
+        // A shrinking replacement moves the tail back UP; nothing runs off the front.
+        record_lines(&ledger, &file, 1, 3);
+        rebase(&ledger, &file, 1, 5, 1);
+        assert!(
+            licenses(
+                &ledger,
+                &file,
+                &after.replacen("line 1\nline 2\n", "one\n", 1),
+                "one\n"
+            ),
+            "a range overlapping the match keeps its start"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A whole-file entry needs no rebasing and must not be demoted to the edited range by it.
+    #[test]
+    fn a_rebase_leaves_a_whole_file_entry_whole() {
+        let dir = scratch("rebase-whole");
+        let file = dir.join("w.md");
+        std::fs::write(&file, "a\nb\n").expect("write");
+
+        let ledger = new_ledger();
+        record(&ledger, &file);
+        rebase(&ledger, &file, 1, 1, 5);
+        assert!(licenses(&ledger, &file, "a\na\na\nb\na\na\n", "b\na"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

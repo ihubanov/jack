@@ -4,6 +4,15 @@
 //! read-before-edit precondition (the shared [`ReadLedger`](crate::ledger::ReadLedger)). The
 //! three error strings and the success string are **byte-exact** (spec §4).
 //!
+//! ## The licence is the SHOWN RANGE, not the path (#780 note 44197)
+//!
+//! A prior `Read` of the path is necessary but not sufficient: the `old_string` must also fall
+//! inside what that read actually SHOWED, so a 40-line `offset`/`limit` window cannot license a
+//! rewrite 5 000 lines away. `Write` is not sharpened this way — it replaces the whole file — and
+//! `NotebookEdit` gates on the path alone. The refusal reuses the pinned `NOT_READ` string (from
+//! the model's side it is one fact: text it has not been shown) and `--debug` names both the
+//! refused line(s) and the ranges that were shown.
+//!
 //! ## Not byte-pinned here
 //!
 //! `structuredPatch`'s exact `lines` for multi-hunk edits is un-established (spec §5); a
@@ -17,7 +26,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::file_history::SessionHistory;
-use crate::ledger::{self, CreatedPaths, ReadLedger};
+use crate::ledger::{self, CreatedPaths, Entry, License, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
 const NOT_READ: &str =
@@ -63,6 +72,65 @@ pub(crate) fn refuse_not_read(ledger: &ReadLedger, path: &std::path::Path) {
         path.display(),
         recorded.len(),
         listing.join(", ")
+    );
+    jack_provider::debug::log(&line);
+}
+
+/// Emit the `--debug` line for an edit whose match lies OUTSIDE every window that was read of the
+/// file (#780 note 44197).
+///
+/// The refusal is the same byte-pinned `NOT_READ`, because from the model's point of view it is
+/// the same fact — the text it wants to replace is text it has not been shown. The line names the
+/// line(s) the refused match sits on and the ranges the session WAS shown, so the next report
+/// distinguishes a window that was too narrow from a needle straddling its boundary.
+///
+/// The lookup is written out here rather than added to `ledger::` as a `shown` accessor: the
+/// ledger's `entry_for` is private and this change does not open that module. It repeats the
+/// canonical-then-textual key rule of `ledger::has` for the same reason `has` does — a read
+/// through a symlink and a check through the real path must land on one entry.
+fn refuse_unlicensed_match(
+    ledger: &ReadLedger,
+    path: &std::path::Path,
+    content: &str,
+    needle: &str,
+) {
+    let mut lines: Vec<String> = content
+        .match_indices(needle)
+        .map(|(index, _)| {
+            let start = content[..index].matches('\n').count() + 1;
+            let end = start + ledger::line_span(needle) - 1;
+            if start == end {
+                format!("line {start}")
+            } else {
+                format!("lines {start}-{end}")
+            }
+        })
+        .collect();
+    lines.dedup();
+    let shown = {
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&target).or_else(|| guard.get(path)) {
+            Some(Entry {
+                license: License::Whole,
+                ..
+            }) => "whole file".to_string(),
+            Some(Entry {
+                license: License::Ranges(ranges),
+                ..
+            }) => ranges
+                .iter()
+                .map(|(from, to)| format!("{from}-{to}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "none".to_string(),
+        }
+    };
+    let line = format!(
+        "Edit refused (match outside the read window): path={} match={} shown={shown} — re-Read \
+         the range with offset/limit, or read the whole file.",
+        path.display(),
+        lines.join(", ")
     );
     jack_provider::debug::log(&line);
 }
@@ -215,6 +283,14 @@ impl Tool for Edit {
             Err(err) => return Outcome::error(format!("Edit: {file_path}: {err}")),
         };
 
+        // #780 note 44197: a ranged read licenses an edit INSIDE the window it showed, not the file
+        // wholesale. Without this an `offset`/`limit` read of 40 lines licensed a rewrite 5 000
+        // lines away, in text the model had never seen.
+        if !ledger::licenses(&self.ledger, &path, &original, old_string) {
+            refuse_unlicensed_match(&self.ledger, &path, &original, old_string);
+            return Outcome::error(NOT_READ);
+        }
+
         let count = original.matches(old_string).count();
         if count == 0 {
             return Outcome::error(format!(
@@ -247,13 +323,28 @@ impl Tool for Edit {
         // rather than about existence: the session's own edit is the claim.
         crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
         // #887: re-stamp, or this session's OWN write makes the next edit of the file look stale.
-        ledger::record(&self.ledger, &path);
+        // `restamp`, not `record`: an edit does not show the whole file, so it must not widen the
+        // licence to `Whole` — and `rebase` below only shifts `Ranges`, so widening it here would
+        // silently disable the rebase and refuse the next edit in the very window that licensed
+        // this one (#780 note 44197).
+        ledger::restamp(&self.ledger, &path);
 
         // Best-effort single-hunk patch (exact multi-hunk `lines` are un-pinned, spec §5).
         let line_no = original
             .find(old_string)
             .map(|idx| original[..idx].matches('\n').count() + 1)
             .unwrap_or(1);
+        // #780 note 44197: the ranges recorded for this file are the PRE-edit lines, and this edit
+        // has just moved every line after it. Shift the record by what changed and license the
+        // rewritten text, or the next edit inside the very window that licensed this one is refused
+        // "File has not been read yet" — the re-read loop again, one edit later.
+        crate::ledger::rebase(
+            &self.ledger,
+            &path,
+            line_no,
+            ledger::line_span(old_string),
+            ledger::line_span(new_string),
+        );
         Outcome::Ok {
             content: format!("The file {file_path} has been updated successfully."),
             data: Some(json!({
@@ -340,6 +431,186 @@ mod tests {
         }
         // The file is untouched.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "present\n");
+    }
+
+    /// A body of `lines` numbered lines, each distinguishable by its number.
+    fn numbered(lines: usize) -> String {
+        (1..=lines).map(|n| format!("line{n}\n")).collect()
+    }
+
+    /// #780 note 44197: the licence is the WINDOW, so an edit inside the range that was read
+    /// proceeds. This is the half a long folded session needs — a ranged re-read followed by the
+    /// edit it was made for must not be refused.
+    #[tokio::test]
+    async fn a_ranged_read_licenses_an_edit_inside_its_window() {
+        let path = file("in-window", &numbered(60));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 10, 19);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line15\n", "new_string": "CHANGED\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("CHANGED\n"));
+        assert!(!after.contains("line15\n"));
+        assert!(after.contains("line60\n"), "the rest of the file is intact");
+    }
+
+    /// The other half: the same window does not license an edit it never showed. Without this a
+    /// 10-line window would license a rewrite anywhere in the file, in unseen text.
+    #[tokio::test]
+    async fn a_ranged_read_refuses_an_edit_outside_its_window() {
+        let path = file("out-of-window", &numbered(60));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 10, 19);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line45\n", "new_string": "CHANGED\n" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(60));
+    }
+
+    /// `replace_all` rewrites EVERY occurrence, so all of them must be inside the window: one
+    /// match outside it puts unseen text in the rewrite. The in-window match here would pass the
+    /// needle test on its own, which is what makes checking only the first one insufficient.
+    #[tokio::test]
+    async fn replace_all_is_refused_when_one_match_is_outside_the_window() {
+        let body: String = (1..=60)
+            .map(|n| match n {
+                5 | 50 => "marker\n".to_string(),
+                other => format!("line{other}\n"),
+            })
+            .collect();
+        let path = file("replace-all-outside", &body);
+        let ledger = new_ledger();
+        // Lines 1-30 shown: one `marker` (line 5) is inside, the other (line 50) is not.
+        ledger::record_lines(&ledger, &path, 1, 30);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "marker", "new_string": "x", "replace_all": true }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    /// Ranges ACCUMULATE: a second read of another part of the file widens what may be edited,
+    /// so the gate must consult the whole record rather than only the latest window.
+    #[tokio::test]
+    async fn an_edit_inside_a_second_accumulated_range_is_licensed() {
+        let path = file("accumulated", &numbered(60));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 1, 10);
+        ledger::record_lines(&ledger, &path, 40, 50);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line45\n", "new_string": "CHANGED\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("CHANGED\n"));
+    }
+
+    /// #780 note 44197, the loop the fix must not leave behind: the edit SHIFTS the file, so a
+    /// second edit inside the same window is only licensed if the recorded range moved with it.
+    /// Without the rebase it is the SUCCESS of the first edit that makes the second refuse.
+    #[tokio::test]
+    async fn a_second_edit_in_the_window_survives_the_first_edit_shifting_it() {
+        let path = file("shifted", &numbered(60));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 10, 40);
+        let edit = Edit::new(ledger);
+
+        // One line becomes three: every line after it moves down two.
+        let first = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line20\n", "new_string": "a\nb\nc\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(first, Outcome::Ok { .. }), "{first:?}");
+
+        // The window's old last line is now line 42 and must still be licensed.
+        let second = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line40\n", "new_string": "Z\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(second, Outcome::Ok { .. }),
+            "the window moved with the edit and must still license it: {second:?}"
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("Z\n"));
+        assert!(!after.contains("line40\n"));
+
+        // …and the line past the shifted window stays refused: the rebase widened nothing.
+        let beyond = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line41\n", "new_string": "Q\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            !matches!(beyond, Outcome::Ok { .. }),
+            "one line past the shifted window is still unlicensed: {beyond:?}"
+        );
+    }
+
+    /// A needle straddling the window's last line has an END that was never shown, so it is
+    /// refused even though it starts inside — the boundary case the range check must catch.
+    #[tokio::test]
+    async fn a_needle_straddling_the_window_boundary_is_refused() {
+        let path = file("boundary", &numbered(20));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 1, 10);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line10\nline11\n", "new_string": "CHANGED\n" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(20));
+    }
+
+    /// A whole-file read is unaffected by the range tightening: any needle is licensed, including
+    /// one at the far end of a file far longer than the window that started all this.
+    #[tokio::test]
+    async fn a_whole_read_licenses_any_needle() {
+        let path = file("whole", &numbered(5_000));
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line5000\n", "new_string": "CHANGED\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("CHANGED\n"));
+        assert!(!after.contains("line5000\n"), "the far end was rewritten");
     }
 
     #[tokio::test]

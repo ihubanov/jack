@@ -183,7 +183,6 @@ pub fn cap_descriptions(mut tools: Vec<ToolDefinition>, cap: Option<usize>) -> V
 /// Gated with its two callers (`turn`, `interactive`): the default build compiles neither module,
 /// and clippy runs `-D warnings`, so an ungated copy would be dead code there. `test` is included so
 /// this module's own tests exercise the decision in every build that has tests.
-#[cfg(any(feature = "live-transport", test))]
 ///
 /// The stop-gate corpus (`661-35-A`) found the defect class: a tool stayed in the model's tool list
 /// while the thing that answers it was not there, so every call failed with the same error. Two
@@ -202,6 +201,16 @@ pub fn cap_descriptions(mut tools: Vec<ToolDefinition>, cap: Option<usize>) -> V
 /// from both sides (absent ⇒ withheld, present ⇒ unchanged) without inheriting the runner's `PATH`
 /// or its node. Returns the withheld names **with the reason**, so the launch can say why rather
 /// than leave the model to notice a tool is gone.
+/// The three tools whose only backend is a reachable SAGE **node** (#885).
+///
+/// One definition, shared by the withholding and the re-offer that lifts it, so the two can never
+/// disagree about which names are node-backed.
+// Gated with its users: only the interactive launch (which implies `live-transport`) re-offers,
+// so in the plain build this would be dead code and clippy runs `-D warnings`. `any(test)` keeps
+// the module's own tests compiling in a default build.
+#[cfg(any(feature = "live-transport", test))]
+pub const NODE_BACKED_TOOLS: [&str; 3] = ["sage_recall", "sage_reflect", "sage_turn"];
+
 #[cfg(any(feature = "live-transport", test))]
 pub fn unavailable_backends(node_live: bool, websearch_backend: bool) -> Vec<(String, String)> {
     let mut withheld: Vec<(String, String)> = Vec::new();
@@ -212,7 +221,7 @@ pub fn unavailable_backends(node_live: bool, websearch_backend: bool) -> Vec<(St
         ));
     }
     if !node_live {
-        for name in ["sage_recall", "sage_reflect", "sage_turn"] {
+        for name in NODE_BACKED_TOOLS {
             withheld.push((
                 name.to_string(),
                 "no SAGE node is reachable, so this call could only fail".to_string(),
@@ -238,6 +247,41 @@ pub fn withhold_unavailable_backends(
         withheld.iter().map(|(name, _)| name.clone()).collect();
     set.disallow(&names);
     withheld
+}
+
+/// **#885** — hand back the node-backed tools the launch withheld, now that a node answers.
+///
+/// The withholding above is decided at session start and nothing used to lift it, so a launch that
+/// began before the node answered hid `sage_recall`/`sage_reflect`/`sage_turn` for the WHOLE
+/// session, even after recall started working. `withheld` is the session's one record of what it
+/// took away: only names in it are readmitted, so a tool `--disallowed-tools` removed stays removed
+/// and a locally-served tool that was never withheld is not touched. Returns the names readmitted.
+///
+/// The caller passes `node_live` rather than probing here, because the probe is expensive and
+/// belongs to whoever owns the transport.
+// Gated with its one caller (`interactive`, under `live-transport`), with `any(test)` so this
+// module's tests still exercise the decision in a default build.
+#[cfg(any(feature = "live-transport", test))]
+pub fn reoffer_node_backed_tools(
+    set: &mut jack_tools::ToolSet,
+    withheld: &std::collections::BTreeSet<String>,
+    node_live: bool,
+    surface: &crate::sage::SageSurface,
+) -> Vec<String> {
+    if !node_live {
+        return Vec::new();
+    }
+    let readmitted: Vec<String> = NODE_BACKED_TOOLS
+        .iter()
+        .filter(|name| withheld.contains(**name))
+        .map(|name| (*name).to_string())
+        .collect();
+    // Per name, not `sage::register_with`: that adds all six SAGE tools, which would resurrect a
+    // name the launch removed (#348) or one that was never withheld.
+    for name in &readmitted {
+        crate::sage::register_node_tool(set, surface.clone(), name);
+    }
+    readmitted
 }
 
 /// Drop the launch-removed names from a bridged-tool list BEFORE it joins the deferred pool.
@@ -350,6 +394,93 @@ mod tests {
                 "{local} is served without a node (#436) and must stay advertised: {names:?}"
             );
         }
+    }
+
+    /// **#885 acceptance** — a node that comes up AFTER the launch re-offers exactly the names the
+    /// launch withheld, and the tools are dispatchable again, not merely advertised.
+    ///
+    /// The launch withholds at session start (#680); before #885 nothing ever lifted it, so a lane
+    /// whose node was slow to start hid the memory tools for the whole session — even after recall
+    /// had started working. Both halves matter here: the names come back into the set (what the
+    /// runner dispatches) and the caller is TOLD which ones, so it can re-advertise them.
+    #[test]
+    fn a_node_that_comes_up_reoffers_exactly_the_withheld_tools() {
+        let surface = crate::sage::SageSurface::new(None);
+        let mut set = jack_tools::default_set();
+        let withheld: BTreeSet<String> = withhold_unavailable_backends(&mut set, false, true)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        // Precondition: the node-backed tools really are gone before the node answers.
+        for name in NODE_BACKED_TOOLS {
+            assert!(set.get(name).is_none(), "{name} must start withheld");
+        }
+
+        let readmitted = reoffer_node_backed_tools(&mut set, &withheld, true, &surface);
+
+        let mut expected: Vec<String> =
+            NODE_BACKED_TOOLS.iter().map(|n| (*n).to_string()).collect();
+        expected.sort();
+        let mut got = readmitted.clone();
+        got.sort();
+        assert_eq!(got, expected, "exactly the node-backed tools come back");
+        for name in NODE_BACKED_TOOLS {
+            assert!(
+                set.get(name).is_some(),
+                "{name} must be offered again once the node is live"
+            );
+        }
+    }
+
+    /// **#885 acceptance, the other side** — a node that stays down leaves the surface exactly as
+    /// the launch left it. The re-offer must be a response to a live node, never a blanket
+    /// re-registration that would re-advertise tools that still cannot answer (#680's defect).
+    #[test]
+    fn a_node_that_stays_down_keeps_the_tools_withheld() {
+        let surface = crate::sage::SageSurface::new(None);
+        let mut set = jack_tools::default_set();
+        let withheld: BTreeSet<String> = withhold_unavailable_backends(&mut set, false, true)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+
+        let readmitted = reoffer_node_backed_tools(&mut set, &withheld, false, &surface);
+
+        assert!(
+            readmitted.is_empty(),
+            "{readmitted:?} came back with no node"
+        );
+        for name in NODE_BACKED_TOOLS {
+            assert!(set.get(name).is_none(), "{name} is still withheld");
+        }
+    }
+
+    /// #885 — only names actually withheld come back. A tool `--disallowed-tools` removed was never
+    /// in the record, so the blanket `sage::register_with` (which adds all six SAGE tools) would
+    /// resurrect it; the per-name re-offer must not (#348).
+    #[test]
+    fn the_reoffer_leaves_a_disallowed_tool_removed() {
+        let surface = crate::sage::SageSurface::new(None);
+        let mut set = jack_tools::default_set();
+        let mut withheld: BTreeSet<String> = withhold_unavailable_backends(&mut set, false, true)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        // The launch removed `sage_turn` itself, so it is absent from the record.
+        withheld.remove("sage_turn");
+
+        let readmitted = reoffer_node_backed_tools(&mut set, &withheld, true, &surface);
+
+        assert!(
+            !readmitted.contains(&"sage_turn".to_string()),
+            "{readmitted:?}"
+        );
+        assert!(
+            set.get("sage_turn").is_none(),
+            "a --disallowed-tools removal outlives the re-offer"
+        );
+        assert!(set.get("sage_recall").is_some());
+        assert!(set.get("sage_reflect").is_some());
     }
 
     /// #348 acceptance, set-equality shape: the removal takes EXACTLY the names it names —

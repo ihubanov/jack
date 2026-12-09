@@ -45,7 +45,14 @@ use crate::{Outcome, ToolContext, ToolSet};
 
 /// A tool registry plus the policy that gates it.
 pub struct ToolRuntime {
-    tools: ToolSet,
+    /// **#885** — shared so a tool WITHHELD at session start can be re-offered once its backend
+    /// comes up, without rebuilding the runtime (and therefore without losing the session's
+    /// engine, workspace root or trust that a rebuild would have to be handed again).
+    ///
+    /// `ToolSet` itself is not cloneable, so the handle is a lock rather than a copy: the session
+    /// builds the set once, hands the runtime the same cell, and a later re-registration is
+    /// visible to every following call.
+    tools: Arc<std::sync::RwLock<ToolSet>>,
     engine: Arc<dyn PermissionEngine>,
     workspace_root: PathBuf,
     trust: WorkspaceTrust,
@@ -62,7 +69,7 @@ impl ToolRuntime {
         trust: WorkspaceTrust,
     ) -> Self {
         Self {
-            tools,
+            tools: Arc::new(std::sync::RwLock::new(tools)),
             engine,
             workspace_root: workspace_root.into(),
             trust,
@@ -83,10 +90,35 @@ impl ToolRuntime {
         self
     }
 
-    /// The registry this runtime dispatches to.
+    /// The registry this runtime dispatches to. A guard, not a borrow: the set can be replaced
+    /// mid-session (#885), so callers must not hold a reference across an await. No `#[must_use]`
+    /// of its own — the guard type already carries one, and clippy rejects the duplicate.
+    pub fn tools(&self) -> std::sync::RwLockReadGuard<'_, ToolSet> {
+        self.tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The same cell, for a caller that must register a tool later (#885's re-offer).
     #[must_use]
-    pub fn tools(&self) -> &ToolSet {
-        &self.tools
+    pub fn set_handle(&self) -> Arc<std::sync::RwLock<ToolSet>> {
+        Arc::clone(&self.tools)
+    }
+
+    /// Build a runtime over an EXISTING set cell, so the caller keeps the handle (#885).
+    pub fn over_shared(
+        tools: Arc<std::sync::RwLock<ToolSet>>,
+        engine: Arc<dyn PermissionEngine>,
+        workspace_root: impl Into<PathBuf>,
+        trust: WorkspaceTrust,
+    ) -> Self {
+        Self {
+            tools,
+            engine,
+            workspace_root: workspace_root.into(),
+            trust,
+            ssh_policy: SshPolicy::from_process(),
+        }
     }
 
     /// Invoke a tool by name, consulting the permission engine first.
@@ -98,7 +130,9 @@ impl ToolRuntime {
     ///   only when no approver is installed — the interactive TUI wraps its engine, see above);
     /// - policy `Allow` → dispatch to the tool.
     pub async fn invoke(&self, name: &str, input: Value, ctx: &ToolContext) -> Outcome {
-        let Some(tool) = self.tools.get(name) else {
+        // The guard is held for the lookup only: a re-registration must not wait on a running
+        // call, and the `Arc<dyn Tool>` it hands back outlives the guard.
+        let Some(tool) = self.tools().get(name) else {
             return Outcome::error(format!("No such tool available: {name}"));
         };
 

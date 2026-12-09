@@ -955,6 +955,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         max_turns,
         timeout,
         plugin_dirs,
+        // `-p` keeps no held loop to answer on, so it has no inbound queue and no viewer.
+        None,
     )
     .await
     {
@@ -1120,6 +1122,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             stream_seq.clone(),
             prep.session_id.clone(),
             prep.model.clone(),
+            herdr_stream.cloned(),
         ))
     } else {
         None
@@ -1982,6 +1985,17 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // most one line per process, so a driver reaching two startup paths cannot repeat it.
     crate::vitals::print_startup_line();
 
+    // #855: inbound `say`/`interrupt` from the stream. The queue is the SAME entry the stdin loop
+    // uses below — one prompt path — and `inbound` is the only holder of the cancel token the
+    // driver trips, so an `interrupt` rides Ctrl-C's own cancellation path rather than a second one.
+    //
+    // Built BEFORE `prepare`, unlike the token's original home, because the §7 emitter IS an
+    // `Inbound` and the permission engine on that rail wraps with it — the emitter has to exist
+    // first. The token stays per turn (Ctrl-C tripped one for the whole process before, and an
+    // `interrupt` must stop THIS turn only), so it is re-pointed at each new one.
+    let mut cancel = jack_core::CancelToken::new();
+    let mut inbound = crate::herdr_launch::inbound_for(&cancel, herdr_stream);
+
     let mut prep = match prepare(
         model,
         mcp_config,
@@ -2009,6 +2023,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // drives jack through THIS path, so every in-container `--timeout` was inert.
         timeout,
         plugin_dirs,
+        inbound.as_ref().map(|(ib, _)| ib.clone()),
     )
     .await
     {
@@ -2074,6 +2089,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             stream_seq.clone(),
             prep.session_id.clone(),
             prep.model.clone(),
+            herdr_stream.cloned(),
         )
     });
     // #727: the companion's tap must be layered on THIS driver too. `prepare` arms the steer desk
@@ -2128,7 +2144,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // unlinks it". Armed after the bind, a Ctrl-C in the startup window was still owned by the
     // `sage_node` re-raise path — the process then died of SIGINT and left the socket + its
     // discovery entry behind (measured: p6809 `feature-live-transport` 105609, wait status 2).
-    let peer = crate::peer::SessionPeer::paths(&prep.config_home, messaging_socket_path);
+    let peer = crate::peer::SessionPeer::paths(&prep.config_home, messaging_socket_path)
+        .with_peer_inbox(prep.peer_inbox_state.clone());
     spawn_peer_cleanup(peer.clone(), Some(stop_frame));
     // `bind` consumes this same value: the identity of the socket it creates lands in the cell the
     // armed cleanup clone shares (#340), so the #329 guarantee survives.
@@ -2218,24 +2235,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     jack_core::ensure_agent_types_reminder_with_capped(&mut messages, &plugin_agents, agents_cap);
     // #680 fix 2: the same once-per-session inventory as `-p`. Off by default.
     jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
-
-    // #855: inbound `say`/`interrupt` from the stream. The queue is the SAME entry the stdin loop
-    // uses below — one prompt path — and `inbound` is the only holder of the cancel token the
-    // driver trips, so an `interrupt` rides Ctrl-C's own cancellation path rather than a second one.
-    // One token per turn: Ctrl-C tripped it for the whole process before, and an `interrupt`
-    // must stop THIS turn only, so a fresh one is created per iteration and replaced after.
-    let mut cancel = jack_core::CancelToken::new();
-    #[cfg(feature = "live-transport")]
-    let mut inbound = {
-        let (say_tx, say_rx) = std::sync::mpsc::channel::<jack_herdr::server::SayRequest>();
-        let inbound = crate::herdr_launch::Inbound::new(say_tx, cancel.clone());
-        if let Some(stream) = herdr_stream {
-            stream.route_inbound(inbound.responder());
-        }
-        Some((inbound, say_rx))
-    };
-    #[cfg(not(feature = "live-transport"))]
-    let mut inbound: Option<()> = None;
 
     let stdin = std::io::stdin();
     // #306: set when a turn's background relay was abandoned (opt-in bound fired, or the relay turn
@@ -2449,7 +2448,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             ib.turn_finished();
         }
         // The token is per turn and trips once, so a tripped one must not carry into the next.
+        // `inbound` outlives the token, so it is re-pointed here — otherwise an `interrupt` during
+        // the NEXT turn would trip a token nothing is running on.
         cancel = jack_core::CancelToken::new();
+        if let Some((inbound, _)) = &inbound {
+            inbound.retarget(&cancel);
+        }
         match outcome {
             Ok(result) => {
                 // #661 item 2: the held driver is the path the BENCHMARK takes
@@ -3275,6 +3279,11 @@ struct Prepared {
     /// This session's peering identity, set once the inbox binds (run_held); read by the
     /// outbound `SendMessage to:"uds:…"` transport.
     peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
+    /// #876: the inbound peer inbox state — one item per delivered message, each with its own
+    /// identity and state. The listener records arrivals and writes the receipt, the agent folds
+    /// unpresented items into the next request, and a reply that reaches the peer marks them
+    /// answered. Created in `prepare`, so the same state reaches all three.
+    peer_inbox_state: jack_core::peer_inbox::PeerInboxState,
     /// This session's lifecycle-hook seam (#256). Armed once here and shared: the `Agent` runner
     /// gets a clone for the subagent pair, the `-p` driver fires the turn-loop quartet over this.
     hooks: jack_core::hooks::SubagentHookSeam,
@@ -3391,6 +3400,9 @@ async fn prepare(
     // leaves the stop monitor unarmed.
     timeout: Option<u32>,
     plugin_dirs: &[PathBuf],
+    // #855 §7: the herdr viewer's approver/asker, when the launch has a viewer. Consumed at the
+    // runner and agent built on this rail; both are rebuilt each turn from here.
+    inbound: Option<crate::herdr_launch::Inbound>,
 ) -> Result<Prepared, ExitCode> {
     // #711 S1: arm the companion's observation bus ONCE for this process, before anything can
     // observe. Both drivers (`-p` and the held session) come through here, so one call covers the
@@ -3592,6 +3604,12 @@ async fn prepare(
     // decide whether a node exists at all, so saying it before the tier line makes the two
     // read in cause order. On the default arm nothing is printed, so a normal launch is unchanged.
     if let Some(line) = jack_config::memory_mode_notice() {
+        eprintln!("{line}");
+    }
+    // #851: an unreadable value of the local-build switch, said once at launch. The floor falls
+    // through on a typo, so without this line "it did nothing" is indistinguishable from "the
+    // floor is off" — and the operator has no way to see which they got.
+    if let Some(line) = jack_config::no_local_build_notice() {
         eprintln!("{line}");
     }
     // #579: `Config` is a capture-less Jack tool, so it is registered HERE rather than in
@@ -3909,13 +3927,20 @@ async fn prepare(
         jack_core::scratch::session_scratch().as_deref(),
         local_build_allow.as_deref(),
     );
-    let engine: Arc<dyn PermissionEngine> = Arc::new(
+    // #855 §7: with a herdr viewer attached, a policy `Ask` is put to the HUMAN over the stream
+    // instead of being turned into a deny. Wrapped OUTSIDE every other engine below so it sees their
+    // asks; with no viewer the chain is byte-identical to before.
+    let policy: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
             Arc::new(CredentialStoreEngine::new(builtin_redirect)),
             local_build_forbidden,
         )
         .allow(local_build_allow.clone()),
     );
+    let engine: Arc<dyn PermissionEngine> = match &inbound {
+        Some(inbound) => Arc::new(inbound.hitl(policy.clone())),
+        None => policy.clone(),
+    };
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
@@ -3924,13 +3949,25 @@ async fn prepare(
     // #778: hand the runner the turn's selector so a built-in-redirect denial can un-defer the
     // tool it redirects to on the same round (see `PermittedRunner::run`). The selector is armed
     // just above over the final catalogue.
+    // #855 §7: with a viewer attached, `AskUserQuestion` is put to the human over the stream. The
+    // same `Hitl` is the approve-side engine just above, so the two prompts share one transport.
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec())
         .with_background(Arc::clone(&shell_jobs))
+        .with_interviewer(
+            inbound
+                .as_ref()
+                .map(|inbound| Arc::new(inbound.hitl(policy.clone())) as jack_tools::Interviewer),
+        )
         .with_selector(Arc::clone(&selector) as Arc<dyn jack_core::deferred::ToolSelector>);
 
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
     let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
+    // #876: the inbox state is created HERE, before the runners exist, because three consumers
+    // need the same one: the listener (records arrivals, writes receipts), the `SendMessage` bus
+    // (closes a peer's items on a reply that reached it), and the agent (presents unpresented
+    // items at the fold seam). One state, so "shown" and "answered" cannot disagree.
+    let peer_inbox_state = jack_core::peer_inbox::PeerInboxState::new();
     // #756: the data-egress policy for sends whose target's traffic LEAVES the machine. Resolved
     // here, once, from the same layers the rest of the turn reads; the classifier is the #749
     // clearance rule. `deny` refuses the send at the bus seam, before any bytes are written.
@@ -3941,7 +3978,10 @@ async fn prepare(
         )
         .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(
             peer_identity.clone(),
-        )));
+        )))
+        // #876: a reply that reaches a peer closes that peer's open items, so the next request
+        // stops presenting them; a content-free reply to a peer with nothing open is refused.
+        .with_peer_inbox(peer_inbox_state.clone());
     let inner = McpRunner {
         permitted,
         mcp: mcp_tools,
@@ -4333,6 +4373,9 @@ async fn prepare(
     .with_background_reports(channel.clone())
     // #468: same channel for a drained team-inbox message, so a headless lead's turn carries it.
     .with_queued_prompts(prompts.clone())
+    // #876: peer messages are presented at the fold seam as their own block with their own
+    // marks and item list — never merged into the goal of the turn in flight.
+    .with_peer_inbox(peer_inbox_state.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
@@ -4506,6 +4549,7 @@ async fn prepare(
         config_home,
         model,
         session_id: plan.id.clone(),
+        peer_inbox_state: peer_inbox_state.clone(),
         graph_path: plan.persist.then(|| store.graph_path(&plan.id)),
         // #640 stage 5: the handle the driver writes with once the run's ending is known. `agent`
         // holds the other clone; both share the same store, so a write here is visible to the next
@@ -4691,6 +4735,16 @@ fn type_name(value: &Value) -> &'static str {
 /// Going through the same LINE rather than round the `user_text` reader is what keeps the two wires
 /// one path: a queued prompt is parsed, validated and echoed by exactly the code a typed one is, so
 /// neither can drift and the skip-a-bad-line rule applies to both.
+///
+/// ## A web `say` does NOT dispatch a slash command (#855 review)
+///
+/// Slash dispatch lives at the `-p`/TUI entry point (`main.rs`, before any turn exists), not in this
+/// held loop — so a typed line beginning with `/` is not dispatched here either. A `say` inherits
+/// exactly that: `/foo` reaches the model as the literal text `/foo`. Sending it through
+/// `slash::classify` here instead would make the web wire quietly STRONGER than the pane wire, and
+/// a `/model`-style switch would then change session state from a chat client while doing nothing
+/// from a pane. Fixed by documenting, and pinned by
+/// `inbound_tests::a_slash_say_is_literal_text_like_a_typed_line`.
 #[cfg(feature = "live-transport")]
 fn say_as_line(text: &str) -> String {
     serde_json::json!({
@@ -4989,10 +5043,23 @@ struct StreamJsonObserver {
     model: String,
     /// Text streamed for the CURRENT model call, emitted when that call's text completes.
     text: std::sync::Mutex<String>,
+    /// #873: the advertised herdr stream, when this session promoted one.
+    ///
+    /// Every event below is written to stdout AND published here. Without this the observer
+    /// reached only `emit_line`, so the socket carried the `init` (published by the caller before
+    /// the observer exists) and the terminal `result` (published by the settle) — and NOTHING in
+    /// between. A chat client then sat on a frozen turn for its whole length while the assistant
+    /// text and every tool call went past it, unwatched.
+    herdr_stream: Option<crate::herdr_launch::StreamPublisher>,
 }
 
 impl StreamJsonObserver {
-    fn new(seq: Arc<AtomicU64>, session_id: String, model: String) -> Self {
+    fn new(
+        seq: Arc<AtomicU64>,
+        session_id: String,
+        model: String,
+        herdr_stream: Option<crate::herdr_launch::StreamPublisher>,
+    ) -> Self {
         // A new observer means a new turn is about to run, so the frame tallies start from zero —
         // see `FrameTallies::reset`. Doing it here keeps the emitters' signatures untouched.
         FrameTallies::global().reset();
@@ -5001,6 +5068,7 @@ impl StreamJsonObserver {
             session_id,
             model,
             text: std::sync::Mutex::new(String::new()),
+            herdr_stream,
         }
     }
 
@@ -5031,6 +5099,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         let ev = AssistantEvent::text_early(text, &self.model, &self.session_id, self.next_id());
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 
@@ -5048,6 +5117,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         );
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 
@@ -5079,6 +5149,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         );
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 
@@ -5097,6 +5168,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         );
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 
@@ -5112,6 +5184,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         );
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 
@@ -5133,6 +5206,7 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         );
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
+            publish(&line, self.herdr_stream.as_ref());
         }
     }
 }
@@ -6467,6 +6541,9 @@ pub(crate) struct PermittedRunner {
     /// the capability that answers it arrive in the SAME round. `None` for a runner with no
     /// selector (a task-less child, a test), where the redirect target is simply not pooled.
     selector: Option<Arc<dyn jack_core::deferred::ToolSelector>>,
+    /// #855 §7: the asker a herdr viewer answers through. `None` for every launch with no viewer,
+    /// which is when `AskUserQuestion` takes the long-standing "no human" path.
+    interviewer: Option<jack_tools::Interviewer>,
     /// #827 (B): whether a local-build refusal has already happened on this runner's turn.
     ///
     /// The refusal text now says "report or hand off", but a model that ignores it goes looking
@@ -6492,6 +6569,7 @@ impl PermittedRunner {
             runtime,
             cwd,
             allowed_roots,
+            interviewer: None,
             background: Arc::new(OnceLock::new()),
             selector: None,
             build_refused: Arc::new(AtomicBool::new(false)),
@@ -6505,6 +6583,15 @@ impl PermittedRunner {
         background: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
     ) -> Self {
         Self { background, ..self }
+    }
+
+    /// #855 §7: install the asker a herdr viewer answers `AskUserQuestion` through.
+    #[must_use]
+    pub(crate) fn with_interviewer(self, interviewer: Option<jack_tools::Interviewer>) -> Self {
+        Self {
+            interviewer,
+            ..self
+        }
     }
 
     /// #778: give this runner the session's deferred selector, so a built-in-redirect denial can
@@ -6530,7 +6617,7 @@ impl ToolRunner for PermittedRunner {
             allowed_roots: self.allowed_roots.clone(),
             output: None,
             background: self.background.get().cloned(),
-            interviewer: None,
+            interviewer: self.interviewer.clone(),
             cancelled: cancel_signal(),
             // #604: the session-start resolution, read from the process cell rather than carried on
             // the runner — the same "not known when the runner is built" shape `background`
@@ -9384,6 +9471,8 @@ mod lessons_root_tests {
 #[cfg(all(test, feature = "live-transport"))]
 mod inbound_tests {
     use super::*;
+    // The observer's callbacks are trait methods; without this the test cannot call them.
+    use jack_core::TurnObserver;
 
     /// #855: an inbound prompt becomes the SAME line a typed stdin frame is, down to the reader.
     ///
@@ -9398,6 +9487,106 @@ mod inbound_tests {
             user_text(&value).as_deref(),
             Some("summarise the diff"),
             "the reader sees exactly the text: {line}"
+        );
+    }
+
+    /// #855 review (3): a slash line from the web is LITERAL TEXT, exactly as a typed one is.
+    ///
+    /// The held loop does not dispatch slash commands — dispatch lives at the `-p`/TUI entry point,
+    /// before any turn exists. So `/model` typed into a pane reaches the model verbatim, and a `say`
+    /// must behave identically rather than quietly becoming the stronger wire. Pinned at the front
+    /// (the `/` survives into the text block) and at the back (the loop's own reader sees it).
+    #[test]
+    fn a_slash_say_is_literal_text_like_a_typed_line() {
+        let line = say_as_line("/model opus");
+        let value: Value = serde_json::from_str(&line).expect("the line is valid json");
+        assert_eq!(
+            user_text(&value).as_deref(),
+            Some("/model opus"),
+            "the leading slash is not stripped or dispatched: {line}"
+        );
+        let text = value["message"]["content"][0]["text"]
+            .as_str()
+            .expect("the text block is present");
+        assert!(
+            text.starts_with('/'),
+            "the slash reaches the model as text: {text}"
+        );
+    }
+
+    /// The (A) endpoint itself, served and fetched: a `say` put on the SOCKET by a client comes out
+    /// of the held loop's own reader as the prompt line for the turn.
+    ///
+    /// The other tests here pin pieces — `say_as_line` in isolation, `Inbound::handle` in
+    /// isolation. This one wires the whole thing the way production does: the session binds its
+    /// queue through `route_inbound`, a client connects and says something, and `wait_for_input` —
+    /// the function the loop actually calls at :4724 — is the thing that picks it up. If the bind
+    /// or the queue wiring were wrong, every other test here would still pass.
+    #[test]
+    fn a_say_crosses_the_served_socket_and_the_loop_reads_it_as_a_prompt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let path = std::env::temp_dir().join(format!("jack-855-ep-{}.sock", std::process::id()));
+        let server = jack_herdr::server::Server::bind(&path, "jack", "s855").expect("bind");
+        let producer = server.producer();
+
+        // The session side: a queue, and the responder the socket will route into.
+        let (say_tx, say_rx) = std::sync::mpsc::channel();
+        let inbound = crate::herdr_launch::Inbound::new(say_tx, jack_core::CancelToken::new());
+        // THE SERVED ENDPOINT. Until this call the socket answers `not_routed`; after it, `say`s
+        // are delivered here.
+        producer.route_inbound(inbound.responder());
+
+        // A client, as herdr-web would be.
+        let client = UnixStream::connect(&path).expect("connect");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut w = client.try_clone().expect("clone");
+        w.write_all(
+            jack_herdr::encode(&jack_herdr::ClientFrame::Hello {
+                proto: jack_herdr::PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().expect("clone"));
+        let mut ready = String::new();
+        r.read_line(&mut ready).expect("the server answers hello");
+        assert!(ready.contains("ready"), "expected ready, got {ready}");
+
+        w.write_all(
+            jack_herdr::encode(&jack_herdr::ClientFrame::Say {
+                author: "alice".into(),
+                text: "/model opus".into(),
+                id: Some("ep1".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // THE FETCH, by the loop's own function. stdin stays open and empty so the poll window
+        // runs, and a watchdog closes it so a miss ends the test instead of hanging CI.
+        let mut slot = Some((inbound, say_rx));
+        let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(stdin_tx);
+        });
+        let line = wait_for_input(&mut slot, &stdin_rx)
+            .expect("the say must reach the loop rather than being missed")
+            .expect("the line is Ok");
+        let value: Value = serde_json::from_str(&line).expect("the line is valid json");
+        assert_eq!(
+            user_text(&value).as_deref(),
+            Some("/model opus"),
+            "the client's text arrives intact through the served endpoint: {line}"
         );
     }
 
@@ -9503,5 +9692,177 @@ mod inbound_tests {
             rrx.try_recv().is_err(),
             "a queued say answers with the turn's frames, not an ack"
         );
+    }
+
+    /// #873: the observer's mid-turn events reach the ADVERTISED STREAM, not just stdout.
+    ///
+    /// Every callback used to call `emit_line` and stop there, so the socket carried the `init`
+    /// (published by the caller before the observer exists) and the terminal `result` (published by
+    /// the settle) and nothing between: a chat client saw a frozen turn for its whole length. The
+    /// pin is the producer's high-water mark — the one thing only a real publish raises — taken
+    /// across the three callbacks, so emitting locally alone cannot pass this.
+    #[test]
+    fn mid_turn_events_reach_the_advertised_stream() {
+        let sock = std::env::temp_dir().join(format!("jack-obs-{}.sock", std::process::id()));
+        let server = jack_herdr::server::Server::bind(&sock, "jack", "s-obs").expect("bind");
+        let producer = server.producer();
+        let publisher = crate::herdr_launch::StreamPublisher::new(producer.clone());
+        let observer = StreamJsonObserver::new(
+            Arc::new(AtomicU64::new(0)),
+            "sess".into(),
+            "m".into(),
+            Some(publisher),
+        );
+
+        let before = producer.high_water();
+        observer.text_delta("streamed text");
+        observer.text_done();
+        observer.tool_call("c1", "Bash", &serde_json::json!({"command": "ls"}));
+        observer.tool_result("c1", &serde_json::json!("ok"), None, false);
+
+        assert_eq!(
+            producer.high_water() - before,
+            3,
+            "assistant text, the tool_use and the tool_result each reach the wire"
+        );
+    }
+
+    /// THE WHOLE WIRE (#855) — the shape a herdr-web chat pane actually drives, end to end.
+    ///
+    /// A client connects, is welcomed, says something, and then reads what comes back: the
+    /// session's mid-turn assistant frames (`assistant`/`tool_use`/`tool_result`) and finally the
+    /// terminal `result`. The other tests here pin one half each (the loop's reader, the observer's
+    /// publisher); this one is the only place the two meet on a real socket, which is exactly where
+    /// the reported defect lived — the socket carried `init` and `result` and nothing between.
+    ///
+    /// The turn is driven by the CALLS the production path makes, not by a simulated loop: the
+    /// observer is ticked with what a model run ticks it with, and the queued `say` is taken from
+    /// the loop's own reader so the frames advance only once a client has actually spoken.
+    #[test]
+    fn a_chat_client_reads_the_turn_it_asked_for() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let path = std::env::temp_dir().join(format!("jack-855-e2e-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let server = jack_herdr::server::Server::bind(&path, "jack", "s855e").expect("bind");
+        let producer = server.producer();
+
+        // The session side, wired as production does: the stream advertises the inbound queue, and
+        // the observer publishes the mid-turn events onto the same publisher.
+        let (say_tx, say_rx) = std::sync::mpsc::channel();
+        let mut inbound = crate::herdr_launch::Inbound::new(say_tx, jack_core::CancelToken::new());
+        inbound = inbound.with_stream(Some(crate::herdr_launch::StreamPublisher::new(
+            producer.clone(),
+        )));
+        producer.route_inbound(inbound.responder());
+
+        let client = UnixStream::connect(&path).expect("connect");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut w = client.try_clone().expect("clone");
+        let mut r = BufReader::new(client.try_clone().expect("clone"));
+        w.write_all(
+            jack_herdr::encode(&jack_herdr::ClientFrame::Hello {
+                proto: jack_herdr::PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut ready = String::new();
+        r.read_line(&mut ready).expect("the server answers hello");
+        assert!(ready.contains("ready"), "expected ready, got {ready}");
+
+        w.write_all(
+            jack_herdr::encode(&jack_herdr::ClientFrame::Say {
+                author: "alice".into(),
+                text: "list the files".into(),
+                id: Some("e1".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // The loop's reader takes the prompt; only then does the turn exist.
+        let mut slot = Some((inbound, say_rx));
+        let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(stdin_tx);
+        });
+        let prompt = wait_for_input(&mut slot, &stdin_rx)
+            .expect("the say reaches the loop")
+            .expect("the line is Ok");
+        assert_eq!(
+            user_text(&serde_json::from_str::<Value>(&prompt).unwrap()).as_deref(),
+            Some("list the files")
+        );
+
+        // The turn, ticked as the run ticks it.
+        let observer = StreamJsonObserver::new(
+            Arc::new(AtomicU64::new(0)),
+            "sess".into(),
+            "m".into(),
+            Some(crate::herdr_launch::StreamPublisher::new(producer.clone())),
+        );
+        observer.text_delta("Listing now. ");
+        observer.text_done();
+        observer.tool_call("c1", "Bash", &serde_json::json!({"command": "ls"}));
+        observer.tool_result("c1", &serde_json::json!("a.txt"), None, false);
+        observer.text_delta("Done.");
+        observer.text_done();
+        // The terminal frame, as the settle publishes it.
+        producer.publish(
+            serde_json::json!({"type": "result", "subtype": "success", "result": "Done."}),
+            None,
+        );
+
+        // Read everything the client was sent, and classify each frame by what it actually says:
+        // a `tool_use` is not a frame type of its own, it is a content BLOCK inside an `assistant`
+        // frame, so the round trip is asserted over the blocks as well as over the types.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if let Some(kind) = value["msg"]["type"].as_str() {
+                    seen.push(kind.to_string());
+                }
+                // ... and the content blocks, so a tool_use is seen as the block it is.
+                if let Some(blocks) = value["msg"]["message"]["content"].as_array() {
+                    for block in blocks {
+                        if let Some(kind) = block["type"].as_str() {
+                            seen.push(format!("block:{kind}"));
+                        }
+                    }
+                }
+            }
+            if seen.iter().any(|k| k == "result") {
+                break;
+            }
+        }
+        // One assertion per link in the chain §3 promises the pane: the model's text, the tool it
+        // called, that tool's answer, the model's closing text, and the terminal result.
+        for expected in [
+            "assistant",
+            "block:tool_use",
+            "tool_result",
+            "block:text",
+            "result",
+        ] {
+            assert!(
+                seen.iter().any(|k| k == expected),
+                "the client reads a `{expected}` frame, got {seen:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

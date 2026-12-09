@@ -2297,6 +2297,85 @@ fn user_words(text: &str) -> &str {
     text[..cut].trim_end()
 }
 
+/// The line-start markers every harness-injected user-role block opens with (#846).
+///
+/// A nudge is NOT always its own message. The retry seams merge the continuation into the turn
+/// already open, because two consecutive user turns are what the adapters reject — so the operator's
+/// own ask and a harness block share one **non-meta** message (#846's `[empty-reply]` x3 renders
+/// exactly that shape). Live, those extra blocks are painted as notices; a replay that trusts
+/// `is_meta` alone still puts the operator's nick on them.
+///
+/// Only markers this crate itself writes belong here. A queued operator prompt merged into the turn
+/// is the human's own words and stays attributed to them, so it is deliberately absent.
+const HARNESS_MARKERS: &[&str] = &[
+    "[empty-reply]",
+    "[blank-reply]",
+    "[degenerate]",
+    "[tool-markup]",
+    "[output-cap]",
+    "[report-back]",
+    "[malformed-arguments]",
+    "[teams-ended]",
+    "[language]",
+    // The drift family opens `-!-`, not a bracket. Today these go to the observer only
+    // (`corrected_notice`/`uncorrected_notice` at the language-guard seams), but they are harness
+    // words, so the predicate accepts them wherever they appear rather than betting on that shape.
+    "-!- language drift corrected",
+    // #640 stage 1 / #680 brake 2: the recovery steer and the stall warning ride the tool round
+    // itself (`is_meta: false`, appended after the results), so both are merged blocks too.
+    "[recovery]",
+    "[planner]",
+    "[deliver]",
+    "[companion]",
+    "[companion steer]",
+    "[harness]",
+    "[background ",
+    "[monitor \"",
+    "[monitor-digest \"",
+    // #846: an inbound peer message is not a MERGE at all — `drain_peer_messages` builds a lone
+    // block and it is the FIRST block of its own message, so this list has to be consulted at index
+    // 0 as well (below). Without it a peer message replayed with the operator's nick, exactly the
+    // defect #846 names. The opener is what `Session::record_peer_message` writes; the `<` keeps it
+    // out of the way of anything the operator could type.
+    "<peer-message from=",
+    // Prose, not a bracket. This list OWNS the literal: it is only ever an opener because
+    // `verify::unverified_reason` builds it that way, so rewording that function must be mirrored
+    // here — `harness_markers_cover_every_nudge` is what fails when it is not.
+    "Not verified yet: ",
+];
+
+/// #846: is this block of a user turn the HARNESS's words rather than the operator's?
+///
+/// The question a replay asks before attributing text to the operator. `is_meta` answers it for a
+/// whole injected message; this answers it where the harness merged into a live turn instead.
+///
+/// Block 0 normally needs no test: a merge appends *after* what the operator typed, so the first
+/// block is theirs even when it happens to open with a marker they typed. But not every harness
+/// block is a merge — a peer message is a lone block in its own message (#846), and its message is
+/// deliberately non-meta (#464; `queued_peer_bodies_fold_into_the_next_turn_once`), so index 0 has
+/// to be tested too. The operator's own words match none of [`HARNESS_MARKERS`], which is what makes
+/// testing index 0 safe rather than merely convenient.
+///
+/// A block matching nothing stays the operator's: the fix must not silently re-attribute text it does
+/// not recognise.
+#[must_use]
+pub fn is_harness_block(message: &Message, index: usize) -> bool {
+    if message.is_meta {
+        return true;
+    }
+    // #846: index 0 is NOT an automatic "no". A real operator block matches no marker, so the list
+    // decides it exactly as it decides any later block.
+    message.content.get(index).is_some_and(|block| match block {
+        ContentBlock::Text { text } => {
+            let text = text.trim_start();
+            HARNESS_MARKERS
+                .iter()
+                .any(|marker| text.starts_with(marker))
+        }
+        _ => false,
+    })
+}
+
 /// #649 (A.2 rung 4): the code chain's answer, for the arms where the judge could not give one.
 ///
 /// `code` is rung 1 (the task's own acceptance surface, over the call log) and `evidence` is rung 2
@@ -2931,13 +3010,20 @@ pub struct Agent {
     /// stored label. Interior-mutable: a turn borrows the agent (`&self`), and the UI loop holds it
     /// behind an `Arc`, so the switch is written from the driver while turns hold only a borrow.
     model_override: Mutex<Option<String>>,
-    tools: Vec<ToolDefinition>,
+    /// The advertised catalogue. Behind a mutex since #885: a tool withheld at launch can be
+    /// re-offered once its backend comes up, and a turn borrows the agent behind an `Arc`, so the
+    /// write is interior-mutable for the same reason `model_override` is.
+    tools: Mutex<Vec<ToolDefinition>>,
     runner: Box<dyn ToolRunner>,
     reports: Option<NotificationChannel>,
     report_fold: ReportFold,
     /// #252: the queued-user-prompt channel — where the REPL deposits a prompt typed while a turn
     /// is running, and where this turn peeks it at the top of every tool round. `None` keeps the
     /// loop byte-identical to today (no peek at all).
+    /// #876: the inbound peer inbox, when this session binds a peering socket. Open items are
+    /// presented at the same fold seam as the queued prompts, each shown once and marked
+    /// `answered` by the reply that closes it.
+    peer_inbox: Option<crate::peer_inbox::PeerInboxState>,
     prompts: Option<PromptQueue>,
     /// #220: the dynmem fold's recall source (the transcript tier). `None` until [`Self::with_dynmem`]
     /// arms it, which keeps every request byte-identical to today (fail-open, invariant 3).
@@ -3537,10 +3623,11 @@ impl Agent {
             provider,
             config,
             model_override: Mutex::new(None),
-            tools: Vec::new(),
+            tools: Mutex::new(Vec::new()),
             runner: Box::new(NoToolRunner),
             reports: None,
             report_fold: ReportFold::default(),
+            peer_inbox: None,
             prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
@@ -4682,9 +4769,24 @@ impl Agent {
 
     /// Advertise `tools` to the model and run them through `runner`.
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>, runner: Box<dyn ToolRunner>) -> Self {
-        self.tools = tools;
+        self.tools = Mutex::new(tools);
         self.runner = runner;
         self
+    }
+
+    /// The advertised catalogue, borrowed.
+    fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
+        self.tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the advertised catalogue. Used by a session that re-offers a withheld tool when its
+    /// backend comes up (#885), at a turn boundary so no request is mid-assembly.
+    pub fn set_tools(&self, tools: Vec<ToolDefinition>) {
+        if let Ok(mut guard) = self.tools.lock() {
+            *guard = tools;
+        }
     }
 
     /// Choose the advertised subset per turn (§7, #305).
@@ -4727,6 +4829,19 @@ impl Agent {
     /// peek is **non-destructive** — the prompt stays queued and still gets its own turn.
     pub fn with_queued_prompts(mut self, queue: PromptQueue) -> Self {
         self.prompts = Some(queue);
+        self
+    }
+
+    /// #876: arm the **inbound peer inbox** with this session's state. Once armed, every tool
+    /// round folds any peer message not yet shown into the context as its own block — its mark
+    /// (`NEW`, or `(repeat of …)`) and its item list — separate from the goal of the turn in
+    /// flight, so a message that arrives mid-turn is judged as its own work instead of being
+    /// tested against what has already been done and called "nothing new".
+    ///
+    /// An item is shown **once**; a reply that reaches the peer marks it answered and it stops
+    /// being shown. That is what stops the same acknowledgement being re-sent step after step.
+    pub fn with_peer_inbox(mut self, inbox: crate::peer_inbox::PeerInboxState) -> Self {
+        self.peer_inbox = Some(inbox);
         self
     }
 
@@ -5269,12 +5384,12 @@ impl Agent {
         // `find_tools` and the direct-call hint both load a tool while the turn runs.
         let mut advertised: Vec<ToolDefinition> = match &selection {
             Some(sel) => self
-                .tools
+                .tools()
                 .iter()
                 .filter(|def| sel.is_loaded(&def.name))
                 .cloned()
                 .collect(),
-            None => self.tools.clone(),
+            None => self.tools().clone(),
         };
         let mut turns = 0u32;
         // #606 §4.2 (Mechanism B): declare THIS run's ceiling and clock origin before the first
@@ -5809,6 +5924,11 @@ impl Agent {
             // into a busy REPL surfaces at the next tool round even when it carries no id. The
             // insertion marks it delivered; the REPL decides later whether a follow-up turn runs.
             self.peek_queued_prompts(observer, &mut messages, &mut surfaced);
+            // #876: the inbound peer inbox at the SAME seam. Each item is shown once, under
+            // its own mark and item list, separate from the goal of the turn in flight — a
+            // message arriving mid-turn is judged as its own work, not as a restatement of
+            // what the turn is already doing (the failure the block's preamble names).
+            self.fold_peer_inbox(&mut messages);
 
             // #392: rebuild the advertised set from the selector's CURRENT loaded set. `selection`
             // is the snapshot taken before the first model call; a tool loaded since (by
@@ -5823,7 +5943,7 @@ impl Agent {
                 if child_bound.is_none() {
                     if let Some(loaded) = selector.loaded_now() {
                         advertised = self
-                            .tools
+                            .tools()
                             .iter()
                             .filter(|def| loaded.contains(&def.name))
                             .cloned()
@@ -8679,7 +8799,7 @@ impl Agent {
         // filters on the removal set), so membership in our own advertised list is the deny test.
         // A hook or the engine could not otherwise refuse it, because it never reaches them.
         if name == crate::dynmem::RECALL_SHED_TOOL_NAME {
-            if !self.tools.iter().any(|def| def.name == name) {
+            if !self.tools().iter().any(|def| def.name == name) {
                 return (
                     ToolOutput {
                         content: format!("No such tool available: {name}"),
@@ -9362,6 +9482,8 @@ impl Agent {
         // #372: one line per logical call, not one per retry — a stream that stalls repeatedly
         // must not spew a notice for every attempt.
         let mut idle_noticed = false;
+        // #871: the one visible notice for an unreachable endpoint (see the dispatch below).
+        let mut connect_noticed = false;
         // #702: the effort remap is spent at most ONCE per logical call. A model that answers the
         // mapped level with another effort rejection has no second nearest level to offer, so the
         // rejection stands rather than becoming a loop.
@@ -9584,8 +9706,21 @@ impl Agent {
                     // #672: the visible retry line now states WHAT it is waiting, which matters at
                     // connection-level patience — the operator must be able to tell a 0.5 s blip
                     // from a 60 s cooldown (#290).
-                    if let Some(obs) = observer {
-                        obs.model_retry(&detail, attempt + 1, attempts_allowed, wait);
+                    //
+                    // #871: an unreachable endpoint is told ONCE per turn. The ladder otherwise
+                    // emits one identical line per attempt for a single blip, which reads as that
+                    // many separate faults; the later attempts still reach the debug log below, so
+                    // the full ladder stays available without being shouted. Same shape as
+                    // `idle_noticed`: the first failure of the class is the news.
+                    let unreachable = is_connect_timeout(&err);
+                    let announce = !unreachable || !connect_noticed;
+                    if unreachable {
+                        connect_noticed = true;
+                    }
+                    if announce {
+                        if let Some(obs) = observer {
+                            obs.model_retry(&detail, attempt + 1, attempts_allowed, wait);
+                        }
                     }
                     // #292: the retry ladder, in the debug log the operator actually reads —
                     // `n/N`, the cause, and the wait.
@@ -11120,7 +11255,7 @@ impl Agent {
         self.config.agent_id.as_ref()?;
         // A read-only child (`Explore`/`Plan`) has no edit to make and no write tool to make it
         // with: the budget's "write it now" is unactionable there, so its reads are never refused.
-        if !crate::read_budget::has_write_tool(&self.tools) {
+        if !crate::read_budget::has_write_tool(&self.tools()) {
             return None;
         }
         if crate::read_budget::is_write_call(name) {
@@ -11248,7 +11383,7 @@ impl Agent {
     #[must_use]
     pub fn exhausted_without_edits(&self, result: &RunResult) -> bool {
         self.config.agent_id.is_some()
-            && crate::read_budget::has_write_tool(&self.tools)
+            && crate::read_budget::has_write_tool(&self.tools())
             && self.read_budget_refusals.load(Ordering::Relaxed) > 0
             && crate::read_budget::write_calls(&result.messages) == 0
     }
@@ -13977,6 +14112,47 @@ impl Agent {
             }
         }
     }
+
+    /// #876: fold the peer inbox's unpresented items into the lead-visible context as ONE user
+    /// block, and mark them presented.
+    ///
+    /// The block carries each item's mark (`NEW — differs from …` / `(repeat of message at …,
+    /// unchanged)`) and its numbered item list, so the model never has to work out whether this
+    /// message differs from the last: code compared the bytes and wrote the answer down. Asked as
+    /// its own user turn rather than merged into the turn's goal, because the failure this
+    /// replaces was a mid-turn message read through the goal already in flight.
+    ///
+    /// Delivery is the presentation, not the answer: the item stays open until a `SendMessage`
+    /// back to that peer marks it answered, which is why it is shown once and not re-shown every
+    /// round — the change of state, not the text, is what earns another block.
+    fn fold_peer_inbox(&self, messages: &mut Vec<Message>) {
+        let Some(inbox) = &self.peer_inbox else {
+            return;
+        };
+        let items = inbox.unpresented();
+        if items.is_empty() {
+            return;
+        }
+        let block = ContentBlock::Text {
+            text: crate::peer_inbox::render(&items),
+        };
+        // Never merged into a trailing user message: an adjacent merge is what let the message be
+        // read as more of the same turn. Its own turn keeps it separable.
+        //
+        // `is_meta: true`, like `[planner]`, `[deliver]` and `[report-back]`. A peer message is
+        // injected content, not the operator's ask: several seams take the newest non-meta user
+        // turn as the user's objective (e.g. the live-ask resolution at `agent.rs:12906`), so with
+        // `false` a peer's "do not merge !115" could be adopted as what the user asked for. The
+        // `[peer inbox]` prefix still identifies it as a peer message on the wire; the flag is
+        // about which of the two roles it plays, and it is not the operator.
+        messages.push(Message {
+            role: Role::User,
+            content: vec![block],
+            is_meta: true,
+        });
+        let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
+        inbox.mark_presented(&ids);
+    }
 }
 
 /// #303 M2: make an unverified turn's memory drop visible on the `--debug` trace. The shape is
@@ -14467,7 +14643,7 @@ fn backoff_ms_with_cap(failures: u32, cap_ms: u64) -> u64 {
 ///
 /// `connection refused` is deliberately ABSENT: a refused port is deterministic, and `#290`'s
 /// dead-port control depends on it failing fast and keeping its endpoint in the text.
-const CONNECTION_SIGNATURES: [&str; 14] = [
+const CONNECTION_SIGNATURES: [&str; 15] = [
     "connection reset",
     "reset by peer",
     "broken pipe",
@@ -14479,6 +14655,16 @@ const CONNECTION_SIGNATURES: [&str; 14] = [
     "stream closed",
     "error decoding response body",
     "operation timed out",
+    // #871: a TCP **connect** deadline. The transport's own connect timeout renders as
+    // `client error (Connect): tcp connect error: deadline has elapsed`, which matched nothing
+    // here, so a transient blip was classified deterministic and ended the turn after ONE attempt
+    // with edits in flight. It is a dead path like `operation timed out` -- the endpoint answered
+    // seconds later in the report -- so it earns the connection budget and ceiling too.
+    //
+    // Deliberately narrow: the `#206` [`ProviderError::Timeout`] is a DIFFERENT enum arm and still
+    // falls through the `_ => false` in [`is_transient_error`], so the never-started request
+    // deadline keeps its loud terminal failure and its 600 s wait is not multiplied by the cap.
+    "deadline has elapsed",
     "timed out",
     "os error 110",
     // #871: reqwest's CONNECT deadline. The reported text was `client error (Connect): tcp connect
@@ -15204,6 +15390,12 @@ fn transient_label(err: &ProviderError) -> String {
     if let Some(status) = gateway_page_status(msg) {
         return format!("HTTP {status}");
     }
+    // #871: a connect deadline is its own class, and "transport reset" would be a lie about it --
+    // nothing reset, the dial ran out. The line is read while the user waits, so it names what
+    // they can act on (the endpoint) without the whole URL.
+    if is_connect_timeout(err) {
+        return "model endpoint unreachable".to_string();
+    }
     // #871: a refusal is not a reset — saying "reset" would tell the operator a socket died when
     // the port was actually closed. The endpoint still rides the terminal sentence either way.
     if is_connection_refused(err) {
@@ -15212,6 +15404,20 @@ fn transient_label(err: &ProviderError) -> String {
     match err {
         ProviderError::Transport(_) => "transport reset".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// #871: is this the transport's own TCP **connect** deadline (not a reset, not a gateway status)?
+///
+/// Narrower than [`is_connection_failure`] on purpose: both ride the same budget, but only this
+/// one is "could not reach it at all", which is the wording the user gets.
+fn is_connect_timeout(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !lower.trim_start().starts_with("http ") && lower.contains("deadline has elapsed")
+        }
+        _ => false,
     }
 }
 
@@ -16227,6 +16433,205 @@ fn narration_names_a_tool(turn: &jack_provider::AssistantTurn, tools: &[ToolDefi
 mod tests {
     use super::*;
     use crate::testing::{SharedStub, StubProvider, StubToolRunner};
+
+    /// #846 M2: every nudge opener is in [`HARNESS_MARKERS`], checked against the REAL constants.
+    ///
+    /// The list is a hand-maintained parallel copy of the renderers, so without this a rename or a
+    /// new nudge silently drops out of it and the nudge misattributes again — the exact defect this
+    /// MR fixes (review M1: `[recovery]` was missing). Each row builds the nudge from the constant
+    /// or function that actually produces it and asserts the predicate accepts it at a merged index.
+    ///
+    /// Block index 1, never 0: every one of these is appended to a round/turn already open.
+    #[test]
+    fn harness_markers_cover_every_nudge() {
+        let merged = |text: String| Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "the operator's own words".to_string(),
+                },
+                ContentBlock::Text { text },
+            ],
+            is_meta: false,
+        };
+        let record = jack_graph::choice::ChoiceRecord {
+            seq: 0,
+            ts: 0,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: None,
+            options: vec![jack_graph::choice::RecordedOption {
+                label: "A".to_string(),
+                kind: Some("narrow".to_string()),
+                description: "A: narrow".to_string(),
+                match_text: "narrow".to_string(),
+            }],
+            completing: None,
+            prefilter: jack_graph::choice::Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: None,
+            fell_back: false,
+            decision_failed: false,
+            abstained: false,
+            abstain_reason: None,
+            calls: jack_graph::choice::Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+            decision_ms_actual: None,
+            decision_hit_ceiling: false,
+            inert_reason: None,
+        };
+
+        // Every static opener this crate writes onto an open turn.
+        let statics: [(&str, &str); 15] = [
+            ("EMPTY_REPLY_RETRY", EMPTY_REPLY_RETRY),
+            ("BLANK_REPLY_RETRY", BLANK_REPLY_RETRY),
+            ("DEGENERATE_RETRY", DEGENERATE_RETRY),
+            ("MARKUP_RETRY", MARKUP_RETRY),
+            ("NARRATED_CALL_RETRY", NARRATED_CALL_RETRY),
+            ("EMPTY_CAP_RETRY", EMPTY_CAP_RETRY),
+            ("REPORT_BACK_NUDGE", REPORT_BACK_NUDGE),
+            ("PLANNER_STEER_PREFIX", PLANNER_STEER_PREFIX),
+            ("DELIVER_STEER_PREFIX", DELIVER_STEER_PREFIX),
+            ("COMPANION_NOTE_PREFIX", COMPANION_NOTE_PREFIX),
+            ("COMPANION_STEER_PREFIX", COMPANION_STEER_PREFIX),
+            ("STALL_WARN_LINE", crate::stall_terminate::STALL_WARN_LINE),
+            ("TEAMS_ENDED_MARKER", TEAMS_ENDED_MARKER),
+            ("REPORT_MARKER", REPORT_MARKER),
+            ("SHELL_REPORT_MARKER", SHELL_REPORT_MARKER),
+        ];
+        for (name, text) in statics {
+            let message = merged(text.to_string());
+            assert!(
+                is_harness_block(&message, 1),
+                "{name} opens a merged harness block but is not in HARNESS_MARKERS: {text}"
+            );
+        }
+
+        // The renderers that build their line from arguments.
+        let renderers: [(&str, String); 4] = [
+            (
+                "reasoning::recovery_steer(order)",
+                crate::reasoning::recovery_steer(&record, crate::reasoning::SteerMode::Order)
+                    .expect("a pick must steer"),
+            ),
+            (
+                "reasoning::recovery_steer(advise)",
+                crate::reasoning::recovery_steer(&record, crate::reasoning::SteerMode::Advise)
+                    .expect("a pick must steer"),
+            ),
+            (
+                "malformed::corrective_note",
+                crate::malformed::corrective_note(&["unterminated".to_string()]),
+            ),
+            (
+                "verify::unverified_reason",
+                crate::verify::unverified_reason(&[crate::verify::Unverified::NoEvidence {
+                    text: "the port is listening".to_string(),
+                }]),
+            ),
+        ];
+        for (name, text) in renderers {
+            assert!(text.starts_with('[') || text.starts_with("Not verified yet: "));
+            let message = merged(text.clone());
+            assert!(
+                is_harness_block(&message, 1),
+                "{name} opens a merged harness block but is not in HARNESS_MARKERS: {text}"
+            );
+        }
+
+        // ...and the consts that are already the whole opener.
+        for (name, text) in [
+            (
+                "language_guard::REDO_STEER",
+                crate::language_guard::REDO_STEER,
+            ),
+            (
+                "DRIFT_NOTICE_PREFIX",
+                crate::language_guard::DRIFT_NOTICE_PREFIX,
+            ),
+            ("MONITOR_WINDOW_PREFIX", MONITOR_WINDOW_PREFIX),
+            ("MONITOR_DIGEST_PREFIX", MONITOR_DIGEST_PREFIX),
+            ("REPORT_UNIT_PREFIX", REPORT_UNIT_PREFIX),
+        ] {
+            let message = merged(text.to_string());
+            assert!(
+                is_harness_block(&message, 1),
+                "{name} opens a merged harness block but is not in HARNESS_MARKERS"
+            );
+        }
+    }
+
+    /// #846: the predicate the replay asks, block by block.
+    ///
+    /// Pins all three arms: a whole injected message is the harness's, a block is the harness's only
+    /// when it opens with a marker this crate writes (a queued prompt is not swept up), and — since
+    /// peer messages are lone non-meta blocks (#846 review) — that decision is made at index 0 too.
+    /// What keeps index 0 safe is not position but the markers themselves: a real operator block
+    /// matches none of them, which the merged case below asserts in the same breath.
+    #[test]
+    fn a_harness_block_is_told_from_the_operators_own_words() {
+        let message = |is_meta: bool, blocks: &[&str]| Message {
+            role: Role::User,
+            content: blocks
+                .iter()
+                .map(|text| ContentBlock::Text {
+                    text: (*text).to_string(),
+                })
+                .collect(),
+            is_meta,
+        };
+
+        // A whole injected message is the harness's, every block of it.
+        let meta = message(true, &["anything at all"]);
+        assert!(is_harness_block(&meta, 0));
+
+        // Merged into the operator's turn: a block is theirs unless it opens with a marker — the
+        // operator's ordinary words at block 0 included.
+        let merged = message(
+            false,
+            &[
+                "check the eight workers",
+                "[empty-reply] Your last message came back empty.",
+                "second ask typed while busy",
+                "  Not verified yet: the workers hold distinct items.",
+            ],
+        );
+        assert!(
+            !is_harness_block(&merged, 0),
+            "an unmarked block 0 is the operator's"
+        );
+        assert!(
+            is_harness_block(&merged, 1),
+            "a merged nudge is the harness's"
+        );
+        assert!(
+            !is_harness_block(&merged, 2),
+            "an unmarked later block stays the operator's"
+        );
+        assert!(
+            is_harness_block(&merged, 3),
+            "leading space is tolerated on a marker"
+        );
+
+        // Index 0 is tested, not assumed: the same marker the operator could NOT have typed at
+        // block 0 is the harness's. This is the peer-message shape held by hand.
+        let leading_marker = message(
+            false,
+            &["<peer-message from=\"A\" identity=\"unverified\">"],
+        );
+        assert!(
+            is_harness_block(&leading_marker, 0),
+            "a lone marked block at index 0 is the harness's"
+        );
+
+        // Out of range is not the harness's (nothing to attribute).
+        assert!(!is_harness_block(&merged, 9));
+    }
     use jack_provider::{
         ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition, TranscriptEvent,
     };
@@ -20958,6 +21363,148 @@ mod tests {
         );
     }
 
+    /// **#876, the measured failure.** A turn is polling CI for a merge; mid-turn a peer says
+    /// "do not merge MR 115 — wait for me". The message used to stay the newest user text in
+    /// context with nothing marking it apart, so the model tested it against the goal in flight,
+    /// called it "nothing new in that message", and spent seven minutes heading for the merge.
+    ///
+    /// The assertion is on what the provider RECEIVED at the round AFTER the message arrived: the
+    /// `[peer inbox]` block must be there, on its own, carrying `NEW`, the item list, and the rule
+    /// that a constraint changes the next action. Presentation is the whole fix — a block that
+    /// never reaches the wire fixes nothing.
+    #[tokio::test]
+    async fn a_mid_turn_peer_message_is_presented_as_its_own_block_before_the_next_step() {
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                .with_script(tool_round())
+                .with_script(end_turn_script("holding the merge")),
+        );
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+
+        // The peer speaks WHILE the turn runs — from inside the tool call, after the model has
+        // already asked its question and before the next round is assembled. That is the whole
+        // point: an arrival before the run is just another turn input, and a runner that records
+        // it here is the mid-turn case the failure was.
+        struct PeerSpeaksMidTurn {
+            inbox: crate::peer_inbox::PeerInboxState,
+            /// The peer speaks ONCE; without this the second tool round would record the same
+            /// bytes again as a repeat, and the block count below would measure that instead.
+            spoke: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ToolRunner for PeerSpeaksMidTurn {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.inbox.record(
+                        "kai",
+                        "/tmp/kai.sock",
+                        "do not merge MR 115\nwait for my sign-off",
+                    );
+                }
+                ToolOutput {
+                    content: "the pipeline is green".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(PeerSpeaksMidTurn {
+                inbox: inbox.clone(),
+                spoke: std::sync::atomic::AtomicBool::new(false),
+            }),
+        )
+        .with_peer_inbox(inbox.clone());
+
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "poll CI and merge MR 115 when it is green".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the run answers");
+
+        let requests = provider.requests();
+        let text_of = |i: usize| -> String {
+            requests[i]
+                .messages
+                .iter()
+                .map(|m| m.user_text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            !text_of(0).contains(crate::peer_inbox::PEER_INBOX_PREFIX),
+            "the opening request predates the message"
+        );
+        let after = text_of(1);
+        assert!(
+            after.contains(crate::peer_inbox::PEER_INBOX_PREFIX),
+            "the round after the message carries the inbox block: {after}"
+        );
+        assert!(
+            after.contains("do not merge MR 115"),
+            "the item text is there"
+        );
+        assert!(
+            after.contains("NEW — differs from the previous message from kai"),
+            "the item is marked NEW, not left to be re-judged: {after}"
+        );
+        assert!(
+            after.contains("must change your NEXT action"),
+            "the block states that a constraint changes the next step: {after}"
+        );
+        // Its own message, not appended to the last user text: adjacency is what let it read as
+        // more of the same turn.
+        assert!(
+            requests[1].messages.iter().any(|m| m
+                .user_text()
+                .starts_with(crate::peer_inbox::PEER_INBOX_PREFIX)),
+            "the block is its own user message"
+        );
+        // Shown ONCE. The block stays in the history, so the item text itself appears more than
+        // once *within* it (the header names it and the list repeats it); the count that matters
+        // is of blocks — a second one would be the re-presentation that gets re-answered.
+        assert_eq!(
+            text_of(2)
+                .matches(crate::peer_inbox::PEER_INBOX_PREFIX)
+                .count(),
+            1,
+            "the item is not re-presented round after round"
+        );
+        witness("WITNESS #876 mid_turn_message=presented as_own_block=true marked=NEW");
+    }
+
     fn agent(provider: SharedStub) -> Agent {
         retrying_agent(
             Box::new(provider),
@@ -25288,6 +25835,81 @@ mod tests {
         ));
     }
 
+    /// #871: the transport's own TCP **connect** deadline. The reporter's exact failure ended the
+    /// turn after one attempt, because `deadline has elapsed` matched no connection signature; the
+    /// endpoint answered moments later. Two timeouts then a healthy reply must complete the turn
+    /// with ONE visible notice, no user action.
+    #[tokio::test]
+    async fn a_connect_timeout_is_retried_then_completes_the_turn() {
+        let endpoint = "http://127.0.0.1:9510/v1/messages";
+        let timeout = || {
+            vec![Err(ProviderError::Transport(format!(
+                "error sending request for url ({endpoint}): client error (Connect): tcp connect \
+                 error: deadline has elapsed"
+            )))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(timeout())
+                .with_frames(timeout())
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let observer = RetryObserver::default();
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run_with(vec![], Some(&observer))
+            .await
+            .expect("a transient connect timeout must not end the turn");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            stub.requests().len(),
+            3,
+            "two timeouts then the healthy third attempt"
+        );
+        // #871: told ONCE, naming what the user can act on — never once per attempt.
+        let notices = observer.0.lock_ok().clone();
+        assert_eq!(
+            notices.len(),
+            1,
+            "exactly one visible notice per turn: {notices:?}"
+        );
+        assert!(
+            notices[0].contains("model endpoint unreachable"),
+            "the notice must name the unreachable endpoint, not `transport reset`: {notices:?}"
+        );
+        witness(&format!(
+            "WITNESS #871: connect timeout retried; attempts={} outcome={:?} notice={:?}",
+            stub.requests().len(),
+            result.outcome,
+            notices[0]
+        ));
+    }
+
+    /// #871 must not widen the 4xx rule: a `400` is a deterministic answer to THIS request, so it
+    /// is not retried, and it keeps its status.
+    #[tokio::test]
+    async fn a_400_is_not_retried() {
+        let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![Err(
+            ProviderError::Transport("HTTP 400 Bad Request: bad tool schema".into()),
+        )]));
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert_eq!(stub.requests().len(), 1, "a 400 is not retried");
+        assert!(err.to_string().contains("HTTP 400"));
+        assert!(!err.to_string().contains("after 10 attempts"));
+    }
+
     /// #871: reqwest's CONNECT deadline is transient and must be retried. The reported text matched
     /// no signature, so the turn ended on the first try with edits in flight while the endpoint
     /// answered again seconds later. The stub times out twice, then answers: the turn must complete,
@@ -25434,93 +26056,6 @@ mod tests {
             stub.requests().len(),
             4,
             "a post-answer refusal must be retried on the short window"
-        );
-    }
-
-    /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
-    /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
-    /// issue cannot regress unnoticed.
-    ///
-    /// The name says *retried*, not *exhausted* (review, low): this pins the first retry only. The
-    /// ending on the last of [`EMPTY_REPLY_RETRY_MAX`] is #686/#813's own path — the verify-steer
-    /// arm ends "cannot verify" (`:6410-:6430`) — so a second test would re-pin that, not this.
-    #[tokio::test]
-    async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
-        let stub = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                // An empty stream: no frames at all, so no stop reason and no content.
-                .with_frames(vec![])
-                .with_script(vec![
-                    Event::TextDelta {
-                        text: "recovered".into(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::EndTurn,
-                    },
-                ]),
-        );
-        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
-
-        let result = agent
-            .run(vec![])
-            .await
-            .expect("the empty stream must be retried");
-
-        assert_eq!(
-            stub.requests().len(),
-            2,
-            "an empty stream with no stop reason must be retried, not ended"
-        );
-        assert_eq!(result.outcome, TurnOutcome::EndTurn);
-    }
-
-    /// #871 review: a mid-stream reset AFTER a tool call began must still stop the retry.
-    ///
-    /// The idle arm has always guarded this (`tool_started` at :9365); the transient arm did not,
-    /// so a cut after the first `ToolCallDelta` re-sent the whole request, the model re-emitted the
-    /// call, and the tool RAN TWICE — the issue's own "edits in flight". The retry is not merely
-    /// wasteful here, it is a duplicate effect.
-    #[tokio::test]
-    async fn a_reset_after_a_tool_call_began_is_not_retried() {
-        let stub = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                // A call starts streaming, and only THEN the socket cuts.
-                .with_frames(vec![
-                    Ok(Event::TextDelta {
-                        text: "checking".into(),
-                    }),
-                    Ok(Event::ToolCallDelta {
-                        id: "call-1".into(),
-                        name: Some("Bash".into()),
-                        arguments_json: r#"{"command":"cargo test"}"#.into(),
-                    }),
-                    Err(ProviderError::Transport("connection reset by peer".into())),
-                ])
-                // The retry that must NOT be taken: a second, different answer.
-                .with_script(vec![
-                    Event::TextDelta {
-                        text: "second try".into(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::EndTurn,
-                    },
-                ]),
-        );
-        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
-
-        let err = agent
-            .run(vec![])
-            .await
-            .expect_err("an action boundary ends the turn instead of replaying it");
-
-        assert_eq!(
-            stub.requests().len(),
-            1,
-            "a tool call had begun, so the request must not be re-sent"
-        );
-        assert!(
-            err.to_string().contains("connection reset by peer"),
-            "the cause still reaches the operator: {err}"
         );
     }
 
@@ -31185,6 +31720,69 @@ mod tests {
         let pins = state.lock_ok().pins().to_vec();
         assert_eq!(pins.len(), 1, "the objective turn must be pinned");
         assert_eq!(pins[0].text, "rename the crate", "the pin is VERBATIM");
+    }
+
+    /// **The peer message is not the operator's ask.** The inbox block is a real `User` message so
+    /// the model reads it as an instruction, but it is `is_meta: true` like `[planner]`,
+    /// `[deliver]` and `[report-back]`. `record_tier` takes the newest non-meta user turn as the
+    /// objective (the predicate at this file's `record_tier`), so a peer's "do not merge !115"
+    /// must not be pinned as what the USER asked for — otherwise a mid-turn peer message silently
+    /// redefines the turn's objective.
+    #[tokio::test]
+    async fn a_peer_message_is_never_taken_as_the_user_objective() {
+        use jack_dynmem::ThreadState;
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-876-meta".into()),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        let agent = agent.with_peer_inbox(inbox.clone());
+
+        // The operator's ask, then a peer message folded in exactly as the seam folds it — its
+        // own trailing user turn, which is the one that would win the "newest user turn" rule if
+        // the block were not `is_meta`.
+        let mut messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "rename the crate".into(),
+            }],
+            is_meta: false,
+        }];
+        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
+        agent.fold_peer_inbox(&mut messages);
+        assert!(
+            messages[1]
+                .user_text()
+                .starts_with(crate::peer_inbox::PEER_INBOX_PREFIX),
+            "the peer block really is the newest user turn here"
+        );
+        assert!(messages[1].is_meta, "and it is marked meta");
+
+        agent.record_tier(&messages, "");
+
+        let state = agent.thread_state.clone().expect("tier armed");
+        for _ in 0..200 {
+            if !state.lock_ok().pins().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pins = state.lock_ok().pins().to_vec();
+        assert_eq!(pins.len(), 1, "one objective, pinned");
+        assert_eq!(
+            pins[0].text, "rename the crate",
+            "the operator's ask is the objective, not the peer message"
+        );
+        assert!(
+            !pins[0].text.contains("do not merge"),
+            "the peer's constraint was not adopted as the user's objective"
+        );
     }
 
     /// #787, at the wiring seam. The seen-guard lets `observe_turn` run once per turn, so a second

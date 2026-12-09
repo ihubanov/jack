@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-209 switches.
+210 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_DYN_MEM_THREAD` | #221 | on | The env name for the active-thread tier switch (#221): JACK_DYN_MEM_THREAD. | none | experimental |
 | `JACK_DYN_MEM_THREAD_GROUPS` | #221 | on | The env name for the working-memory groups switch (#221 slice 8, ledger #228 trio 13d31e79/00e3795e/e7c20c97): JACK_DYN_MEM_THREAD_GROUPS. | none | experimental |
 | `JACK_EAGER_TOOLS` | #694 | unset | The environment variable an operator uses to mark tools eager without editing a config (#694). | none | experimental |
-| `JACK_EGRESS_OVERRIDE` | #153 | off | [local-only] — the prefix on every refusal. | none | experimental |
+| `JACK_EGRESS_OVERRIDE` | #153 | off | The env var named by the refusal as the override (Jack's own name — the legacy vendor override env was removed, #153 class 2). | none | experimental |
 | `JACK_EMBED_API_KEY` | #475 | unset | The env name for the embedding endpoint's API key (#475): JACK_EMBED_API_KEY. | none | run-ending or operator-only (never default) |
 | `JACK_EMBED_DOWN` | #227 | off | The measured verdict that no embedding tier answered (#227), set by the node-start probe. | none | experimental |
 | `JACK_EMBED_GGUF` | #227 | unset | Env override for the pinned GGUF (wins over the install record). | none | run-ending or operator-only (never default) |
@@ -122,7 +122,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_LANGUAGE` | #187 | unset | JACK_LANGUAGE — a configured non-default response language (P-14). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE_DRIFT_REDO` | #806 | off | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | experimental |
 | `JACK_LESSONS_DIR` | #640 | unset | The env name for the lesson directory (#640 stage 4): JACK_LESSONS_DIR. | none | run-ending or operator-only (never default) |
-| `JACK_LLAMA_SERVER_BIN` | #227 | unset | -ub for every tier: the physical batch. | none | run-ending or operator-only (never default) |
+| `JACK_LLAMA_SERVER_BIN` | #227 | unset | Env override for the llama-server binary (wins over the install record). | none | run-ending or operator-only (never default) |
 | `JACK_LOCAL_BUILD` | #823 | unset | The switch that forbids local builds. | none | run-ending or operator-only (never default) |
 | `JACK_LOCAL_BUILD_ALLOW` | #823 | unset | The per-command exemption, also operator-set at launch: a comma-separated list of substrings, each matched case-insensitively against the command. | none | run-ending or operator-only (never default) |
 | `JACK_MALFORMED_TOOL_CALL_ROUNDS` | #658 | off | #658: the bounded corrective rounds a run gets after a tool call whose arguments did not parse, and the shape of the feedback each round carries. | none | experimental |
@@ -131,13 +131,14 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_MEMORY_CEILING_MIB` | #564 | unset | The environment variable an operator sets to cap this process's resident memory, in MiB. | none | run-ending or operator-only (never default) |
 | `JACK_MEMORY_HOTSET` | #699 | off | The switch for #699 stage 2, the memory hot set: JACK_MEMORY_HOTSET. | none | experimental |
 | `JACK_MEMORY_PREFETCH` | #699 | off | The switch for #699 stage 1, the memory prefetch: JACK_MEMORY_PREFETCH. | none | experimental |
-| `JACK_MIN_P` | #153 | unset | # jack-provider — the model-provider seam Jack talks to models through one trait, [Provider], and never sees a provider-specific wire shape. | none | run-ending or operator-only (never default) |
+| `JACK_MIN_P` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_MISSING_TOOL_HINT` | #680 | off | The env name for the missing-tool hint (#680 fix 2): JACK_MISSING_TOOL_HINT. | none | experimental |
 | `JACK_MODEL` | #153 | unset | The env name for the model (plan §4.4): JACK_MODEL (legacy fallbacks removed, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_MODEL_TIMEOUT_SECS` | #206 | 600 | The env knob for the model-request deadline (#206): JACK_MODEL_TIMEOUT_SECS. | none | run-ending or operator-only (never default) |
 | `JACK_MONITOR_STALL_SECS` | #431 | unset | The environment knob for [DEFAULT_STALL_AFTER], in seconds (JACK_MONITOR_STALL_SECS). | none | run-ending or operator-only (never default) |
 | `JACK_NODE_ADDR` | #147 | unset | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
 | `JACK_NO_LOCAL_BUILD` | #823 | off | The switch that forbids a local build (#823): JACK_NO_LOCAL_BUILD. | none | experimental |
+| `JACK_NO_LOCAL_BUILDS` | #823 | off | The switch that forbids a local build (#823): JACK_NO_LOCAL_BUILD. | none | experimental |
 | `JACK_OUTPUT_STYLE` | #187 | unset | JACK_OUTPUT_STYLE — the active output style name (P-15). | none | run-ending or operator-only (never default) |
 | `JACK_OUTSIDE_READ` | #680 | off | The switch: truthy enables read-only Read/Grep of paths outside the workspace. | none | experimental |
 | `JACK_PAYLOAD_BUDGET_BYTES` | #546 | unset | The environment variable that overrides [PAYLOAD_BUDGET_BYTES], in decoded bytes. | none | run-ending or operator-only (never default) |
@@ -149,7 +150,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_PLUGIN_ROOT` | #715 | unset | The plugin-root environment variable names a hook command may use. | none | run-ending or operator-only (never default) |
 | `JACK_POLL_BACKOFF` | #816 | off | The one switch that arms agent-side poll backoff for Bash (#816). | #816 | experimental |
 | `JACK_POLL_NUDGE` | #764 | off | The operator's switch: JACK_POLL_NUDGE. | none | experimental |
-| `JACK_PRESENCE_PENALTY` | #153 | unset | # jack-provider — the model-provider seam Jack talks to models through one trait, [Provider], and never sees a provider-specific wire shape. | none | run-ending or operator-only (never default) |
+| `JACK_PRESENCE_PENALTY` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_PROVIDER` | #206 | unset | The env name for the provider adapter (#206 MR2): JACK_PROVIDER, one of the adapter names (the Messages-wire adapter is the default when unset). | none | run-ending or operator-only (never default) |
 | `JACK_READ_BUDGET` | #373 | unset | The environment variable an operator sets to override [READ_ONLY_BUDGET] for a run. | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_AGENT` | #640 | off | The environment switch. | none | experimental |
@@ -193,7 +194,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SAGE_REPLACES` | #456 | off | The REPLACES supersession arm (#456), default OFF. | conformance/ab/replaces/RESULTS.md | proven (propose default-on) |
 | `JACK_SAGE_ROLE` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_URL` | #207 | unset | The env name for the SAGE node URL opt-in (plan §4.4; #207): JACK_SAGE_URL. | none | run-ending or operator-only (never default) |
-| `JACK_SAGE_VERIFY_WRITE` | #436 | unset | The observed agent-key env (an explicit override of the default key path). | none | run-ending or operator-only (never default) |
+| `JACK_SAGE_VERIFY_WRITE` | #210 | unset | Opt-in read-back of a committed write (#210): a 2xx proves the call was accepted, not that the memory is readable. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_WRITE_AUDIT` | #456 | unset | The env path for the write-audit JSONL (JACK_SAGE_WRITE_AUDIT). | none | run-ending or operator-only (never default) |
 | `JACK_SAMPLING_BUDGET` | #561 | unset | The session cap on answered sampling requests (JACK_SAMPLING_BUDGET). | none | run-ending or operator-only (never default) |
 | `JACK_SAMPLING_VISION` | #561 | unset | The operator override selecting whether the configured model can take image blocks (#561). | none | run-ending or operator-only (never default) |
@@ -209,7 +210,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SKILLS_INLINE_MAX_TOKENS` | #762 | unset | Env override for [InlineBudget::max_tokens]. | none | run-ending or operator-only (never default) |
 | `JACK_SPINNER` | #145 | unset | The environment variable that selects a [Spinner] variant (JACK_SPINNER). | none | run-ending or operator-only (never default) |
 | `JACK_SQUIRE_ENDPOINT` | #555 | unset | The setting that names the Squire endpoint on the remote browser host. | none | run-ending or operator-only (never default) |
-| `JACK_SQUIRE_VERSION` | #315 | latest | The tag the launch resolves on every start. | none | run-ending or operator-only (never default) |
+| `JACK_SQUIRE_VERSION` | #315 | latest | The operator's escape hatch: JACK_SQUIRE_VERSION=1.31.2 pins that exact release. | none | run-ending or operator-only (never default) |
 | `JACK_SSH_ALLOW_HOSTS` | #426 | unset | The operator/brief override: a comma- or whitespace-separated list of additional allowed hosts. | none | run-ending or operator-only (never default) |
 | `JACK_STAGNATION` | #611 | off | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | experimental |
 | `JACK_STALL_SECS` | #306 | 300 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
@@ -221,17 +222,17 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TEAM_XPROC_TAG` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
 | `JACK_TEMPERATURE` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_THEME` | #190 | unset | Semantic colour tokens and the dark default theme (T-02, enabler for #190). | none | run-ending or operator-only (never default) |
-| `JACK_THINKING` | #597 | unset | The thinking modes JACK_THINKING accepts (#597) — the three the gateway documents, and the list an unrecognised value is told to choose from. | none | run-ending or operator-only (never default) |
+| `JACK_THINKING` | #597 | unset | The env chain for the process-wide thinking escape hatch (#597). | none | run-ending or operator-only (never default) |
 | `JACK_THINK_BUDGET_EFFORT` | #661 | unset | The env name for the capped effort the budget thinking policy states on a routine round (#661): JACK_THINK_BUDGET_EFFORT. | none | run-ending or operator-only (never default) |
 | `JACK_THINK_POLICY` | #680 | unset | The env name for the per-round thinking policy (#680 Lever B): JACK_THINK_POLICY. | none | run-ending or operator-only (never default) |
 | `JACK_TLS_ADDR` | #147 | unset | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
-| `JACK_TOKEN_LEDGER` | #675 | unset | The directory under the config home. | none | run-ending or operator-only (never default) |
+| `JACK_TOKEN_LEDGER` | #675 | unset | The switch. | none | run-ending or operator-only (never default) |
 | `JACK_TOOL_DESC_CAP` | #680 | off | The switch for #680 step 2: cap how many characters of each tool's description are advertised — JACK_TOOL_DESC_CAP. | none | experimental |
-| `JACK_TOP_K` | #153 | unset | # jack-provider — the model-provider seam Jack talks to models through one trait, [Provider], and never sees a provider-specific wire shape. | none | run-ending or operator-only (never default) |
-| `JACK_TOP_P` | #153 | unset | # jack-provider — the model-provider seam Jack talks to models through one trait, [Provider], and never sees a provider-specific wire shape. | none | run-ending or operator-only (never default) |
+| `JACK_TOP_K` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
+| `JACK_TOP_P` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_TRANSCRIPT_DENSE` | #153 | off | Jack's own knob for the dense transcript tier (JACK_TRANSCRIPT_DENSE), default off. | none | experimental |
 | `JACK_TTFB_SECS` | #306 | 600 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
-| `JACK_TUI_CLOCK` | #319 | unset | Jack's turn opens with its own header line ([jack] HH:MM:SSZ), replacing the old prose label (#319). | none | run-ending or operator-only (never default) |
+| `JACK_TUI_CLOCK` | none | unset | The environment variable a capture harness sets to pin Jack's header clock. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_CLOCK_ZONE` | #758 | local | #758: the zone the display clock renders in — local (the default) or utc, matching the ui.clock setting. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_ELAPSED_MS` | none | unset | The environment variable a capture harness sets to pin the live turn's elapsed time. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_EPOCH` | #758 | unset | #758: the INSTANT the live clock is read at, as an epoch second count. | none | run-ending or operator-only (never default) |
@@ -268,7 +269,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (69) — each needs ONE measurement
+### Experimental with no evidence yet (70) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -308,6 +309,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_MEMORY_PREFETCH` | recall latency per turn, prefetch on vs off |
 | `JACK_MISSING_TOOL_HINT` | turns to use the right tool after a miss |
 | `JACK_NO_LOCAL_BUILD` | local builds caught vs let through, same corpus |
+| `JACK_NO_LOCAL_BUILDS` | alias of JACK_NO_LOCAL_BUILD (the plural spelling the issue uses); second in the chain so the original still wins |
 | `JACK_OUTSIDE_READ` | outside reads allowed vs refusals, same corpus |
 | `JACK_PEER_WAKE` | wakes delivered vs peers polled, same session |
 | `JACK_POLL_NUDGE` | stalled polls recovered vs left stalled |

@@ -2399,8 +2399,12 @@ mod tests {
                 result.contains("cargo test"),
                 "{ty}: the refusal must name what it refused, got {result:?}"
             );
+            // The remote-path constant, not the word "runner": #851 (!2052) made the #823
+            // wording deliberately HOST-FREE, so a fleet runner, a remote box and a hosted
+            // pipeline all read the same. The detail the refusal must name is the path, and
+            // that is what is pinned here.
             assert!(
-                result.contains("runner"),
+                result.contains(jack_perm::LOCAL_BUILD_REMOTE_PATH),
                 "{ty}: the #823 refusal must name the remote path, got {result:?}"
             );
         }

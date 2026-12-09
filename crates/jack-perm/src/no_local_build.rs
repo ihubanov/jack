@@ -59,9 +59,14 @@
 //! ## What is named instead (the point of the floor)
 //!
 //! A refusal that only says "no" teaches the model to retry; a refusal that names the route
-//! changes the route. Every refusal names the fleet's remote path for this repository — the
-//! `fleet-check.sh` / `fleet-fmt.sh` wrappers, which sync the worktree to the fleet host and run
-//! there — plus the runner that tests the branch, and the two operator switches.
+//! changes the route. Every refusal names where the work belongs instead — **the project's remote
+//! CI**, generically — and the two operator switches.
+//!
+//! The wording is deliberately HOST-FREE (#848's binding operator rule): no runner name, no forge
+//! instance, no path under anyone's home. A project that builds on a remote box, a fleet runner or
+//! a hosted pipeline all read the same sentence and know what to do. Where the project documents
+//! its own remote path (a script, a runbook, a CI file) that document is the thing to follow; the
+//! floor cannot read it, so it points at the class rather than at one instance.
 //!
 //! ## Declared limits
 //!
@@ -106,21 +111,34 @@ pub const LOCAL_BUILD_ALLOW_ENV_KEYS: &[&str] = &[LOCAL_BUILD_ALLOW_ENV];
 /// mode/rule denial and knows which rule fired.
 pub const LOCAL_BUILD_DENIAL_PREFIX: &str = "local-build-guard";
 
+/// The cheapest remote route out of a local build: push the branch and let the project's own CI
+/// build it.
+///
+/// A separate constant because it is the ACTION, and the tests and the shim both need it on its own:
+/// this is the sentence a model can act on with no knowledge of the project. [`LOCAL_BUILD_REMOTE_PATH`]
+/// is the detail that follows it — the project's own wrapper, and the switches — so the action is
+/// stated once here and the detail may grow without the action drifting.
+pub const LOCAL_BUILD_CI_ROUTE: &str =
+    "push the branch and run the job on your remote CI (the build, test or lint job the project \
+     already has), then read the artifact or the trace back from that run";
+
 /// Where the work belongs instead — named in every refusal.
 ///
-/// These are the fleet's own remote path for this repository: the wrappers under `/tmp/jack-fleet`
-/// used throughout `docs/provenance/`. Each copies the worktree to an arm64 CI host over SSH and
-/// builds there on an NVMe target directory, so nothing compiles on the laptop. A test run has no
-/// wrapper — it goes through CI.
+/// Deliberately HOST-FREE and STACK-FREE (#848: general product behaviour, discovered, never
+/// hard-coded to one setup). No runner name, no forge instance, no path under a home directory: a
+/// project that builds on a shared box, a fleet runner, or a hosted pipeline all read the same
+/// sentence. The only concrete names left are the switch names, which are Jack's own.
+///
+/// The route is the project's OWN remote path, whatever it is: [`LOCAL_BUILD_CI_ROUTE`] for the CI
+/// it already runs, or the remote-check script its runbook/`CONTRIBUTING` describes. Which of those
+/// exists is a property of the project, so the text names the class and points at the project's
+/// document rather than inventing an invocation.
 pub const LOCAL_BUILD_REMOTE_PATH: &str =
-    "`bash /tmp/jack-fleet/fleet-check.sh` from the worktree (syncs the tree to the CI host \
-     and runs clippy `-D warnings` plus an `--all-features` check there, on an NVMe target), and \
-     `bash /tmp/jack-fleet/fleet-fmt.sh` for formatting. For a test run, push the branch and let \
-     the runner run `cargo test` in the pipeline — the artifact downloads from the job. Read-only \
-     cargo (metadata / tree / locate-project / pkgid / search / --version) still runs here; it \
-     never invokes rustc. The escape is the operator's, set at launch, not a word in the command: \
-     `JACK_LOCAL_BUILD=allow` disarms it, `JACK_LOCAL_BUILD_ALLOW=<substring>[,<substring>]` \
-     exempts matching commands only.";
+    "If the project documents a remote check/format wrapper of its own (in its runbook, \
+     `CONTRIBUTING` or CI file), that wrapper is the same answer for a compile or a format. Read-only cargo (metadata / tree / locate-project / pkgid / search / --version) still \
+     runs here; it never invokes rustc. The escape is the operator's, set at launch, not a word in \
+     the command: `JACK_LOCAL_BUILD=allow` (or `JACK_NO_LOCAL_BUILDS=0`) disarms it, \
+     `JACK_LOCAL_BUILD_ALLOW=<substring>[,<substring>]` exempts matching commands only.";
 
 /// The policy sentence every refusal carries (#827), after the fact and before the route.
 ///
@@ -142,12 +160,18 @@ and then run, `xargs`, `make`/`just` and an absolute path (`/usr/bin/cargo`) are
 answer is a REPORT or a HAND-OFF, not another attempt.";
 
 /// The refusal text for a refused `hit` (the program and, when it has one, its subcommand).
+///
+/// Three parts, in this order, and the order is the point: the stable rule id (so a lane can grep
+/// and count it), the POLICY (this is a standing rule, with the retry routes already answered), and
+/// the ROUTE (where the work belongs). A refusal that baked in the reason "because the machine is
+/// power-capped" would be true of one operator and false of the next, so the generic reason is
+/// stated and the operator's own switches are how they narrow or lift it.
 #[must_use]
 pub fn local_build_denial_reason(hit: &str) -> String {
     format!(
         "{LOCAL_BUILD_DENIAL_PREFIX}: `{hit}` is a LOCAL build, and local builds are forbidden \
-         here (#823) — the operator's laptop is power-capped and they are working on it. \
-         {LOCAL_BUILD_POLICY} Run it on the remote instead: {LOCAL_BUILD_REMOTE_PATH}"
+         here (#823) — this machine is not where builds run. {LOCAL_BUILD_POLICY} Run it on the \
+         remote instead: {LOCAL_BUILD_CI_ROUTE}. {LOCAL_BUILD_REMOTE_PATH}"
     )
 }
 
@@ -481,7 +505,13 @@ fn local_build_in(program: &str, args: &[&str]) -> Option<Option<String>> {
         | "clang-cl" | "nasm" | "ld" | "ld.lld" | "ld.gold" | "lld" | "cmake" | "tsc"
         | "pytest" | "release.sh" => Some(None),
         // A bare `make` builds its default goal; any rehearsal flag only walks the graph.
-        "make" | "gmake" => {
+        //
+        // `just` is here because the POLICY sentence above promises it: "`make`/`just` … are ALL
+        // refused too". It was named but never matched, so `just build` walked through a floor
+        // that said it would not. `just` spells its rehearsal flags differently (its `--dry-run`
+        // is the same word, and `--list`/`--summary` only read the justfile), so those are
+        // rehearsals for it while a bare `just` and `just <recipe>` both build.
+        "make" | "gmake" | "just" => {
             let rehearsed = args.iter().any(|a| {
                 matches!(
                     *a,
@@ -491,6 +521,8 @@ fn local_build_in(program: &str, args: &[&str]) -> Option<Option<String>> {
                         | "--recon"
                         | "--question"
                         | "--version"
+                        | "--list"
+                        | "--summary"
                 )
             });
             (!rehearsed).then_some(None)
@@ -832,7 +864,7 @@ mod tests {
         local_build_allow_listed, local_build_denial_reason, local_build_forbidden,
         local_build_hit, local_build_hit_with_allow, LocalBuildEngine, LOCAL_BUILD_ALLOW_ENV,
         LOCAL_BUILD_ALLOW_ENV_KEYS, LOCAL_BUILD_DENIAL_PREFIX, LOCAL_BUILD_ENV,
-        LOCAL_BUILD_ENV_KEYS, LOCAL_BUILD_REMOTE_PATH,
+        LOCAL_BUILD_ENV_KEYS, LOCAL_BUILD_POLICY, LOCAL_BUILD_REMOTE_PATH,
     };
     use crate::{
         Decision, PermissionContext, PermissionEngine, PermissionRequest, RulesEngine,
@@ -900,6 +932,33 @@ mod tests {
                 "`{command}` must stay allowed under the floor"
             );
         }
+    }
+
+    /// A run that compiles on a REMOTE host is not a local build, so it must pass the floor (#851).
+    ///
+    /// `ssh` is not a build program, which already gives the right answer — but nothing pinned it,
+    /// so the first arm that started treating a leading word as the build would break every
+    /// remote-check wrapper silently. The floor's own refusals name a remote route; a floor that
+    /// then refused the route would be self-defeating.
+    #[test]
+    fn a_remote_run_over_ssh_is_not_caught() {
+        for command in [
+            "ssh host cargo test",
+            "ssh -o BatchMode=yes host cargo build",
+            "ssh host 'cargo clippy --all-targets'",
+            "ssh user@host bash scripts/check.sh",
+            "FOO=1 ssh host make",
+        ] {
+            assert_eq!(
+                local_build_hit(command),
+                None,
+                "`{command}` compiles on the remote and must stay allowed"
+            );
+        }
+        // The counterpart: the same command WITHOUT the ssh prefix is caught, so these prove the
+        // remote half and not a classifier that simply stopped recognising cargo.
+        assert_eq!(local_build_hit("cargo test").as_deref(), Some("cargo test"));
+        assert_eq!(local_build_hit("make").as_deref(), Some("make"));
     }
 
     /// The word boundary is load-bearing: a bare `build` substring or an unbounded match would
@@ -981,6 +1040,31 @@ mod tests {
             Some("cargo build")
         );
         assert_eq!(local_build_hit("timeout 5 git status"), None);
+    }
+
+    /// `just` is refused exactly as its `make` sibling is (#851).
+    ///
+    /// It was named in the policy sentence — "`make`/`just` … are ALL refused too" — but never
+    /// matched, so a project whose build entry point is a justfile walked through a floor that
+    /// promised to catch it. A bare `just` runs the default recipe and `just <recipe>` runs one, so
+    /// both build; the rehearsal flags (`-n`, `--dry-run`, `--list`, `--summary`) only read.
+    #[test]
+    fn just_is_refused_like_make() {
+        assert_eq!(local_build_hit("just").as_deref(), Some("just"));
+        // A recipe name is the program here: the arm answers with no subcommand.
+        assert_eq!(local_build_hit("just build").as_deref(), Some("just"));
+        // The make spellings still behave, so the arm did not become just-only.
+        assert_eq!(local_build_hit("gmake all").as_deref(), Some("gmake"));
+        // Rehearsals walk the graph without building.
+        for rehearsal in [
+            "just -n",
+            "just --dry-run build",
+            "just --list",
+            "just --summary",
+        ] {
+            assert_eq!(local_build_hit(rehearsal), None, "{rehearsal}");
+        }
+        assert_eq!(local_build_hit("make -n"), None);
     }
 
     /// A loop body arrives as its own segment and starts with a shell keyword, which must be
@@ -1173,7 +1257,7 @@ mod tests {
             panic!("an armed floor must deny a container build");
         };
         assert!(reason.contains(LOCAL_BUILD_DENIAL_PREFIX), "got {reason:?}");
-        assert!(reason.contains("fleet-check.sh"), "got {reason:?}");
+        assert!(reason.contains("remote CI"), "got {reason:?}");
         assert!(reason.contains(LOCAL_BUILD_REMOTE_PATH), "got {reason:?}");
         // The same prefix and route as the bare form, so the two read as one rule.
         let bare = local_build_denial_reason("cargo test");
@@ -1229,17 +1313,31 @@ mod tests {
 
     /// The refusal names the route, not just the rule. This is the floor's whole design: a model
     /// that is only told "no" retries; one told where the work belongs goes there.
+    ///
+    /// The route is the CLASS, not an instance (#848): the test asserts on the wording that would be
+    /// true of any project — the CI route, the switch names — and on the ABSENCE of the fleet names
+    /// this repository happens to use. An assertion naming `jetson-check.sh` would pin this
+    /// checkout, not the product.
     #[test]
     fn the_refusal_names_the_remote_path() {
         let reason = local_build_denial_reason("cargo test");
         assert!(reason.starts_with(LOCAL_BUILD_DENIAL_PREFIX), "{reason}");
         assert!(reason.contains("cargo test"), "{reason}");
-        // The fleet's actual wrappers, named so the reader can run one.
-        assert!(reason.contains("fleet-check.sh"), "{reason}");
-        assert!(reason.contains("fleet-fmt.sh"), "{reason}");
-        // …and the test route, which has no wrapper.
-        assert!(reason.contains("pipeline"), "{reason}");
+        // The CI route, in the words the reader can act on.
+        assert!(reason.contains("remote CI"), "{reason}");
         assert!(reason.contains(LOCAL_BUILD_REMOTE_PATH), "{reason}");
+        assert!(reason.contains(LOCAL_BUILD_POLICY), "{reason}");
+        // Both escape spellings, so the reader is told how the operator lifts it.
+        assert!(reason.contains("JACK_LOCAL_BUILD=allow"), "{reason}");
+        assert!(reason.contains("JACK_LOCAL_BUILD_ALLOW"), "{reason}");
+        assert!(reason.contains("JACK_NO_LOCAL_BUILDS=0"), "{reason}");
+        // The host-free half: these are the names of ONE fleet's setup and must be gone.
+        for leaked in ["jetson", "Jetson", "/tmp/jack-fleet", "laptop", "NVMe"] {
+            assert!(
+                !reason.contains(leaked),
+                "`{leaked}` leaked into {reason:?}"
+            );
+        }
     }
 
     fn bash(command: &str) -> PermissionRequest {
@@ -1268,7 +1366,7 @@ mod tests {
         };
         assert!(reason.contains(LOCAL_BUILD_DENIAL_PREFIX), "got {reason:?}");
         assert!(reason.contains("cargo test"), "got {reason:?}");
-        assert!(reason.contains("fleet-check.sh"), "got {reason:?}");
+        assert!(reason.contains("remote CI"), "got {reason:?}");
 
         assert_eq!(
             armed.evaluate(&bash("git status"), &ctx()).await,

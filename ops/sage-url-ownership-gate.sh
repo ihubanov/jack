@@ -341,6 +341,35 @@ do_self_test() {
   ok()  { echo "  ok:   $1"; }
   bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
 
+  # THE TRACER, CALIBRATED (2026-12-09). CASE A is observed on the SOCKET through `strace`, and
+  # `strace` on PATH is not proof that ptrace WORKS: under emulation (the arm64 Mac runner running
+  # an amd64 image) it emits an EMPTY trace, so CASE A passes VACUOUSLY and the bad stub then fails
+  # this self-test for the wrong reason. Probe the tracer first; when it is blind, CASE A's answer
+  # means nothing and the case is reported SKIPPED rather than passed or failed.
+  # The probe must CONNECT: this gate traces only `connect`, so a leaf that opens no socket leaves
+  # an empty trace on a healthy host too and would be indistinguishable from a blind tracer.
+  local pt_ok=1 ptprobe_trace
+  cat > "$tmp/ptprobe" <<'PY'
+#!/usr/bin/env python3
+import socket, sys
+try:
+    s = socket.create_connection(("127.0.0.1", 9), timeout=1); s.close()
+except Exception:
+    pass
+sys.exit(0)
+PY
+  chmod +x "$tmp/ptprobe"
+  ptprobe_trace="$(mktemp)"
+  trace_run "$ptprobe_trace" "$(make_scratch)" "$tmp/ptprobe"
+  if grep -q 'connect' "$ptprobe_trace" 2>/dev/null; then
+    ok "tracer is calibrated — a connecting leaf under strace yields a connect line"
+  else
+    pt_ok=0
+    echo "  NOTE: tracer produced an EMPTY trace here (strace cannot ptrace this host — emulation)." >&2
+    echo "        CASE A is SKIPPED, not passed: asserting on it would be vacuous." >&2
+  fi
+  rm -f "$ptprobe_trace"
+
   # A BAD stub: CASTS the bug — it connects to whatever SAGE_API_URL/JACK_SAGE_URL names, and it
   # never refuses (exits 0). CASE A must go RED (it connected) and CASE B must go RED (no refusal).
   cat > "$tmp/bad" <<'PY'
@@ -374,6 +403,8 @@ PY
   out="$(run_gate "$tmp/bad" "" 2>&1)"; local rc=$?
   if [ "$rc" -eq 0 ]; then
     bad "bad stub: expected the gate to FAIL, got PASS"
+  elif [ "$pt_ok" -eq 0 ]; then
+    echo "  skip: bad stub CASE A ($(printf '%s' "$out" | grep -m1 'CASE A'))"
   elif printf '%s' "$out" | grep -q 'FAIL: CASE A'; then
     ok "harness fires — bad stub fails CASE A (connected to the foreign address)"
   else

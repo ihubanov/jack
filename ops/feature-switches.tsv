@@ -99,6 +99,7 @@ JACK_MODEL_TIMEOUT_SECS	never	600	none		a numeric deadline
 JACK_MONITOR_STALL_SECS	never	unset	none		value knob: unset means no override
 JACK_NODE_ADDR	never	unset	none		a listen address
 JACK_NO_LOCAL_BUILD	experimental	off	none	local builds caught vs let through, same corpus	
+JACK_NO_LOCAL_BUILDS	experimental	off	none	alias of JACK_NO_LOCAL_BUILD (the plural spelling the issue uses); second in the chain so the original still wins	
 JACK_OUTPUT_STYLE	never	unset	none		the output style name
 JACK_OUTSIDE_READ	experimental	off	none	outside reads allowed vs refusals, same corpus	
 JACK_PAYLOAD_BUDGET_BYTES	never	unset	none		a numeric byte budget

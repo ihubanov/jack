@@ -872,6 +872,10 @@ pub struct TeammateBus {
     /// #756: which targets leave the machine. `None` means "no target leaves" — the policy is then
     /// inert, which is the honest default for a bus whose embedder knows only about local peers.
     classify: Option<TargetClassifier>,
+    /// #876: this session's inbound inbox. A reply to a peer marks that peer's open items
+    /// `answered` (so the next request stops presenting them), and a reply to a peer with nothing
+    /// open that adds no content is refused. `None` leaves both inert.
+    peer_inbox: Option<crate::peer_inbox::PeerInboxState>,
 }
 
 impl TeammateBus {
@@ -889,7 +893,16 @@ impl TeammateBus {
             uds: None,
             egress: crate::egress::EgressPolicy::default(),
             classify: None,
+            peer_inbox: None,
         }
+    }
+
+    /// #876: hand the bus this session's inbound inbox, so an outbound `uds:` reply closes the
+    /// peer's open items and a content-free reply to a peer with nothing open is refused.
+    #[must_use]
+    pub fn with_peer_inbox(mut self, inbox: crate::peer_inbox::PeerInboxState) -> Self {
+        self.peer_inbox = Some(inbox);
+        self
     }
 
     /// Override the clock (for deterministic tests/replay).
@@ -999,6 +1012,45 @@ impl TeammateBus {
                     crate::egress::EgressDecision::Warn { reason } => Some(reason),
                     crate::egress::EgressDecision::Allow => None,
                 };
+                // #876 note 44200: a reply to a peer whose messages are all answered, that adds
+                // no content of its own, is a pure acknowledgement — exactly the shape that got
+                // re-sent step after step because the model could not tell whether it landed.
+                // Refused before the transport is touched, so the model gets the reason and the
+                // count instead of another silent success it will want to repeat.
+                if let Some(inbox) = &self.peer_inbox {
+                    let open = inbox.open().len();
+                    // Refused in BOTH shapes: with items still open the ack leaves them open, and
+                    // with nothing open it says nothing that is not already known. Either way the
+                    // model keeps nothing by sending it and loses nothing by not. The test is
+                    // `has_written`, not `all_answered` — a peer with open items is not "all
+                    // answered", and that is the case this exists for.
+                    if inbox.has_written(&path)
+                        && crate::peer_inbox::PeerInboxState::is_pure_ack(message)
+                    {
+                        let why = if open == 0 {
+                            "every message from uds:{path} is already answered".to_string()
+                        } else {
+                            format!("{open} message(s) from uds:{path} are still open")
+                        };
+                        return ToolOutput {
+                            content: json!({
+                                "success": false,
+                                "refused": "pure-acknowledgement",
+                                "open_items": open,
+                                "message": format!(
+                                    "not sent: this reply only acknowledges — say what changed, \
+                                     or leave it. ({why}; a bare acknowledgement tells the peer \
+                                     nothing it cannot already see.)"
+                                ),
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                            outcome: None,
+                        };
+                    }
+                }
                 let output = match &self.uds {
                     None => ToolOutput {
                         content: format!(
@@ -1092,6 +1144,14 @@ impl TeammateBus {
                         },
                     },
                 };
+                // #876: a reply that reached the peer closes its open items. Done only on a
+                // receipt the transport actually got — an unverified write leaves them open, so
+                // the next request still shows the message the model has not really answered.
+                if let Some(inbox) = &self.peer_inbox {
+                    if output.content.contains("\"receipt\":\"delivered\"") {
+                        inbox.mark_answered(&path);
+                    }
+                }
                 // #756: a `warn` policy must be VISIBLE in the result. The key is merged into the
                 // observed result object rather than wrapping it, so the shape the model already
                 // reads is unchanged and "these bytes left the machine" rides alongside it.
@@ -1203,6 +1263,53 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("teams/<team>/inboxes/<name>.json"));
+    }
+
+    /// #876: a bare "received, thanks" to a peer that has written is refused instead of written
+    /// again — the exact reply the failure kept re-sending. A reply that says something still goes,
+    /// and so does one to a peer that has said nothing.
+    #[test]
+    fn a_pure_acknowledgement_to_a_known_peer_is_refused() {
+        let root = std::env::temp_dir().join(format!("jack-team-ack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        inbox.record("peerB", "/run/peerB.sock", "do not merge !115\nwait for me");
+        let bus = TeammateBus::new(&root, DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_clock(Box::new(FixedClock::new("2026-10-04T08:39:43.633Z")))
+            .with_peer_inbox(inbox.clone());
+
+        // Open items, and the reply adds nothing: refused, and nothing goes on the wire.
+        let out = bus.send("uds:/run/peerB.sock", "ack", "Received, thanks.");
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(body["refused"], "pure-acknowledgement");
+        assert_eq!(body["open_items"], 1);
+        assert!(!out.is_error);
+
+        // Once every item is answered the same shape is still refused. Present first: an answer
+        // only closes what the model has actually been shown.
+        let shown: Vec<u64> = inbox.unpresented().iter().map(|item| item.id).collect();
+        inbox.mark_presented(&shown);
+        inbox.mark_answered("/run/peerB.sock");
+        let out = bus.send("uds:/run/peerB.sock", "ack", "got it");
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(body["refused"], "pure-acknowledgement");
+        assert_eq!(body["open_items"], 0);
+
+        // A reply that says something is not refused for being short either. This bus binds no
+        // transport, so an unrefused send falls through to the named "no transport" refusal —
+        // plain text, not JSON, which is exactly why the assertion is on the ack key alone.
+        let out = bus.send(
+            "uds:/run/peerB.sock",
+            "fix",
+            "server repaired on host; retry now",
+        );
+        assert!(
+            !out.content.contains("pure-acknowledgement"),
+            "a reply with content goes: {}",
+            out.content
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

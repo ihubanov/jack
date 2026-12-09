@@ -833,6 +833,13 @@ pub fn repeat_shrink_from_env() -> bool {
 /// truthy value forbids a local build, exactly as `remote` does: the `Bash` call that would compile
 /// is refused at the permission seam and the refusal names the remote route instead.
 ///
+/// **The plural `JACK_NO_LOCAL_BUILDS` is accepted as an alias**, and it comes SECOND in the chain
+/// so the original name keeps winning where both are set. It exists because the issue that asked
+/// for the floor spells the key in the plural (#851): an operator who reads the ticket and types
+/// what it says must get the floor, not a silent no-op, and the ticket is the operator's own
+/// vocabulary rather than a slip to be corrected. Two names, one rule — the alias is a spelling,
+/// never a second switch with its own semantics.
+///
 /// A launch site that also knows the #823 mode spelling (`JACK_LOCAL_BUILD=remote`) calls
 /// [`resolve_no_local_build`] rather than reading either name alone: the boolean switch is asked
 /// first, so an explicit `0` says "this machine is fine" even when an inherited environment names
@@ -843,7 +850,7 @@ pub fn repeat_shrink_from_env() -> bool {
 /// **OFF by default**, and off is byte-identical: unset, empty and **every malformed value** leave
 /// the pre-#823 path — nothing is refused, and a machine that never opted in does not start
 /// refusing commands.
-pub const NO_LOCAL_BUILD_KEYS: &[&str] = &["JACK_NO_LOCAL_BUILD"];
+pub const NO_LOCAL_BUILD_KEYS: &[&str] = &["JACK_NO_LOCAL_BUILD", "JACK_NO_LOCAL_BUILDS"];
 
 /// Whether an explicit `JACK_NO_LOCAL_BUILD` value forbids local builds.
 ///
@@ -953,6 +960,41 @@ fn is_falsey(value: Option<&str>) -> bool {
 #[must_use]
 pub fn no_local_build_from_env() -> bool {
     no_local_build_enabled(env_first_set(NO_LOCAL_BUILD_KEYS).as_deref())
+}
+
+/// The launch warning for an unrecognised value of this switch, or `None` when it is recognised,
+/// empty or unset — the shape [`memory_mode_notice`] takes for the same reason.
+///
+/// Falling through on a malformed value is deliberate (a typo must never start refusing commands),
+/// but silently falling through is not: the operator typed something, and "it did nothing" is
+/// indistinguishable from "the floor is off". So the value concludes no rung and still says so,
+/// naming the accepted words.
+///
+/// The name printed is the one that CARRIED the value — the alias included — so a plural spelling
+/// is answered in its own vocabulary rather than being corrected to the singular.
+#[must_use]
+pub fn no_local_build_value_notice(key: &str, value: Option<&str>) -> Option<String> {
+    let value = value?;
+    if is_recognised_value(Some(value)) {
+        return None;
+    }
+    Some(format!(
+        "warning: {key}=`{value}` is not a value this build reads (accepted: 1/true/yes/on, \
+         0/false/no/off, remote, allow), so it decides nothing here and the floor falls through \
+         to the mode word and the setting. Set {key}=off if that is what you meant."
+    ))
+}
+
+/// The launch warning for this switch's value from the process environment, if unreadable.
+///
+/// Reads the value through [`first_set`] and reports it under the key that actually carried it, so
+/// the alias is answered in its own name. Read once at launch, beside [`no_local_build_from_env`].
+#[must_use]
+pub fn no_local_build_notice() -> Option<String> {
+    let (key, value) = NO_LOCAL_BUILD_KEYS
+        .iter()
+        .find_map(|key| std::env::var(key).ok().map(|value| (*key, value)))?;
+    no_local_build_value_notice(key, Some(value.as_str()))
 }
 
 /// The switch for **#680 step 2**: cap how many characters of each tool's description are
@@ -2095,11 +2137,72 @@ mod tests {
             // #823: the local-build switch. Jack's own name, like every other knob.
             NO_LOCAL_BUILD_KEYS,
         ] {
-            assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
-            assert!(
-                chain[0].starts_with("JACK_"),
-                "chain must be the JACK_ name: {chain:?}"
+            assert!(!chain.is_empty(), "a chain cannot be empty");
+            for key in chain {
+                assert!(
+                    key.starts_with("JACK_"),
+                    "chain must be JACK_ names: {chain:?}"
+                );
+            }
+        }
+    }
+
+    /// #851: the same standard held to the plural spelling. `JACK_NO_LOCAL_BUILDS` is the name the
+    /// issue uses, so it is the operator's vocabulary and is accepted as an alias — but every entry
+    /// is still a `JACK_` name, and the original stays FIRST so it keeps winning where both are set.
+    #[test]
+    fn the_plural_switch_spelling_is_an_alias_behind_the_original() {
+        assert_eq!(NO_LOCAL_BUILD_KEYS.first(), Some(&"JACK_NO_LOCAL_BUILD"));
+        assert!(NO_LOCAL_BUILD_KEYS.contains(&"JACK_NO_LOCAL_BUILDS"));
+        // Both spellings arm it through the same truthiness rule, so the alias is a spelling and
+        // not a second switch with semantics of its own.
+        for key in NO_LOCAL_BUILD_KEYS {
+            assert!(no_local_build_enabled(Some("1")), "{key} must accept `1`");
+            assert!(!no_local_build_enabled(Some("0")), "{key} must accept `0`");
+        }
+        // …and the alias really reaches the value, THROUGH THE CHAIN the launch site reads — not
+        // merely through the truthiness rule, which would pass for a key nothing ever looks up.
+        std::env::remove_var(NO_LOCAL_BUILD_KEYS[0]);
+        std::env::set_var(NO_LOCAL_BUILD_KEYS[1], "1");
+        assert_eq!(
+            env_first_set(NO_LOCAL_BUILD_KEYS),
+            Some("1".to_string()),
+            "the plural spelling must carry the value on its own"
+        );
+        // With both set the singular wins, which is the ordering the doc comment promises.
+        std::env::set_var(NO_LOCAL_BUILD_KEYS[0], "0");
+        assert_eq!(
+            env_first_set(NO_LOCAL_BUILD_KEYS),
+            Some("0".to_string()),
+            "the original spelling must win where both are set"
+        );
+        std::env::remove_var(NO_LOCAL_BUILD_KEYS[0]);
+        std::env::remove_var(NO_LOCAL_BUILD_KEYS[1]);
+    }
+
+    /// #851 review: a value the switch cannot read is WARNED about, under the name that carried it
+    /// — and a recognised value or an unset switch says nothing, so a correct launch stays silent.
+    #[test]
+    fn an_unreadable_switch_value_warns_once_and_names_the_accepted_words() {
+        assert_eq!(
+            no_local_build_value_notice("JACK_NO_LOCAL_BUILD", None),
+            None
+        );
+        for recognised in ["1", "0", "on", "off", "YES", " remote ", "allow"] {
+            assert_eq!(
+                no_local_build_value_notice("JACK_NO_LOCAL_BUILD", Some(recognised)),
+                None,
+                "{recognised:?} is a value the switch reads"
             );
+        }
+        let notice = no_local_build_value_notice("JACK_NO_LOCAL_BUILDS", Some("yess"))
+            .expect("a typo must be reported");
+        assert!(notice.starts_with("warning: "), "{notice}");
+        // Answered in the spelling the operator used, not corrected to the singular.
+        assert!(notice.contains("JACK_NO_LOCAL_BUILDS=`yess`"), "{notice}");
+        // It names the accepted words, so the line is actionable rather than merely a complaint.
+        for accepted in ["1/true/yes/on", "0/false/no/off", "remote", "allow"] {
+            assert!(notice.contains(accepted), "{notice}");
         }
     }
 

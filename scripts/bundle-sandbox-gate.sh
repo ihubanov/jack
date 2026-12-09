@@ -46,7 +46,8 @@
 # does not.
 #
 # Env: JACK_BUNDLE_ARTIFACT   alternative to the positional argument
-# Exit: 0 PASS, 1 RED (an arm ran and its assertion did not hold), 2 usage.
+# Exit: 0 PASS, 1 RED (an arm ran and its assertion did not hold), 2 usage,
+#       3 UNMEASURED (the host cannot enforce — Landlock absent — so the arms grade nothing).
 set -euo pipefail
 
 PROG=bundle-sandbox-gate
@@ -269,14 +270,24 @@ assert_arms() {
     per="$(printf '%s' "$raw" | sed -n '1,/^---$/p' | sed '$d')"
     ins="$(printf '%s' "$raw" | sed -n '/^---$/,$p' | sed '1d')"
 
-    # The specific regression first: a pass-through refusal means the FEATURE is absent from the
+    status="$(field "$per" status)"
+    content="$(field "$per" content)"
+    # HOST, NOT CODE (2026-12-09). Two refusals look alike and mean different things:
+    # a BARE "no confinement backend" means the feature is absent from the shipped build (a code
+    # RED), while the same refusal carrying "Landlock ABI unavailable" means the build is fine and
+    # THIS KERNEL cannot enforce (a host limitation). The Landlock branch is tested FIRST for that
+    # reason, and reports UNMEASURED (exit 3) so a runner without Landlock — the arm64 Mac CI
+    # runner runs an amd64 image, whose kernel has no Landlock — does not read as a regression.
+    if printf '%s' "$content" | grep -qF 'Landlock ABI unavailable'; then
+        say "UNMEASURED — this host cannot enforce Landlock, so the arms cannot grade the binary: $(printf '%s' "$content" | head -c 200)"
+        return 3
+    fi
+    # The specific regression: a bare pass-through refusal means the FEATURE is absent from the
     # shipped build. Naming it separately is the whole point of this gate.
     if printf '%s' "$per" | grep -qF -- "$NOOP_REASON"; then
         say "RED — the shipped binary refused '$NOOP_REASON': the release build did not compile linux-sandbox (scripts/release.sh must keep --all-features)"
         return 1
     fi
-    status="$(field "$per" status)"
-    content="$(field "$per" content)"
     [ "$status" = ok ] || { say "RED — a permitted command did not succeed under JACK_SANDBOX=1 (status=$status): $(printf '%s' "$content" | head -c 300)"; return 1; }
     printf '%s' "$content" | grep -qF 'permitted-ok' \
         || { say "RED — the permitted command's output did not reach the result: $(printf '%s' "$content" | head -c 300)"; return 1; }

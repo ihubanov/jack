@@ -27,7 +27,9 @@ use crate::hub::{frame_seq, Hub};
 use crate::{encode, AgentFrame, ClientFrame, PROTO};
 use serde_json::Value;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -105,6 +107,22 @@ pub type InboundSender = Sender<InboundFrame>;
 /// Where a single answer goes: back down the socket the frame arrived on.
 pub type ReplySender = Sender<AgentFrame>;
 
+/// How many recently delivered `say`s are remembered for exactly-once (#855 review).
+///
+/// Small on purpose: a reconnect resend follows within seconds, so the window only has to outlive
+/// the reconnect, and a prompt genuinely repeated minutes later SHOULD run again.
+#[cfg(unix)]
+const SAY_DEDUPE_WINDOW: usize = 64;
+
+/// The largest single client frame accepted, in bytes (#855 review).
+///
+/// `read_line` grows its buffer to fit whatever arrives, so before this a client could stream
+/// unbounded bytes into one line and there was no ceiling at which the server said "no". Sized
+/// generously against the largest real frame — a `say` carrying a long prompt — and enforced by
+/// [`read_capped_line`], which keeps the remainder off the socket so the next frame still parses.
+#[cfg(unix)]
+const MAX_FRAME_BYTES: u64 = 1 << 20;
+
 /// An inbound frame plus the channel back to the connection it arrived on.
 #[derive(Debug, Clone)]
 pub struct InboundFrame {
@@ -126,6 +144,13 @@ struct Inner {
     /// a field nothing there can read.
     #[cfg(unix)]
     inbound: Mutex<Option<InboundSender>>,
+    /// Recently delivered `say` keys, for exactly-once (#855 review).
+    ///
+    /// Session-wide, NOT per connection: a client that reconnects resends the `say` it could not
+    /// confirm, and that arrives on a NEW socket. Deduping per connection would let the same
+    /// prompt run twice, once down each socket.
+    #[cfg(unix)]
+    seen_says: Mutex<VecDeque<String>>,
 }
 
 impl Producer {
@@ -138,6 +163,8 @@ impl Producer {
                 session,
                 #[cfg(unix)]
                 inbound: Mutex::new(None),
+                #[cfg(unix)]
+                seen_says: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -168,6 +195,29 @@ impl Producer {
         }
     }
 
+    /// Publish an already-built **seq'd** frame — the §7 `permission_request`/`question_request`
+    /// prompts and their `*_resolved` pairs.
+    ///
+    /// [`Self::publish`] can only carry a `frame` message, and a §7 prompt is its own variant
+    /// rather than a `msg` envelope, so it needs a way in. The `seq` is assigned here because
+    /// this is the only writer of the hub and a caller cannot know the next number.
+    pub fn publish_frame(&self, build: impl FnOnce(u64) -> AgentFrame) -> u64 {
+        let frame = {
+            let mut hub = self.inner.hub.lock().unwrap();
+            let seq = hub.high_water() + 1;
+            let frame = build(seq);
+            hub.record(frame.clone());
+            frame
+        };
+        let seq = frame_seq(&frame).unwrap_or(0);
+        self.inner
+            .subs
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(frame.clone()).is_ok());
+        seq
+    }
+
     /// The current **high-water mark** (spec §6).
     #[must_use]
     pub fn high_water(&self) -> u64 {
@@ -191,6 +241,39 @@ impl Producer {
     #[cfg(unix)]
     fn inbound(&self) -> Option<InboundSender> {
         self.inner.inbound.lock().unwrap().clone()
+    }
+
+    /// Claim a `say` for delivery, or `false` if this exact one was already delivered (#855
+    /// review).
+    ///
+    /// Identity is the client's `id` plus the text. A frame with no `id` cannot be recognised on a
+    /// resend, so it is never deduped — refusing it would silently drop a distinct prompt, and
+    /// running it twice is the lesser fault.
+    ///
+    /// The window is bounded ([`SAY_DEDUPE_WINDOW`]) because a long session would otherwise grow
+    /// this without limit. It is deliberately small: a reconnect resend follows within seconds, and
+    /// a genuinely repeated prompt minutes later SHOULD run again.
+    #[cfg(unix)]
+    fn claim_say(&self, key: &str) -> bool {
+        let mut seen = self.inner.seen_says.lock().unwrap();
+        if seen.iter().any(|s| s == key) {
+            return false;
+        }
+        seen.push_back(key.to_string());
+        while seen.len() > SAY_DEDUPE_WINDOW {
+            seen.pop_front();
+        }
+        true
+    }
+
+    /// Un-claim a `say` whose delivery was refused, so the client's resend still counts (#855
+    /// review).
+    ///
+    /// Without this a `not_routed` would burn the key: the client's retry, once a session binds,
+    /// would be told `duplicate` for a prompt that never reached the session at all.
+    #[cfg(unix)]
+    fn release_say(&self, key: &str) {
+        self.inner.seen_says.lock().unwrap().retain(|s| s != key);
     }
 
     fn subscribe(&self) -> Receiver<AgentFrame> {
@@ -282,10 +365,14 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
     let mut writer = stream;
 
     // First client frame is `hello` (§10). A non-hello first frame → `error` + close.
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(()); // client disconnected before hello
-    }
+    // Capped like every other read (#855 review): `hello` is tiny, but it is the peer's first
+    // chance to send something unbounded and the connection is not even established yet.
+    let line = match read_capped_line(&mut reader)? {
+        ClientLine::Frame(line) => line,
+        ClientLine::Eof => return Ok(()), // client disconnected before hello
+        // An oversized hello is a malformed hello: same answer, same close.
+        ClientLine::TooLong => String::new(),
+    };
     let from_seq = match serde_json::from_str::<ClientFrame>(line.trim_end()) {
         Ok(ClientFrame::Hello { from_seq, .. }) => from_seq,
         _ => {
@@ -330,8 +417,13 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
     let inbound_writer = Arc::clone(&writer);
     // Resolved once per connection, not per frame: a frame already being read belongs to the
     // destination that was bound when the connection opened.
-    let inbound = producer.inbound();
-    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound));
+    // #874: the inbound destination is resolved per FRAME inside the reader, not once here. A
+    // client may say hello, and even `say`, before the session has called `route_inbound` — a chat
+    // client does exactly that the moment it sees `ready`. Binding the `None` seen at accept time
+    // into the connection made that first turn unroutable forever: the turn ran, and the client got
+    // no frames for it at all.
+    let inbound_producer = producer.clone();
+    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer));
 
     // Live: stream frames until the client disconnects. A catch-up connection subscribed
     // before the snapshot, so frames at or below the high-water mark can also arrive on the
@@ -401,18 +493,85 @@ const KNOWN_CLIENT_TYPES: [&str; 6] = [
 /// (`say`, `interrupt`, the §7 HITL replies) are answered with a **named** `error` rather than
 /// silence: a client that gets no answer cannot tell "not yet implemented" from "the session is
 /// wedged", and silence is the failure mode #178 exists to remove.
+/// One read off the client, as [`read_capped_line`] reports it.
+#[cfg(unix)]
+enum ClientLine {
+    /// A whole frame, newline included.
+    Frame(String),
+    /// A frame over [`MAX_FRAME_BYTES`]. Already drained, so the next read starts clean.
+    TooLong,
+    /// The peer closed.
+    Eof,
+}
+
+/// Read one newline-terminated client frame, refusing rather than growing without limit (#855
+/// review).
+///
+/// `read_line` sizes its buffer to whatever the peer sends, so one line could grow unbounded. The
+/// read runs through a `take` of [`MAX_FRAME_BYTES`]; when no newline turned up inside that, the
+/// remainder is drained in bounded `fill_buf` chunks so the next frame still starts at a line
+/// boundary instead of parsing as the tail of the giant one.
+///
+/// A frame that merely FITS (the common case) is read whole, and `fill_buf` empty afterwards means
+/// the peer simply has nothing more yet — not an overrun.
+#[cfg(unix)]
+fn read_capped_line(reader: &mut BufReader<UnixStream>) -> std::io::Result<ClientLine> {
+    let mut line = String::new();
+    // `&mut *reader` so the `take` moves a reborrow, leaving `reader` usable below.
+    let read = (&mut *reader).take(MAX_FRAME_BYTES).read_line(&mut line)?;
+    if read == 0 {
+        return Ok(ClientLine::Eof);
+    }
+    if line.ends_with('\n') {
+        return Ok(ClientLine::Frame(line));
+    }
+    if reader.fill_buf()?.is_empty() {
+        return Ok(ClientLine::Frame(line));
+    }
+    loop {
+        // Scoped so the `fill_buf` borrow ends before `consume`, which needs `&mut self`.
+        let (go, done) = {
+            let buf = reader.fill_buf()?;
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (buf.len(), false),
+            }
+        };
+        // Nothing buffered at all: the peer is at EOF mid-frame. Still an overrun.
+        if go == 0 {
+            return Ok(ClientLine::TooLong);
+        }
+        reader.consume(go);
+        if done {
+            return Ok(ClientLine::TooLong);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn serve_inbound(
     writer: &Arc<Mutex<UnixStream>>,
     reader: &mut BufReader<UnixStream>,
-    inbound: Option<InboundSender>,
+    producer: Producer,
 ) {
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return, // client closed, or the read failed: nothing left to answer
-            Ok(_) => {}
-        }
+        // #855 review: capped, so one giant line cannot grow the buffer without limit. An overrun is
+        // refused by NAME, and the stream is already realigned behind it, so the session survives.
+        let line = match read_capped_line(reader) {
+            Ok(ClientLine::Frame(line)) => line,
+            Ok(ClientLine::TooLong) => {
+                write_shared(
+                    writer,
+                    &error_frame(
+                        "bad_frame",
+                        None,
+                        format!("client frame exceeded {MAX_FRAME_BYTES} bytes"),
+                    ),
+                );
+                continue;
+            }
+            Ok(ClientLine::Eof) | Err(_) => return,
+        };
         let text = line.trim_end();
         if text.is_empty() {
             continue;
@@ -499,8 +658,44 @@ fn serve_inbound(
             // `route_inbound` has bound a session. A `send` failing means the session went away
             // between the check and the send; the client then gets `not_routed` rather than an
             // answer that will never come.
-            ClientFrame::Say { .. } | ClientFrame::Interrupt { .. } if inbound.is_some() => {
-                if let Some(sink) = &inbound {
+            ClientFrame::Say { .. }
+            | ClientFrame::Interrupt { .. }
+            | ClientFrame::PermissionReply { .. }
+            | ClientFrame::QuestionReply { .. } => {
+                // #874: resolved HERE, per frame. A `say` that arrives before the session has bound
+                // its queue must route to the queue that appears a moment later, rather than to the
+                // `None` this connection happened to open on.
+                //
+                // #855 review: exactly-once across RECONNECTS, and across two live sockets. This is
+                // claimed session-wide (not per connection) because the same step is what both
+                // faults need: a client that reconnects resends the `say` it could not confirm, and
+                // that arrives on a different socket than the first copy.
+                //
+                // Only a `say` with an id can be recognised on a resend. The claim is made before
+                // the send and rolled back if the send fails, so a refused delivery is not burned.
+                let key = match &frame {
+                    ClientFrame::Say {
+                        id: Some(id), text, ..
+                    } => Some(format!("{id}\u{0}{text}")),
+                    _ => None,
+                };
+                if let Some(key) = &key {
+                    if !producer.claim_say(key) {
+                        // Already delivered. Answer on this connection so the resent turn is
+                        // confirmed rather than silently swallowed; the prompt does not run twice.
+                        write_shared(
+                            writer,
+                            &error_frame(
+                                "duplicate",
+                                id,
+                                "this say was already delivered; the prompt is not run again"
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                if let Some(sink) = producer.inbound() {
                     let (tx, rx) = mpsc::channel::<AgentFrame>();
                     if sink.send(InboundFrame { frame, reply: tx }).is_ok() {
                         // The answering thread is gone the moment it sends, so this one ends with
@@ -515,6 +710,10 @@ fn serve_inbound(
                         continue;
                     }
                 }
+                // Not routed: release the claim, so the client may resend once a session binds.
+                if let Some(key) = &key {
+                    producer.release_say(key);
+                }
                 write_shared(
                     writer,
                     &error_frame(
@@ -524,19 +723,6 @@ fn serve_inbound(
                     ),
                 );
             }
-            // The §7 round-trips stay here until the HITL emitter exists (#855): there is nothing
-            // to answer, so claiming a route would be a promise the prompt never makes.
-            ClientFrame::Say { .. }
-            | ClientFrame::Interrupt { .. }
-            | ClientFrame::PermissionReply { .. }
-            | ClientFrame::QuestionReply { .. } => write_shared(
-                writer,
-                &error_frame(
-                    "not_routed",
-                    id,
-                    format!("`{kind}` is understood but not yet routed by this agent (#178)"),
-                ),
-            ),
         }
     }
 }
@@ -960,6 +1146,80 @@ mod tests {
         }
     }
 
+    /// #874: a `say` that arrives BEFORE the session bound its queue must route once it has.
+    ///
+    /// The reported shape: a chat client sends `say` the instant it sees `ready`, the turn runs, and
+    /// the client gets NO frames at all — because `serve_connection` resolved the inbound ONCE, at
+    /// accept time, and bound that `None` into the connection forever. Here the first `say` is
+    /// still refused (nothing is bound yet, and that is correct), so both halves are pinned: the
+    /// refusal, then the route on the SAME connection after `route_inbound`.
+    #[test]
+    fn a_say_that_arrives_before_the_bind_routes_once_it_is_bound() {
+        let path = tmp_sock("earlysay");
+        let server = Server::bind(&path, "jack", "s11").expect("bind");
+        let producer = server.producer();
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        // Before the bind: refused, exactly as an unbound embedder's `say` is.
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: "too early".into(),
+                id: Some("e1".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match read_frame(&mut r) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "not_routed"),
+            other => panic!("expected not_routed before the bind, got {other:?}"),
+        }
+
+        // The session binds AFTER this connection opened. THIS is the regression: on main the
+        // connection had already frozen its `None`, so this second say was answered not_routed
+        // and the client's first turn produced nothing.
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: "now it is bound".into(),
+                id: Some("e2".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the session receives the say sent after the bind")
+            .frame
+        {
+            ClientFrame::Say { text, .. } => assert_eq!(text, "now it is bound"),
+            other => panic!("expected say, got {other:?}"),
+        }
+    }
+
     /// #855: an UNBOUND producer keeps the old refusal. Read-only serving (every `-p` embedder)
     /// must not start claiming a route it does not have.
     #[test]
@@ -1043,5 +1303,335 @@ mod tests {
             assert_eq!(mode, 0o600, "socket is owner-only");
         }
         assert!(!path.exists(), "socket removed on drop");
+    }
+
+    /// Drive one client as far as a delivered `say`, returning the reader still positioned on the
+    /// socket so a test can keep listening for the answer.
+    fn hello_said(path: &Path, text: &str, id: &str) -> (UnixStream, BufReader<UnixStream>) {
+        let client = connect(path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: text.into(),
+                id: Some(id.into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        (client, r)
+    }
+
+    /// #855 review (1): the SAME `say` resent on a NEW connection is delivered once.
+    ///
+    /// This is the reconnect shape: the client's first socket died before the turn's frames came
+    /// back, so it reconnects and resends the prompt it could not confirm. The session must see one
+    /// prompt, not two, and the resend must be told so rather than silently swallowed.
+    #[test]
+    fn a_say_resent_on_a_new_connection_is_delivered_once() {
+        let path = tmp_sock("dup");
+        let server = Server::bind(&path, "jack", "s20").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        // First delivery, on connection 1.
+        let (_c1, _r1) = hello_said(&path, "run the tests", "dup1");
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first say is delivered")
+            .frame
+        {
+            ClientFrame::Say { text, .. } => assert_eq!(text, "run the tests"),
+            other => panic!("expected say, got {other:?}"),
+        }
+
+        // The client reconnects (a NEW socket) and resends the identical frame.
+        let (_c2, mut r2) = hello_said(&path, "run the tests", "dup1");
+        match read_frame(&mut r2) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "duplicate"),
+            other => panic!("expected duplicate, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "the resent say must NOT be queued a second time"
+        );
+    }
+
+    /// #855 review (2): the claim is per SESSION, not per connection, so two sockets OPEN AT THE
+    /// SAME TIME cannot both deliver the same prompt.
+    ///
+    /// A per-connection dedupe would pass the reconnect test above and still fail here: both
+    /// connections are live, so each would have its own empty table. The session must still see one.
+    #[test]
+    fn two_live_connections_deliver_a_shared_say_once() {
+        let path = tmp_sock("twosock");
+        let server = Server::bind(&path, "jack", "s25").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        // Both connections are live at once; the second is the duplicate of the first.
+        let (_c1, _r1) = hello_said(&path, "both open", "twin1");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("the first connection delivers");
+        let (_c2, mut r2) = hello_said(&path, "both open", "twin1");
+        match read_frame(&mut r2) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "duplicate"),
+            other => panic!("expected duplicate on the second live socket, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "only one delivery across both live sockets"
+        );
+    }
+
+    /// #855 review (1): dedupe is by `id`+text, so a DIFFERENT prompt is still delivered, and a
+    /// `say` with no `id` (which cannot be recognised on a resend) is always delivered.
+    #[test]
+    fn dedupe_neither_swallows_a_new_prompt_nor_needs_an_id() {
+        let path = tmp_sock("dupneg");
+        let server = Server::bind(&path, "jack", "s21").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        // Same id, different text: a different prompt.
+        let (_c1, _r1) = hello_said(&path, "first", "same");
+        rx.recv_timeout(Duration::from_secs(2)).expect("first");
+        let (_c2, _r2) = hello_said(&path, "second", "same");
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a different text under the same id is a new prompt")
+            .frame
+        {
+            ClientFrame::Say { text, .. } => assert_eq!(text, "second"),
+            other => panic!("expected say, got {other:?}"),
+        }
+
+        // No id at all: delivered every time, because identity cannot be established.
+        for _ in 0..2 {
+            let client = connect(&path);
+            let mut w = client.try_clone().unwrap();
+            w.write_all(
+                encode(&ClientFrame::Hello {
+                    proto: PROTO,
+                    client: "herdr-web".into(),
+                    from_seq: None,
+                    id: None,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut r = BufReader::new(client.try_clone().unwrap());
+            match read_frame(&mut r) {
+                AgentFrame::Ready { .. } => {}
+                other => panic!("expected ready, got {other:?}"),
+            }
+            w.write_all(
+                encode(&ClientFrame::Say {
+                    author: "alice".into(),
+                    text: "no id".into(),
+                    id: None,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("an id-less say is never deduped");
+        }
+    }
+
+    /// #855 review (1): a delivery REFUSED because nothing was routed does not burn the claim, so
+    /// the client's retry after the bind still counts.
+    #[test]
+    fn a_say_refused_for_not_routed_can_still_be_resent() {
+        let path = tmp_sock("dupnotrouted");
+        let server = Server::bind(&path, "jack", "s22").expect("bind");
+        let producer = server.producer();
+
+        // Unbound: refused, and the key must be released behind it.
+        let (_c1, mut r1) = hello_said(&path, "early", "rel1");
+        match read_frame(&mut r1) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "not_routed"),
+            other => panic!("expected not_routed, got {other:?}"),
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        let (_c2, _r2) = hello_said(&path, "early", "rel1");
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the retry after the bind is delivered, not called a duplicate")
+            .frame
+        {
+            ClientFrame::Say { text, .. } => assert_eq!(text, "early"),
+            other => panic!("expected say, got {other:?}"),
+        }
+        // No read on r2: nothing here answers the turn, and the point is the delivery.
+    }
+
+    /// #855 review (4): a frame over the cap is refused by NAME and the stream is realigned, so the
+    /// very next frame on the same connection still parses.
+    #[test]
+    fn an_oversized_frame_is_refused_and_the_next_frame_still_parses() {
+        let path = tmp_sock("toolong");
+        let server = Server::bind(&path, "jack", "s23").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        // One frame whose text alone exceeds the cap, newline terminated like any other.
+        let text = "x".repeat(MAX_FRAME_BYTES as usize + 16);
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text,
+                id: Some("big".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match read_frame(&mut r) {
+            AgentFrame::Error { code, message, .. } => {
+                assert_eq!(code, "bad_frame");
+                assert!(
+                    message.contains(&MAX_FRAME_BYTES.to_string()),
+                    "the refusal names the cap: {message}"
+                );
+            }
+            other => panic!("expected bad_frame for the oversized frame, got {other:?}"),
+        }
+
+        // The giant frame must have been fully drained, or this would parse as its tail.
+        w.write_all(
+            encode(&ClientFrame::Say {
+                author: "alice".into(),
+                text: "small again".into(),
+                id: Some("after".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the frame after the oversized one is still delivered")
+            .frame
+        {
+            ClientFrame::Say { text, .. } => assert_eq!(text, "small again"),
+            other => panic!("expected say, got {other:?}"),
+        }
+    }
+
+    /// #855 review (3): a `permission_reply` reaches the SESSION, not the connection layer, so the
+    /// refusal is the session's own named answer. Only the session can say whether an approval was
+    /// expected, and a client that gets no answer wedges on a prompt that will never resolve.
+    #[test]
+    fn a_permission_reply_is_routed_to_the_session() {
+        let path = tmp_sock("hitl");
+        let server = Server::bind(&path, "jack", "s24").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        let client = connect(&path);
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        match read_frame(&mut r) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready, got {other:?}"),
+        }
+
+        w.write_all(
+            encode(&ClientFrame::PermissionReply {
+                request_id: "p1".into(),
+                decision: "allow".into(),
+                author: "alice".into(),
+                id: Some("pr1".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the session receives the permission reply");
+        match &got.frame {
+            ClientFrame::PermissionReply {
+                request_id,
+                decision,
+                ..
+            } => {
+                assert_eq!(request_id, "p1");
+                assert_eq!(decision, "allow");
+            }
+            other => panic!("expected permission_reply, got {other:?}"),
+        }
+
+        // An unbound session still refuses it, by name.
+        got.reply
+            .send(AgentFrame::Error {
+                code: "not_routed".into(),
+                reference: Some("pr1".into()),
+                message: "no emitter".into(),
+            })
+            .unwrap();
+        match read_frame(&mut r) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "not_routed"),
+            other => panic!("expected not_routed, got {other:?}"),
+        }
     }
 }

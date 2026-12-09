@@ -743,6 +743,44 @@ mod tests {
         );
     }
 
+    /// **#885 acceptance, visibility half** — a re-offered tool must reach the REQUEST.
+    ///
+    /// Registering a readmitted name makes it dispatchable; it does not make it visible. The
+    /// launch builds its catalogue AFTER the withhold (`interactive.rs:1706` then `:1990`), so a
+    /// withheld `sage_*` is in neither the pool nor the loaded set, and `agent.run` filters the
+    /// advertised list by the loaded set — registered alone, the rebuilt list is filtered straight
+    /// back out and the tool stays invisible, which is #680's defect in reverse. `widen_with` is
+    /// what puts it back: it goes through `add_pool`, which records an eager-prefix (`sage_`)
+    /// name as loaded rather than as a stub. Both sides are pinned here.
+    #[tokio::test]
+    async fn a_readmitted_tool_is_visible_to_the_request_only_once_widened() {
+        let readmitted = ToolDefinition {
+            name: "sage_recall".to_string(),
+            description: "Recall memories from SAGE.".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        // The catalogue as the launch built it: the withheld name is absent.
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &defs(), None);
+
+        // Dispatch alone is not enough — this is the defect the note found.
+        let unprepared = selector.begin_turn(1, "summarize the weather").await;
+        assert!(
+            !unprepared.is_loaded("sage_recall"),
+            "a name nothing widened is not advertised, however it is registered"
+        );
+
+        // With the widen, the name is loaded from the next turn on, which is what puts it in the
+        // request's tool list (`agent.run` filters by exactly this set).
+        selector.widen_with(&[readmitted]);
+        let prepared = selector.begin_turn(2, "summarize the weather").await;
+        assert!(
+            prepared.is_loaded("sage_recall"),
+            "a widened re-offer reaches the request: {:?}",
+            prepared.loaded
+        );
+    }
+
     #[tokio::test]
     async fn the_debug_line_names_only_the_eager_core_plus_loaded_tools() {
         let sink = debug_sink();
