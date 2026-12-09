@@ -286,6 +286,17 @@ pub struct CallOptions {
     /// no hint rather than the value that just failed. `false` is the old behaviour, so every
     /// existing caller is unchanged.
     pub suppress_effort: bool,
+    /// #843: a per-call **request id**, emitted as the `x-request-id` header so a retry of an
+    /// otherwise identical request is a DIFFERENT request on the wire.
+    ///
+    /// It exists for the empty-stream fault. The endpoint answered a stream that ended before a
+    /// stop reason carrying no content, and the retry then re-sent a byte-identical request — which
+    /// a gateway that keyed anything on the request (dedupe, a cached empty body, a sticky upstream
+    /// pod) answers with the same empty stream. A fresh id per retry removes that possibility, and
+    /// it is the cheapest change that makes the retried input differ without touching the prompt.
+    ///
+    /// `None` emits no header, so every caller that does not set it is byte-identical.
+    pub request_id: Option<u64>,
 }
 
 impl CallOptions {
@@ -295,6 +306,7 @@ impl CallOptions {
         temperature_tenths: None,
         effort: None,
         suppress_effort: false,
+        request_id: None,
     };
 
     /// A side call that runs at `temperature_tenths` with `thinking` set explicitly, and no
@@ -306,6 +318,7 @@ impl CallOptions {
             temperature_tenths: Some(temperature_tenths),
             effort: None,
             suppress_effort: false,
+            request_id: None,
         }
     }
 
@@ -325,6 +338,7 @@ impl CallOptions {
             temperature_tenths: Some(temperature_tenths),
             effort: Some(effort),
             suppress_effort: false,
+            request_id: None,
         }
     }
 
@@ -333,6 +347,21 @@ impl CallOptions {
     pub fn temperature(self) -> Option<f64> {
         self.temperature_tenths
             .map(|tenths| f64::from(tenths) / 10.0)
+    }
+
+    /// #843: the options that decide the request **BODY**, with the header-only `request_id`
+    /// stripped.
+    ///
+    /// The adapters branch on `options == CallOptions::NONE` to pick the unchanged encoder, and
+    /// that is exactly what an ordinary turn must keep taking: `None` here leaves it, while the env
+    /// thinking path and the sampling pinning stay intact. A retry that only carries a fresh id is
+    /// therefore still byte-identical in its body — the id belongs to the header list, not the JSON.
+    #[must_use]
+    pub const fn body_key(self) -> Self {
+        Self {
+            request_id: None,
+            ..self
+        }
     }
 }
 

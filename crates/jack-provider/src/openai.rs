@@ -1376,7 +1376,9 @@ impl OpenAiCompat {
         // [`Self::stream`] by construction, not by coincidence. A call that states its own knobs
         // goes through the same body builder with those knobs, so the two cannot drift into
         // different wire shapes.
-        let wire = if options == CallOptions::NONE {
+        // #843: the branch is on the BODY-deciding options, so a retry carrying only a fresh
+        // request id still takes this unchanged path.
+        let mut wire = if options.body_key() == CallOptions::NONE {
             // #640 stage 3: a run-pinned mode wins over the process env; with none pinned this is
             // `encode_request`, i.e. exactly the `JACK_THINKING` path an ordinary launch takes.
             match self.thinking {
@@ -1404,6 +1406,12 @@ impl OpenAiCompat {
                 options.suppress_effort,
             )?
         };
+        // #843: the per-call retry id rides as a header, the same one the Messages wire uses, so
+        // neither encoder signature changes and an unset id leaves the header list untouched.
+        if let Some(id) = options.request_id {
+            wire.headers
+                .push((crate::wire::REQUEST_ID_HEADER.into(), id.to_string()));
+        }
         let body = match attempt {
             Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
             None => self.transport.send(&wire)?,
