@@ -61,7 +61,9 @@ impl SessionUdsTransport {
 impl UdsTransport for SessionUdsTransport {
     fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String> {
         match self.deliver_tracked(socket_path, text)? {
-            jack_core::DeliveryReceipt::Delivered => Ok(()),
+            // #844: "queued, not yet read" is a landed write, so the untracked shape accepts it too;
+            // only an unacknowledged/closed frame stays an error on this path.
+            jack_core::DeliveryReceipt::Delivered | jack_core::DeliveryReceipt::Queued => Ok(()),
             other => Err(format!("peer did not ack delivery: {other:?}")),
         }
     }
@@ -105,12 +107,18 @@ impl UdsTransport for SessionUdsTransport {
                         Some(jack_peer::OfficialReceipt::Refused) => {
                             Err(format!("the peer refused the message: {}", line.trim()))
                         }
-                        // A `success:true` receipt, or a line this build does not recognise: the
+                        // #844: accepted into the inbox and "not yet read" is DELIVERED but
+                        // unread, so it keeps its own receipt. Reporting it as a plain delivery
+                        // hid the fact that no acknowledgement exists yet, and the sender re-sent
+                        // the same report while the replies sat in its own transcript.
+                        Some(jack_peer::OfficialReceipt::Queued) => {
+                            Ok(jack_core::DeliveryReceipt::Queued)
+                        }
+                        // A `success:true` receipt with wording this build does not recognise: the
                         // peer answered, so the write landed.
-                        Some(
-                            jack_peer::OfficialReceipt::Queued
-                            | jack_peer::OfficialReceipt::Accepted,
-                        ) => Ok(jack_core::DeliveryReceipt::Delivered),
+                        Some(jack_peer::OfficialReceipt::Accepted) => {
+                            Ok(jack_core::DeliveryReceipt::Delivered)
+                        }
                         None => Ok(jack_core::DeliveryReceipt::Delivered),
                     }
                 }
