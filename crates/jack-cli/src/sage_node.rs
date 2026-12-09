@@ -122,6 +122,7 @@
 //! the figure that made the burn invisible in the first place.
 
 use jack_sage::configured_rerank_target;
+use jack_sage::AGENT_DOMAIN;
 use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
@@ -1475,10 +1476,9 @@ fn node_operator_key_path(home: &Path) -> PathBuf {
     home.join("agent.key")
 }
 
-/// The companion agent's home domain in the genesis-only bootstrap (#335). The node grants only
-/// this ONE domain; others need a Root-signed grant. Wire value of the node, kept verbatim:
-/// a node already bootstrapped knows this string, so renaming it would strand that node.
-const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
+// The companion agent's home domain in the genesis-only bootstrap (#335) is
+// `jack_sage::AGENT_DOMAIN`: the node grants only that ONE domain, others need a Root-signed
+// grant, and the split leaves are built on the same string, so it lives in one place.
 
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
 const VENDORED_AGENT_CLEARANCE: &str = "1";
@@ -8480,7 +8480,7 @@ fn spawn_command(
         cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
             .env(
                 "SAGE_VENDORED_AGENT_HOME_DOMAIN",
-                VENDORED_AGENT_HOME_DOMAIN,
+                AGENT_DOMAIN,
             )
             .env("SAGE_VENDORED_AGENT_CLEARANCE", VENDORED_AGENT_CLEARANCE);
     }
@@ -10532,7 +10532,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
-            Some(std::ffi::OsStr::new(VENDORED_AGENT_HOME_DOMAIN))
+            Some(std::ffi::OsStr::new(AGENT_DOMAIN))
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_CLEARANCE").as_deref(),
