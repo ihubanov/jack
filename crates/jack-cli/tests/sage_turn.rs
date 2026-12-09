@@ -99,6 +99,15 @@ fn serve(fact: &str) -> String {
                     Err(_) => break,
                 }
             }
+            // #838: the session judge rides this same base URL, so its `POST /v1/judge` arrives here
+            // too. It must be answered apart from the script — JSON, and NO `calls` increment — or
+            // it eats the scripted tool turn and the model is handed the text arm on request one.
+            if find_subslice(&buf, b"POST /v1/judge").is_some() {
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
             let body = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 first.as_str()
             } else {

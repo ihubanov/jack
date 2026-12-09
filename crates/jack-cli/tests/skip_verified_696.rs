@@ -219,6 +219,15 @@ fn serve(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
+                // #838: the judge rides this stub's own base URL when no judge URL is named, so
+                // its POST arrives here too. Answer it as JSON and leave the counter alone — a
+                // judge body would consume a scripted turn and shift every later arm.
+                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                    let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(r.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 log.lock().expect("request log").push(body);
                 let mut n = served.lock().expect("request counter");
                 let reply = script.get(*n).cloned();

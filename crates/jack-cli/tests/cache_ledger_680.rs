@@ -73,7 +73,14 @@ fn serve_cached_gateway() -> String {
             let Ok(mut sock) = stream else { break };
             std::thread::spawn(move || {
                 // Drain the request so the client can finish sending before the reply.
-                let _ = read_request_body(&mut sock);
+                let raw = read_request_body(&mut sock);
+                let text = String::from_utf8_lossy(&raw);
+                if text.contains("POST /v1/judge") {
+                    let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(r.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let body = cached_text_turn();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

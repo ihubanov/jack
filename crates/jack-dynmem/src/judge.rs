@@ -182,21 +182,40 @@ pub struct JudgeConfig {
 /// **always** a config: the URL defaults to the service's loopback address.
 #[must_use]
 pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig {
+    // #838: the judge rides the **main route** when nothing judge-specific is named. The loopback
+    // default is only correct on a machine that actually runs the service there; on an install whose
+    // only reachable endpoint is the gateway, a loopback judge is unreachable, every check returns
+    // `None`, and the verdicts that were supposed to steer the fold never arrive. The base URL is
+    // the same endpoint the turn itself uses, so falling back to it is the one guess that is not a
+    // guess. An explicit judge URL still wins.
+    //
+    // `configured` deliberately stays keyed on the judge selectors: it answers "did the operator
+    // name an authority for this judge", which the stop gate reads, and a gateway the operator set
+    // for a different purpose does not become one by being borrowed here.
     let url = get(JUDGE_URL_KEYS)
+        .or_else(|| get(jack_config::BASE_URL_KEYS))
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| DEFAULT_JUDGE_URL.to_string());
-    let model = get(JUDGE_MODEL_KEYS).filter(|m| !m.is_empty());
+    let model = get(JUDGE_MODEL_KEYS)
+        .filter(|m| !m.is_empty())
+        // #838: same reasoning one level down — a judge with no model of its own answers as the
+        // session's model, which is the model the session is already paying for.
+        .or_else(|| get(jack_config::MODEL_KEYS).filter(|m| !m.is_empty()));
     let api_key = get(JUDGE_API_KEY_KEYS).filter(|k| !k.is_empty());
     let mode_env = get(JUDGE_MODE_KEYS);
     let mode_explicit = mode_env.is_some();
     let mode = mode_env.map(|m| parse_judge_mode(&m)).unwrap_or_default();
     // #679: any judge selector named by the environment is an authority the operator configured.
-    // With none named, the URL above is merely `DEFAULT_JUDGE_URL` — a deployment default, not a
-    // selection — so nothing was configured and the gate must keep #649's "no judge is armed"
-    // refusal instead of concluding the turn as if a configured judge had failed.
+    // With none named, the URL above is merely a default — `DEFAULT_JUDGE_URL`, or the borrowed main
+    // route — not a selection — so nothing was configured and the gate must keep #649's "no judge is
+    // armed" refusal instead of concluding the turn as if a configured judge had failed.
+    //
+    // #838: this is why `model` above is not read here directly. Borrowing the session's model makes
+    // `model` non-`None` on virtually every install, and counting it would arm the stop gate
+    // everywhere and spend a refusal budget on a judge nobody asked for.
     let configured = get(JUDGE_URL_KEYS).is_some_and(|u| !u.trim().is_empty())
-        || model.is_some()
+        || get(JUDGE_MODEL_KEYS).is_some_and(|m| !m.is_empty())
         || api_key.is_some()
         || mode_explicit;
     JudgeConfig {
@@ -480,6 +499,82 @@ mod tests {
         assert_eq!(
             judge_config_with(|_| Some("   ".into())).url,
             DEFAULT_JUDGE_URL
+        );
+    }
+
+    /// #838: with nothing judge-specific named, the judge rides the **main route** — the endpoint and
+    /// model the session is already using — instead of the loopback default.
+    ///
+    /// The loopback address is only right on a machine that runs the service there. On an install
+    /// whose only reachable endpoint is its gateway the loopback judge is unreachable, every check
+    /// returns `None`, and the verdict that was supposed to steer the fold never arrives. Borrowing
+    /// the main route is the one fallback that is not a guess: it is already proven reachable by the
+    /// turn itself.
+    ///
+    /// An explicit judge selector still wins in both halves — an operator who names a judge must get
+    /// the judge they named, not the session's own route.
+    #[test]
+    fn the_judge_borrows_the_main_route_when_it_names_none_of_its_own() {
+        let cfg = judge_config_with(|keys| match keys {
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000/".into()),
+            k if k == jack_config::MODEL_KEYS => Some("main-model".into()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.url, "http://gateway:4000",
+            "the trailing slash is trimmed"
+        );
+        assert_eq!(cfg.model.as_deref(), Some("main-model"));
+
+        // An explicit judge URL and model both outrank the borrowed ones.
+        let cfg = judge_config_with(|keys| match keys {
+            k if k == JUDGE_URL_KEYS => Some("http://judge:9".into()),
+            k if k == JUDGE_MODEL_KEYS => Some("judge-model".into()),
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+            k if k == jack_config::MODEL_KEYS => Some("main-model".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.url, "http://judge:9");
+        assert_eq!(cfg.model.as_deref(), Some("judge-model"));
+
+        // A whitespace-only judge URL is not a selection, so it loses to whatever `or_else` falls
+        // back to. Note the order: the filter runs AFTER the borrow, so a blank judge URL does not
+        // hand over to the main route — it falls to the loopback default, exactly as a blank judge
+        // URL did before #838. The main route is only reached when the key is absent outright.
+        assert_eq!(
+            judge_config_with(|keys| match keys {
+                k if k == JUDGE_URL_KEYS => Some("  ".into()),
+                k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+                _ => None,
+            })
+            .url,
+            DEFAULT_JUDGE_URL
+        );
+    }
+
+    /// #838: `configured` stays keyed on the **judge** selectors alone.
+    ///
+    /// It answers "did the operator name an authority for this judge", which the stop gate reads. A
+    /// gateway set for some other purpose does not become a judge authority by being borrowed, so a
+    /// borrowed judge must still report itself unconfigured on that flag.
+    #[test]
+    fn a_borrowed_route_does_not_make_the_judge_configured() {
+        let cfg = judge_config_with(|keys| match keys {
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+            k if k == jack_config::MODEL_KEYS => Some("main-model".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.url, "http://gateway:4000", "the route was borrowed");
+        assert!(
+            !cfg.configured,
+            "a borrowed route is not an configured judge authority"
+        );
+
+        // Naming the judge makes it configured, as before.
+        assert!(
+            judge_config_with(|keys| (keys == JUDGE_URL_KEYS).then(|| "http://judge:9".into()))
+                .configured,
+            "an explicit judge URL is a configured authority"
         );
     }
 

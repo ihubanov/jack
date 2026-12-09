@@ -74,8 +74,22 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
-            if first {
+            let read = sock.read(&mut request).unwrap_or(0);
+            // #838: the judge borrows this arm's own base URL. It is answered and does NOT take the
+            // `first` slot, or the model would be parked for 600s on its opening call and never
+            // reach the tool round this test kills the run inside of. Read from the request LINE:
+            // a prompt merely quoting `/v1/judge` must not be mistaken for the judge.
+            let head = String::from_utf8_lossy(&request[..read]).to_string();
+            let is_judge = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .is_some_and(|path| path.contains("/v1/judge"));
+            if is_judge {
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            } else if first {
                 first = false;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

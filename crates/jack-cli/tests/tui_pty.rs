@@ -155,6 +155,51 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     buf
 }
 
+/// Is this request the session's **judge** rather than a model turn?
+///
+/// #838 made the judge borrow the session's own base URL when nothing judge-specific is named. These
+/// stubs name no judge, so before that the judge pointed at the loopback default, found nothing
+/// listening, and failed open instantly. Now it arrives here — and every stub below selects its reply
+/// by REQUEST, so an unhandled judge **consumes the reply the model was owed** and every later turn
+/// runs one script step ahead. The gates then fail far from the cause: a tool call that never
+/// renders, a completion that never arrives.
+fn is_judge_request(raw: &[u8]) -> bool {
+    // Read the request LINE and take its path, rather than matching a fixed prefix. A request line
+    // is `METHOD SP request-target SP HTTP/x.y`, and the target is the leading-slash path in
+    // ORIGIN-form (`POST /v1/judge`) but a whole absolute URI in ABSOLUTE-form
+    // (`POST http://127.0.0.1:PORT/v1/judge`), which is what a proxy-configured client sends. Both
+    // must be recognised, and neither may be recognised in a BODY that merely quotes `/v1/judge` —
+    // a model prompt about the judge would otherwise be served the judge's answer.
+    let line_end = raw
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(raw.len());
+    let line = String::from_utf8_lossy(&raw[..line_end]);
+    let Some(target) = line.split(' ').nth(1) else {
+        return false;
+    };
+    // Absolute-form: drop `scheme://authority` and keep only the path. Origin-form: drop the one
+    // leading slash and re-add it below, so both shapes land in the same comparison.
+    let path = match target.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
+        None => target.trim_start_matches('/'),
+    };
+    format!("/{path}").starts_with("/v1/judge")
+}
+
+/// Answer a judge request with the empty verdict map and take no script index.
+///
+/// `{}` is the judge's own "no check answered" reply: it parses as a successful call carrying no
+/// verdicts, so the gate fails open exactly as it did on main when the loopback judge was
+/// unreachable. That is measured, not assumed — the deferred selector's gate reads a MISSING key as
+/// `None`. Keeping the fail-open behaviour is the point: these gates are about the TUI, so the judge
+/// must stay out of their way rather than start steering which tools get loaded.
+fn answer_judge(sock: &mut std::net::TcpStream) {
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let _ = sock.write_all(response.as_bytes());
+    let _ = sock.flush();
+}
+
 /// The outcome of a bounded wait (#244): the condition became **observable** within the shared
 /// deadline, or it did **not**.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -341,7 +386,14 @@ fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String,
             let Ok(mut sock) = stream else { break };
             // Drain the WHOLE request before answering (#244): closing with unread bytes sends an
             // RST that aborts the client's body read ("error decoding response body").
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: the judge borrows this URL. It must not take an index — and on the `_counted`
+            // form it must not take a COUNT either, or a gate asserting "this submission produced
+            // no provider request" reads the judge as the model.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             let mut n = count.lock().unwrap();
             let body = if *n == 0 {
                 first.clone()
@@ -370,12 +422,21 @@ fn serve_seq(bodies: Vec<String>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        // Counted here, not by the stream ordinal: the borrowed judge is a request too, so an
+        // `enumerate()` index would advance on it and the first MODEL turn would be served
+        // `bodies[1]` (#838).
+        let mut n = 0usize;
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             // Drain the WHOLE request before answering (#244): a close with unread bytes sends an
             // RST that aborts the client's body read ("error decoding response body").
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             let body = bodies[n.min(bodies.len() - 1)].clone();
+            n += 1;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -471,7 +532,14 @@ fn serve_tool_then_hang(first: String) -> (String, Arc<Mutex<u32>>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             // Drain the request first (#244) so closing/holding never RSTs the client.
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: the judge is answered, NOT counted and NOT held — it arrives before the first
+            // model call, so an unrouted one takes the tool turn and the process then hangs on the
+            // wrong round. The count is asserted as "how many model calls were made".
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             let n = {
                 let mut n = hits.lock().unwrap();
                 let seen = *n;
@@ -504,7 +572,14 @@ fn serve_http_status(status: &str, body: &str) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: an OUTAGE stub answered every request with `status`, so an unrouted judge is
+            // refused as though the model call had been — and the count below then names the wrong
+            // thing. Answer it as the healthy judge it is.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -530,7 +605,12 @@ fn serve_http_status_counted(status: &str, body: &str) -> (String, Arc<Mutex<u32
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: answered and NOT counted, so the counter keeps meaning "model calls served".
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             *hits.lock().unwrap() += 1;
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -613,6 +693,14 @@ fn serve_capturing(reply: &str) -> (String, Arc<Mutex<Vec<u8>>>) {
                     break;
                 }
             }
+            // #838: the judge borrows this URL. Answered BEFORE the capture, because `captured` is
+            // asserted to be what the MODEL was sent — appended here it would both break every
+            // `contains` on the expanded blob and, worse, satisfy a gate's "a request arrived"
+            // wait by itself, so the gate reads the judge's body as the model's.
+            if is_judge_request(&buf) {
+                answer_judge(&mut sock);
+                continue;
+            }
             cap.lock().unwrap().extend_from_slice(&buf);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -665,10 +753,16 @@ fn serve_streaming_tool_turn(command: &str, parts: [String; 3]) -> String {
     let addr = listener.local_addr().expect("streaming gateway addr");
     let command = command.to_string();
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        // Model-turn counter, not the stream ordinal — see `serve_seq` (#838).
+        let mut n = 0usize;
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             // Drain the whole request (#244) before streaming the response.
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             if n == 0 {
                 let args = format!(
                     "{{\"command\":{}}}",
@@ -709,6 +803,7 @@ fn serve_streaming_tool_turn(command: &str, parts: [String; 3]) -> String {
                 let _ = sock.write_all(tail.as_bytes());
                 let _ = sock.flush();
             }
+            n += 1;
         }
     });
     format!("http://{addr}")
@@ -727,7 +822,14 @@ fn serve_hang() -> String {
             let Ok(mut sock) = stream else { break };
             // Drain the whole request (#244) so holding the socket open does not leave the client's
             // POST half-unread when the process eventually closes it.
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: the judge is ANSWERED rather than held. Held, it would still fail open, but only
+            // after the judge's own timeout — inside a gate that measures a deadline that reads as
+            // the model being slow.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             held.push(sock); // no response, ever
         }
         drop(held);
@@ -749,7 +851,13 @@ fn serve_streaming_reply(parts: [String; 3]) -> String {
             // Drain the whole request (#244) before streaming. With no Content-Length the client
             // reads the deltas to EOF; a close that RSTs (unread request bytes) would abort that
             // read with "error decoding response body".
-            let _ = read_full_request(&mut sock);
+            let raw = read_full_request(&mut sock);
+            // #838: a judge request takes the JSON reply, not the SSE delta stream this stub is
+            // for — streamed, its `{}` would not even be the shape the client parses.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             // No Content-Length: the body ends at EOF (socket close), so the client reads the deltas
             // AS THEY FLUSH rather than waiting for the whole body.
             let _ = sock.write_all(
@@ -6766,6 +6874,12 @@ fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
                 let _ = sock.flush();
                 continue;
             }
+            // #838: same reason as the models probe — the borrowed judge is not a model turn, so
+            // answering it from the script would shift every child route by one.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
             let model = body
                 .get("model")
@@ -10202,9 +10316,20 @@ fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>)
     let cap = Arc::clone(&captured);
     let command = command.to_string();
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        // Model-turn counter, not the stream ordinal — see `serve_seq` (#838). The judge would
+        // otherwise advance the index and the first MODEL call would be served the steer-done turn
+        // instead of the tool call this gate blocks on.
+        let mut n = 0usize;
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let raw = read_full_request(&mut sock);
+            // #838: answered BEFORE the capture and before the index. The judge is not a model
+            // turn, so it must take neither the n==0 tool reply nor a place in the captured log
+            // this gate asserts the steer against.
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
             cap.lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&raw).into_owned());
@@ -10217,6 +10342,7 @@ fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>)
             } else {
                 text_turn_body("STEER_DONE_379")
             };
+            n += 1;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -10257,21 +10383,25 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
         std::thread::sleep(Duration::from_millis(20));
     }
     sess.send(b"\r");
-    // (1) The pane says it was taken, at once — the composer is empty, so this line is the only
-    //     evidence the operator gets that the text was not lost. The note names no text (the
-    //     steer gets its one user row when it lands — #332's count assertion), so the marker is
-    //     the fixed phrase, and the typed text must be absent from the pane until it lands.
+    // (1) The pane says it was taken, at once — the composer is empty, so this is the evidence
+    //     the operator gets that the text was not lost. #891: the text IS now on the pane, as the
+    //     pending row; it is the NOTE that still must not echo it, which is what the count
+    //     assertion in (3) measures once the row has been promoted.
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("queued — the model sees it")),
         "a mid-turn submit showed no queued line (#379):\n{}",
         sess.grid_text()
     );
-    // The note must not echo the text. Delivery is only possible once the 2 s tool finishes, so at
-    // this instant the steer cannot yet be a user row — any occurrence is the note's own echo.
+    // Delivery is only possible once the 2 s tool finishes, so at this instant the steer cannot yet
+    // be a user row: its single occurrence is the pending one, and it must be marked `(queued)`.
     let early = sess.grid_text();
+    let early_row = early
+        .lines()
+        .find(|l| l.contains(STEER))
+        .unwrap_or_else(|| panic!("the queued text never appeared on the pane:\n{early}"));
     assert!(
-        !early.contains(STEER),
-        "the queued note echoed the prompt instead of naming it once at delivery:\n{early}"
+        early_row.contains("(queued)"),
+        "the queued text is on the pane but not marked as waiting:\n{early}"
     );
     // (2) The queued text reaches the model at the next tool-call boundary: some request AFTER the
     //     first carries it.
@@ -10303,6 +10433,103 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
         grid.matches(STEER).count(),
         1,
         "the queued note must not echo the prompt — the steer appears once, as its user row:\n{grid}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #891 — a message queued mid-turn is shown AT ONCE as a pending (dimmed, `(queued)`) row, and
+// becomes the ordinary user row in place when the model receives it.
+//
+// Before this the pane showed only a fixed note that a message had been taken, never the text: the
+// operator could not see what they had queued, whether they had typed it right, or that it was
+// still waiting. The row must also not simply be drawn a second time on delivery — #332's "the
+// steer appears exactly once" is the other half of this test.
+#[test]
+fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
+    let _serial = pty_lock();
+    const QUEUED: &str = "QUEUED_891_GHOST_ROW";
+    // Long enough that the pending row is inspectable twice before the tool returns.
+    let (base, _captured) = serve_slow_tool_capturing("sleep 3");
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    let call_header = "$ sleep 3";
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(call_header)),
+        "the tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    // Mid-turn: queue a message. One byte at a time, the way the #332 gate types.
+    const PREFIX: &str = "PENDING_891_";
+    let typed = format!("{PREFIX}{QUEUED}");
+    for ch in typed.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+
+    // (1) The text itself is on the pane immediately, on a row marked as waiting. The old
+    //     note-only behaviour fails here: it named no text, so the operator saw nothing of what
+    //     they had queued.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("(queued)")),
+        "the queued prompt's own text never appeared while it waited:\n{}",
+        sess.grid_text()
+    );
+    let pending = sess.grid_text();
+    let pending_row = pending
+        .lines()
+        .find(|l| l.contains(QUEUED) && l.contains("(queued)"))
+        .unwrap_or_else(|| {
+            panic!("the queued text is on the pane but not on a `(queued)` row:\n{pending}")
+        })
+        .to_string();
+    // The marker is TEXT, not colour alone, so a no-colour terminal reads it too.
+    assert!(
+        pending_row.contains("(queued)"),
+        "the pending row must carry a text marker:\n{pending}"
+    );
+    // It is still pending. `USER_PROMPT` is itself `operator@jack \u{276f} `, so the prompt
+    // prefix is on BOTH forms — the marker is what tells them apart, and it must sit BEFORE the
+    // attribution, where the dimmed pending row carries it.
+    assert!(
+        pending_row.find("(queued)") < pending_row.find("operator@jack"),
+        "the marker does not lead the pending row:\n{pending}"
+    );
+
+    // (2) It reaches the model and the SAME row goes solid: exactly one occurrence on the grid,
+    //     and no `(queued)` row still carrying it.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STEER_DONE_379")),
+        "the turn never finished:\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let grid = sess.grid_text();
+    assert_eq!(
+        grid.matches(QUEUED).count(),
+        1,
+        "the prompt must appear exactly once: the pending row is REPLACED, never duplicated:\n{grid}"
+    );
+    assert!(
+        !grid
+            .lines()
+            .any(|l| l.contains(QUEUED) && l.contains("(queued)")),
+        "the marker was never cleared, so the row was not promoted in place:\n{grid}"
+    );
+    let solid = grid
+        .lines()
+        .find(|l| l.contains(QUEUED))
+        .expect("the delivered row is gone entirely");
+    assert!(
+        solid.contains("operator@jack"),
+        "the delivered row is not the ordinary attributed user row:\n{grid}"
     );
 }
 
@@ -10352,7 +10579,12 @@ fn accept_396_ctrl_d_exits_while_a_background_agents_shell_is_alive() {
     // `$$` is the group leader by construction: `bash.rs` spawns each shell with
     // `process_group(0)`, and the exit path signals `-pid`. `sleep 300` keeps that group alive,
     // which is the operator's shape — a long command started by a background agent.
-    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    // #868: the bare-sleep floor refuses a foreground reader-less `sleep 300`, and these
+    // four gates WANT one — a long foreground command to interrupt — so they carry the marker.
+    let command = format!(
+        "echo $$ > '{}'; sleep 300  # jack:allow-shell",
+        shell_pid_file.display()
+    );
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             GatewayReply::now(agent_call(
@@ -10494,7 +10726,12 @@ fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
     // `$$` is the group leader by construction: `bash.rs` spawns each shell with
     // `process_group(0)`, and the stop path signals `-pid`. `sleep 300` keeps that group alive, so
     // the gate cannot pass by the command finishing on its own.
-    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    // #868: the bare-sleep floor refuses a foreground reader-less `sleep 300`, and these
+    // four gates WANT one — a long foreground command to interrupt — so they carry the marker.
+    let command = format!(
+        "echo $$ > '{}'; sleep 300  # jack:allow-shell",
+        shell_pid_file.display()
+    );
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             GatewayReply::now(agent_call(
@@ -10655,7 +10892,12 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
     let _serial = pty_lock();
     let home = private_home("371-esc-stop");
     let shell_pid_file = home.join("child-shell.pid");
-    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    // #868: the bare-sleep floor refuses a foreground reader-less `sleep 300`, and these
+    // four gates WANT one — a long foreground command to interrupt — so they carry the marker.
+    let command = format!(
+        "echo $$ > '{}'; sleep 300  # jack:allow-shell",
+        shell_pid_file.display()
+    );
     // A FOREGROUND child: no `run_in_background`, so the lead's turn holds until it returns.
     let foreground_call = tool_use_turn_body(
         "agent-371e",
@@ -10880,7 +11122,9 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     let base_url = serve_sse("ok");
     let home = temp_home();
     trust_dir(&home, &repo); // the repo the launch starts in — what `main` decides trust from
-    let checkout = repo.join(".jack").join("worktrees").join("gate");
+                             // #880: the checkout is under the managed root, NOT `<repo>/.jack/worktrees` — the data dir
+                             // is the child's `JACK_CONFIG_DIR` (the scratch home), then the repo's own slug, then the name.
+    let checkout = jack_config::worktree::repo_root(&home.join("worktrees"), &repo).join("gate");
 
     // #799: a WIDE frame, because the header is the proof below and it is ONE clipped line.
     // `jack · <session> · <model> · <cwd> · <branch>` over the checkout path measures ~135 cells
@@ -10925,8 +11169,15 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     // cwd MOVED into the checkout this launch grew. On the pre-fix binary there is no checkout at
     // all; on a half-fix (checkout grown, session left in the repo) the header names the repo path
     // and this fails.
+    // #880: the root is `<data dir>/worktrees/<repo slug>/<name>`, and the header abbreviates the
+    // data dir to `~`, so the literal `/worktrees/gate` of the old flat layout is gone. The TAIL —
+    // `<repo slug>/gate` — is what survives the abbreviation and is unique to this checkout.
+    let tail = format!(
+        "{}/gate",
+        jack_config::worktree::slug_for(std::path::Path::new(&repo))
+    );
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("/worktrees/gate")),
+        sess.wait_until(|s| s.grid_text().contains(&tail)),
         "the session header does not name the checkout — the session did not run in its \
          checkout\ngrid:\n{}",
         sess.grid_text()
@@ -11109,7 +11360,9 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
     // #330: a host without a usable git FAILS this gate (see `scratch_git_repo`), never skips it.
     let repo = scratch_git_repo();
     let home = temp_home();
-    let checkout = repo.join(".jack").join("worktrees").join("gate");
+    // #880: the checkout is under the managed root, NOT `<repo>/.jack/worktrees` — the data dir
+    // is the child's `JACK_CONFIG_DIR` (the scratch home), then the repo's own slug, then the name.
+    let checkout = jack_config::worktree::repo_root(&home.join("worktrees"), &repo).join("gate");
     let inside = checkout.join("inside.txt").display().to_string();
     let outside = repo.join("outside.txt").display().to_string();
     let enter = serde_json::json!({"name": "gate"}).to_string();
@@ -11897,11 +12150,19 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        // Model-turn counter, not the stream ordinal — see `serve_seq` (#838).
+        let mut n = 0usize;
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let request = read_full_request(&mut sock);
+            // #838: not recorded and not indexed — `seen` is asserted as the model requests.
+            if is_judge_request(&request) {
+                answer_judge(&mut sock);
+                continue;
+            }
             recorder.lock().unwrap().push(request);
             let body = bodies[n.min(bodies.len() - 1)].clone();
+            n += 1;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -12512,7 +12773,12 @@ fn gate83_esc_stops_a_turn_blocked_in_a_foreground_command() {
     // `$$` is the group leader by construction: `bash.rs` spawns every shell with
     // `process_group(0)`, so the group the interrupt signals IS this pid's group. `sleep 300`
     // cannot end on its own inside this gate, so a live pid means the interrupt never reached it.
-    let command = format!("echo $$ > '{}'; sleep 300", shell_pid_file.display());
+    // #868: the bare-sleep floor refuses a foreground reader-less `sleep 300`, and these
+    // four gates WANT one — a long foreground command to interrupt — so they carry the marker.
+    let command = format!(
+        "echo $$ > '{}'; sleep 300  # jack:allow-shell",
+        shell_pid_file.display()
+    );
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             GatewayReply::now(tool_use_turn_body(
@@ -13692,6 +13958,11 @@ fn serve_capturing_counted(reply: &str) -> (String, BodyLog, Arc<Mutex<u32>>) {
             // Drain the WHOLE request before answering (#244): closing with unread bytes sends an
             // RST that aborts the client's body read.
             let req = read_full_request(&mut sock);
+            // #838: neither captured nor COUNTED — the counter is asserted as model calls served.
+            if is_judge_request(&req) {
+                answer_judge(&mut sock);
+                continue;
+            }
             cap.lock().unwrap().extend_from_slice(&req);
             *hits.lock().unwrap() += 1;
             let response = format!(
@@ -20504,12 +20775,16 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
             // The tool badge is the row AFTER the reply, so it has to be up before the gap means
             // anything; the LAST text row of the reply is what the gap is measured from.
             let last = if para_break { P_TWO } else { ONE };
+            // The nick row is awaited WITH the text, not assumed: a mid-frame snapshot can
+            // carry the reply line before the row's `[hh:mm] <jack>` prefix has been drawn, and
+            // the position lookup below reads one snapshot. Without this the gate failed on a
+            // frame that was still arriving (#841 CI).
             await_or_block!(
                 sess.wait_until(|s| {
                     let g = s.grid_text();
-                    g.contains(last) && g.contains("GAPTOOLZ")
+                    g.contains(last) && g.contains("GAPTOOLZ") && g.contains("] <jack>")
                 }),
-                "the reply/tool row never rendered ({case}, {cols} cols); grid:\n{}",
+                "the reply/tool/nick row never rendered ({case}, {cols} cols); grid:\n{}",
                 sess.grid_text()
             );
 

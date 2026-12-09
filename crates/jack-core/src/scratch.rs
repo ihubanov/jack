@@ -1084,13 +1084,28 @@ mod tests {
     fn the_flag_off_creates_nothing_and_mutates_nothing() {
         let root = scratch_root("off");
         let mutated = std::cell::Cell::new(false);
+        // #857: the resolved path is NOT private to this test. When the temp root is too long for a
+        // socket the documented fallback drops the root and the uid, leaving `/tmp/jack-<uid>/s/`
+        // plus a token and a leaf hashed from the cwd and the session — all constants here — so
+        // this test's path is shared with every concurrent run of the same test. A recycled pid
+        // then makes the path collide with a leaf an earlier run left behind, and the assertion
+        // below ("the flag off must not create a scratch dir") goes red on a real directory this
+        // test did not make. A PID-carrying session keeps the leaf its own while leaving the
+        // shared-root question the test is about intact.
+        let session = format!("{SESSION}-off-{}", std::process::id());
+        let expected = resolve(&root, "1000", Path::new("/work/proj"), &session);
+        // The PID can itself be recycled, and in the fallback the path does not depend on the
+        // (fresh) root at all — so a leaf an earlier process left behind can still be sitting
+        // there. This test is about what THIS call creates, so start from a known-absent path
+        // rather than from whatever a previous run of the same PID left.
+        let _ = std::fs::remove_dir_all(&expected);
         let scratch = start_session_with(
             || root.clone(),
             |_root| "1000".to_string(),
             |_| mutated.set(true),
             SetTmpdir::Off,
             Path::new("/work/proj"),
-            SESSION,
+            &session,
         )
         .expect("resolving with the flag off cannot fail");
         assert!(
@@ -1102,9 +1117,13 @@ mod tests {
             "the flag off must not create a scratch dir"
         );
         // The PATH is still resolved and reported, so a caller can name where it would have been.
-        assert_eq!(
-            scratch.path(),
-            resolve(&root, "1000", Path::new("/work/proj"), SESSION)
+        assert_eq!(scratch.path(), expected);
+        // Still the documented fallback when the root is too long, or under the root otherwise —
+        // the uniqueness above must not be bought by weakening what the path has to be.
+        assert!(
+            scratch.path().starts_with(&root) || scratch.path().starts_with("/tmp"),
+            "the path is either under the root or the fallback: {}",
+            scratch.path().display()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

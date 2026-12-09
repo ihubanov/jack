@@ -435,8 +435,15 @@ pub fn pool_workers() -> usize {
 /// declared nothing (so no claim exists to enforce against); `Some(empty)` is a positive claim that
 /// the subtask writes nothing, which makes every write a violation. Carrying it here is what lets
 /// the executor hand it to the child and refuse a write outside it, rather than trusting a prompt.
-pub type GraphExecute =
-    std::sync::Arc<dyn Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Send + Sync>;
+///
+/// #880: the fourth argument is whether the subtask asked for its own checkout. Without it the
+/// pool could widen a round for isolated writers and then spawn them all into the ONE session
+/// checkout — the parallelism the plan paid for, without the isolation it was bought for.
+pub type GraphExecute = std::sync::Arc<
+    dyn Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
+        + Send
+        + Sync,
+>;
 
 /// What running one subtask produced, in the terms the pool needs.
 ///
@@ -739,7 +746,8 @@ const ATTEMPT_BRIEF_CHARS: usize = 400;
 pub fn run_graph_workers(
     journal: &Journal,
     claims_dir: impl Into<PathBuf> + Send,
-    execute: impl Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Sync,
+    execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
+        + Sync,
 ) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
@@ -805,7 +813,13 @@ pub fn run_graph_workers(
         // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
         // record and it survives a resume, which a local tally would not.
         let prior_attempts = result_count(&graph, id);
-        let run = execute(id, &prompt, declared);
+        // #880: the node's own isolation claim, read where the graph still is, so the executor can
+        // put the child in a checkout instead of the session's shared one.
+        let isolation = graph
+            .node(id)
+            .filter(|node| declares_worktree(&node.fields))
+            .map(|_| crate::agents::Isolation::Worktree);
+        let run = execute(id, &prompt, declared, isolation);
         let wall_ms = run
             .spent
             .wall_ms
@@ -1881,10 +1895,14 @@ mod tests {
         // What the executor saw, so the assertions are about the seam rather than a mock.
         let prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt, _declared| {
-            prompts.lock().expect("lock").push(prompt.to_string());
-            SubtaskRun::done("the subtask finished", 7)
-        })
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, prompt, _declared, _iso| {
+                prompts.lock().expect("lock").push(prompt.to_string());
+                SubtaskRun::done("the subtask finished", 7)
+            },
+        )
         .expect("no store fault");
 
         assert_eq!(report.claimed, 1, "the one ready row was claimed");
@@ -1943,9 +1961,11 @@ mod tests {
             "the helper must recognise the text the CLI actually produces: {placeholder}"
         );
 
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::done(placeholder.clone(), 9)
-        })
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| SubtaskRun::done(placeholder.clone(), 9),
+        )
         .expect("a promoted row is not a pool error");
 
         assert_eq!(report.done, 0, "a placeholder never retires the row Done");
@@ -2019,9 +2039,13 @@ mod tests {
         let filler = "checked the lexer, then the parser, then the emitter, then the resolver; ";
         let killer = "CONCLUSION: the read budget is what killed this, nothing else.";
         let words = format!("{}{killer}", filler.repeat(6));
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::failed_with(words.clone(), Failure::Hard, 3)
-        })
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| {
+                SubtaskRun::failed_with(words.clone(), Failure::Hard, 3)
+            },
+        )
         .expect("a failing subtask is not a pool error");
 
         assert_eq!(report.exhausted, 1, "a hard failure exhausts the row");
@@ -2103,9 +2127,11 @@ mod tests {
     #[test]
     fn an_empty_failure_still_produces_a_usable_reason() {
         let (dir, journal) = a_row_carrying_a_brief("pooled-fail-silent", "migrate the schema");
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::failed(Failure::Hard, 12_000)
-        })
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| SubtaskRun::failed(Failure::Hard, 12_000),
+        )
         .expect("a failing subtask is not a pool error");
 
         assert_eq!(report.exhausted, 1);
@@ -2150,18 +2176,24 @@ mod tests {
     fn a_retried_rows_second_failure_names_attempt_two_and_keeps_both_observations() {
         let (dir, journal) = a_row_carrying_a_brief("pooled-fail-retry", "retry me");
         // A transient failure leaves the row `Open`, and `run_ready` offers it again next call.
-        let first = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::failed_with("timeout on the provider", Failure::Transient, 5)
-        })
+        let first = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| {
+                SubtaskRun::failed_with("timeout on the provider", Failure::Transient, 5)
+            },
+        )
         .expect("a transient failure is not a pool error");
         assert_eq!(
             first.retried, 1,
             "a transient failure returns the row to Open"
         );
 
-        let second = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
-            SubtaskRun::failed(Failure::Hard, 6)
-        })
+        let second = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| SubtaskRun::failed(Failure::Hard, 6),
+        )
         .expect("a second round runs");
         assert_eq!(second.exhausted, 1);
 
@@ -2237,7 +2269,7 @@ mod tests {
         // fails. The bound is the computed width, not a fixed three: under a lowered cap a serial
         // run is the CORRECT behaviour and must not be reported as a failure.
         let met = (AtomicUsize::new(0), Mutex::new(()));
-        let wide = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, declared| {
+        let wide = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, declared, _iso| {
             assert_eq!(
                 declared.as_ref().map(Vec::len),
                 Some(0),
@@ -2299,7 +2331,10 @@ mod tests {
         // Watch the peak concurrency from inside each execution, so the claim "no two writers were
         // ever in flight together" is measured where it matters rather than inferred from a count.
         let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let execute = |_id: &str, _prompt: &str, _declared: Option<Vec<String>>| {
+        let execute = |_id: &str,
+                       _prompt: &str,
+                       _declared: Option<Vec<String>>,
+                       _iso: Option<crate::agents::Isolation>| {
             let now = live.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(20));

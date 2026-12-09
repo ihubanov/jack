@@ -173,6 +173,9 @@ crates/jack-peer/src/official.rs	            r#"{"success":true,"message":"“An
 crates/jack-peer/src/official.rs	            r#"it is also connected via Remote Control; in that session's inbox, not yet read by its Claude — "#,	Test (#844): the SECOND line of that same captured wire literal — carries the exact queued phrase `not yet read by its Claude` the test asserts on, so it is byte-exact by construction.
 crates/jack-tools/src/edit.rs	/// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is	The phrase “byte-pinned to the reference” in Edit's stale-read-refusal doc — the reference CLI is named by the wording itself (#887)
 crates/jack-skills/fixtures/skill-frontmatter-yaml.json	  "not_established": "Whether the reference CLI's own YAML parser chomps exactly as below was not probed; the expectations here are YAML 1.2 semantics, and the acceptance is that a skill using >- shows its full description in the catalogue."	The `not_established` note recording that the reference CLI's YAML chomping was not probed, so the fixture documents its own provenance (#883)
+crates/jack-core/src/agent.rs	                    // never appended to the `tool_result` above — the observed reference left the	The loop's comment on why hook context is its OWN message — names the observed reference's behaviour (#878)
+crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly what §8.2 measured on the reference.	The seam doc quoting the measured reference contract for additionalContext (§8.2, #878)
+crates/jack-core/src/hooks.rs	    /// diverge from the reference.	The seam doc noting where a second drain would diverge from the reference (#878)
 
 
 # ---------------------------------------------------------------------------------------------

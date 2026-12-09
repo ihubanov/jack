@@ -55,6 +55,17 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
             let _ = sock.read(&mut request);
+            // #838: the judge rides the session's own base URL, so its `POST /v1/judge` arrives here
+            // too. It must not consume the one-shot `first`: it would take `TOOL_TURN` and leave the
+            // real model request to be parked forever, so the session writes no frame and the signal
+            // finds a run that never acted. Answer it as JSON and leave `first` alone.
+            if String::from_utf8_lossy(&request).contains("/v1/judge") {
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = sock.flush();
+                continue;
+            }
             if first {
                 first = false;
                 let response = format!(

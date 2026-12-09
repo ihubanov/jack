@@ -46,7 +46,16 @@ fn serve_one_answer(reply: &str) -> String {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
+            let n = sock.read(&mut request).unwrap_or(0);
+            // #838: the judge rides this stub's own base URL when no judge URL is named, so its
+            // POST arrives here too — and `JACK_VERIFY_GATE=0` stops only the verdict's effect,
+            // not the consult. Answer it as JSON so it never stands in for the model's turn.
+            if String::from_utf8_lossy(&request[..n]).contains("POST /v1/judge") {
+                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(r.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -221,7 +230,15 @@ fn serve_then_hang(reply: &str) -> String {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
+            let n = sock.read(&mut request).unwrap_or(0);
+            // #838: a judge POST lands here first and `first` must NOT be spent on it, or the
+            // model's own request is the one that gets parked and the run never answers at all.
+            if String::from_utf8_lossy(&request[..n]).contains("POST /v1/judge") {
+                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(r.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
             if first {
                 first = false;
                 let response = format!(
@@ -263,7 +280,17 @@ fn serve_silent_gateway() -> (String, Arc<AtomicBool>) {
             let seen = Arc::clone(&seen);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
-                if sock.read(&mut buf).unwrap_or(0) > 0 {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                // #838: the flag must mean "the RUN is mid-request". A judge POST also arrives
+                // here: answer it at once and do not flip the flag. Leaving it unanswered parks
+                // the run on the judge, so a short --timeout elapses before the model request.
+                if String::from_utf8_lossy(&buf[..n]).contains("POST /v1/judge") {
+                    let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(r.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                if n > 0 {
                     seen.store(true, Ordering::SeqCst);
                 }
                 // Never answer, never close: park with the socket held.

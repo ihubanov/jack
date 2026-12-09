@@ -169,6 +169,23 @@ fn serve(
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge borrows this stub's own base URL. Answered and NOT counted or
+                // recorded — both the lead and child scripts are indexed by their own call number,
+                // so a judge taking an index serves the next real turn one reply early and the row
+                // ends in the wrong state. Read from the request LINE (which also catches the
+                // absolute-form target a proxy-configured client sends), so a prompt merely quoting
+                // `/v1/judge` is not mistaken for the judge.
+                let is_judge = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .is_some_and(|path| path.contains("/v1/judge"));
+                if is_judge {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 if text.starts_with("GET ") && text.contains("/v1/models") {
                     let list = serde_json::json!({ "data": [{ "id": "stub-723" }] }).to_string();
                     let response = format!(

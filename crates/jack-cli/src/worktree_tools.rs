@@ -687,6 +687,17 @@ mod tests {
         Some(dir)
     }
 
+    /// Where `EnterWorktree` will actually put the checkout for `repo` (#880).
+    ///
+    /// The root is managed and keyed by the repository, so `<repo>/.jack/worktrees` is the OLD
+    /// flat layout — deriving it by hand is what left these rows reded against the move. This
+    /// mirrors the tool: the same `repo_root` over the same root the child gets from the
+    /// environment.
+    fn checkout_for(repo: &Path, name: &str) -> PathBuf {
+        jack_config::worktree::repo_root(&jack_config::worktree::worktree_root_from_env(), repo)
+            .join(name)
+    }
+
     /// The declared voice substitutions, read from the same declaration the shared drift test
     /// uses. It is read at RUNTIME, not `include_str!`: the publish export prunes `ops/` (the
     /// declaration names the vendor), so a compile-time embed made the exported tree's test
@@ -819,7 +830,11 @@ mod tests {
         let Outcome::Ok { content, .. } = &outcome else {
             panic!("entering a repository's worktree must succeed: {outcome:?}");
         };
-        let checkout = dir.join(".jack").join("worktrees").join("gate");
+        let checkout = jack_config::worktree::repo_root(
+            &jack_config::worktree::worktree_root_from_env(),
+            &dir,
+        )
+        .join("gate");
         assert!(checkout.is_dir(), "no checkout at {}", checkout.display());
         assert!(
             checkout.join(".git").is_file(),
@@ -867,7 +882,7 @@ mod tests {
             matches!(outcome, Outcome::Ok { .. }),
             "entering must succeed: {outcome:?}"
         );
-        let checkout = dir.join(".jack").join("worktrees").join("scope");
+        let checkout = checkout_for(&dir, "scope");
         {
             let roots = scope.lock().unwrap();
             assert_eq!(
@@ -1004,7 +1019,7 @@ mod tests {
             .with_scope(Arc::clone(&scope));
         let entered = enter.call(json!({"name": "reading"}), &ctx(&dir)).await;
         assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
-        let checkout = dir.join(".jack").join("worktrees").join("reading");
+        let checkout = checkout_for(&dir, "reading");
         std::fs::write(checkout.join("inside.md"), "inside\n").unwrap();
 
         let in_ctx = session_read_ctx(&cell, &scope);
@@ -1074,7 +1089,7 @@ mod tests {
             .with_scope(Arc::clone(&scope));
         let entered = enter.call(json!({"name": "reading-rm"}), &ctx(&dir)).await;
         assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
-        let checkout = dir.join(".jack").join("worktrees").join("reading-rm");
+        let checkout = checkout_for(&dir, "reading-rm");
         // No file is written into the checkout: `remove` refuses a dirty tree by contract, and
         // this row must prove the CLEAN removal actually deletes the checkout.
 
@@ -1152,7 +1167,11 @@ mod tests {
         let session = Arc::new(WorktreeSession::new());
         let enter = EnterWorktreeTool::new(session.clone()).with_cwd(cell.clone(), None);
         enter.call(json!({"name": "gate"}), &ctx(&dir)).await;
-        let checkout = dir.join(".jack").join("worktrees").join("gate");
+        let checkout = jack_config::worktree::repo_root(
+            &jack_config::worktree::worktree_root_from_env(),
+            &dir,
+        )
+        .join("gate");
         std::fs::write(checkout.join("work.txt"), "uncommitted\n").unwrap();
 
         let exit = ExitWorktreeTool::new(session.clone()).with_cwd(cell.clone(), None);
@@ -1201,7 +1220,11 @@ mod tests {
             .with_cwd(cell.clone(), None)
             .call(json!({"name": "gate"}), &ctx(&dir))
             .await;
-        let checkout = dir.join(".jack").join("worktrees").join("gate");
+        let checkout = jack_config::worktree::repo_root(
+            &jack_config::worktree::worktree_root_from_env(),
+            &dir,
+        )
+        .join("gate");
 
         let outcome = ExitWorktreeTool::new(session.clone())
             .with_cwd(cell.clone(), None)

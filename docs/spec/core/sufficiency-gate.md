@@ -1,62 +1,89 @@
 # Spec: the sufficiency gate — the direction for every verdict (#549)
 
 **Area:** `area::core` · **Issue:** #549 · **Contract:** `docs/spec/core/context-window-contract.md`
-§2.6 · **Status:** **instrumentation exists; the gate does not** (measured below) ·
+§2.6 · **Status:** **implemented; revised by #838** (measured below) ·
 **Register:** none (Jack's own request assembly)
-**Anchor:** every `file:line` re-read at `dd302a3e` for this page.
+**Anchor:** every `file:line` re-read at `dd302a3e` for this page. §1–§1.2 **revised at #838**.
 
 > **Clean-room:** Jack behaviour only. No reference source was read and no reference CLI was launched.
 
 **This page does not restate the contract.** §2.6 pins the *requirement* (an insufficient verdict
-keeps the full context) and deliberately leaves the `None` direction implicit. **This page is that
-decision.** It settles the direction for all three verdicts so core does not invent one at
-implementation time.
+keeps the context the turn is working on) and deliberately leaves the `None` direction implicit.
+**This page is that decision.** It settles the direction for all three verdicts so core does not
+invent one at implementation time.
+
+> **#838 superseded §1's original direction.** #549 read both `Insufficient` and `Unmeasured` as
+> *"keep the full history"*. That is not a context policy, it is the absence of one, and it failed
+> when measured: a 212-message lane ran to 1,660 messages and 760k tokens, and one session reached
+> **1,048,577 tokens against a 1,048,576-token window** and was refused by the provider outright —
+> after the turn had already been spent. §1.2 records the revision and the replacement rule.
 
 ---
 
-## 1. The one thing that must be decided here: what `None` means
+## 1. The direction for each verdict
 
 The judge returns a probability, not a boolean, and "no answer" is a value it can return. The three
 outcomes are therefore:
 
 | Verdict | Meaning | What the gate does |
 |---|---|---|
-| **sufficient** — `p >= bar` | the recalled context answers the cue | shedding is **permitted** |
-| **insufficient** — `p < bar` | the recalled context does not answer the cue | **keep the full context**; no fold |
-| **`None`** — not measured | judge unreachable, timed out, or malformed | **keep the full context** — treated exactly as insufficient |
+| **sufficient** — `p >= bar` | the recalled context answers the cue | folds at the session's own limits |
+| **insufficient** — `p < bar` | the recalled context does not answer the cue | folds too, at the **widened** limits (§1.2) |
+| **`None`** — not measured | judge unreachable, timed out, or malformed | folds at the session's own limits |
 
-**`None` falls on the safe side: it keeps the full context, never permits shedding.**
+**All three fold.** The verdict no longer decides *whether* the context is shed; it decides **how
+much of it rides verbatim**. `verdict_permits_fold` is therefore a constant `true`, and it stays a
+function so the call sites and their logs keep asking the question in one place.
 
-### Why `None` is not "sufficient", argued rather than asserted
+### 1.1 Why `None` folds
 
-The tempting default is "no objection means go" — and it is wrong here for a reason that is not
-about probabilities at all. `None` means **the check did not happen**. Treating a check that did not
-happen as a pass converts "we failed to verify" into "we verified it was fine", which is precisely
-the substitution the contract exists to forbid. A silent-shed pipeline whose gate fails open on
-`None` is *indistinguishable from a pipeline with no gate*, and it will pass every test that only
-exercises the happy path.
+The tempting reading of `None` is "keep everything, it is the safe side" — and the first half of that
+is right for a reason that is not about probabilities at all: `None` means **the check did not
+happen**, and a check that did not happen is never consent. The module's own design says so:
+`did_recall_suffice` documents `None` as *"fail-open"* and refuses to fabricate a number — *"`p=null`
+is the honest form of 'not measured', never a fabricated `0.0`"*
+(`crates/jack-dynmem/src/thread_judge.rs:194-196`).
 
-The same argument already governs the module's own design: `did_recall_suffice` documents `None` as
-**"fail-open"** and explicitly refuses to fabricate a number — *"`p=null` is the honest form of 'not
-measured', never a fabricated `0.0`"* (`crates/jack-dynmem/src/thread_judge.rs:194-196`). The spec
-must not then quietly read that honest null as consent.
+What #838 corrected is the **consequence**. Under #549 an honest null meant *no fold at all*, so a
+judge that was merely unloaded — a local process, not a network path — silently disabled folding for
+the whole session and left nothing but the window to stop it. That is the same class of defect the
+gate exists to prevent, one level up: an unverified judge deciding the shape of every request.
 
-### What keeping the full context on `None` costs — named, not hidden
+The distinction is not lost by folding, it **moves**. It now decides how wide the kept window is.
 
-It is not free, and the cost must be stated because it is the whole objection to this direction:
+### 1.2 What `Insufficient` changes — one bounded step, not "keep everything"
 
-- **Context keeps growing.** When the judge is unavailable, folding never happens, so a long session
-  runs to the full assembled history.
-- **The failure moves to a different, louder place.** The request eventually exceeds the model's
-  window and the turn fails — via the prompt-too-long path the contract assigns to §2.5 / #548,
-  which is designed to fail **loudly**: parse the gap, narrow, retry once, then fail visibly.
+An insufficient verdict still says something real: the recalled context cannot answer this cue, so
+more of the conversation has to ride verbatim. It buys that with **one bounded step** —
+`widen_limits` doubles the engage budget and the tail cap (`WIDEN_FACTOR = 2`) and then caps the
+result **well below the model window**:
 
-**That trade is the argument, stated plainly: we accept a loud, retryable, attributable failure in
-place of a silent, unattributable wrong answer.** A turn that fails on window size names its cause.
-A turn that answered from context it silently shed does not. When the choice is between an error the
-operator can see and an answer they cannot trust, the gate chooses the error.
+- the output reserve is withheld first (`min(model_max_output, window / 4)`), because the reply has
+  to fit after the prompt — a request sized to the raw window is one the provider refuses on the
+  *response* side instead;
+- a quarter of what is left stays unspent, because the tail is not the whole request: the recalled
+  attachment, the read ledger, the memory blocks and the language directive all ride after the fold;
+- the trigger is floored at the widened tail cap, because a trigger below the cap cannot free
+  anything and would re-fire every request releasing nothing.
 
-The direction is therefore **fail-safe toward context, not toward bytes.**
+A factor is what buys bounded growth; "keep everything" does not. The verdict is now an input to a
+sizing decision rather than an on/off switch.
+
+### 1.3 The independent net: the request never leaves over the window
+
+Neither the widen nor any other branch is trusted to have bounded correctly. The **assembled**
+request is measured at the last seam before it is sent and cut oldest-first until it fits — the
+figure that failed was measured on the assembled request, so the check is too (`fit_request_to_window`,
+`crates/jack-core/src/agent.rs`).
+
+The cut is the cue-less bound, which keeps the live ask and the step in flight whole (#333/#339): a
+net that dropped the question being asked would trade one failure for a worse one. A request already
+inside the bound is returned **byte-identical**, so the net is inert on an ordinary step, and a
+request that still does not fit — one whose ask alone is over — is logged `over=true` rather than
+promised to fit.
+
+This is a **net under the branches, never a substitute for them**: a request cut only by the net has
+lost its recall, and the cut is the loudest possible signal that a branch above failed.
 
 ### The bar, and its honesty
 

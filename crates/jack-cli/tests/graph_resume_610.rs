@@ -130,9 +130,11 @@ fn serve(first: String, hold_after_first: Duration) -> (String, Arc<Mutex<Vec<St
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
+            let served = Arc::clone(&served);
             // The inner `move` closure owns everything it touches, so `first` would be moved on
             // its FIRST connection and the loop could never serve a second (E0382). Clone it per
             // connection: the fan-out is one SSE turn per request, so the copy is trivial.
@@ -140,6 +142,16 @@ fn serve(first: String, hold_after_first: Duration) -> (String, Arc<Mutex<Vec<St
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge` arrives
+                // here too. Answer it as JSON and keep it OUT of the `bodies` log, which is a
+                // per-model-turn record — a judge body in it would sit where a turn is expected.
+                // For the same reason it must not take a `served` index: that would answer the
+                // first real turn with the ACK and leave `first` for a later one.
+                if text.contains("/v1/judge") {
+                    respond(&mut sock, "{}");
+                    return;
+                }
+                let n = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
