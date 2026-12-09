@@ -82,7 +82,12 @@ impl Read {
         }
     }
 
-    /// Record `path` as read, so a later `Edit`/`Write` is licensed (#41).
+    /// Record `path` as read WHOLE, so a later `Edit` of any line and any `Write` is licensed (#41).
+    ///
+    /// This is now the whole-file claim specifically; a read that showed less goes through
+    /// [`Self::record_shown`] and records only its window. The sites that still call this are the
+    /// ones with no line to narrow over: a PDF (no text is shown at all), a binary, an empty file,
+    /// and an over-budget image.
     ///
     /// #889: **every read the scope gate allowed is recorded**, including one outside the session
     /// scope. The gate has already run and returned by the time this is reached — all six call
@@ -102,12 +107,57 @@ impl Read {
     /// PERMISSION is unchanged (it was never checked here, and still is not), the `Edit`-time scope
     /// check and its byte-pinned refusal are unchanged, and a file never read is still refused.
     fn record_read(&self, ctx: &ToolContext, path: &std::path::Path) {
-        if self.scope.in_scope_explicitly(ctx, path) {
+        self.log_admission(ctx, path);
+        ledger::record(&self.ledger, path);
+    }
+
+    /// Record the WINDOW the read actually showed (#780 note 44197).
+    ///
+    /// A read that showed the whole file records the whole file; a read that showed
+    /// `start..=start+num_lines-1` records that range, so a later `Edit` of a line the model never
+    /// saw is still refused. "Whole" is a read that reached the end WITHOUT being asked to narrow
+    /// (`windowed` is `offset`/`limit`) — so the default 2,000-line cap cutting a larger file is a
+    /// range too, even when it was no window that was asked for.
+    ///
+    /// The recorded window is what was SELECTED, not what survived `spill::bound` afterwards: a
+    /// result over 64 KiB is spilled to a preview plus a marker, and the model holds fewer lines
+    /// than `num_lines`. Re-deriving the preview's boundary here would be a second, drifting
+    /// definition of where the spill is; over-listing a window's tail is still a range, while
+    /// under-listing a shown line is a refusal the model cannot diagnose from what it holds.
+    fn record_shown(
+        &self,
+        ctx: &ToolContext,
+        path: &std::path::Path,
+        start: usize,
+        num_lines: usize,
+        total_lines: usize,
+        windowed: bool,
+    ) {
+        self.log_admission(ctx, path);
+        let end = start + num_lines.saturating_sub(1);
+        // A zero-line selection (an `offset` past the end) names no line to range over, so it
+        // stays the pre-existing whole-file answer.
+        //
+        // `total_lines` counts the phantom segment a trailing newline produces, and a whole
+        // selection includes it: the numbered content ends `\n2001\t` with nothing after. So the
+        // comparison is `end + 1` — a file whose only unselected "line" is that phantom one was
+        // shown completely, and an edit of its last line spans it (`l2000\n` ends at the phantom).
+        if num_lines == 0 || (!windowed && start == 1 && end + 1 >= total_lines) {
             ledger::record(&self.ledger, path);
+        } else {
+            ledger::record_lines(&self.ledger, path, start, end);
+        }
+    }
+
+    /// Log the rule that admitted an out-of-scope read (#889), and nothing for an in-scope one.
+    ///
+    /// Recording is unconditional now, so this line is what keeps the widening from being silent:
+    /// a report of an unexpected edit can name the rule that licensed it instead of "the ledger
+    /// recorded it, somewhere". An in-scope read crossed nothing, so it needs no line.
+    fn log_admission(&self, ctx: &ToolContext, path: &std::path::Path) {
+        if self.scope.in_scope_explicitly(ctx, path) {
             return;
         }
-        // Out of the explicit scope but allowed to be read: name WHY, so a report of an unexpected
-        // edit can say which widening licensed it instead of "the ledger recorded it, somewhere".
         let why = if self.scope.in_scratch(ctx, path) {
             "the #604 session temp tree"
         } else if self.scope.in_created(path) {
@@ -121,7 +171,6 @@ impl Read {
             path.display()
         );
         jack_provider::debug::log(&line);
-        ledger::record(&self.ledger, path);
     }
 }
 
@@ -280,9 +329,18 @@ impl Tool for Read {
                     })),
                 };
             }
-            self.record_read(ctx, &path);
             let (mut numbered, raw_slice, num_lines, start, total_lines, complete) =
                 window_streamed(&path, &input);
+            // `complete: false` means the scan stopped early, so `total_lines` is a LOWER BOUND
+            // and "the window reached the end" cannot be concluded — a capped read is a range.
+            self.record_shown(
+                ctx,
+                &path,
+                start,
+                num_lines,
+                total_lines,
+                input.get("offset").is_some() || input.get("limit").is_some() || !complete,
+            );
             // The line total is a lower bound once the scan stops early, and a lower bound must
             // never print as an exact count — so the marker says which one it is.
             if !complete {
@@ -327,14 +385,28 @@ impl Tool for Read {
         // `<system-reminder>` stay exactly where they were for every path.
         if notebook::is_notebook_path(&path) {
             if let Some(decoded) = notebook::parse(&raw) {
-                self.record_read(ctx, &path);
                 let budget = jack_context::payload_budget_from_env();
                 let rendered = notebook::render(&display, &decoded, budget);
                 // The SAME window as a text file, over the RENDERED text: `offset`/`limit` count
                 // lines the model can see, not cells. A 40-cell notebook is longer than 2 000 lines
                 // only in pathological cases, but sharing the helper means it cannot silently
                 // become a second, different rule if it ever is.
+                //
+                // The recorded range is therefore measured on the RENDER, while `Edit` matches its
+                // `old_string` against the raw JSON and `licenses` counts lines THERE. For a whole
+                // read the distinction never arises (the entry is `Whole`); for a windowed one it
+                // is the least-bad reading, since the render is the only text the model was shown
+                // and the raw JSON is not line-aligned with it. `NotebookEdit` gates on `has` alone
+                // and so is unaffected either way.
                 let (numbered, _, num_lines, start, total_lines) = window(&rendered, &input);
+                self.record_shown(
+                    ctx,
+                    &path,
+                    start,
+                    num_lines,
+                    total_lines,
+                    input.get("offset").is_some() || input.get("limit").is_some(),
+                );
                 return Outcome::Ok {
                     content: crate::spill::bound("Read", &ctx.call_id, numbered),
                     data: Some(json!({
@@ -352,10 +424,10 @@ impl Tool for Read {
             }
         }
 
-        // A successful read marks the file as read for this session.
-        self.record_read(ctx, &path);
-
         if raw.is_empty() {
+            // Nothing to show is nothing to narrow: an empty file has no line a window could
+            // exclude, so the read is a whole-file claim (a later `Write` to it stays licensed).
+            self.record_read(ctx, &path);
             // §1.4: an empty (or offset-past-end) file yields a warning reminder as content.
             // Number every `\n`-split segment, including the trailing empty one (the observed
             // off-by-one: an empty file is one segment, so it reports 1 line).
@@ -375,6 +447,17 @@ impl Tool for Read {
         }
 
         let (numbered, raw_slice, num_lines, start, total_lines) = window(&raw, &input);
+        // #780 note 44197: record the WINDOW, not the path. A successful read marks the file as
+        // read for this session — but only the lines it showed are licensed for a later `Edit`,
+        // so a 40-line window cannot license a rewrite 5 000 lines away.
+        self.record_shown(
+            ctx,
+            &path,
+            start,
+            num_lines,
+            total_lines,
+            input.get("offset").is_some() || input.get("limit").is_some(),
+        );
 
         Outcome::Ok {
             content: crate::spill::bound("Read", &ctx.call_id, numbered),
@@ -1008,6 +1091,131 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    /// #780 note 44197: a read that showed the WHOLE file still records the whole file, so a later
+    /// edit anywhere is licensed. The tightening must not have become "nothing is ever whole".
+    #[tokio::test]
+    async fn a_whole_read_licenses_any_line_of_the_file() {
+        let body: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+        let path = temp_file("whole-ledger", &body);
+        let cwd = std::env::temp_dir();
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            crate::ledger::licenses(&ledger, &path, &body, "line50\n"),
+            "a whole read licenses its last line"
+        );
+    }
+
+    /// #780 note 44197, the defect: an `offset`/`limit` read used to record the PATH, so a 10-line
+    /// window licensed an edit 40 lines away in text the model had never seen. Only the window is
+    /// recorded, and the license is exactly its lines.
+    #[tokio::test]
+    async fn a_windowed_read_licenses_only_its_own_lines() {
+        let body: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+        let path = temp_file("windowed-ledger", &body);
+        let cwd = std::env::temp_dir();
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 11, "limit": 10 }),
+                &ctx(&cwd),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            crate::ledger::licenses(&ledger, &path, &body, "line11\n"),
+            "the first shown line is licensed"
+        );
+        assert!(
+            crate::ledger::licenses(&ledger, &path, &body, "line20\n"),
+            "the last shown line is licensed"
+        );
+        assert!(
+            !crate::ledger::licenses(&ledger, &path, &body, "line21\n"),
+            "a line past the window is not"
+        );
+        assert!(
+            !crate::ledger::licenses(&ledger, &path, &body, "line10\n"),
+            "a line before the window is not"
+        );
+        assert!(
+            crate::ledger::has(&ledger, &path),
+            "the file is recorded, as a range"
+        );
+    }
+
+    /// A windowed read whose window happens to reach the end is STILL a range: the lines before
+    /// `offset` were never shown, so treating it as the whole file would re-open the defect for
+    /// every tail read.
+    #[tokio::test]
+    async fn a_window_reaching_the_end_is_still_a_range() {
+        let body: String = (1..=10).map(|i| format!("line{i}\n")).collect();
+        let path = temp_file("tail-ledger", &body);
+        let cwd = std::env::temp_dir();
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 5 }),
+                &ctx(&cwd),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            crate::ledger::licenses(&ledger, &path, &body, "line10\n"),
+            "a shown line past the offset is licensed"
+        );
+        assert!(
+            !crate::ledger::licenses(&ledger, &path, &body, "line1\n"),
+            "the head was not shown, so it is not licensed"
+        );
+    }
+
+    /// The default 2,000-line cap cuts a large file the model never asked to window. The read is
+    /// then a range of what it showed, not a license of the whole file — this is the same defect
+    /// the `offset`/`limit` arm pins, reached by the cap instead of by a request.
+    #[tokio::test]
+    async fn a_read_cut_by_the_default_cap_is_a_range_not_the_whole_file() {
+        let body: String = (1..=2_500).map(|i| format!("line{i}\n")).collect();
+        let path = temp_file("capped-ledger", &body);
+        let cwd = std::env::temp_dir();
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            crate::ledger::licenses(&ledger, &path, &body, "line2000\n"),
+            "the last line the cap showed is licensed"
+        );
+        assert!(
+            !crate::ledger::licenses(&ledger, &path, &body, "line2001\n"),
+            "the first line the cap dropped is not"
+        );
+    }
+
+    /// An `offset` past the end selects no line at all, so nothing can name a range and it stays
+    /// the pre-existing whole-file claim (generous, and there is no shown line to be narrower).
+    #[tokio::test]
+    async fn an_offset_past_the_end_stays_a_whole_file_claim() {
+        let path = temp_file("past-end-ledger", "alpha\nbravo\n");
+        let cwd = std::env::temp_dir();
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 99 }),
+                &ctx(&cwd),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            crate::ledger::has(&ledger, &path),
+            "a zero-line selection still records the path"
+        );
     }
 
     /// #546 §4: an over-budget image is neither base64-encoded nor silently dropped — the model

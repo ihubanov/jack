@@ -20736,3 +20736,428 @@ fn gate161_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
     );
     sess.quit();
 }
+
+/// GATE 162 (#796) — `/vitals` is a TABLE, not a blob.
+///
+/// `/agents` and `/skills` were fixed by gate155; `/vitals` was left behind because its reply was a
+/// one-row `Notice`, which welds every `\n` into a space (#186/#685). At 30+ checks that is the
+/// same wrapped paragraph the operator screenshotted for `/agents`. The report now renders as a
+/// block: a named `LEVEL`/`CHECK`/`DETAIL` heading, one row per check, and no row past the pane.
+///
+/// The named heading is the discriminator a blob cannot produce — welding the rows puts `LEVEL`
+/// between two level labels rather than at the head of the table — and a fixed-width pane is used
+/// so the truncation half of the contract is genuinely exercised.
+#[test]
+fn gate162_vitals_is_a_named_table_of_one_row_per_check() {
+    let _serial = pty_lock();
+    let home = private_home("vitals-796");
+    let base = serve_sse("unused");
+    let sess = Session::start_with_cols(&base, &home, &[], true, &[], true, None, 80, ROWS);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked("the composer never appeared");
+    }
+
+    submit(&sess, "/vitals");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("LEVEL")),
+        "`/vitals` never rendered its heading:\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    // The notice MARK is theme-dependent — `[note] ` under the harness's pinned `dark`, `-!- `
+    // under `toxic` — so it is stripped before the row shape is judged.
+    let body = |line: &str| -> String {
+        line.trim_start()
+            .strip_prefix("[note] ")
+            .or_else(|| line.trim_start().strip_prefix("-!- "))
+            .unwrap_or_else(|| line.trim_start())
+            .trim_start()
+            .to_string()
+    };
+
+    // The three column names share the HEADING row, in order. Under the blob they are scattered
+    // through the wrapped paragraph.
+    let head = grid
+        .lines()
+        .map(body)
+        .find(|line| line.contains("LEVEL"))
+        .unwrap_or_else(|| panic!("no heading row:\n{grid}"));
+    assert!(
+        head.contains("CHECK") && head.contains("DETAIL"),
+        "the heading does not name all three columns: {head:?}\n{grid}"
+    );
+
+    // ONE ROW PER CHECK: a row carrying a level label carries exactly one.
+    let level_rows: Vec<String> = grid
+        .lines()
+        .map(body)
+        .filter(|line| {
+            line.starts_with("PASS ")
+                || line.starts_with("FAIL ")
+                || line.starts_with("SKIP ")
+                || line.starts_with("WARN ")
+        })
+        .collect();
+    assert!(
+        level_rows.len() >= 5,
+        "only {} level row(s) — the report is still a blob:\n{grid}",
+        level_rows.len()
+    );
+    for row in &level_rows {
+        let labels = ["PASS ", "FAIL ", "SKIP ", "WARN "]
+            .iter()
+            .filter(|l| row.matches(**l).count() > 0)
+            .count();
+        assert!(labels >= 1, "row carries no level label: {row:?}");
+        // `PASS`/`FAIL`/`SKIP`/`WARN` must not appear mid-row, which is what a weld produces.
+        assert!(
+            !row["PASS ".len()..].contains("PASS "),
+            "two checks welded onto one row: {row:?}"
+        );
+    }
+
+    // No row overruns the 80-column pane.
+    let too_wide: Vec<&str> = grid
+        .lines()
+        .filter(|line| line.trim_end().chars().count() > 80)
+        .collect();
+    assert!(
+        too_wide.is_empty(),
+        "{} row(s) overrun the pane, first: {:?}\n{grid}",
+        too_wide.len(),
+        too_wide.first()
+    );
+
+    sess.quit();
+}
+
+/// #881: how long the stub node takes to come up. Long enough that the OLD ordering (input live
+/// only after SAGE/judge/MCP) cannot beat the deadline below, short enough to keep the gate quick.
+const NODE_LAG_881: u64 = 20;
+
+/// #881: the budget the composer must accept a key within while that node is still away.
+const INPUT_DEADLINE_881: u64 = 8;
+
+/// A port free right now — bound, then released for the stub node to take.
+fn a_free_port_881() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind for a free port");
+    let port = listener.local_addr().expect("free port addr").port();
+    drop(listener);
+    port
+}
+
+/// A managed-node stub that takes [`NODE_LAG_881`] to exist, modelled on
+/// `session_setup_overlap_696.rs`'s (both load-bearing details hold): it must answer a `--version`
+/// probe — which carries no `REST_ADDR` — and exit WITHOUT touching the sentinel, and once serving
+/// it must rely on `REST_ADDR`, because Jack overwrites the sentinel with ports it chose.
+fn write_slow_node_881(home: &std::path::Path) -> std::path::PathBuf {
+    let py = home.join("slow_node_881.py");
+    std::fs::write(
+        &py,
+        "import socket, sys\n\
+         host, _, port = sys.argv[1].rpartition(\":\")\n\
+         s = socket.socket()\n\
+         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         s.bind((host, int(port)))\n\
+         s.listen(64)\n\
+         body = b\"{}\"\n\
+         while True:\n\
+         \x20   c, _ = s.accept()\n\
+         \x20   try:\n\
+         \x20       c.recv(8192)\n\
+         \x20       c.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: \"\n\
+         \x20                 + str(len(body)).encode() + b\"\\r\\nConnection: close\\r\\n\\r\\n\" + body)\n\
+         \x20   except OSError:\n\
+         \x20       pass\n\
+         \x20   c.close()\n",
+    )
+    .expect("write slow node body (881)");
+    let shell = home.join("slow-sage-gui-881.sh");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n\
+             if [ -z \"${{REST_ADDR-}}\" ]; then echo \"sage-gui 0.0.0-stub881\"; exit 0; fi\n\
+             if [ -n \"${{JACK_TEST_HOLD_886-}}\" ]; then\n\
+             \x20   n=0\n\
+             \x20   while [ ! -e \"$JACK_TEST_HOLD_886\" ] && [ $n -lt 3000 ]; do sleep 0.1; n=$((n+1)); done\n\
+             else sleep {NODE_LAG_881}; fi\n\
+             : > \"$JACK_CONFIG_DIR/sage/served_886\"\n\
+             printf '{{\"addr\":\"%s\",\"pid\":%s}}' \"$REST_ADDR\" \"$$\" > \"$JACK_CONFIG_DIR/sage/jack-node.json\"\n\
+             exec python3 \"$JACK_CONFIG_DIR/slow_node_881.py\" \"$REST_ADDR\"\n"
+        ),
+    )
+    .expect("write slow node (881)");
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755));
+    shell
+}
+
+/// gate162 — ACCEPTANCE (#881): the composer goes live as soon as it paints, and SAGE/judge/MCP
+/// startup finishes behind it.
+///
+/// The shipped defect: `set_input_live(true)` sat BEHIND the SAGE node, the hunch judge, the MCP
+/// connects and the tool set (the comment at that call said so). A cold start on a fresh data dir
+/// with a slow or unreachable node therefore left the operator unable to type — 180 s in the
+/// reporting e2e, against ~18 s for the older pin.
+///
+/// The subject is an ORDERING, so the gate is a clock against a node that cannot arrive: the stub
+/// sleeps [`NODE_LAG_881`] before it serves, which comfortably outlasts
+/// [`INPUT_DEADLINE_881`]. Every other startup tier in this harness is trivial, so the old
+/// ordering cannot type in time and this one can. A key that echoes proves the reader is live AND
+/// consumed those exact bytes; the status row independently proves the `starting…` state cleared.
+#[test]
+fn gate163_a_cold_start_is_input_live_before_the_node_judge_and_mcp_finish() {
+    let _serial = pty_lock();
+    let home = short_root().join(format!("jack-tui-pty-cold881-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate162)");
+    let port = a_free_port_881();
+    let stub = write_slow_node_881(&home);
+    // A DEAD pid, so the session STARTS the node instead of attaching to one.
+    std::fs::write(
+        home.join("sage/jack-node.json"),
+        format!("{{\"addr\":\"127.0.0.1:{port}\",\"pid\":0}}"),
+    )
+    .expect("seed sentinel (881)");
+
+    let base = serve_sse("REPLY_881");
+    let sess = Session::start_perm(
+        &base,
+        &home,
+        &[("JACK_SAGE_BIN", stub.to_str().expect("stub path"))],
+    );
+
+    // The composer must both APPEAR and TAKE A KEY inside the deadline — while the node is asleep.
+    sess.send(b"z");
+    let live = sess.wait_for(INPUT_DEADLINE_881, |s| {
+        s.grid_text().contains('z') && s.composer_row_index().is_some()
+    });
+    let grid = sess.grid_text();
+    assert!(
+        live,
+        "the composer did not accept a key within {INPUT_DEADLINE_881}s of a cold start (#881) — \
+         a {}s node kept input-live behind it:\n{grid}",
+        NODE_LAG_881
+    );
+    // The composer is genuinely live, not merely painted: the honest `starting…` state is gone.
+    assert!(
+        !sess.status_row().contains("starting\u{2026}"),
+        "the composer took a key but the status row still claims `starting…` (#881):\n{grid}"
+    );
+    // …and the typed byte landed in the composer, not somewhere else on the grid.
+    assert!(
+        sess.composer_row().contains('z'),
+        "the key echoed outside the composer row (#881): composer = {:?}\n{grid}",
+        sess.composer_row()
+    );
+    sess.quit();
+}
+
+/// #886: the prompt typed mid-load, and the answer the mock model gives it. Two DIFFERENT markers:
+/// the prompt's own text echoes into the transcript, so a shared marker would let the answer wait
+/// below pass on the echo while the model had not been reached at all.
+const PROMPT_886: &str = "PROMPT_886_TYPED";
+const ENTER_ANSWER_886: &str = "ENTER_886_ANSWERED";
+
+/// How long the load itself is given to finish. Generous: the answer cannot be graded before it,
+/// and the tiers behind the node (judge, MCP) land after it, so a node-lag-sized budget passes
+/// judgement on the harness rather than on the behaviour.
+const LOAD_BUDGET_886: u64 = NODE_LAG_881 + 240;
+
+/// How long the queued turn is given to be answered once the load has finished.
+const ANSWER_BUDGET_886: u64 = 30;
+
+/// How long the duplicate arm keeps watching AFTER the answered turn has ended. A duplicate is only
+/// distinguishable once the answered turn is over, and a delayed one lands as a whole second turn,
+/// so the watch has to outlive the first turn and then hold rather than sample once.
+const DUPLICATE_WATCH_886: u64 = 10;
+
+/// How many times ONE submission's prompt text legitimately stands on a settled grid: the session
+/// header names it and the transcript echoes the user row once. A duplicate adds another row, so
+/// this is the steady count the watch holds to.
+const STEADY_ASKS_886: usize = 2;
+
+/// The duplicate arm's poll interval. Finer than [`POLL_MS`]: the window is short and a duplicate
+/// that arrives and settles inside one poll would only be caught by the counter, not by the grid.
+const DUPLICATE_POLL_886: u64 = 50;
+
+/// gate163 — ACCEPTANCE (#886): a prompt submitted while the startup load is still running is
+/// answered **exactly once** after that load ends — dropped by nothing, duplicated by nothing.
+///
+/// #881 made the composer input-live before the SAGE node, the judge and MCP finish, which opened a
+/// real window in which an operator types and presses Enter mid-load. What makes that window safe
+/// is that the submission is queued by construction (an unbounded `InputEvent` channel, drained
+/// after the load) — but nothing proved it. gate158 submits only after the splash settles and
+/// gate162 types a key without ever pressing Enter, so both the DROP (the drain loses the queued
+/// submission) and the DUPLICATE (the drain replays it while a fresh listener also runs it) were
+/// unobserved.
+///
+/// "Still loading" is not `starting…` here: entering input CLEARS that honest state (#881, which
+/// `gate162` asserts), so the marker is the node sentinel still naming the DEAD pid it was seeded
+/// with. The stub rewrites that sentinel only once it serves, after [`NODE_LAG_881`].
+///
+/// "Exactly once" is graded on two surfaces — the provider connection counter, so a duplicate
+/// cannot hide behind identical text, and the ANSWER marker's own occurrence count — and the drop
+/// separately, by requiring the answer to arrive at all.
+#[test]
+fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
+    let _serial = pty_lock();
+    let home = short_root().join(format!("jack-tui-pty-enter886-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate163)");
+    // The judge-model seed runs on this path and, with no local store to reuse, COPIES ~1 GB of
+    // blobs into the scratch home — ~105 s on the Jetson, because /tmp is tmpfs and the hardlink
+    // attempt fails across filesystems. Linking the scratch store at the operator's real managed
+    // store makes the seed find the pinned entry already present, so it writes nothing. With no
+    // such store (a fresh machine) the link is skipped and LOAD_BUDGET_886 absorbs the copy.
+    if let Some(real) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let real = real.join(".jack/sage/ollama-models");
+        if real.is_dir() {
+            let _ = std::os::unix::fs::symlink(&real, home.join("sage/ollama-models"));
+        }
+    }
+    let port = a_free_port_881();
+    let stub = write_slow_node_881(&home);
+    // A DEAD pid, so the session STARTS the node instead of attaching to one.
+    let sentinel = home.join("sage/jack-node.json");
+    std::fs::write(
+        &sentinel,
+        format!("{{\"addr\":\"127.0.0.1:{port}\",\"pid\":0}}"),
+    )
+    .expect("seed sentinel (886)");
+    // The node is away until this test RELEASES it: the stub blocks on `hold_886` instead of on a
+    // fixed sleep, and drops `served_886` the moment it stops blocking. Both markers are read from
+    // disk, so "still loading" is the stub's own state rather than a bet on a wall clock — the
+    // window cannot close between the echo and the assert on a slow (emulated) runner, which is
+    // exactly how this gate failed on CI (#886).
+    let hold_886 = home.join("hold_886");
+    let served_886 = home.join("sage/served_886");
+    let still_loading = || !served_886.exists();
+
+    let (base, requests) = serve_bodies_counted(Some(text_turn_body(ENTER_ANSWER_886)), None);
+    let sess = Session::start_perm(
+        &base,
+        &home,
+        &[
+            ("JACK_SAGE_BIN", stub.to_str().expect("stub path")),
+            ("JACK_TEST_HOLD_886", hold_886.to_str().expect("hold path")),
+        ],
+    );
+
+    // Type the prompt into the live composer DURING the load and wait for the echo — the proof the
+    // bytes really are in the composer, and not merely queued in the pty, before Enter.
+    sess.send(PROMPT_886.as_bytes());
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains(PROMPT_886)),
+        "the prompt never echoed into the composer during the load:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        still_loading(),
+        "the node arrived before the prompt was typed, so this gate is not measuring the window \
+         (#886): sentinel = {:?}",
+        std::fs::read_to_string(&sentinel)
+    );
+
+    // The submission itself, still mid-load.
+    sess.send(b"\r");
+    assert!(
+        still_loading(),
+        "the load had already finished when Enter went in, so nothing was queued (#886): \
+         sentinel = {:?}",
+        std::fs::read_to_string(&sentinel)
+    );
+
+    // Both marks are in and the stub is still held, so the queued submission is unambiguous. Let
+    // the load finish now.
+    std::fs::write(&hold_886, b"").expect("release the held node (886)");
+
+    // The load must actually FINISH, or an answer wait below would be timing the load instead of
+    // the queue. Its ending is the stub dropping `served_886`.
+    assert!(
+        sess.wait_for(LOAD_BUDGET_886, |_| !still_loading()),
+        "the startup load never finished within {LOAD_BUDGET_886}s, so the queued turn could not \
+         be drained (#886): served = {:?}\n{}",
+        served_886.exists(),
+        sess.grid_text()
+    );
+
+    // (a) No drop: the queued prompt is answered at all, after the load it was queued across. The
+    // predicate is the model's ANSWER, not just any repaint — the transcript echo of the prompt is
+    // already on the grid by now and cannot stand in for it.
+    assert!(
+        sess.wait_for(ANSWER_BUDGET_886, |s| s
+            .grid_text()
+            .contains(ENTER_ANSWER_886)),
+        "the prompt submitted during the load was never answered (#886) — the queued submission \
+         was dropped:\n{}",
+        sess.grid_text()
+    );
+
+    // (b) No duplicate. The counter is the load-bearing surface: two runs would both render the
+    // same text, so a grid-only check could pass over a double execution.
+    //
+    // A second submission can arrive two ways, and a single sample taken right after the first
+    // answer misses both. A duplicate queued alongside the original is absorbed into the SAME turn
+    // and is off the grid before the answer renders; one delivered later merely starts a second
+    // turn that an early read never sees. So the watch runs PAST the end of the answered turn — a
+    // duplicate is only distinguishable once that turn is over (both-turns-observed) — and then
+    // holds for a settling window. Both surfaces are asserted on EVERY poll, so the message names
+    // the duplicate as it appears instead of reporting one count after the fact.
+    assert!(
+        sess.wait_for(ANSWER_BUDGET_886, |s| !s
+            .grid_text()
+            .contains("esc to interrupt")),
+        "the answered turn never went idle, so nothing distinguishes a second turn from it and the \
+         duplicate arm cannot be graded (#886):\n{}",
+        sess.grid_text()
+    );
+    let deadline = Instant::now() + Duration::from_secs(DUPLICATE_WATCH_886);
+    let mut observed = 0u32;
+    loop {
+        // Read the counter itself. The old arm started its local at `1`, so it could only ever
+        // fail UPWARD and reported 1 even for a turn nobody had seen served.
+        let sent = *requests.lock().unwrap();
+        let shown = sess.grid_text().matches(ENTER_ANSWER_886).count();
+        let asks = sess.grid_text().matches(PROMPT_886).count();
+        assert_eq!(
+            sent,
+            1,
+            "the prompt queued across the load reached the model {sent} time(s), not once (#886) — \
+             a duplicate means the drain and a listener both ran it:\n{}",
+            sess.grid_text()
+        );
+        assert_eq!(
+            shown,
+            1,
+            "the answer is drawn {shown} time(s), not once (#886):\n{}",
+            sess.grid_text()
+        );
+        // The prompt itself must also stand ONCE in the transcript. A duplicate queued beside the
+        // original is absorbed by the running turn rather than answered twice, so the answer count
+        // alone cannot see it — the echoed user row can.
+        assert_eq!(
+            asks,
+            STEADY_ASKS_886,
+            "the prompt stands on the settled grid {asks} time(s), not the {STEADY_ASKS_886} a \
+             single submission leaves (#886) — the header names it once and the transcript echoes \
+             it once, so a duplicate adds a row:\n{}",
+            sess.grid_text()
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        observed += 1;
+        std::thread::sleep(Duration::from_millis(DUPLICATE_POLL_886));
+    }
+    // The window is worthless if it closed on its first poll: the arm's own guard against
+    // silently observing nothing.
+    assert!(
+        observed > 0,
+        "the duplicate watch closed on its first poll, so a delayed duplicate could not have landed \
+         inside it (#886)"
+    );
+    sess.quit();
+}

@@ -30,9 +30,15 @@ use jack_herdr::server::Server;
 use jack_herdr::state::{Reporter, StateHandle};
 #[cfg(feature = "live-transport")]
 use jack_herdr::AgentFrame;
+#[cfg(feature = "live-transport")]
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 #[cfg(feature = "live-transport")]
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "live-transport")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "live-transport")]
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// A live pane advertisement. Dropping it stops nothing already spawned, but removes the socket
@@ -95,7 +101,7 @@ impl Clone for StreamPublisher {
 
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 impl StreamPublisher {
-    fn new(producer: jack_herdr::server::Producer) -> Self {
+    pub(crate) fn new(producer: jack_herdr::server::Producer) -> Self {
         Self { producer }
     }
 
@@ -112,6 +118,13 @@ impl StreamPublisher {
     /// driven by it.
     pub fn route_inbound(&self, responder: jack_herdr::server::InboundSender) {
         self.producer.route_inbound(responder);
+    }
+
+    /// Publish one already-built **seq'd** frame (§7). The §7 prompts and their `*_resolved`
+    /// pairs are variants of their own rather than a `frame` message, so [`Self::publish_line`]
+    /// cannot carry them.
+    pub fn publish_frame(&self, build: impl FnOnce(u64) -> jack_herdr::AgentFrame) {
+        self.producer.publish_frame(build);
     }
 }
 
@@ -136,7 +149,49 @@ pub struct Inbound {
     busy: std::sync::Arc<AtomicBool>,
     /// The run's cancellation token. An `interrupt` trips it, so a stop takes the SAME path Ctrl-C
     /// does instead of inventing a second one.
-    cancel: jack_core::CancelToken,
+    ///
+    /// A CELL, not a value: the responder thread holds its own copy of this `Inbound`, so a token
+    /// stored by value would be re-pointed on the loop's copy only and the thread would keep
+    /// tripping the first turn's dead one.
+    cancel: std::sync::Arc<Mutex<jack_core::CancelToken>>,
+    /// #855 §7: the prompts asked and not yet answered, by request id, each with the slot the
+    /// asking thread is parked on. Shared with [`Hitl`], which populates it and publishes the
+    /// requests; [`Self::handle`] drains it when the answer arrives.
+    hitl: std::sync::Arc<Mutex<HitlWaiters>>,
+    /// #855 §7: where a prompt and its `*_resolved` dismissal are published. `None` when the
+    /// launch advertised no stream — then an ask still parks, it just has no viewer to reach.
+    stream: Option<StreamPublisher>,
+}
+
+/// The unanswered §7 prompts (#855).
+///
+/// Two maps rather than one enum-keyed map: a permission answer and a question answer are different
+/// shapes, and a mixed map would hand every caller a `match` for no gain.
+#[cfg(feature = "live-transport")]
+#[derive(Default)]
+struct HitlWaiters {
+    /// request id → the parked permission ask.
+    perms: HashMap<String, tokio::sync::oneshot::Sender<HitlAnswer>>,
+    /// request id → the parked question ask.
+    questions: HashMap<String, tokio::sync::oneshot::Sender<HitlQuestions>>,
+}
+
+/// A human's answer to a `permission_request` (§7).
+#[cfg(feature = "live-transport")]
+pub struct HitlAnswer {
+    /// Whether the call may run.
+    pub allow: bool,
+    /// Who answered (advisory).
+    pub by: String,
+}
+
+/// A human's answer to a `question_request` (§7).
+#[cfg(feature = "live-transport")]
+pub struct HitlQuestions {
+    /// Whether the human declined (`Esc`).
+    pub declined: bool,
+    /// Answers keyed by the question id (`q0`, `q1`, …).
+    pub answers: BTreeMap<String, Vec<String>>,
 }
 
 #[cfg(feature = "live-transport")]
@@ -149,8 +204,43 @@ impl Inbound {
         Self {
             say,
             busy: std::sync::Arc::new(AtomicBool::new(false)),
-            cancel,
+            cancel: std::sync::Arc::new(Mutex::new(cancel)),
+            hitl: std::sync::Arc::new(Mutex::new(HitlWaiters::default())),
+            stream: None,
         }
+    }
+
+    /// Attach the stream the §7 prompts are published on.
+    #[must_use]
+    pub fn with_stream(mut self, stream: Option<StreamPublisher>) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    /// The §7 emitter over this inbound: a permission engine and an asker that put the prompt to
+    /// the stream instead of to a terminal.
+    #[must_use]
+    pub fn hitl(&self, inner: std::sync::Arc<dyn jack_perm::PermissionEngine>) -> Hitl {
+        Hitl {
+            inbound: self.clone(),
+            inner,
+        }
+    }
+
+    /// Publish one §7 frame, if this launch has a stream to publish on.
+    fn publish_frame(&self, build: impl FnOnce(u64) -> AgentFrame) {
+        if let Some(stream) = &self.stream {
+            stream.publish_frame(build);
+        }
+    }
+
+    /// Re-point the `interrupt` token at a new turn's token.
+    ///
+    /// The inbound outlives any one turn (it is built before the driver and the driver's token is
+    /// replaced per turn), so without this an `interrupt` during the second turn and later would
+    /// trip a token nothing is running on — reported as `stopped`, and doing nothing.
+    pub fn retarget(&self, cancel: &jack_core::CancelToken) {
+        *self.cancel.lock().unwrap() = cancel.clone();
     }
 
     /// The channel the server binds with [`jack_herdr::server::Producer::route_inbound`].
@@ -176,7 +266,50 @@ impl Inbound {
 
     /// Mark the end of a turn (success or failure).
     pub fn turn_finished(&self) {
+        // #855 review: a turn that ended with a prompt still parked — stopped from outside, the
+        // tool abandoned, the run failing — would leave every viewer showing a dialog for a turn
+        // nothing can resume, because an ask parks on a bare `rx.await` with no timeout. Drained
+        // here, so "the turn is over" is the one condition that always dismisses them.
+        self.cancel_pending();
         self.busy.store(false, Ordering::SeqCst);
+    }
+
+    /// Resolve every prompt still parked by DISMISSING it (#855 review).
+    ///
+    /// Published, never merely dropped: dropping the senders alone resumes each tool on its own
+    /// "no answer" arm, which is right, but the VIEWER would keep a dialog on screen that can no
+    /// longer be answered. §7 makes `*_resolved` the agent-side resolution, and a client already
+    /// treats an unknown `decision` as a deny, so `cancelled` needs no client change.
+    ///
+    /// Both maps are taken out under one lock and published outside it: a `*_resolved` build only
+    /// reads the id it is given, and holding the map lock across `publish_frame` would nest the
+    /// hub lock inside it for no gain.
+    fn cancel_pending(&self) {
+        let (perms, questions) = {
+            let mut waiters = self.hitl.lock().unwrap();
+            (
+                std::mem::take(&mut waiters.perms),
+                std::mem::take(&mut waiters.questions),
+            )
+        };
+        for request_id in perms.keys() {
+            self.publish_frame(|seq| AgentFrame::PermissionResolved {
+                request_id: request_id.clone(),
+                decision: "cancelled".into(),
+                by: "cancelled".into(),
+                seq,
+            });
+        }
+        for request_id in questions.keys() {
+            self.publish_frame(|seq| AgentFrame::QuestionResolved {
+                request_id: request_id.clone(),
+                by: "cancelled".into(),
+                declined: true,
+                seq,
+            });
+        }
+        // The senders drop at the end of this block: each parked tool resumes on its "no answer"
+        // arm, which is the honest outcome for a prompt nobody answered.
     }
 
     /// Answer one inbound frame. Public so the mapping is testable on its own: the socket is only
@@ -189,7 +322,11 @@ impl Inbound {
             // `interrupted` result, so no frame is synthesized here.
             ClientFrame::Interrupt { .. } => {
                 if self.busy.load(Ordering::SeqCst) {
-                    self.cancel.cancel();
+                    self.cancel.lock().unwrap().cancel();
+                    // #855 review: the prompt this turn parked is dismissed with it. `busy` alone
+                    // cannot wait for `turn_finished`, because a turn blocked ON the prompt is
+                    // only released once the prompt is resolved — so the order matters.
+                    self.cancel_pending();
                     return InterruptOutcome::Stopped;
                 }
                 let _ = reply.send(AgentFrame::Error {
@@ -222,8 +359,79 @@ impl Inbound {
                 // A say is not an interrupt, so there is no turn state to report.
                 InterruptOutcome::Idle
             }
-            // The server only routes these two, so anything else is a caller bug rather than a
-            // protocol state. Answered rather than dropped, so it is never a silent hang.
+            // #855 review: the §7 round-trips. The server now ROUTES them here, so the refusal is
+            // the session's own answer rather than the connection layer's. Refusing by name (never
+            // dropping) is what stops a web client wedging on a prompt the session parked on: it
+            // learns the answer did not land instead of waiting for a turn that never starts.
+            //
+            // #855 §7: an answer to a prompt this session is parked on. The request is dismissed
+            // (so a redraw drops the dialog) and the waiting tool call resumes on the answer.
+            jack_herdr::ClientFrame::PermissionReply {
+                request_id,
+                decision,
+                author,
+                ..
+            } => {
+                let waiter = self.hitl.lock().unwrap().perms.remove(&request_id);
+                let allow = decision.eq_ignore_ascii_case("allow")
+                    || decision.eq_ignore_ascii_case("always");
+                match waiter {
+                    Some(waiter) => {
+                        // Published rather than replied: `*_resolved` dismisses the prompt for
+                        // EVERY viewer, including one that did not answer (§7).
+                        let by = author.clone();
+                        self.publish_frame(|seq| AgentFrame::PermissionResolved {
+                            request_id: request_id.clone(),
+                            decision: decision.clone(),
+                            by,
+                            seq,
+                        });
+                        let _ = waiter.send(HitlAnswer { allow, by: author });
+                    }
+                    // #855 review: the prompt is no longer pending — the turn ended, or an
+                    // interrupt drained it. `not_routed` would blame the transport for what was
+                    // an ordinary end-of-turn, so this says what actually happened.
+                    None => {
+                        let _ = reply.send(AgentFrame::Error {
+                            code: "not_pending".into(),
+                            reference: None,
+                            message: "the permission prompt is no longer pending".into(),
+                        });
+                    }
+                }
+                InterruptOutcome::Idle
+            }
+            jack_herdr::ClientFrame::QuestionReply {
+                request_id,
+                declined,
+                author,
+                answers,
+                ..
+            } => {
+                let waiter = self.hitl.lock().unwrap().questions.remove(&request_id);
+                match waiter {
+                    Some(waiter) => {
+                        let by = author.clone();
+                        self.publish_frame(|seq| AgentFrame::QuestionResolved {
+                            request_id: request_id.clone(),
+                            by,
+                            declined,
+                            seq,
+                        });
+                        let _ = waiter.send(HitlQuestions { declined, answers });
+                    }
+                    None => {
+                        let _ = reply.send(AgentFrame::Error {
+                            code: "not_pending".into(),
+                            reference: None,
+                            message: "the question prompt is no longer pending".into(),
+                        });
+                    }
+                }
+                InterruptOutcome::Idle
+            }
+            // Anything else is a caller bug rather than a protocol state. Answered rather than
+            // dropped, so it is never a silent hang.
             other => {
                 let _ = reply.send(AgentFrame::Error {
                     code: "not_routed".into(),
@@ -234,6 +442,196 @@ impl Inbound {
             }
         }
     }
+}
+
+/// The §7 **emitter** — how a herdr viewer, which has no terminal, answers a prompt (#855).
+///
+/// It is both halves of the same seam: a [`jack_perm::PermissionEngine`] wrapper that turns a policy
+/// `Decision::Ask` into a `permission_request` frame, and a [`jack_tools::Asker`] that turns
+/// `AskUserQuestion` into a `question_request`. Each publishes the prompt, parks the calling tool on
+/// a oneshot, and resumes on whatever [`Inbound::handle`] delivers.
+///
+/// The wrapped engine is behaviourally identical everywhere except the ask: `Allow` and `Deny` pass
+/// straight through, and the inner engine still owns every rule and every effect. A failed channel
+/// fails CLOSED, the same posture the interactive bridge takes.
+///
+/// Timeouts are the agent's, not the human's: [`PERMISSION_TIMEOUT_MS`] only sets the `timeout_ms`
+/// field a viewer uses to size a countdown, and an unanswered ask is left parked exactly as the
+/// interactive dialog would leave it. A parked ask therefore costs nothing while it waits.
+#[cfg(feature = "live-transport")]
+pub struct Hitl {
+    inbound: Inbound,
+    inner: std::sync::Arc<dyn jack_perm::PermissionEngine>,
+}
+
+/// The advisory `timeout_ms` sent with a `permission_request` (§7).
+#[cfg(feature = "live-transport")]
+const PERMISSION_TIMEOUT_MS: u64 = 120_000;
+
+/// Next request id, `p<n>` / `q<n>` per process. Unique within a session, which is all a
+/// correlation id has to be: two asks are matched to their own answers by it and by nothing else.
+#[cfg(feature = "live-transport")]
+static HITL_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "live-transport")]
+fn next_request_id(prefix: &str) -> String {
+    let n = HITL_NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    format!("{prefix}{n}")
+}
+
+#[cfg(feature = "live-transport")]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "live-transport")]
+#[async_trait::async_trait]
+impl jack_perm::PermissionEngine for Hitl {
+    async fn evaluate(
+        &self,
+        request: &jack_perm::PermissionRequest,
+        ctx: &jack_perm::PermissionContext,
+    ) -> jack_perm::Decision {
+        let reason = match self.inner.evaluate(request, ctx).await {
+            jack_perm::Decision::Ask { reason } => reason,
+            // `Allow`/`Deny` are the inner engine's whole answer: nothing to put to a human, and
+            // no viewer to bother.
+            other => return other,
+        };
+        if self.inbound.stream.is_none() {
+            // No viewer: deny, exactly as a launch with no approver does. Reporting `Ask` upward
+            // would only be turned into a denial further down with a worse reason.
+            return jack_perm::Decision::Deny {
+                reason: format!("{reason} (no herdr viewer attached; denied)"),
+            };
+        }
+        let request_id = next_request_id("p");
+        // The prompt goes out BEFORE the park is registered, so a viewer that answers instantly
+        // still finds its waiter.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inbound
+            .hitl
+            .lock()
+            .unwrap()
+            .perms
+            .insert(request_id.clone(), tx);
+        self.inbound
+            .publish_frame(|seq| AgentFrame::PermissionRequest {
+                request_id: request_id.clone(),
+                tool: request.tool.clone(),
+                input: request.input.clone(),
+                reason: reason.clone(),
+                timeout_ms: PERMISSION_TIMEOUT_MS,
+                seq,
+                ts: now_ms(),
+            });
+        match rx.await {
+            Ok(answer) if answer.allow => {
+                // T-43: the human approved, so the inner engine records the effect keyed on the
+                // REQUEST identity (the plan-exit call), not on how the ask was produced.
+                self.inner.note_permission_answer(request, true);
+                jack_perm::Decision::Allow
+            }
+            Ok(answer) => jack_perm::Decision::Deny {
+                reason: format!("denied over herdr by {}", answer.by),
+            },
+            // The waiter was dropped: the stream went away, or the turn was stopped.
+            Err(_) => jack_perm::Decision::Deny {
+                reason: "the permission prompt went unanswered".into(),
+            },
+        }
+    }
+
+    fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+
+    fn note_permission_answer(&self, request: &jack_perm::PermissionRequest, approved: bool) {
+        self.inner.note_permission_answer(request, approved);
+    }
+}
+
+#[cfg(feature = "live-transport")]
+#[async_trait::async_trait]
+impl jack_tools::Asker for Hitl {
+    async fn ask(&self, questions: Vec<jack_tools::Question>) -> Option<jack_tools::Answer> {
+        self.inbound.stream.as_ref()?;
+        let request_id = next_request_id("q");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inbound
+            .hitl
+            .lock()
+            .unwrap()
+            .questions
+            .insert(request_id.clone(), tx);
+        // Asked by `q<n>` on the wire, but answered by TEXT below — that is the model-facing
+        // contract `Answer` carries, and `Question` has no id of its own.
+        let wire: Vec<serde_json::Value> = questions
+            .iter()
+            .enumerate()
+            .map(|(i, question)| {
+                serde_json::json!({
+                    "id": format!("q{i}"),
+                    "header": question.header,
+                    "question": question.question,
+                    "multiSelect": question.multi_select,
+                    "options": question
+                        .options
+                        .iter()
+                        .map(|choice| serde_json::json!({
+                            "label": choice.label,
+                            "description": choice.description,
+                            "preview": choice.preview,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        self.inbound
+            .publish_frame(|seq| AgentFrame::QuestionRequest {
+                request_id: request_id.clone(),
+                timeout_ms: PERMISSION_TIMEOUT_MS,
+                seq,
+                questions: wire,
+            });
+        let answer = rx.await.ok()?;
+        if answer.declined {
+            return None;
+        }
+        // Map the wire's `q<i>` keys back to the question TEXT, in the order asked — the shape
+        // `Answer::selections` and its wire rendering both require.
+        let mut selections = Vec::new();
+        for (i, question) in questions.iter().enumerate() {
+            if let Some(labels) = answer.answers.get(&format!("q{i}")) {
+                if !labels.is_empty() {
+                    selections.push((question.question.clone(), labels.clone()));
+                }
+            }
+        }
+        Some(jack_tools::Answer { selections })
+    }
+}
+
+/// The inbound queue for a held session, when this launch has a herdr viewer (#855).
+///
+/// `None` for every other launch: a non-herdr `-p` run, or a plain interactive one. Returning
+/// `None` there is what keeps those paths byte-identical — no emitter, no asker, no extra thread.
+#[cfg(feature = "live-transport")]
+pub fn inbound_for(
+    cancel: &jack_core::CancelToken,
+    stream: Option<&StreamPublisher>,
+) -> Option<(
+    Inbound,
+    std::sync::mpsc::Receiver<jack_herdr::server::SayRequest>,
+)> {
+    let stream = stream.cloned()?;
+    let (say_tx, say_rx) = std::sync::mpsc::channel::<jack_herdr::server::SayRequest>();
+    let inbound = Inbound::new(say_tx, cancel.clone()).with_stream(Some(stream.clone()));
+    stream.route_inbound(inbound.responder());
+    Some((inbound, say_rx))
 }
 
 /// Why a launch did not advertise. Every variant is ALSO written to stderr (one line) when herdr is
@@ -415,6 +813,11 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `evaluate` is a trait method on `Hitl` with three call sites in this module, so the import
+    // is scoped here. `Asker` is NOT: its one `hitl.ask(..)` site imports it locally and the other
+    // calls `Asker::ask` by path, so a module-level import would be dead.
+    #[cfg(feature = "live-transport")]
+    use jack_perm::PermissionEngine as _;
     use std::path::Path;
 
     /// A per-test scratch dir, deliberately SHORT-named: the producer socket sits at
@@ -688,6 +1091,7 @@ mod tests {
     /// connect, `hello`, `ready` — receives a `frame` when the session emits a `stream-json`
     /// message. Before the publish wiring this test was unsatisfiable: the launch promoted the
     /// socket, the client completed the handshake, and then it waited for the session's lifetime.
+    #[cfg(feature = "live-transport")]
     #[cfg(unix)]
     #[test]
     fn a_connected_client_receives_a_published_stream_json_message() {
@@ -807,5 +1211,491 @@ mod tests {
             b"not-a-socket",
             "a refused bind leaves the pre-existing file untouched"
         );
+    }
+
+    /// #855 review: a policy engine that always escalates, so the wrapper has something to ask
+    /// about. `Allow`/`Deny` would never reach a viewer.
+    #[cfg(feature = "live-transport")]
+    struct AskEngine;
+
+    #[async_trait::async_trait]
+    #[cfg(feature = "live-transport")]
+    impl jack_perm::PermissionEngine for AskEngine {
+        async fn evaluate(
+            &self,
+            _request: &jack_perm::PermissionRequest,
+            _ctx: &jack_perm::PermissionContext,
+        ) -> jack_perm::Decision {
+            jack_perm::Decision::Ask {
+                reason: "writes outside the sandbox".into(),
+            }
+        }
+
+        fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+            &[]
+        }
+    }
+
+    #[cfg(feature = "live-transport")]
+    fn perm_request() -> jack_perm::PermissionRequest {
+        jack_perm::PermissionRequest {
+            call_id: "call-1".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({ "command": "rm -rf build/" }),
+        }
+    }
+
+    #[cfg(feature = "live-transport")]
+    fn perm_ctx() -> jack_perm::PermissionContext {
+        jack_perm::PermissionContext {
+            workspace_root: PathBuf::from("/tmp"),
+            trust: jack_perm::WorkspaceTrust::Untrusted,
+        }
+    }
+
+    #[cfg(feature = "live-transport")]
+    fn a_question(text: &str) -> jack_tools::Question {
+        jack_tools::Question {
+            question: text.into(),
+            header: "Storage".into(),
+            options: vec![
+                jack_tools::Choice {
+                    label: "Postgres".into(),
+                    description: "a server".into(),
+                    preview: None,
+                },
+                jack_tools::Choice {
+                    label: "SQLite".into(),
+                    description: "a file".into(),
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }
+    }
+
+    /// One connected viewer: `hello`, consume `ready`, hand back the reader and the writer. A
+    /// bounded read timeout on every test socket, so a producer that never writes fails in seconds
+    /// instead of holding the job.
+    #[cfg(feature = "live-transport")]
+    fn viewer(
+        sock: &Path,
+    ) -> (
+        std::io::BufReader<std::os::unix::net::UnixStream>,
+        std::os::unix::net::UnixStream,
+    ) {
+        use jack_herdr::{encode, AgentFrame, ClientFrame, PROTO};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let client = UnixStream::connect(sock).expect("connect to the advertised socket");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut writer = client.try_clone().expect("clone the client");
+        writer
+            .write_all(
+                encode(&ClientFrame::Hello {
+                    proto: PROTO,
+                    client: "herdr-web".into(),
+                    from_seq: None,
+                    id: None,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read the ready frame");
+        match serde_json::from_str::<AgentFrame>(line.trim_end()).expect("parse ready") {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("ready leads the stream, got {other:?}"),
+        }
+        (reader, writer)
+    }
+
+    #[cfg(feature = "live-transport")]
+    fn read_frame(reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> AgentFrame {
+        use std::io::BufRead;
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read a frame");
+        serde_json::from_str(line.trim_end()).expect("parse a frame")
+    }
+
+    #[cfg(feature = "live-transport")]
+    fn send_reply(writer: &mut std::os::unix::net::UnixStream, frame: &jack_herdr::ClientFrame) {
+        use std::io::Write;
+        writer
+            .write_all(jack_herdr::encode(frame).unwrap().as_bytes())
+            .unwrap();
+    }
+
+    /// A bound producer plus a routed `Inbound`, and the two viewer ends of it. Returns the
+    /// inbound, the socket, and the drain witness: `_say` must stay alive or the queue's sends
+    /// start failing.
+    #[cfg(feature = "live-transport")]
+    fn hitl_rig(tag: &str) -> (Inbound, PathBuf) {
+        let dir = tmp_dir(tag);
+        let sock = dir.join("stream.sock");
+        let server = Server::bind(&sock, "jack", "sess-h1").expect("bind the producer");
+        let stream = StreamPublisher::new(server.producer());
+        let cancel = jack_core::CancelToken::default();
+        let (inbound, say_rx) =
+            inbound_for(&cancel, Some(&stream)).expect("a stream routes inbound");
+        // Leaked on purpose: the rig owns no loop, and a dropped receiver would turn every `say`
+        // into `not_routed`.
+        std::mem::forget(say_rx);
+        std::mem::forget(server);
+        (inbound, sock)
+    }
+
+    /// Park one `evaluate` on a thread of its own and hand back the join handle's channel. Waiting
+    /// on a dedicated thread (not an async test body) is what lets the test read the socket
+    /// synchronously while the call is genuinely in flight.
+    #[cfg(feature = "live-transport")]
+    fn park_evaluate(inbound: &Inbound) -> std::sync::mpsc::Receiver<jack_perm::Decision> {
+        let inner: std::sync::Arc<dyn jack_perm::PermissionEngine> = std::sync::Arc::new(AskEngine);
+        let hitl = inbound.hitl(inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let decision = rt.block_on(hitl.evaluate(&perm_request(), &perm_ctx()));
+            let _ = tx.send(decision);
+        });
+        rx
+    }
+
+    /// The §7 permission round trip, end to end, over the real socket. The discriminator is not
+    /// that a frame appears — it is that the ALLOW resumes exactly the parked call (the evaluation
+    /// returns `Allow`), that `permission_resolved` reaches the viewer that did NOT answer, and
+    /// that answering twice is reported rather than silently accepted.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_request_round_trips_and_resolves_for_every_viewer() {
+        use jack_herdr::ClientFrame;
+
+        let (inbound, sock) = hitl_rig("hitlperm");
+        // TWO viewers: the dismissal is for EVERY viewer (§7), including a passive one.
+        let (mut asker, mut asker_w) = viewer(&sock);
+        let (mut passive, _passive_w) = viewer(&sock);
+
+        let decision = park_evaluate(&inbound);
+
+        // The PROMPT is broadcast too, so both viewers see it — that is what makes a passive one
+        // able to answer at all. Consume it from each, and pin that it is one request.
+        let mut seen_ids = Vec::new();
+        for (who, reader) in [("asker", &mut asker), ("passive", &mut passive)] {
+            match read_frame(reader) {
+                AgentFrame::PermissionRequest {
+                    request_id, tool, ..
+                } => {
+                    assert_eq!(
+                        tool, "Bash",
+                        "the request names the tool it is asking about"
+                    );
+                    seen_ids.push((who, request_id));
+                }
+                other => panic!("expected a permission_request for the {who}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            seen_ids[0].1, seen_ids[1].1,
+            "one ask is the same id for every viewer"
+        );
+        let request_id = seen_ids[0].1.clone();
+
+        send_reply(
+            &mut asker_w,
+            &ClientFrame::PermissionReply {
+                request_id: request_id.clone(),
+                decision: "allow".into(),
+                author: "alice".into(),
+                id: None,
+            },
+        );
+
+        // THE discriminator: the parked call resumed, allowed.
+        let got = decision
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the answer must resume the parked call");
+        assert_eq!(got, jack_perm::Decision::Allow);
+
+        for (who, reader) in [("asker", &mut asker), ("passive", &mut passive)] {
+            match read_frame(reader) {
+                AgentFrame::PermissionResolved {
+                    request_id: id,
+                    decision,
+                    by,
+                    ..
+                } => {
+                    assert_eq!(id, request_id, "{who} is dismissed for the same request");
+                    assert_eq!(decision, "allow");
+                    assert_eq!(by, "alice", "the dismissal names the answerer");
+                }
+                other => panic!("the {who} viewer must see the dismissal, got {other:?}"),
+            }
+        }
+
+        // A second answer to the same id is claimed exactly once: it says so rather than hanging.
+        send_reply(
+            &mut asker_w,
+            &ClientFrame::PermissionReply {
+                request_id,
+                decision: "deny".into(),
+                author: "bob".into(),
+                id: None,
+            },
+        );
+        match read_frame(&mut asker) {
+            AgentFrame::Error { code, .. } => assert_eq!(code, "not_pending"),
+            other => panic!("a repeat answer is reported, got {other:?}"),
+        }
+    }
+
+    /// The §7 question round trip: the parked asker resumes on the human's answer, keyed back to
+    /// the question TEXT (the model-facing shape), and its `question_resolved` is published.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    #[cfg(feature = "live-transport")]
+    fn a_question_request_round_trips_to_the_parked_asker() {
+        use jack_herdr::ClientFrame;
+        use jack_tools::Asker as _;
+
+        let (inbound, sock) = hitl_rig("hitlques");
+        let (mut human, mut human_w) = viewer(&sock);
+
+        let inner: std::sync::Arc<dyn jack_perm::PermissionEngine> = std::sync::Arc::new(AskEngine);
+        let hitl = inbound.hitl(inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let answer = rt.block_on(hitl.ask(vec![a_question("Which store?")]));
+            let _ = tx.send(answer);
+        });
+
+        let request_id = match read_frame(&mut human) {
+            AgentFrame::QuestionRequest {
+                request_id,
+                questions,
+                ..
+            } => {
+                assert_eq!(questions[0]["question"], "Which store?");
+                assert_eq!(questions[0]["id"], "q0", "each question carries its own id");
+                request_id
+            }
+            other => panic!("expected a question_request, got {other:?}"),
+        };
+
+        let mut answers = BTreeMap::new();
+        answers.insert("q0".to_string(), vec!["Postgres".to_string()]);
+        send_reply(
+            &mut human_w,
+            &ClientFrame::QuestionReply {
+                request_id: request_id.clone(),
+                declined: false,
+                author: "alice".into(),
+                answers,
+                id: None,
+            },
+        );
+
+        let answer = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the answer resumes the parked ask")
+            .expect("a real answer is not a decline");
+        assert_eq!(
+            answer.selections,
+            vec![("Which store?".to_string(), vec!["Postgres".to_string()])],
+            "answers are keyed back to the question text, not the wire id"
+        );
+
+        match read_frame(&mut human) {
+            AgentFrame::QuestionResolved {
+                request_id: id,
+                declined,
+                by,
+                ..
+            } => {
+                assert_eq!(id, request_id);
+                assert!(!declined);
+                assert_eq!(by, "alice");
+            }
+            other => panic!("expected question_resolved, got {other:?}"),
+        }
+    }
+
+    /// THE bug this review found: nothing may park forever. A turn that ends with a prompt still
+    /// open leaves no turn to answer for, so the prompt is DISMISSED as `cancelled` — published,
+    /// so every viewer drops the dialog — and the parked call is released.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_turn_dismisses_a_parked_prompt_as_cancelled() {
+        let (inbound, sock) = hitl_rig("hitlend");
+        let (mut viewer_a, _w) = viewer(&sock);
+
+        let decision = park_evaluate(&inbound);
+        let request_id = match read_frame(&mut viewer_a) {
+            AgentFrame::PermissionRequest { request_id, .. } => request_id,
+            other => panic!("expected a permission_request, got {other:?}"),
+        };
+
+        inbound.turn_finished();
+
+        match read_frame(&mut viewer_a) {
+            AgentFrame::PermissionResolved {
+                request_id: id,
+                decision,
+                by,
+                ..
+            } => {
+                assert_eq!(id, request_id);
+                assert_eq!(decision, "cancelled");
+                assert_eq!(by, "cancelled", "nobody answered, and the frame says so");
+            }
+            other => panic!("the viewer must be dismissed, got {other:?}"),
+        }
+        // Released, not merely published: the call resumes on its "no answer" denial.
+        match decision
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a drained prompt must release the parked call")
+        {
+            jack_perm::Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("unanswered"),
+                    "reason names the outcome: {reason}"
+                )
+            }
+            other => panic!("a cancelled prompt denies, got {other:?}"),
+        }
+
+        assert!(
+            inbound.hitl.lock().unwrap().perms.is_empty(),
+            "the drained map is empty: nothing is left parked"
+        );
+    }
+
+    /// An `interrupt` drains too. `busy` alone cannot be waited on here — a turn blocked ON the
+    /// prompt is only released once the prompt is resolved — so the drain must be part of the
+    /// interrupt itself.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_dismisses_the_prompt_it_stops() {
+        let (inbound, sock) = hitl_rig("hitlint");
+        let (mut viewer_a, _w) = viewer(&sock);
+
+        inbound.turn_started();
+        let decision = park_evaluate(&inbound);
+        let request_id = match read_frame(&mut viewer_a) {
+            AgentFrame::PermissionRequest { request_id, .. } => request_id,
+            other => panic!("expected a permission_request, got {other:?}"),
+        };
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let outcome = inbound.handle(InboundFrame {
+            frame: jack_herdr::ClientFrame::Interrupt {
+                author: "alice".into(),
+                id: None,
+            },
+            reply: reply_tx,
+        });
+        assert!(matches!(outcome, InterruptOutcome::Stopped));
+
+        match read_frame(&mut viewer_a) {
+            AgentFrame::PermissionResolved {
+                request_id: id,
+                decision,
+                ..
+            } => {
+                assert_eq!(id, request_id);
+                assert_eq!(decision, "cancelled");
+            }
+            other => panic!("the stopped prompt is dismissed, got {other:?}"),
+        }
+        assert!(
+            decision
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the stopped prompt must release the parked call")
+                .eq(&jack_perm::Decision::Deny {
+                    reason: "the permission prompt went unanswered".into()
+                }),
+            "the parked call resumes on its denial arm"
+        );
+        // The interrupt itself never answers the socket on the stopped arm, so the channel is
+        // simply empty rather than quoting a turn that is not running.
+        assert!(reply_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    /// A late answer — the turn already ended — is `not_pending`, not `not_routed`: the transport
+    /// worked, the prompt is simply gone. A question drained the same way resolves declined.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn a_late_answer_says_the_prompt_is_no_longer_pending() {
+        use jack_herdr::ClientFrame;
+
+        let (inbound, sock) = hitl_rig("hitllate");
+        let (mut human, mut human_w) = viewer(&sock);
+
+        // A parked QUESTION, drained by the turn ending.
+        let inner: std::sync::Arc<dyn jack_perm::PermissionEngine> = std::sync::Arc::new(AskEngine);
+        let hitl = inbound.hitl(inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let answer = rt.block_on(jack_tools::Asker::ask(&hitl, vec![a_question("Which?")]));
+            let _ = tx.send(answer);
+        });
+        let request_id = match read_frame(&mut human) {
+            AgentFrame::QuestionRequest { request_id, .. } => request_id,
+            other => panic!("expected a question_request, got {other:?}"),
+        };
+        inbound.turn_finished();
+        match read_frame(&mut human) {
+            AgentFrame::QuestionResolved { declined, .. } => {
+                assert!(declined, "a drained question reads as declined")
+            }
+            other => panic!("expected question_resolved, got {other:?}"),
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the drained ask returns")
+                .is_none(),
+            "a drained question is a decline, not a hang"
+        );
+
+        // Now answer the id that no longer exists.
+        let mut answers = BTreeMap::new();
+        answers.insert("q0".to_string(), vec!["Postgres".to_string()]);
+        send_reply(
+            &mut human_w,
+            &ClientFrame::QuestionReply {
+                request_id,
+                declined: false,
+                author: "alice".into(),
+                answers,
+                id: None,
+            },
+        );
+        match read_frame(&mut human) {
+            AgentFrame::Error { code, .. } => assert_eq!(
+                code, "not_pending",
+                "a late answer names the real condition, not the transport"
+            ),
+            other => panic!("expected not_pending, got {other:?}"),
+        }
     }
 }

@@ -638,6 +638,38 @@ def last_user_text(messages):
                 return "\n".join(parts)
     return ""
 
+
+def latest_directive(messages):
+    """The MOST RECENT `M6SEND` directive in the request, or None.
+
+    Not `last_user_text`: since #876 the inbound peer inbox is folded in at the model seam as its
+    OWN trailing user turn (jack-core `fold_peer_inbox`), so on a step that has just received a
+    peer message the last user text is the `[peer inbox]` block and carries no directive. A real
+    model reads the instruction wherever it sits; the stub must too.
+
+    Scanning BACKWARDS and taking the first hit is what keeps step A's directive from being
+    re-sent on step B — the newest one is always the live instruction.
+    """
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            hit = DIRECTIVE.search(content)
+            if hit:
+                return hit
+            continue
+        if not isinstance(content, list):
+            continue
+        for block in reversed(content):
+            if isinstance(block, dict) and block.get("type") == "text":
+                hit = DIRECTIVE.search(block.get("text", ""))
+                if hit:
+                    return hit
+        # An injected block is a peer message or a queued prompt: keep looking further back for
+        # the directive that is being answered, and take the newest once found.
+    return None
+
 def last_is_tool_result(messages):
     if not messages:
         return False
@@ -662,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         messages = req.get("messages") or []
         payload = None
         if not last_is_tool_result(messages):
-            match = DIRECTIVE.search(last_user_text(messages))
+            match = latest_directive(messages)
             if match:
                 payload = tool_turn(match.group(1), match.group(2))
         if payload is None:

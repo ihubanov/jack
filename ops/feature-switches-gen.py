@@ -148,8 +148,16 @@ def scan(root: pathlib.Path) -> dict:
             head = DEF_HEAD_RE.search(line)
             if head:
                 tail = " ".join(lines[idx : idx + 6])
-                lit = SWITCH_RE.search(tail[head.end() :] if head.end() < len(tail) else tail)
-                names = [lit.group(1)] if lit else []
+                # Stop at the closing bracket of the array literal (or at the next comment, which
+                # begins the following item), so a short const never reads its neighbour's names.
+                rest = tail[head.end() :] if head.end() < len(tail) else ""
+                cut = len(rest)
+                for stop in ("]", "///"):
+                    at = rest.find(stop)
+                    if at != -1:
+                        cut = min(cut, at)
+                rest = rest[:cut]
+                names = [m.group(1) for m in SWITCH_RE.finditer(rest)]
             else:
                 names = [m.group(1) for m in SWITCH_RE.finditer(line)]
             for name in names:

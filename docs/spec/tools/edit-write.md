@@ -24,6 +24,30 @@ Both `Edit` and `Write` **refuse to touch a file that has not been `Read` this s
 **Observed:** `Edit` on `g.txt` (not read) → this error; `Write` on an existing `existing-unread.txt`
 (not read) → the **same** error. A `Write` to a **new** file does **not** need a prior read (§3.1).
 
+### 1.1 What a read licenses (Jack-specific, not in the reference)
+
+The gate is on **what was shown**, not on the path (#780 note 44197). A whole-file `Read` licenses
+any later write of that file. A **ranged** `Read` (`offset`/`limit`, or a file cut by the 2,000-line
+default cap) licenses only the lines it displayed: an `Edit` whose `old_string` occurs anywhere
+outside the shown range takes the §1 refusal, because that is text the model has not been shown.
+
+- `Write` replaces the whole file, so **any** read of it licenses the write (a window included).
+- `Edit` with `replace_all` needs **every** occurrence inside a shown range.
+- An `old_string` that occurs nowhere is refused by §2.2, not by this gate.
+- A zero-line selection (an `offset` past the end) and an empty file are whole-file claims.
+- A needle ending in `\n` occupies the line that newline TERMINATES, not the one after it — so
+  editing a window's last line is licensed, which a naive newline count would refuse.
+- A successful `Edit` **moves the record with the text**: shown ranges after the change shift by the
+  line delta, and the rewritten text licenses its own new range. Without that the first successful
+  edit would be what makes the second one refuse, re-opening the re-read loop one edit later.
+- The refusal is the byte-pinned §1 string, unchanged; `--debug` logs the match's line(s) and the
+  shown ranges.
+
+The ledger is **session-scoped**: a rebuilt tool set (a spawned child, `/resume`, a
+re-registration) rejoins it instead of starting empty, so a rebuild — like a transcript fold —
+cannot turn a file the session just read back into an unread one. A fresh **process** still starts
+empty, which §6 below relies on.
+
 ---
 
 ## 2. Edit

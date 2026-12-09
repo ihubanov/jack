@@ -287,6 +287,10 @@ pub struct SessionPeer {
     /// The socket node this session bound, shared with every clone: the signal path arms a clone
     /// BEFORE `bind` (#329), so the inode has to be published through a cell all clones see.
     socket_identity: Arc<OnceLock<SocketIdentity>>,
+    /// #876: the session's inbound inbox state. When set, an arriving message is recorded as its
+    /// own item and the **receipt goes back from here** — code acknowledges, the model is not
+    /// asked to. `None` leaves the receive path exactly as it was.
+    peer_inbox: Option<jack_core::peer_inbox::PeerInboxState>,
 }
 
 impl SessionPeer {
@@ -310,7 +314,19 @@ impl SessionPeer {
                 .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid)),
             registry_path: entry_path(config_home, pid),
             socket_identity: Arc::new(OnceLock::new()),
+            peer_inbox: None,
         }
+    }
+
+    /// #876: record arrivals into `inbox` and write each sender its delivery receipt from here.
+    ///
+    /// The receipt is code's job, not the model's: an arriving message is acked on the socket it
+    /// came from the moment the listener has it, so "did it land" is answered without spending a
+    /// model turn — the loop this replaces was the model re-sending because it could not tell.
+    #[must_use]
+    pub fn with_peer_inbox(mut self, inbox: jack_core::peer_inbox::PeerInboxState) -> Self {
+        self.peer_inbox = Some(inbox);
+        self
     }
 
     /// Bind the inbox at [`SessionPeer::paths`]'s socket path, start serving it, and write
@@ -372,10 +388,51 @@ impl SessionPeer {
         // Windows `serve` that returns without serving — is what keeps that refusal honest: a
         // stub would report a served inbox on a host where none can exist.
         #[cfg(unix)]
-        inbox.serve(move |frame| {
-            on_message(frame);
-            Frame::delivered()
-        });
+        {
+            // #876: the item is recorded and its receipt written BEFORE `on_message`, because the
+            // receipt answers the SENDER's question ("did it land") and must not wait on — or be
+            // lost to — anything the journal step does. Code acks; the model is no longer asked
+            // to, and cannot forget to.
+            let peer_inbox = self.peer_inbox.clone();
+            inbox.serve(move |frame| {
+                if let Some(inbox_state) = &peer_inbox {
+                    let Frame::Message {
+                        from,
+                        text,
+                        reply_to,
+                        ..
+                    } = &frame
+                    else {
+                        return Frame::unrecognised();
+                    };
+                    let socket = jack_peer::client::socket_path(reply_to).to_owned();
+                    let item = inbox_state.record(from, &socket, text);
+                    // The receipt names the item's own state and item count, so a sender learns
+                    // both that it arrived and how it was taken — the "queued, not yet read"
+                    // gap of #844 was a sender unable to tell delivery from silence.
+                    let receipt = Frame::receipt(format!(
+                        "received as item {} at {} ({} item{}); state=receipted",
+                        item.id,
+                        item.arrived,
+                        item.items.len(),
+                        if item.items.len() == 1 { "" } else { "s" }
+                    ));
+                    let sent = std::thread::spawn({
+                        let socket = socket.clone();
+                        let receipt = receipt.clone();
+                        move || {
+                            let _ = jack_peer::client::send(&socket, &receipt);
+                        }
+                    });
+                    inbox_state.mark_receipted(item.id);
+                    // Join so the ack is on the wire before this connection closes; the peer's
+                    // own read of it must not race the close. Bounded by that socket alone.
+                    let _ = sent.join();
+                }
+                on_message(frame);
+                Frame::delivered()
+            });
+        }
         // No serve call consumes the callback on the refusing targets. The `?` above returns
         // before this point at runtime; this keeps the parameter used so `-D warnings` stays
         // clean.

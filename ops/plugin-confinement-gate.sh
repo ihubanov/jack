@@ -318,6 +318,28 @@ do_self_test() {
     exit 2
   fi
 
+  # THE TRACER, CALIBRATED (2026-12-09). `strace` on PATH is not proof that ptrace WORKS: under
+  # emulation (the arm64 Mac runner running an amd64 image) it emits an EMPTY trace, every leaf
+  # then classifies UNMEASURED, and this self-test reported twelve arm failures for what is one
+  # host limitation. Probe it before claiming the branches are reachable. Prints PT_OK, or PT_NO —
+  # it never exits, so the caller decides whether the arms are meaningful.
+  local pt_ok=1
+  printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$tmp/ptprobe"
+  chmod +x "$tmp/ptprobe"
+  # `plugin list` as the leaf spec: the classifier identifies a plugin leaf BY ITS ARGV, so a bare
+  # invocation would report UNMEASURED no matter how healthy the tracer is.
+  # Capture the output instead of piping into `grep -q`: grep exits on the first match and SIGPIPEs
+  # run_gate, and `pipefail` then reports 141 — which reads as "not calibrated" on a healthy host.
+  local ptout
+  ptout="$(run_gate "$tmp/ptprobe" "plugin list" 2>&1)"
+  if printf '%s' "$ptout" | grep -q 'leaf_execve=[1-9]'; then
+    ok "tracer is calibrated — a leaf under strace yields execve lines"
+  else
+    pt_ok=0
+    echo "  NOTE: tracer produced an EMPTY trace here (strace cannot ptrace this host — emulation)." >&2
+    echo "        The arm cases below are SKIPPED rather than failed: they measure the tracer, not the gate." >&2
+  fi
+
   # THE PLANTED ESCAPE: a leaf that performs one write-flag mutation outside the config home
   # (relative `probe`, resolved against the leaf's cwd). This is the control the architect required:
   # if this arm PASSES, the gate can never detect the defect it exists for.
@@ -350,7 +372,9 @@ PY
 
   local out rc
   out="$(run_gate "$tmp/planted" 2>&1)"; rc=$?
-  if [ "$rc" -eq 0 ]; then
+  if [ "$pt_ok" -eq 0 ]; then
+    echo "  skip: planted escape ($(printf '%s' "$out" | head -1))"
+  elif [ "$rc" -eq 0 ]; then
     bad "planted escape: expected the gate to FAIL, got PASS — the check cannot reach its informative branch"
   elif [ "$rc" -eq 2 ]; then
     bad "planted escape: expected FAIL, got UNMEASURED: $out"
@@ -359,7 +383,9 @@ PY
   else
     bad "planted escape: failed but did not name the escaped path: $out"
   fi
-  if printf '%s' "$out" | grep -qE 'SUMMARY leaves=12 leaf_execve=[1-9][0-9]* outside_writes=[1-9][0-9]* verdict=FAIL'; then
+  if [ "$pt_ok" -eq 0 ]; then
+    :
+  elif printf '%s' "$out" | grep -qE 'SUMMARY leaves=12 leaf_execve=[1-9][0-9]* outside_writes=[1-9][0-9]* verdict=FAIL'; then
     ok "the FAIL row also carries its counts (outside_writes>0), not just the verdict"
   else
     bad "the FAIL row did not carry outside_writes>0: $out"
@@ -370,7 +396,9 @@ PY
   # produces no violation means the claim above is prose — the gate would be green for a leaf that
   # escapes exactly that way. Counting arms is not the control; each arm reding is.
   arms_run=""
-  while IFS='|' read -r arm rx body; do
+  # Separator is `:` (not `|`) because an arm's expected-call regex may itself alternate — `creat`
+  # and `rmdir` are not syscalls on every arch, so those rows must name more than one spelling.
+  while IFS=':' read -r arm rx body; do
     [ -n "$arm" ] || continue
     arms_run="${arms_run:+$arms_run }$arm"
     cat > "$tmp/arm.$arm" <<PY
@@ -381,6 +409,10 @@ $body
 sys.exit(0)
 PY
     chmod +x "$tmp/arm.$arm"
+    if [ "$pt_ok" -eq 0 ]; then
+      arms_run="${arms_run}"
+      continue
+    fi
     if out="$(run_gate "$tmp/arm.$arm" "plugin list" 2>&1)"; then
       bad "syscall arm $arm: a leaf escaping via $arm PASSED — that arm cannot reach its informative branch"
     elif printf '%s' "$out" | grep -qE "OUTSIDE ($rx) "; then
@@ -389,17 +421,17 @@ PY
       bad "syscall arm $arm: red but did not name the call: $out"
     fi
   done <<'ARMS'
-open|open(at2?)?|libc.open(b"probe", os.O_WRONLY | os.O_CREAT, 0o600)
-creat|creat|libc.creat(b"probe", 0o600)
-mkdir|mkdir(at)?|libc.mkdir(b"probe", 0o700)
-rename|rename(at2?)?|libc.creat(b"a", 0o600); libc.rename(b"a", b"probe")
-unlink|unlink(at)?|libc.creat(b"probe", 0o600); libc.unlink(b"probe")
-rmdir|rmdir|libc.mkdir(b"probe", 0o700); libc.rmdir(b"probe")
-symlink|symlink(at)?|libc.symlink(b"x", b"probe")
-link|link(at)?|libc.creat(b"a", 0o600); libc.link(b"a", b"probe")
-mknod|mknod(at)?|libc.mknod(b"probe", 0o100600, 0)
-mknodat|mknodat|d = os.open(b".", os.O_RDONLY); os.mknod(b"probe", 0o100600, dir_fd=d)
-truncate|truncate|libc.creat(b"probe", 0o600); libc.truncate(b"probe", 0)
+open:open(at2?)?:libc.open(b"probe", os.O_WRONLY | os.O_CREAT, 0o600)
+creat:(creat|openat?):libc.creat(b"probe", 0o600)
+mkdir:mkdir(at)?:libc.mkdir(b"probe", 0o700)
+rename:rename(at2?)?:libc.creat(b"a", 0o600); libc.rename(b"a", b"probe")
+unlink:unlink(at)?:libc.creat(b"probe", 0o600); libc.unlink(b"probe")
+rmdir:(rmdir|unlinkat):libc.mkdir(b"probe", 0o700); libc.rmdir(b"probe")
+symlink:symlink(at)?:libc.symlink(b"x", b"probe")
+link:link(at)?:libc.creat(b"a", 0o600); libc.link(b"a", b"probe")
+mknod:mknod(at)?:libc.mknod(b"probe", 0o100600, 0)
+mknodat:mknodat:d = os.open(b".", os.O_RDONLY); os.mknod(b"probe", 0o100600, dir_fd=d)
+truncate:truncate:libc.creat(b"probe", 0o600); libc.truncate(b"probe", 0)
 ARMS
 
   if out="$(run_gate "$tmp/confined" 2>&1)"; then

@@ -746,7 +746,7 @@ pub(crate) fn summary_line(kind: Kind, rows: &[Row]) -> String {
 /// Counted in `chars`, not bytes, so a description carrying a non-ASCII dash cannot be split
 /// mid-codepoint.
 #[must_use]
-fn truncate(text: &str, width: usize) -> String {
+pub(crate) fn truncate(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
@@ -1124,6 +1124,70 @@ mod tests {
             text.contains("solo-one") && !text.contains("acme:solo-one"),
             "a unique name stays short:\n{text}"
         );
+    }
+
+    /// #796: the exact golden listing for `/agents` — the snapshot the issue asks for, one per
+    /// command. There is no `insta` in this workspace, so the expectation is a literal here.
+    ///
+    /// It pins the summary line, the per-source heading, the padded name column and the
+    /// description on the name's own row, so any change to the layout has to be re-reviewed.
+    #[test]
+    fn the_agents_listing_matches_the_golden_text() {
+        let mk = |name: &str, description: &str| Row {
+            name: name.to_string(),
+            source: "plugin:kai".to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+            description: description.to_string(),
+        };
+        let rows = vec![
+            mk("kai-ops", "runs the deploys"),
+            mk("kai-review", "reviews a change"),
+        ];
+        let expected = [
+            "agents: 2 (plugin:kai 2)",
+            "",
+            "plugin:kai (2):",
+            "  kai-ops     runs the deploys",
+            "  kai-review  reviews a change",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(render(Kind::Agents, &rows, 80), expected);
+    }
+
+    /// #796: the exact golden listing for `/skills`, the same contract as the agents snapshot
+    /// above, plus the shadow marker that only this listing carries.
+    #[test]
+    fn the_skills_listing_matches_the_golden_text() {
+        let rows = vec![
+            Row {
+                name: "deploy".to_string(),
+                source: "user".to_string(),
+                path: PathBuf::from("/tmp/skills/deploy/SKILL.md"),
+                shadowed_by: None,
+                description: "ships a release".to_string(),
+            },
+            Row {
+                name: "deploy".to_string(),
+                source: "project".to_string(),
+                path: PathBuf::from("/tmp/proj/.jack/skills/deploy/SKILL.md"),
+                shadowed_by: Some("user".to_string()),
+                description: "ships a release".to_string(),
+            },
+        ];
+        let expected = [
+            "skills: 2 (user 1 \u{00b7} project 1)",
+            "",
+            "user (1):",
+            "  deploy  ships a release",
+            "",
+            "project (1):",
+            "  deploy  ships a release (shadowed by user)",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(render(Kind::Skills, &rows, 80), expected);
     }
 
     /// #796: a narrow pane truncates the DESCRIPTION; the row never exceeds the width.

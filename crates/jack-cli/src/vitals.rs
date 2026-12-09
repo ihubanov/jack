@@ -421,7 +421,7 @@ pub struct Check {
 }
 
 impl Check {
-    fn pass(expectation: Expectation, evidence: impl Into<String>) -> Self {
+    pub(crate) fn pass(expectation: Expectation, evidence: impl Into<String>) -> Self {
         Self {
             expectation,
             level: Level::Pass,
@@ -439,7 +439,7 @@ impl Check {
         }
     }
 
-    fn fail(expectation: Expectation, evidence: impl Into<String>) -> Self {
+    pub(crate) fn fail(expectation: Expectation, evidence: impl Into<String>) -> Self {
         Self {
             expectation,
             level: Level::Fail,
@@ -448,7 +448,7 @@ impl Check {
         }
     }
 
-    fn skip(expectation: Expectation, why: impl Into<String>) -> Self {
+    pub(crate) fn skip(expectation: Expectation, why: impl Into<String>) -> Self {
         Self {
             expectation,
             level: Level::Skip,
@@ -585,6 +585,131 @@ pub fn render_lines(checks: &[Check]) -> Vec<String> {
                 .collect::<Vec<String>>()
         })
         .collect()
+}
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The widest the CHECK column may grow. An expectation id is a short slug; a longer one is
+/// truncated rather than pushing the detail column off the row.
+const CHECK_COLUMN_MAX: usize = 30;
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The width of the LEVEL column: the longest label (`FAIL`/`SKIP`/`WARN`/`PASS`, four) plus two
+/// spaces of separator, so neither a label nor the `LEVEL` heading can weld onto the CHECK column.
+const LEVEL_COLUMN: usize = 6;
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The order the summary count line lists its levels in: the things needing attention first.
+const SUMMARY_COUNTS: [Level; 4] = [Level::Fail, Level::Warn, Level::Skip, Level::Pass];
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// `text` padded on the right to `width`, so the column after it starts at a fixed offset.
+fn pad_to(text: &str, width: usize) -> String {
+    let mut out = text.to_string();
+    out.push_str(&" ".repeat(width.saturating_sub(text.chars().count())));
+    out
+}
+
+/// The report as a **table**: a count line, a column-heading row, then one row per check.
+///
+/// #796: `/vitals` was emitted as a one-row `Notice`, which welds every `\n` into a space
+/// (#186/#685), so the report arrived as a single wrapped paragraph with the levels jumbled in
+/// among the evidence. A block notice keeps the newlines, but a block alone is not enough — these
+/// rows are COLUMNS, so they are laid out against `width` and a long evidence string is cut with
+/// an ellipsis instead of wrapping back over the row above it.
+///
+/// The columns are named for a reader meeting the report cold: `LEVEL` says how much to care,
+/// `CHECK` names the expectation, `DETAIL` is what actually happened.
+#[must_use]
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+pub fn render_table(checks: &[Check], width: usize) -> String {
+    let mut out = format!("vitals: {} check(s)", checks.len());
+    let counts: Vec<String> = SUMMARY_COUNTS
+        .iter()
+        .filter_map(|level| {
+            let n = checks.iter().filter(|c| c.level == *level).count();
+            (n > 0).then(|| format!("{} {n}", level.label()))
+        })
+        .collect();
+    if !counts.is_empty() {
+        out.push_str(&format!(" ({})", counts.join(" \u{00b7} ")));
+    }
+    out.push('\n');
+
+    if checks.is_empty() {
+        out.push_str("\nno checks ran\n");
+        return out;
+    }
+
+    // One width for the whole CHECK column so the detail column lines up; at least one cell, so a
+    // one-letter id still gets its separator.
+    let check_col = checks
+        .iter()
+        .map(|check| check.expectation.id().chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(1, CHECK_COLUMN_MAX);
+    // `width` is the budget for a ROW, and every row is indented by two.
+    let budget = width.saturating_sub(2);
+    // The fixed left columns: the level (4-wide labels plus its separator), the check cell, and
+    // the separator before the detail.
+    let left = LEVEL_COLUMN + check_col + 2;
+
+    let mut heading = "  ".to_string();
+    heading.push_str(&pad_to("LEVEL", LEVEL_COLUMN));
+    heading.push_str(&pad_to("CHECK", check_col));
+    heading.push_str("  DETAIL");
+    out.push_str(heading.trim_end());
+    out.push('\n');
+
+    for check in checks {
+        let level = check.level;
+        let id = check.expectation.id();
+        let mut row = format!("  {:<width$}", level.label(), width = LEVEL_COLUMN);
+        row.push_str(&crate::assets::truncate(id, check_col));
+        row.push_str(&" ".repeat(check_col.saturating_sub(id.chars().count().min(check_col))));
+        row.push_str("  ");
+        // A PASS carries no evidence worth a column — the id IS the finding — so the cell stays
+        // empty rather than repeating the id back.
+        let detail = match level {
+            Level::Pass => String::new(),
+            Level::Skip => format!("not checked: {}", check.evidence),
+            Level::Warn | Level::Fail => check.evidence.clone(),
+        };
+        let detail_budget = budget.saturating_sub(left);
+        if detail_budget > 0 {
+            row.push_str(&crate::assets::truncate(&detail, detail_budget));
+        }
+        out.push_str(row.trim_end());
+        out.push('\n');
+        // A fix is a second row under its check, aligned past the columns: a remedy is longer than
+        // the DETAIL cell can hold, so it must not share that cell's remaining width.
+        if matches!(level, Level::Warn | Level::Fail) {
+            if let Some(fix) = check.fix_line() {
+                let fix_budget = budget.saturating_sub(left);
+                if fix_budget > 0 {
+                    out.push_str(&" ".repeat(2 + left));
+                    out.push_str(&crate::assets::truncate(&format!("fix: {fix}"), fix_budget));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The exit code for a set of results: non-zero iff something FAILed.
@@ -3037,6 +3162,18 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn check_pass(expectation: Expectation, evidence: impl Into<String>) -> Check {
+        Check::pass(expectation, evidence)
+    }
+
+    fn check_fail(expectation: Expectation, evidence: impl Into<String>) -> Check {
+        Check::fail(expectation, evidence)
+    }
+
+    fn check_skip(expectation: Expectation, why: impl Into<String>) -> Check {
+        Check::skip(expectation, why)
+    }
+
     /// #864: with the local judge switched off this check must not probe. Probing loads the model
     /// to answer, so on a GPU-less host it is a CPU load the operator has already declined.
     ///
@@ -4180,6 +4317,134 @@ mod tests {
         let check = ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::default());
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::CeilingsClearRoute);
+    }
+
+    /// #796: the report is a TABLE. The golden rows below are the whole contract: a named
+    /// LEVEL/CHECK/DETAIL heading, one row per check, PASS rows carrying no detail, and the fix
+    /// on its own aligned row. A one-row `Notice` (the defect) would have welded all of this into
+    /// a single wrapped paragraph.
+    #[test]
+    fn the_report_renders_as_a_named_table_one_row_per_check() {
+        let checks = vec![
+            check_pass(Expectation::NodeReachable, "answered in 3 ms"),
+            check_fail(
+                Expectation::GateVerdictSource,
+                "a gate cite cannot be resolved",
+            )
+            .with_fix("re-run the cited gate"),
+            check_skip(
+                Expectation::ManagedJudgeAnswers,
+                "JACK_GATE_LOCAL_JUDGE=off",
+            ),
+        ];
+        let text = render_table(&checks, 100);
+        let lines: Vec<&str> = text.lines().collect();
+
+        // The heading names all three columns, in order.
+        let head = lines
+            .iter()
+            .find(|line| line.contains("LEVEL"))
+            .unwrap_or_else(|| panic!("the table has no heading row:\n{text}"));
+        let level_at = head.find("LEVEL").unwrap();
+        let check_at = head.find("CHECK").unwrap();
+        let detail_at = head.find("DETAIL").unwrap();
+        assert!(
+            level_at < check_at && check_at < detail_at,
+            "the columns are named left to right: {head:?}"
+        );
+
+        // ONE ROW PER CHECK: each expectation id appears on exactly one row.
+        for id in [
+            Expectation::NodeReachable.id(),
+            Expectation::GateVerdictSource.id(),
+            Expectation::ManagedJudgeAnswers.id(),
+        ] {
+            let rows = lines.iter().filter(|line| line.contains(id)).count();
+            assert_eq!(rows, 1, "`{id}` must occupy one row:\n{text}");
+        }
+
+        // A PASS row is the level and the id, with no evidence repeated back.
+        let pass_row = lines
+            .iter()
+            .find(|l| l.trim_start().starts_with("PASS "))
+            .unwrap_or_else(|| panic!("the PASS has a row:\n{text}"));
+        assert!(
+            !pass_row.contains("answered in 3 ms"),
+            "a PASS row carries no detail: {pass_row:?}"
+        );
+
+        // A FAIL carries its evidence, and its fix is a separate aligned row under it.
+        // The summary line also carries `FAIL`, so the ROW is matched on its own level column.
+        let fail_row = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("FAIL "))
+            .unwrap_or_else(|| panic!("the FAIL has a row:\n{text}"));
+        assert!(
+            lines[fail_row].contains("a gate cite cannot be resolved"),
+            "the FAIL row carries the evidence: {:?}",
+            lines[fail_row]
+        );
+        let fix_row = lines
+            .iter()
+            .find(|l| l.contains("fix: re-run the cited gate"))
+            .unwrap_or_else(|| panic!("the fix has its own row:\n{text}"));
+        assert!(
+            fix_row.starts_with("       "),
+            "the fix row is indented past the columns: {fix_row:?}"
+        );
+    }
+
+    /// #796: a narrow pane truncates the DETAIL cell with an ellipsis; no row overruns the width.
+    #[test]
+    fn a_narrow_pane_truncates_the_detail_and_keeps_the_row_inside_it() {
+        let checks = vec![check_fail(Expectation::GateVerdictSource, "a".repeat(300))];
+        let text = render_table(&checks, 60);
+        let row = text
+            .lines()
+            .find(|line| line.contains(Expectation::GateVerdictSource.id()))
+            .unwrap_or_else(|| panic!("the row is rendered:\n{text}"));
+        assert!(row.contains('\u{2026}'), "the detail is cut: {row:?}");
+        for line in text.lines() {
+            assert!(
+                line.trim_end().chars().count() <= 60,
+                "a row overruns the 60-column pane ({} chars): {line:?}",
+                line.trim_end().chars().count()
+            );
+        }
+    }
+
+    /// #796: an empty run still says so rather than printing a bare heading.
+    #[test]
+    fn an_empty_report_says_no_checks_ran() {
+        let text = render_table(&[], 80);
+        assert!(text.contains("0 check(s)"), "{text}");
+        assert!(text.contains("no checks ran"), "{text}");
+    }
+
+    /// #796: the exact golden render, so any change to the table's shape has to be re-reviewed.
+    ///
+    /// This is the snapshot the issue asks for: the whole text of a small report, compared
+    /// literally. There is no `insta` in this workspace, so the expectation lives here rather
+    /// than in a `.snap` file. It pins the column order, the empty PASS detail cell, and the fix
+    /// row's alignment.
+    ///
+    /// The lines are joined rather than written as one continued literal: `\\`+newline trims the
+    /// next line's leading spaces, which is exactly the column alignment this pins.
+    #[test]
+    fn the_rendered_table_matches_the_golden_text() {
+        let checks = vec![
+            check_pass(Expectation::NodeReachable, "answered"),
+            check_fail(Expectation::GateVerdictSource, "unresolved cite").with_fix("re-run it"),
+        ];
+        let expected = [
+            "vitals: 2 check(s) (FAIL 1 · PASS 1)",
+            "  LEVEL CHECK                DETAIL",
+            "  PASS  node-reachable",
+            "  FAIL  gate-verdict-source  unresolved cite",
+            "                             fix: re-run it",
+        ]
+        .join("\n");
+        assert_eq!(render_table(&checks, 100), expected + "\n");
     }
 
     /// (2) An index that holds the ROWS but none of the vectors is the shape a rebuild-without-vec

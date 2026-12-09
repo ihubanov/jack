@@ -183,6 +183,10 @@ pub mod mem_ceiling;
 // #326: the ONE poison-recovery policy for locks on shared session state. Every acquisition
 // goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
 mod mutex;
+// #876: the inbound peer inbox — every delivered peer message becomes its own item with its own
+// identity and state (`new -> receipted -> answered`), so a mid-turn message is judged as separate
+// work instead of being tested against the turn's own goal and dismissed as a repeat of it.
+pub mod peer_inbox;
 pub mod prompt;
 // #381: the enforcement half of the "Stop, or keep watching" discipline — a deterministic
 // detector for a turn that ends by promising a resume nothing will wake it for.
@@ -295,6 +299,7 @@ pub(crate) mod test_support;
 pub mod verify;
 
 pub use agent::coalesce_user_prompts;
+pub use agent::is_harness_block;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
     EmptyTurn, NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunCounters, RunResult,

@@ -75,6 +75,17 @@ impl Frame {
         }
     }
 
+    /// A delivered acknowledgement carrying `reason` (#876) — the free-text half of the receipt
+    /// that names the item the message landed as, its arrival time and how many items it held.
+    /// `status` stays [`STATUS_DELIVERED`], so a peer that only reads the status is unaffected.
+    #[must_use]
+    pub fn receipt(reason: impl Into<String>) -> Self {
+        Frame::Receipt {
+            status: STATUS_DELIVERED.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
     /// The error acknowledgement for an unknown/incomplete frame.
     #[must_use]
     pub fn unrecognised() -> Self {

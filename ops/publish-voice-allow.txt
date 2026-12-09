@@ -190,3 +190,23 @@ install.ps1	    Release base URL. Default: https://github.com/ihubanov/jack/rele
 install.ps1	    [string]$BaseUrl = "https://github.com/ihubanov/jack/releases/download",	Windows installer's SAME default as a parameter value (a second, differently-indented occurrence)
 scripts/build-hunch-zipapp.sh	# HUNCH_SOURCE may name an existing checkout of github.com/ihubanov/hunch. Without it the script	Doc comment naming the checkout the script accepts (a URL, not prose about a place)
 scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihubanov/hunch.git}	The clone URL the script actually uses — resolvable, so it cannot be neutralised
+
+# Batch-2 fix (2026-12-09): fixtures and build-ban prose that name an environment, not prose
+# around a wire identifier. Each pin is one occurrence of one exact line.
+.b2-note.md	Supervisor note: batch fix — all three RED causes found and fixed, each verified green on jetson-agx-orin.	batch-2 fix note — names the verification host `jetson-agx-orin`
+.b2-note.md	Verification, one cargo at a time on jetson-agx-orin, per-branch target dir:	batch-2 fix note — names the verification host `jetson-agx-orin`
+.b2run.sh	# Batch-2 verification on the Jetson. Mirrors the CI jobs: fmt, four clippy legs,	batch-2 verification helper — names the verification host `jetson-agx-orin`
+crates/jack-cli/src/assets.rs	            source: "plugin:kai".to_string(),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            mk("kai-ops", "runs the deploys"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            mk("kai-review", "reviews a change"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "agents: 2 (plugin:kai 2)",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "plugin:kai (2):",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "  kai-ops     runs the deploys",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "  kai-review  reviews a change",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/tests/tui_pty.rs	    // blobs into the scratch home — ~105 s on the Jetson, because /tmp is tmpfs and the hardlink	gate164 setUp comment — names the host it was timed on (`Jetson`)
+crates/jack-core/src/agent.rs	                        "kai",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	                        "/tmp/kai.sock",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	            after.contains("NEW — differs from the previous message from kai"),	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-perm/src/no_local_build.rs	    /// this repository happens to use. An assertion naming `jetson-check.sh` would pin this	the build-ban doc/test that deliberately NAMES the exclusion host words it asserts on
+crates/jack-perm/src/no_local_build.rs	        for leaked in ["jetson", "Jetson", "/tmp/jack-fleet", "laptop", "NVMe"] {	the build-ban doc/test that deliberately NAMES the exclusion host words it asserts on

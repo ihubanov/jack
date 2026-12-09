@@ -1674,10 +1674,13 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// #513: a renderer whose composer starts INERT. The interactive launch calls this (via
-    /// [`TuiUi::crossterm`]) because its SAGE/hunch/tool setup runs before the key reader is
-    /// spawned; until [`TuiUi::set_input_live`] is called with `true` the frame must not look
-    /// ready to type into. A scripted/test renderer uses [`TuiUi::new`], which has no startup
-    /// window.
+    /// [`TuiUi::crossterm`]) because it paints its first frame before the key reader exists; until
+    /// [`TuiUi::set_input_live`] is called with `true` the frame must not look ready to type into.
+    /// A scripted/test renderer uses [`TuiUi::new`], which has no startup window.
+    ///
+    /// #881: only the frame BETWEEN those two calls is inert. The SAGE/hunch/MCP setup is no
+    /// longer inside it — the launch goes live first and does that work behind a usable composer,
+    /// so this window is the paint-to-reader gap alone and not the whole load.
     pub fn new_starting(backend: B) -> Self {
         Self::build(backend, false, true)
     }

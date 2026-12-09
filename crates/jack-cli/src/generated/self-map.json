@@ -572,6 +572,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_NO_LOCAL_BUILDS",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_OUTPUT_STYLE",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
