@@ -261,6 +261,9 @@ small-gates:
       when: always
   script:
     - RESULTS="${TMPDIR:-/tmp}/combined-gates.results"; true > "$RESULTS"
+    # The runner's own arms are proved before any gate runs (#884): an MR-only gate must SKIP on a
+    # push and still run on an MR. Nothing below can report a skip that this never exercised.
+    - bash ops/combined-gates.sh --self-test
     - |
       bash ops/combined-gates.sh required licence-coherence <<'GATE'
       bash conformance/gates/licence-coherence/run.sh --self-test
@@ -376,14 +379,16 @@ small-gates:
       bash conformance/gates/system-prompt/run.sh --self-test
       bash conformance/gates/system-prompt/run.sh
       GATE
-    # The one present-day `allow_failure: true` member: advisory, so it cannot red the job.
+    # These two carry `required-on-mr`, NOT `required`: their pre-fold jobs were MR-ONLY, so on a
+    # main push their MR variables are unset and they red (ci-freshness) or pass vacuously
+    # (mr-closing-guard). They skip by design instead, and say so in `summary`.
     - |
-      bash ops/combined-gates.sh required ci-freshness <<'GATE'
+      bash ops/combined-gates.sh required-on-mr ci-freshness <<'GATE'
       bash ops/ci-freshness.sh --self-test
       bash ops/ci-freshness.sh
       GATE
     - |
-      bash ops/combined-gates.sh required mr-closing-guard <<'GATE'
+      bash ops/combined-gates.sh required-on-mr mr-closing-guard <<'GATE'
       bash ops/mr-closing-guard.sh --self-test
       bash ops/mr-closing-guard.sh
       GATE
