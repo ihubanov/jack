@@ -50,56 +50,74 @@ shift
 if [ "$MODE" = "--self-test" ]; then
     st=0
     bad() { echo "SELF-TEST FAIL: $*" >&2; st=1; }
-    RED_BODY='echo boom >&2; false'
-    GREEN_BODY='true'
-    # Each case gets its OWN results file: reusing one leaks a previous case's FAIL into the next
-    # summary, which is exactly how the first draft of this self-test reported a false failure.
+    # The arms are driven from a `bash -e` script, exactly as the JOB runs them, and the script's
+    # own exit status is read back. Both matter: the job executes under `set -e`, so a member that
+    # exits non-zero for the WRONG reason aborts the job before `summary` and reds the pipeline.
+    # Driving the arms without `-e` and only grepping the text (the first draft) could not see
+    # that: mutant `exit 1` on the skip still PASSED, while under `-e` it re-broke main (#884).
+    RED='echo boom >&2; false'
+    GREEN='true'
+    # Case dir + a helper that runs a case script with the job's shell options and returns its rc.
     case_dir() { C="$(mktemp -d)"; }
     cleanup() { rm -rf "$C"; }
+    job() {  # job <script> <outfile> [source]
+        local f="$1" out="$2" src="${3:-push}"
+        TMPDIR="$C" CI_PIPELINE_SOURCE="$src" bash -euo pipefail "$f" >"$out" 2>&1
+    }
 
-    # (a) on an MR it runs and its red VOTES.
+    # (a) on an MR the gate RUNS, its red votes, and summary NAMES it.
     case_dir
-    TMPDIR="$C" CI_PIPELINE_SOURCE=merge_request_event bash "$0" required-on-mr ci-freshness >"$C/a.out" 2>&1 <<<"$RED_BODY"
+    { printf '%s\n' "bash '$PWD/$0' required-on-mr ci-freshness <<'GATE'" "$RED" 'GATE'
+      printf '%s\n' "bash '$PWD/$0' summary"; } >"$C/a.sh"
+    job "$C/a.sh" "$C/a.out" merge_request_event; rc=$?
+    [ "$rc" -eq 1 ] || bad "an MR red did not red the job (rc $rc, expected 1)"
     grep -q "FAIL ci-freshness" "$C/a.out" || bad "an MR-only gate did not run and RED on an MR pipeline"
-    TMPDIR="$C" CI_PIPELINE_SOURCE=merge_request_event bash "$0" summary >"$C/a.sum" 2>&1
-    [ $? -eq 1 ] || bad "the MR red did not vote on the job verdict"
-    grep -q "FAILED: ci-freshness" "$C/a.sum" || bad "summary did not NAME the failed gate"
+    grep -q "FAILED: ci-freshness" "$C/a.out" || bad "summary did not NAME the failed gate"
     cleanup
 
-    # (b) on a push it skips, does not vote, and is still reported. A passing sibling gate keeps the
-    # pipeline non-vacuous, so this isolates the skip from case (c).
+    # (b) on a push the gate SKIPs, ITS OWN rc IS 0, it does not vote, and it is still reported.
+    # The rc assertion is the point of this case: under `-e` a skip that exited 1 would abort here.
     case_dir
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" required-on-mr ci-freshness >"$C/b.out" 2>&1 <<<"$RED_BODY"
-    grep -q "SKIP ci-freshness" "$C/b.out" || bad "an MR-only gate did not SKIP on a push pipeline"
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" required mr-closing-guard >"$C/b2.out" 2>&1 <<<"$GREEN_BODY"
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" summary >"$C/b.sum" 2>&1
-    [ $? -eq 0 ] || bad "summary failed on a push pipeline whose only failing gate was a skipped MR-only one"
-    grep -q "SKIPPED BY DESIGN: ci-freshness" "$C/b.sum" || bad "the skip was not reported as by design"
-    grep -q "1 gate(s) ran" "$C/b.sum" || bad "the skip was counted as a gate that ran (only the sibling should count)"
+    { printf '%s\n' "bash '$PWD/$0' required-on-mr ci-freshness <<'GATE'" "$RED" 'GATE'; } >"$C/b0.sh"
+    job "$C/b0.sh" "$C/b0.out"; rc=$?
+    [ "$rc" -eq 0 ] || bad "the skip itself exited $rc — under the job's -e that aborts before summary"
+    grep -q "SKIP ci-freshness" "$C/b0.out" || bad "an MR-only gate did not SKIP on a push pipeline"
+    # And the whole job, under -e, with a passing sibling so the pipeline is not vacuous.
+    { printf '%s\n' "bash '$PWD/$0' required-on-mr ci-freshness <<'GATE'" "$RED" 'GATE'
+      printf '%s\n' "bash '$PWD/$0' required mr-closing-guard <<'GATE'" "$GREEN" 'GATE'
+      printf '%s\n' "bash '$PWD/$0' summary"; } >"$C/b.sh"
+    job "$C/b.sh" "$C/b.out"; rc=$?
+    [ "$rc" -eq 0 ] || bad "the push job did not stay green with a skipped MR-only gate (rc $rc)"
+    grep -q "SKIPPED BY DESIGN: ci-freshness" "$C/b.out" || bad "the skip was not reported as by design"
+    grep -q "1 gate(s) ran" "$C/b.out" || bad "the skip was counted as a gate that ran (only the sibling should)"
     cleanup
 
-    # (c) all-skip is still refused as vacuous.
+    # (c) an all-skip pipeline is still refused as vacuous — by `summary`, not by an abort.
     case_dir
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" required-on-mr ci-freshness >"$C/c.out" 2>&1 <<<"$GREEN_BODY"
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" summary >"$C/c.sum" 2>&1
-    [ $? -eq 1 ] || bad "an all-skip pipeline was not refused as vacuous"
-    grep -q "zero gates" "$C/c.sum" || bad "the vacuous refusal did not name zero gates"
+    { printf '%s\n' "bash '$PWD/$0' required-on-mr ci-freshness <<'GATE'" "$GREEN" 'GATE'
+      printf '%s\n' "bash '$PWD/$0' summary"; } >"$C/c.sh"
+    job "$C/c.sh" "$C/c.out"; rc=$?
+    [ "$rc" -eq 1 ] || bad "an all-skip pipeline was not refused (rc $rc, expected 1)"
+    grep -q "zero gates" "$C/c.out" || bad "the vacuous refusal did not name zero gates (an abort is not the refusal)"
     cleanup
 
-    # (d) plain `required` still runs and REDs on a push (no skip).
+    # (d) plain `required` is unchanged: it still runs and REDs on a push.
     case_dir
-    TMPDIR="$C" CI_PIPELINE_SOURCE=push bash "$0" required licence-coherence >"$C/d.out" 2>&1 <<<"$RED_BODY"
+    { printf '%s\n' "bash '$PWD/$0' required licence-coherence <<'GATE'" "$RED" 'GATE'; } >"$C/d.sh"
+    job "$C/d.sh" "$C/d.out"; rc=$?
+    [ "$rc" -eq 0 ] || bad "a plain required gate's FAIL leaked as an abort instead of reaching summary"
     grep -q "FAIL licence-coherence" "$C/d.out" || bad "plain `required` was skipped on a push"
     cleanup
 
-    # (e) `advisory` still WARNs rather than FAILs.
+    # (e) `advisory` is unchanged: it WARNs rather than FAILs.
     case_dir
-    TMPDIR="$C" bash "$0" advisory m8-clean-container-gate-selftest >"$C/e.out" 2>&1 <<<"$RED_BODY"
+    { printf '%s\n' "bash '$PWD/$0' advisory m8-clean-container-gate-selftest <<'GATE'" "$RED" 'GATE'; } >"$C/e.sh"
+    job "$C/e.sh" "$C/e.out"
     grep -q "WARN m8-clean-container-gate-selftest" "$C/e.out" || bad "`advisory` stopped WARNing"
     cleanup
 
     [ "$st" -eq 0 ] || { echo "SELF-TEST FAIL" >&2; exit 1; }
-    echo "SELF-TEST PASS: an MR-only gate RUNS and REDs on an MR, SKIPs and is still reported on a push, and both older arms are untouched."
+    echo "SELF-TEST PASS: under the job's -e an MR-only gate SKIPs with rc 0 on a push and still RUNS and REDs on an MR; plain required and advisory are untouched."
     exit 0
 fi
 
