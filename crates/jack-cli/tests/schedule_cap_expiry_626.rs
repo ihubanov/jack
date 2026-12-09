@@ -287,15 +287,15 @@ fn an_owned_row_is_held_for_another_session_and_fired_for_its_owner() {
 
     let added = schedule_as(
         &home,
-        Some("3T-download"),
+        Some("x-downloads"),
         serde_json::json!({"action": "add", "prompt": "check the download", "everyMinutes": 1}),
     );
     assert_eq!(added["status"], "ok", "{added}");
-    assert_eq!(added["data"]["owner"], "3T-download", "{added}");
+    assert_eq!(added["data"]["owner"], "x-downloads", "{added}");
     let id = id_of(&added);
 
     // Readable in the record: the owner is durable, not a call-local detail.
-    assert_eq!(store(&home)["schedules"][0]["owner_session"], "3T-download");
+    assert_eq!(store(&home)["schedules"][0]["owner_session"], "x-downloads");
     let listed = schedule(&home, serde_json::json!({"action": "list"}));
     assert!(
         listed["content"].as_str().unwrap().contains("owner"),
@@ -317,7 +317,7 @@ fn an_owned_row_is_held_for_another_session_and_fired_for_its_owner() {
     assert_eq!(store(&home)["schedules"].as_array().unwrap().len(), 1);
 
     // Its own session fires it, with no further patching — held, not consumed or rescheduled.
-    let (ok, mine) = fire_as(&home, Some("3T-download"));
+    let (ok, mine) = fire_as(&home, Some("x-downloads"));
     assert!(ok);
     assert!(mine.contains("check the download"), "{mine}");
 }

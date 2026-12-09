@@ -25,18 +25,16 @@ pub enum RootOrigin {
     Override,
     /// The env override (`ident::SOURCE_ROOT_KEYS`) named it.
     Env,
-    /// A default under `$HOME` (#587) — the variant carries WHICH name won, so `detect` can say
-    /// "the renamed layout" rather than a bare "default" that hides the choice from the operator.
+    /// A default under `$HOME` (#587) — the variant carries WHICH name won, so `detect` can name
+    /// the layout rather than saying a bare "default".
     Default(DefaultLayout),
 }
 
 /// Which of `ident::SOURCE_CONFIG_DIR_NAMES` was used for a default source root (#587).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultLayout {
-    /// The official config-directory name — probed first, so an install with both keeps #558's meaning.
+    /// The official config-directory name.
     Official,
-    /// The renamed layout the operator actually runs.
-    Renamed,
 }
 
 impl DefaultLayout {
@@ -45,7 +43,6 @@ impl DefaultLayout {
     pub fn label(self) -> &'static str {
         match self {
             Self::Official => "the official layout",
-            Self::Renamed => "the renamed layout",
         }
     }
 }
@@ -68,11 +65,9 @@ impl RootOrigin {
 /// `--root` overrides the resolved value **outright** and is the only way to point the importer at
 /// a copy, a backup or a second install.
 ///
-/// The default arm probes `ident::SOURCE_CONFIG_DIR_NAMES` in order and takes the first that exists
-/// — the official name first, so an install carrying both behaves exactly as it did before #587,
-/// then the renamed layout the operator actually runs. When NEITHER exists, the FIRST name is
-/// returned anyway: `detect` then reports that path as missing, which is a clearer answer than a
-/// resolution error about a directory the caller never named.
+/// The default arm probes `ident::SOURCE_CONFIG_DIR_NAMES` and takes the first that exists. When
+/// none does, the NAME is returned anyway: `detect` then reports that path as missing, which is a
+/// clearer answer than a resolution error about a directory the caller never named.
 ///
 /// # Errors
 ///
@@ -140,7 +135,7 @@ pub fn expand_with_home(path: &Path, home: &Path) -> PathBuf {
 
 /// The OTHER readable default layouts under `$HOME`, excluding the one already resolved (#736 note g).
 ///
-/// The operator runs the renamed layout while an id they were handed can sit under either, so an
+/// An id the caller was handed can sit under the other default root, so an
 /// id that is not found under the resolved root is looked for here too — and the caller names the
 /// root that actually held it, because "not found" without the search list is what sent the
 /// operator to the issue in the first place.
@@ -156,42 +151,28 @@ pub fn other_default_roots(primary: &Path) -> Vec<SourceRoot> {
 #[must_use]
 pub fn other_default_roots_under(primary: &Path, home: &Path) -> Vec<SourceRoot> {
     let mut out = Vec::new();
-    for (layout, name) in [
-        (DefaultLayout::Official, ident::SOURCE_CONFIG_DIR_NAMES[0]),
-        (DefaultLayout::Renamed, ident::SOURCE_CONFIG_DIR_NAMES[1]),
-    ] {
-        let candidate = home.join(name);
-        if candidate != primary && is_readable_dir(&candidate) {
-            out.push(SourceRoot {
-                path: candidate,
-                origin: RootOrigin::Default(layout),
-            });
-        }
+    let candidate = home.join(ident::SOURCE_CONFIG_DIR_NAMES[0]);
+    if candidate != primary && is_readable_dir(&candidate) {
+        out.push(SourceRoot {
+            path: candidate,
+            origin: RootOrigin::Default(DefaultLayout::Official),
+        });
     }
     out
 }
 
-/// The first readable default layout under `home`, with which one it is (#587).
+/// The readable default layout under `home`, with which one it is (#587).
 ///
 /// Split out so a test can drive it against a synthetic home without touching `HOME`, and so the
 /// probe order lives in exactly one place.
 #[must_use]
 pub fn default_under(home: &Path) -> (PathBuf, DefaultLayout) {
-    let layouts = [
-        (DefaultLayout::Official, ident::SOURCE_CONFIG_DIR_NAMES[0]),
-        (DefaultLayout::Renamed, ident::SOURCE_CONFIG_DIR_NAMES[1]),
-    ];
-    for (layout, name) in layouts {
-        let candidate = home.join(name);
-        if is_readable_dir(&candidate) {
-            return (candidate, layout);
-        }
+    let candidate = home.join(ident::SOURCE_CONFIG_DIR_NAMES[0]);
+    if is_readable_dir(&candidate) {
+        return (candidate, DefaultLayout::Official);
     }
-    // Neither exists: report the FIRST name so the failure names the layout that was expected.
-    (
-        home.join(ident::SOURCE_CONFIG_DIR_NAMES[0]),
-        DefaultLayout::Official,
-    )
+    // Absent: report the name so the failure names the layout that was expected.
+    (candidate, DefaultLayout::Official)
 }
 
 /// Jack's own config home: `JACK_CONFIG_DIR` else `$HOME/.jack` (§2 destination).
@@ -254,19 +235,16 @@ mod tests {
         }
     }
 
-    /// #587: the renamed layout is found when the official name is absent — this is the operator's
-    /// real install shape, and before #587 `resolve` only ever looked at the official name.
+    /// #587: the official layout is found when it exists.
     #[test]
-    fn the_default_probe_finds_the_renamed_layout() {
-        let home = Scratch::new("renamed-only");
-        fs::create_dir_all(home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[1])).expect("renamed dir");
+    fn the_default_probe_finds_the_official_layout() {
+        let home = Scratch::new("official-only");
+        fs::create_dir_all(home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[0])).expect("official dir");
         let (path, layout) = default_under(&home.0);
-        assert_eq!(layout, DefaultLayout::Renamed);
-        assert_eq!(path, home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[1]));
+        assert_eq!(layout, DefaultLayout::Official);
+        assert_eq!(path, home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[0]));
     }
 
-    /// An install carrying BOTH keeps #558's meaning: the official name is probed first, so
-    /// existing behaviour is unchanged for anyone it already worked for.
     #[test]
     fn the_official_layout_wins_when_both_exist() {
         let home = Scratch::new("both");
@@ -305,10 +283,6 @@ mod tests {
             RootOrigin::Default(DefaultLayout::Official).label(),
             "the official layout"
         );
-        assert_eq!(
-            RootOrigin::Default(DefaultLayout::Renamed).label(),
-            "the renamed layout"
-        );
         assert_eq!(RootOrigin::Env.label(), "env");
     }
 
@@ -319,7 +293,7 @@ mod tests {
     #[test]
     fn a_leading_tilde_expands_against_the_home() {
         let home = Path::new("/home/operator");
-        let layout = ident::SOURCE_CONFIG_DIR_NAMES[1];
+        let layout = ident::SOURCE_CONFIG_DIR_NAMES[0];
         let shorthand = format!("~/{layout}");
         assert_eq!(
             expand_with_home(Path::new(&shorthand), home),
@@ -333,7 +307,7 @@ mod tests {
     #[test]
     fn a_leading_home_variable_expands() {
         let home = Path::new("/home/operator");
-        let layout = ident::SOURCE_CONFIG_DIR_NAMES[1];
+        let layout = ident::SOURCE_CONFIG_DIR_NAMES[0];
         for shorthand in [format!("$HOME/{layout}"), format!("${{HOME}}/{layout}")] {
             assert_eq!(
                 expand_with_home(Path::new(&shorthand), home),
@@ -353,24 +327,27 @@ mod tests {
         }
     }
 
-    /// #736 (g): the other readable layout is offered as a second place to look, and the resolved
-    /// one is never offered back to itself.
+    /// #736 (g): the default root is offered as a second place to look when the resolved root is
+    /// something else, and is never offered back to itself.
+    ///
+    /// A `--root` override is the case that still has a second place to look: the default under
+    /// `$HOME` is offered alongside it. When the resolved root IS the default, there is no other.
     #[test]
-    fn the_other_layout_is_searched_after_the_resolved_one() {
+    fn the_default_root_is_searched_after_a_resolved_override() {
         let home = Scratch::new("other-roots");
-        for name in ident::SOURCE_CONFIG_DIR_NAMES {
-            fs::create_dir_all(home.0.join(name)).expect("dir");
-        }
         let official = home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[0]);
-        let renamed = home.0.join(ident::SOURCE_CONFIG_DIR_NAMES[1]);
+        fs::create_dir_all(&official).expect("dir");
+        let elsewhere = home.0.join("elsewhere");
+
+        let from_override = other_default_roots_under(&elsewhere, &home.0);
+        assert_eq!(from_override.len(), 1);
+        assert_eq!(from_override[0].path, official);
+        assert_eq!(from_override[0].origin.label(), "the official layout");
 
         let from_official = other_default_roots_under(&official, &home.0);
-        assert_eq!(from_official.len(), 1);
-        assert_eq!(from_official[0].path, renamed);
-        assert_eq!(from_official[0].origin.label(), "the renamed layout");
-
-        let from_renamed = other_default_roots_under(&renamed, &home.0);
-        assert_eq!(from_renamed.len(), 1);
-        assert_eq!(from_renamed[0].path, official);
+        assert!(
+            from_official.is_empty(),
+            "the default is not offered to itself"
+        );
     }
 }

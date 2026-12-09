@@ -1071,12 +1071,12 @@ fn the_session_list_never_hides_a_row_behind_a_cap() {
 /// Driven on a SYNTHETIC home (never a live install): the bare-named default is what #587 changed,
 /// so this is the one case that cannot use `--root` — `HOME` is pointed at the scratch root instead.
 #[test]
-fn detect_finds_the_renamed_layout_and_names_it() {
-    let scratch = Scratch::new("renamed-layout");
+fn detect_finds_the_official_layout_and_names_it() {
+    let scratch = Scratch::new("official-layout");
     let home = scratch.path.join("home");
     fs::create_dir_all(&home).expect("home");
-    let src = home.join(".claude-local");
-    fs::create_dir_all(&src).expect("renamed source");
+    let src = home.join(".claude");
+    fs::create_dir_all(&src).expect("official source");
     source_tree(&src);
 
     let before_src = fingerprint(&src);
@@ -1092,12 +1092,12 @@ fn detect_finds_the_renamed_layout_and_names_it() {
 
     let text = stdout_of(&out);
     assert!(
-        text.contains("the renamed layout"),
+        text.contains("the official layout"),
         "detect must say WHICH layout it read:\n{text}"
     );
     assert!(
         text.contains(src.to_str().unwrap()),
-        "detect must report the renamed source path:\n{text}"
+        "detect must report the official source path:\n{text}"
     );
     // §4 still holds on the new path: discovering it must not touch it.
     assert_eq!(

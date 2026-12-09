@@ -3940,10 +3940,10 @@ done"#,
             );
         }
         // The non-secret parts of a real Hunch failure survive verbatim.
-        let raw = "no LLM endpoint at http://192.0.2.10:9510/v1 (model Qwen4-35B-A3B-uncensored) key sk-live-0123456789abcdefghij";
+        let raw = "no LLM endpoint at http://192.0.2.10:8080/v1 (model Qwen4-35B-A3B-uncensored) key sk-live-0123456789abcdefghij";
         let out = redact_stderr(raw);
         assert!(out.contains("no LLM endpoint"), "{out:?}");
-        assert!(out.contains("192.0.2.10:9510/v1"), "{out:?}");
+        assert!(out.contains("192.0.2.10:8080/v1"), "{out:?}");
         assert!(!out.contains("0123456789abcdefghij"), "{out:?}");
     }
 

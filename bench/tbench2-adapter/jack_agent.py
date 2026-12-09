@@ -196,7 +196,7 @@ def _embed_origin(url: str) -> str:
 def default_embed_origin(model_base_url: str) -> str:
     """The embedder's origin, derived from the host the model endpoint already uses.
 
-    ``http://h:9510`` -> ``http://h:9501``. The embedder is co-located with the model endpoint,
+    ``http://h:8080`` -> ``http://h:9501``. The embedder is co-located with the model endpoint,
     so its host is the one value the launch already carries; only the port differs, and only the
     port is written in source. This keeps a private address out of the published tree, which is
     what ``ops/publish-gate.sh`` enforces by class.
@@ -1054,7 +1054,7 @@ def _selftest() -> int:
     # pre-fix adapter, where `memory_env` copied only what the CALLER had exported -- and this
     # job exports nothing -- so every cell ran "remote: not configured".
     # The host is DERIVED, never written: the model endpoint's host on the embedder's port.
-    on = memory_env(no_memory=False, source={}, model_base_url="http://model-host:9510")
+    on = memory_env(no_memory=False, source={}, model_base_url="http://model-host:8080")
     check(
         "#697 memory ON supplies the full endpoint",
         on.get("JACK_EMBED_URL"),
@@ -1069,7 +1069,7 @@ def _selftest() -> int:
     )
     check(
         "default_embed_origin swaps only the port",
-        default_embed_origin("http://h:9510"),
+        default_embed_origin("http://h:8080"),
         f"http://h:{DEFAULT_EMBED_PORT}",
     )
     check(
@@ -1105,7 +1105,7 @@ def _selftest() -> int:
         memory_env(
             no_memory=False,
             source={"JACK_EMBED_URL": "http://caller/v1/embeddings"},
-            model_base_url="http://model-host:9510",
+            model_base_url="http://model-host:8080",
         ).get(
             "JACK_EMBED_URL"
         ),
@@ -1119,7 +1119,7 @@ def _selftest() -> int:
                 "JACK_EMBED_URL": "http://caller/v1/embeddings",
                 OVERRIDE_EMBED_ORIGIN_ENV: "http://o",
             },
-            model_base_url="http://model-host:9510",
+            model_base_url="http://model-host:8080",
         ).get("JACK_EMBED_URL"),
         "http://caller/v1/embeddings",
     )
@@ -1128,7 +1128,7 @@ def _selftest() -> int:
         memory_env(
             no_memory=False,
             source={OVERRIDE_EMBED_MODEL_ENV: "other-embed"},
-            model_base_url="http://model-host:9510",
+            model_base_url="http://model-host:8080",
         ).get(
             "JACK_EMBED_MODEL"
         ),
@@ -1137,7 +1137,7 @@ def _selftest() -> int:
     # No default credential is invented: an absent key must stay absent.
     check("#697 no default embedder key", "JACK_EMBED_API_KEY" in on, False)
 
-    off = memory_env(no_memory=True, source={}, model_base_url="http://model-host:9510")
+    off = memory_env(no_memory=True, source={}, model_base_url="http://model-host:8080")
     check("#697 memory OFF switches the tier off", off.get(MEMORY_TIER_ENV), "off")
     check(
         "#697 memory OFF forwards no embedder",

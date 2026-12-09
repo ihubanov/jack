@@ -83,7 +83,7 @@ fn stderr_of_resume(scratch: &Scratch, id: &str) -> (bool, String) {
         // Never reached: the lock is claimed before the first model call. Named so a regression
         // that moved the open AFTER the call would fail loudly instead of dialling out.
         .env("JACK_BASE_URL", "http://127.0.0.1:9")
-        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_MODEL", "org/DeepSeek-V4.1-Flash")
         .current_dir(scratch.workspace())
         .output()
         .expect("spawn jack --resume");

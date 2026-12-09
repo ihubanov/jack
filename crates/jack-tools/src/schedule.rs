@@ -918,17 +918,17 @@ mod tests {
     #[tokio::test]
     async fn schedule_arms_the_row_for_the_owning_session() {
         let home = scratch("owner");
-        let tool = ScheduleTool::with_config_home(&home).with_owner("3T-download", "/work/fdef");
+        let tool = ScheduleTool::with_config_home(&home).with_owner("x-downloads", "/work/abcd");
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5}),
                 &ctx(),
             )
             .await;
-        assert_eq!(data_of(&added)["owner"], "3T-download");
+        assert_eq!(data_of(&added)["owner"], "x-downloads");
         let listed = tool.call(json!({"action":"list"}), &ctx()).await;
         assert!(
-            ok_text(&listed).contains(", owner fdef"),
+            ok_text(&listed).contains(", owner abcd"),
             "{}",
             ok_text(&listed)
         );

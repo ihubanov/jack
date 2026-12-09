@@ -15863,7 +15863,7 @@ fn is_connect_timeout(err: &ProviderError) -> bool {
 /// `model call failed: HTTP 504 after 10 attempts` — because `#292`/`#297` and the TUI gate pin it.
 ///
 /// A **connection** failure instead carries the underlying transport text, which is what names the
-/// endpoint (`error sending request for url (http://…:9510/v1/messages)`). Replacing it with the
+/// endpoint (`error sending request for url (http://…:8080/v1/messages)`). Replacing it with the
 /// bare label `transport reset` is precisely the unactionable ending #672 reports: the operator got
 /// "connection error: Operation timed out" and nothing else to act on.
 fn terminal_failure(err: &ProviderError, attempt: u32, label: &str) -> String {
@@ -26744,7 +26744,7 @@ mod tests {
     /// with ONE visible notice, no user action.
     #[tokio::test]
     async fn a_connect_timeout_is_retried_then_completes_the_turn() {
-        let endpoint = "http://127.0.0.1:9510/v1/messages";
+        let endpoint = "http://127.0.0.1:8080/v1/messages";
         let timeout = || {
             vec![Err(ProviderError::Transport(format!(
                 "error sending request for url ({endpoint}): client error (Connect): tcp connect \
@@ -26819,7 +26819,7 @@ mod tests {
     /// with the two retries spent, and no user action.
     #[tokio::test]
     async fn a_connect_deadline_is_retried_and_the_turn_completes() {
-        let endpoint = "http://gw:9510/v1/messages";
+        let endpoint = "http://gw:8080/v1/messages";
         let blip = || {
             vec![Err(ProviderError::Transport(format!(
                 "error sending request for url ({endpoint}): client error (Connect): tcp connect \
@@ -26869,7 +26869,7 @@ mod tests {
     /// keeps the endpoint so the operator can act on it.
     #[tokio::test]
     async fn a_connect_deadline_that_never_recovers_ends_bounded_and_names_the_endpoint() {
-        let endpoint = "http://gw:9510/v1/messages";
+        let endpoint = "http://gw:8080/v1/messages";
         let blip = || {
             vec![Err(ProviderError::Transport(format!(
                 "error sending request for url ({endpoint}): client error (Connect): tcp connect \
@@ -26900,7 +26900,7 @@ mod tests {
             "the bound must still be stated: {text}"
         );
         assert!(
-            text.contains(":9510/v1/messages"),
+            text.contains(":8080/v1/messages"),
             "the operator needs the endpoint: {text}"
         );
         assert!(

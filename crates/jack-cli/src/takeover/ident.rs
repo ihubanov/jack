@@ -16,14 +16,9 @@
 
 /// The source install's config-directory names under `$HOME`, in probe order (#587, spec §2).
 ///
-/// The operator's real source install is the **renamed** layout, not the official one, so a single
-/// constant would miss it. `source::resolve` probes these in order and stops at the first readable
-/// directory; `detect` prints which one it used (`RootOrigin::Default` carries the name).
-///
-/// Order matters and is deliberate: the official name is probed FIRST so an install that has both
-/// keeps its historical meaning (#558's behaviour is unchanged for it), and the renamed layout is
-/// the fallback. `--root DIR` and the env override still win outright over both.
-pub const SOURCE_CONFIG_DIR_NAMES: &[&str] = &[".claude", ".claude-local"];
+/// The official config-directory name. `source::resolve` probes it and `detect` prints the one it
+/// used (`RootOrigin::Default` carries the name). `--root DIR` and the env override win outright.
+pub const SOURCE_CONFIG_DIR_NAMES: &[&str] = &[".claude"];
 
 /// The env override for the source root (spec §2). Read through `jack_config::env_first_set` so no
 /// call site touches the process environment directly (`ops/first-set-gate.sh`).
