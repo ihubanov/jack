@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 18] = [
+const CHECK_IDS: [&str; 19] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -82,6 +82,9 @@ const CHECK_IDS: [&str; 18] = [
     "forward-intent-consent",
     // #726: last, because it explains the SKIPs above it on a no-memory session.
     "memory-mode",
+    // #861: last, as `run_all` appends it, because it is the only row that answers whether the
+    // DERIVED index behind the rows above is itself current.
+    "dynmem-index",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------
@@ -786,7 +789,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "embedder-dim")
     );
-    // Sixteen SKIPs of eighteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
+    // Seventeen SKIPs of nineteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
     // nothing swapped the binary, and an unset switch is the MANAGED default. Among the skips,
     // `lesson-store-loads` joins because the agent switch is off in this environment — a
     // check that did not run, reported as a skip rather than a pass. `ceilings-clear-route` (#825)
@@ -804,7 +807,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // with no node there is no arm to name and no window to count. `forward-intent-consent` (#863)
     // skips for `language-drift`'s reason: a fresh `jack vitals` process has armed no agent, so
     // there are no consent counters to read.
-    assert_eq!(report["skipped"], json!(16));
+    // `dynmem-index` (#861) skips for the same reason one step further out: this install leaves
+    // `JACK_DYNMEM_STORE` unset, so the backend is jsonl and there is no index to be fresh.
+    assert_eq!(report["skipped"], json!(17));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
