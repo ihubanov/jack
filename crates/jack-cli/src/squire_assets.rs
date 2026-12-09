@@ -190,18 +190,18 @@ fn carries_assets(root: &Path) -> bool {
 
 /// The `version` field of a package manifest, if it parses.
 fn package_version(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join("package.json")).ok()?;
-    frontmatter_field(&text, "version")
+    let path = root.join("package.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    frontmatter_field(&text, "version", &path)
 }
 
 /// The `version` field of the plugin manifest, if it parses.
 fn manifest_version(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(
-        root.join(crate::plugin_ident::MANIFEST_DIR)
-            .join("plugin.json"),
-    )
-    .ok()?;
-    frontmatter_field(&text, "version")
+    let path = root
+        .join(crate::plugin_ident::MANIFEST_DIR)
+        .join("plugin.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    frontmatter_field(&text, "version", &path)
 }
 
 #[cfg(test)]
@@ -210,8 +210,9 @@ fn read_skills(dir: &Path) -> Vec<SquireAsset> {
         .into_iter()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let text = std::fs::read_to_string(entry.path().join("SKILL.md")).ok()?;
-            Some(parse(&text, &name))
+            let path = entry.path().join("SKILL.md");
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some(parse(&text, &path, &name))
         })
         .collect()
 }
@@ -222,8 +223,9 @@ fn read_agents(dir: &Path) -> Vec<SquireAsset> {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let stem = name.strip_suffix(".md")?.to_owned();
-            let text = std::fs::read_to_string(entry.path()).ok()?;
-            Some(parse(&text, &stem))
+            let path = entry.path();
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some(parse(&text, &path, &stem))
         })
         .collect()
 }
@@ -238,21 +240,21 @@ fn read_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
     entries
 }
 
-/// Split a document into its declared name, its description and its body.
+/// A document split into its declared name, its description and its body.
 ///
 /// Both Squire's `SKILL.md` files and its agent files open with YAML-ish
 /// frontmatter carrying `name:` and `description:`. `fallback` is used for the
 /// name when the frontmatter omits it.
-fn parse(text: &str, fallback: &str) -> SquireAsset {
+fn parse(text: &str, path: &Path, fallback: &str) -> SquireAsset {
     let (front, body) = split_frontmatter(text);
     let name = front
-        .and_then(|front| frontmatter_field(front, "name"))
+        .and_then(|front| frontmatter_field(front, "name", path))
         .unwrap_or_else(|| fallback.to_owned());
     let summary = front
-        .and_then(|front| frontmatter_field(front, "description"))
+        .and_then(|front| frontmatter_field(front, "description", path))
         .unwrap_or_default();
     let tools = front
-        .and_then(|front| frontmatter_field(front, "tools"))
+        .and_then(|front| frontmatter_field(front, "tools", path))
         .map(|list| {
             list.split(',')
                 .map(str::trim)
@@ -263,7 +265,7 @@ fn parse(text: &str, fallback: &str) -> SquireAsset {
         .filter(|tools: &Vec<String>| !tools.is_empty());
     // `inherit` is the frontmatter sentinel for "follow the lead", not a model name (#674).
     let model = front
-        .and_then(|front| frontmatter_field(front, "model"))
+        .and_then(|front| frontmatter_field(front, "model", path))
         .filter(|model| !model.is_empty() && model != "inherit");
     SquireAsset {
         name,
@@ -288,11 +290,36 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (Some(front), body)
 }
 
-/// Read one `key: value` line out of frontmatter-shaped text.
+/// Read one declared field out of frontmatter-shaped text.
 ///
-/// Tolerates a trailing comma and surrounding quotes so the same helper serves
-/// both the markdown frontmatter and the JSON manifests Squire ships.
-fn frontmatter_field(text: &str, key: &str) -> Option<String> {
+/// The same helper serves both the markdown frontmatter and the JSON manifests Squire ships, so a
+/// JSON document (`"version": "1.2.3"`) keeps its own line read — trailing comma and quotes
+/// tolerated, exactly as before.
+///
+/// #883: markdown frontmatter is YAML, so it goes through the shared reader the skill loader uses.
+/// Read line by line, a `description: >-` came back as the literal indicator `>-` and its indented
+/// body was dropped, so the asset indexed with no usable summary. Malformed YAML falls back to that
+/// old line reader (the asset still loads) and says so, naming the file.
+fn frontmatter_field(text: &str, key: &str, path: &Path) -> Option<String> {
+    let json = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim_start().starts_with('{'));
+    if !json {
+        let block: Vec<&str> = text.lines().collect();
+        match jack_skills::frontmatter::block(&block) {
+            Ok(map) => {
+                return map
+                    .get(key)
+                    .map(|value| value.trim_end_matches('\n').to_owned())
+                    .filter(|value| !value.trim().is_empty())
+            }
+            Err(reason) => jack_provider::debug::log(&format!(
+                "squire frontmatter: {} is not YAML ({reason}); using the line reader",
+                path.display()
+            )),
+        }
+    }
     // Only the head of the file can hold declared fields.
     for line in text.lines().take(40) {
         let line = line.trim();
@@ -349,6 +376,83 @@ mod tests {
         assert_eq!(skills[0].summary, "Drive CI.");
         assert!(skills[0].body.contains("Body here."));
         assert!(!source.is_from_cache());
+    }
+
+    /// #883, the exact defect: a folded (`>-`) description used to index as the literal `>-` and
+    /// drop its indented body, so the model never saw a real summary. The full text must come back.
+    #[test]
+    fn a_folded_description_is_not_the_indicator() {
+        let home = scratch("folded");
+        write(
+            &home
+                .join(PLUGIN_SUBPATH)
+                .join("skills")
+                .join("deploy")
+                .join("SKILL.md"),
+            "---\nname: deploy\ndescription: >-\n  Deploy a build.\n  Use before ANY release.\n---\n\nBody.\n",
+        );
+        let skills = resolve(&home).expect("source").skills();
+        assert_eq!(skills[0].summary, "Deploy a build. Use before ANY release.");
+        assert_ne!(skills[0].summary, ">-");
+    }
+
+    /// Every remaining scalar form the issue names — literal, quoted and plain — parses to the
+    /// text itself, never to its indicator or its quotes.
+    #[test]
+    fn every_scalar_form_reads_its_value() {
+        for (tag, written, expects) in [
+            (
+                "literal",
+                "description: |-\n  line one\n  line two\n",
+                "line one\nline two",
+            ),
+            (
+                "quoted",
+                "description: \"A quoted description.\"\n",
+                "A quoted description.",
+            ),
+            (
+                "plain",
+                "description: A plain single-line description.\n",
+                "A plain single-line description.",
+            ),
+        ] {
+            let home = scratch(tag);
+            write(
+                &home
+                    .join(PLUGIN_SUBPATH)
+                    .join("agents")
+                    .join("presenter.md"),
+                &format!("---\nname: presenter\n{written}---\nBODY\n"),
+            );
+            let agents = resolve(&home).expect("source").agents();
+            assert_eq!(agents[0].summary, expects, "the {tag} form reads its value");
+        }
+    }
+
+    /// The same helper reads JSON manifests: `"version": "1.2.3"` must keep answering.
+    #[test]
+    fn a_json_manifest_still_yields_its_version() {
+        let home = scratch("json");
+        let cached = &home
+            .join(CACHE_SUBPATH)
+            .join("abc123")
+            .join("node_modules")
+            .join("@sniffski")
+            .join("squire");
+        write(
+            &cached.join("package.json"),
+            "{\n  \"name\": \"@sniffski/squire\",\n  \"version\": \"1.2.3\"\n}\n",
+        );
+        write(
+            &cached.join("skills").join("probe").join("SKILL.md"),
+            "---\nname: probe\n---\n",
+        );
+        assert_eq!(
+            resolve(&home).expect("source").version(),
+            Some("1.2.3"),
+            "a JSON manifest is not YAML and keeps its line read"
+        );
     }
 
     #[test]
@@ -454,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_document_without_frontmatter_keeps_its_body() {
-        let asset = parse("Plain text.\n", "fallback");
+        let asset = parse("Plain text.\n", Path::new("/x/SKILL.md"), "fallback");
         assert_eq!(asset.name, "fallback");
         assert_eq!(asset.summary, "");
         assert!(asset.body.contains("Plain text."));

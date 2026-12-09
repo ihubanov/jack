@@ -809,28 +809,47 @@ fn md_description(path: &std::path::Path) -> String {
     md_frontmatter(path, "description").unwrap_or_default()
 }
 
-/// One frontmatter scalar: the first `key: value` before the closing fence, its quotes trimmed.
+/// One frontmatter scalar: the value of `want` before the closing fence.
 ///
 /// The tolerant read shared by [`md_name`] and [`md_description`] — no fence, or no such key,
 /// yields `None` rather than an error (§3).
+///
+/// #883: the block is YAML, so it goes through the shared reader the skill loader uses. Read line
+/// by line, a `description: >-` indexed as the literal indicator `>-` and its indented body was
+/// dropped, so the model never saw a real description. Malformed YAML falls back to the old
+/// tolerant line reader (a malformed file still loads) and says so, naming the file — without the
+/// note a parse defect is indistinguishable from frontmatter that was merely absent.
 fn md_frontmatter(path: &std::path::Path, want: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim_end) != Some("---") {
         return None;
     }
-    for line in lines {
-        if line.trim_end() == "---" {
-            break;
+    let lines: Vec<&str> = lines.collect();
+    // No closing fence means no frontmatter, never an error — the same tolerant fence the loaders
+    // use (§3).
+    let close = lines.iter().position(|line| line.trim_end() == "---")?;
+    let block = &lines[..close];
+    let value = match jack_skills::frontmatter::block(block) {
+        Ok(map) => map.get(want).cloned(),
+        Err(reason) => {
+            jack_provider::debug::log(&format!(
+                "markdown frontmatter: {} is not YAML ({reason}); using the line reader",
+                path.display()
+            ));
+            block.iter().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                let value = value.trim().trim_matches('"');
+                (key.trim() == want && !value.is_empty()).then(|| value.to_string())
+            })
         }
-        if let Some((key, value)) = line.split_once(':') {
-            let value = value.trim().trim_matches('"');
-            if key.trim() == want && !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    };
+    // Empty is absent (#796): a bare `description:` — or a block scalar that came back blank —
+    // annotates nothing, and the `/commands` listing draws a bare name rather than a blank column.
+    // An empty `name:` likewise falls back.
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_end_matches('\n').to_string())
 }
 
 /// Parse one agent file: frontmatter `name`/`model`/`description`/`tools` and the body after the
@@ -1333,5 +1352,112 @@ mod tests {
         );
         assert_eq!(payloads.agents.len(), 1);
         assert_eq!(payloads.skills.len(), 1);
+    }
+
+    /// #883, the exact defect: a folded (`>-`) description used to index as the literal `>-` and
+    /// drop its indented body, so the model never saw a real description. The whole text must come
+    /// back, and the `#796` empty-is-absent rule must not eat it.
+    #[test]
+    fn a_folded_description_is_not_the_indicator() {
+        let root = ScratchRoot::new("folded");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"deploy-tools"}"#);
+        root.write(
+            "commands/ship.md",
+            "---\ndescription: >-\n  Ship the build.\n  Use before ANY release.\n---\n\nBody.\n",
+        );
+
+        let commands = plugin_commands(std::slice::from_ref(&root.0));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].description, "Ship the build. Use before ANY release.",
+            "the folded text, not its indicator"
+        );
+        assert_ne!(commands[0].description, ">-");
+    }
+
+    /// Every remaining scalar form the issue names — literal, quoted and plain — reads its value
+    /// through the same helper, for a `description:` and for a `name:`.
+    #[test]
+    fn every_scalar_form_reads_its_value() {
+        for (tag, written, expects) in [
+            (
+                "literal",
+                "description: |-\n  line one\n  line two\n",
+                "line one\nline two",
+            ),
+            (
+                "quoted",
+                "description: \"A quoted description.\"\n",
+                "A quoted description.",
+            ),
+            (
+                "plain",
+                "description: A plain single-line description.\n",
+                "A plain single-line description.",
+            ),
+        ] {
+            let root = ScratchRoot::new(tag);
+            let manifest = format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            );
+            root.write(&manifest, r#"{"name":"forms"}"#);
+            root.write(
+                &format!("commands/{tag}.md"),
+                &format!("---\nname: {tag}-name\n{written}---\nBody.\n"),
+            );
+
+            let commands = plugin_commands(std::slice::from_ref(&root.0));
+            assert_eq!(commands.len(), 1);
+            assert_eq!(
+                commands[0].description, expects,
+                "the {tag} form reads its value"
+            );
+            assert_eq!(
+                commands[0].name,
+                format!("forms:{tag}"),
+                "the stem names the command"
+            );
+            assert_eq!(
+                md_name(
+                    &root.0.join("commands").join(format!("{tag}.md")),
+                    "fallback"
+                ),
+                format!("{tag}-name"),
+                "the {tag} form's `name:` reads too"
+            );
+        }
+    }
+
+    /// #796 unchanged: a bare `description:` — or one whose block scalar is empty — is absent, so
+    /// the `/commands` listing draws a bare name rather than a blank column.
+    #[test]
+    fn an_empty_scalar_description_is_still_absent() {
+        let root = ScratchRoot::new("empty");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"bare"}"#);
+        root.write("commands/bare.md", "---\ndescription:\n---\nBody.\n");
+        root.write(
+            "commands/blank-block.md",
+            "---\ndescription: >-\n---\nBody.\n",
+        );
+
+        for command in plugin_commands(std::slice::from_ref(&root.0)) {
+            assert_eq!(
+                command.description, "",
+                "no description: {:?}",
+                command.name
+            );
+        }
     }
 }

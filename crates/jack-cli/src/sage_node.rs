@@ -7536,6 +7536,217 @@ pub(crate) fn stop() -> Result<String, String> {
     }
 }
 
+/// The `jack` binary to run the watchdog with (#903).
+///
+/// Three sources, and the middle one is the one that matters. Under `cargo test` this process IS the
+/// test binary (`target/debug/deps/cli-abcdef`), not `jack`, so `current_exe` alone would spawn
+/// `cli-abcdef sage watch` — which the test binary does not parse, and the watchdog would silently
+/// never run for exactly the tests that leak the most. A cargo test binary works around that by the
+/// sibling rule: it lives one level below the binary under `deps/`, so `../jack` beside `deps/` is
+/// the real thing. `CARGO_BIN_EXE_jack` is NOT consulted: it is a COMPILE-time `env!` and is absent
+/// from the process environment at runtime.
+///
+/// `JACK_BIN` stays first, so a harness can point every child at one pinned copy rather than at a
+/// path a rebuild replaces.
+#[cfg(unix)]
+fn watchdog_bin() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("JACK_BIN") {
+        return Some(std::path::PathBuf::from(explicit));
+    }
+    let me = std::env::current_exe().ok()?;
+    // `<target>/debug/deps/<test>` -> `<target>/debug/jack`. Only when `deps/` is really the parent,
+    // so a shipped `bin/jack` (whose parent is not `deps`) is left alone and used as-is.
+    if let Some(dir) = me.parent() {
+        if dir.file_name().is_some_and(|n| n == "deps") {
+            if let Some(sibling) = dir.parent().map(|p| p.join("jack")) {
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    Some(me)
+}
+
+/// Spawn the orphan watchdog for the node just started (#903), detached.
+///
+/// Best-effort by design: a watchdog that could not start must not fail a start that succeeded, so
+/// every failure is silent. The consequence of a missing watchdog is the pre-#903 behaviour (the
+/// node is reaped by the ordinary teardown instead of by the backstop), which is a degradation, not
+/// a break. It is NOT said on stderr for that reason: an operator cannot act on it, and the line
+/// would appear on every start on a host where it happens.
+#[cfg(unix)]
+fn spawn_watchdog(home: &Path, unit: Option<&str>, node_pid: Option<u64>) {
+    let me = std::process::id();
+    let Some(bin) = watchdog_bin() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("sage")
+        .arg("watch")
+        .arg("--home")
+        .arg(home)
+        .arg("--parent-pid")
+        .arg(me.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(st) = proc_starttime(u64::from(me)) {
+        cmd.arg("--parent-start").arg(st.to_string());
+    }
+    if let Some(unit) = unit {
+        cmd.arg("--unit").arg(unit);
+    }
+    // The spawn-time pid is the fallback for the removed-home case: the sentinel that would be
+    // re-read lives INSIDE that home, so it is gone exactly when it is most needed.
+    if let Some(pid) = node_pid {
+        cmd.arg("--node-pid").arg(pid.to_string());
+    }
+    // #903: `setsid` is what makes the watchdog outlive the shapes that kill the rest of the run.
+    // Without it the child stays in THIS process group, so `kill -TERM -$PGID` — what a timeout
+    // kill and a test harness do — takes the watchdog down at the same instant as the Jack it is
+    // supposed to outlive, and the watchdog would only ever cover a clean exit. One syscall, and
+    // SAFETY: `setsid` is async-signal-safe, so it is legal in the forked child before `exec`; it
+    // can only fail by returning -1, which leaves the spawn working exactly as before.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: see above.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let _ = spawn_detached(&mut cmd);
+}
+
+/// Windows has no `systemd-run` scope and no `SIGTERM`; the node is a child of this process there,
+/// so the scope is the whole reason the watchdog exists. Absent rather than `cfg`-gated at the call
+/// site keeps `spawn_and_wait` free of a `cfg`.
+#[cfg(not(unix))]
+fn spawn_watchdog(_home: &Path, _unit: Option<&str>, _node_pid: Option<u64>) {}
+
+/// How often the watchdog looks at its owner (#903). A second is quick enough that a test run does
+/// not accumulate a node per case, and cheap enough that a long-lived node pays almost nothing: one
+/// `stat` of a directory and one read of a `/proc` file per tick.
+const WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long an owned node tolerates having no owner before it is stopped (#903).
+///
+/// Not zero, and the reason is the lifecycle this must not break: Jack DETACHES a node deliberately
+/// and hands it to the next attacher (#218/#364), so "no Jack right now" is an ordinary state a
+/// healthy node sits in — a short `jack -p` turn, a session between prompts. The bound only has to
+/// be shorter than "morning after", because the failure being fixed is a node alive with no owner
+/// for HOURS, wedging the host. Two minutes holds a first-setup climb (#364) and still reaps a
+/// leaked fixture well inside one test run's tail.
+const WATCH_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Is the node at `home` still owned? Any one of these being LIVE means owned (#903):
+///
+/// * the **home exists** — `remove_dir_all` of a test scratch dir, or an operator clearing a data
+///   root, takes the node's own state with it, so a node that keeps running is serving nothing;
+/// * the **Jack that spawned the watchdog is alive** — compared by pid AND `starttime`, so a
+///   recycled pid is not mistaken for the owner still being there (the identity rule
+///   [`process_matches`] applies to the node itself);
+/// * **any recorded attacher is alive** — and this is the one that is easy to get wrong. Jack
+///   DETACHES a node deliberately and hands it to the next attacher (#218/#364), so the spawner
+///   dying is NOT the node being orphaned: a reattach follows, or the node sits ready between a
+///   user's turns. Judged on the spawner alone, the watchdog would stop a node another live Jack is
+///   about to use. `live_attachers` already ages the list out with the same pid+starttime rule, so
+///   a SIGKILLed attacher's stale claim cannot hold a leak open forever.
+fn owner_is_gone(home: &Path, parent_pid: u32, parent_start: Option<&str>) -> bool {
+    let Some(v) = read_sentinel_json(home) else {
+        // No home, or no sentinel, is nothing to serve; a missing home is the commoner of the two.
+        return true;
+    };
+    let start = parent_start.and_then(|s| s.trim().parse::<u64>().ok());
+    !process_matches(u64::from(parent_pid), start) && live_attachers(&v).is_empty()
+}
+
+/// `jack sage watch` — the ORPHAN WATCHDOG (#903). Runs detached for one node's lifetime and stops
+/// it once nothing owns it any more: see [`owner_is_gone`] for what "nothing" means.
+///
+/// **Why this process exists at all.** The node is started in its own `systemd-run --scope`
+/// (#603), which is exactly why it is useful — the attacher's memory cap cannot OOM the brain — and
+/// exactly why it leaks: the scope is outside the attacher's process tree, so the exit that does
+/// the teardown ([`detach_on_exit`]) is one code path among many, and every path that skips it
+/// (SIGKILL, a test harness, `remove_dir_all`) strands a node forever. 1,650 of them took the build
+/// host down on 2026-12-09. A watchdog is the only shape that covers an uncatchable kill: it is a
+/// separate process, so it does not need the owner to run anything on the way out.
+///
+/// This is a BACKSTOP, not the teardown. The ordinary paths still stop the node immediately via
+/// [`detach_on_exit`]; the grace period here means a node is only ever reaped by the watchdog when
+/// it has genuinely been left behind.
+///
+/// Exit 0 whether it stopped the node or found it already gone: a watchdog that failed because
+/// there was nothing to do would be indistinguishable from one that failed to do something.
+pub(crate) fn watch(
+    home: &Path,
+    parent_pid: u32,
+    parent_start: Option<&str>,
+    unit: Option<&str>,
+    node_pid: Option<u64>,
+) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let fallback = node_pid.map(|p| (p, proc_starttime(p)));
+    let mut gone_for: Option<std::time::Instant> = None;
+    loop {
+        if owner_is_gone(home, parent_pid, parent_start) {
+            // A REMOVED HOME stops at once, with no grace: the grace exists to excuse an owner that
+            // is briefly between turns, and a directory that is gone is not coming back. It is the
+            // test-suite shape (`remove_dir_all` on the scratch dir) and it should be reaped in the
+            // same second, not two minutes into the next test.
+            if !home.is_dir() {
+                stop_orphan(home, unit, fallback);
+                return ExitCode::SUCCESS;
+            }
+            let since = *gone_for.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= WATCH_ORPHAN_GRACE {
+                stop_orphan(home, unit, fallback);
+                return ExitCode::SUCCESS;
+            }
+        } else {
+            // The owner came back (a reattach after a restart): the grace starts over, so a node
+            // that is briefly reclaimed is never stopped under a live Jack.
+            gone_for = None;
+        }
+        std::thread::sleep(WATCH_TICK);
+    }
+}
+
+/// Stop the node this watchdog was started for, by unit and then by pid (#903).
+///
+/// The unit is stopped first and the pid is the fallback: `systemctl --user stop` takes the whole
+/// cgroup in one call, which is the only way to reach a node whose own handle is long gone.
+///
+/// The pid is re-read from the sentinel in preference to the `fallback` captured at spawn, because a
+/// restarted node has a new pid and the old one would signal a stranger. But the sentinel is ALSO
+/// the thing that disappears first in the removed-home case — it lives IN the home — so a
+/// sentinel-only lookup fired and stopped nothing in the live test. The spawn-time pid (already
+/// identity-checked against its start time by the caller) is what carries that case.
+fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u64>)>) {
+    if let Some(unit) = unit {
+        stop_scope_unit(unit);
+    }
+    let from_sentinel = read_sentinel_json(home).and_then(|v| {
+        let pid = v.get("pid").and_then(serde_json::Value::as_u64)?;
+        let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+        Some((pid, starttime))
+    });
+    let Some((pid, starttime)) = from_sentinel.or(fallback) else {
+        return;
+    };
+    if !process_matches(pid, starttime) {
+        return;
+    }
+    // SAFETY: `kill` on a pid just matched by identity; a pid that died in between only gives ESRCH.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
 /// `jack sage wipe` — empty the brain under Jack's data root (§148 §5.3).
 ///
 /// The contract is "the wipe command empties the brain, shown by a recall returning nothing where
@@ -8752,7 +8963,12 @@ fn spawn_and_wait(
     }
 
     match wait_ready(home) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // #903: arm the orphan watchdog only once the node is actually UP. Before readiness
+            // there is nothing worth guarding — a failed attempt is torn down by the arm below.
+            spawn_watchdog(home, scope_unit.as_deref(), node_pid.map(u64::from));
+            Ok(())
+        }
         Err(e) => {
             // #749: if the node is known, kill IT first — it may have been forked away from the
             // wrapper and would otherwise outlive this attempt and keep the unit name.

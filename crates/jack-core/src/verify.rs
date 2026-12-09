@@ -1393,6 +1393,130 @@ const ABSENCE_MARKERS: &[&str] = &[
     "do not",
 ];
 
+// --- #898: claims about the agent's own CONTEXT, and claims about a PAST state ------------------
+//
+// The defect. A long download supervisor was told by the operator to delete its own restart note.
+// The turn did exactly that — `ls -la` and `head` the note, `Read` it, then `rm -f` it on the
+// instruction — and the done-check refused the claim four times, each refusal ending "Check it now
+// and show the output":
+//
+//   "Still-open items (the upstream re-pull decision awaiting the operator) are retained in the
+//    session context."
+//   "The restart note exists at …/RESUME-NOTE.md before cleanup."
+//   "The still-open upstream re-pull decision awaiting the operator is retained in the session's
+//    context."
+//   "The file being deleted was the restart note, confirmed by reading its contents before
+//    removal."
+//
+// Both halves are unanswerable exactly as asked. The session context is not a command's output, and
+// the file is deliberately GONE by the time the claim is graded — so "check it now" asks the model
+// to re-observe something that no longer exists, and it re-runs `ls` to no effect.
+//
+// The fix has two independent halves, in the file's standing shape: a keyword test in
+// [`is_self_evident`], which drops an UNCITED criterion of either shape, and a text test on the
+// [`Unverified::Stale`] arm, which forgives a CITED one whose citation the later write aged out.
+// Neither is a blanket waiver — see each list for what it is deliberately not allowed to match.
+
+/// **#898**: words that make a criterion a claim about the agent's own context, memory or
+/// intentions — the run's own bookkeeping rather than anything a tool produced.
+///
+/// These are the ONE family that bypasses the [`MEASURABLE_MARKERS`] veto, and the reason is the
+/// veto's own reason: the veto exists because a named artifact makes a claim re-openable, so a
+/// negative that names one ("no errors in the log") is worth keeping. A claim about the session
+/// context is not re-openable whatever else it names — the context rides in the request, and no
+/// call can print it — so the veto would only be right about a subject the criterion does not
+/// actually have.
+///
+/// Matched on the lowercased text, and kept narrow to the nominal forms so an ordinary workspace
+/// criterion ("the config file") cannot be swept in: this decides whether evidence is asked for.
+const SELF_REPORT_MARKERS: &[&str] = &[
+    "session context",
+    "session's context",
+    "own context",
+    "in context",
+    "retained in",
+    "in memory",
+    "own memory",
+    "agent's memory",
+    "the agent's own",
+    "intention",
+    "intends to",
+    "remembers that",
+];
+
+/// **#898**: phrases that make a criterion a claim about a PAST state — true at a moment the run
+/// already passed, rather than about how things stand now.
+///
+/// This is the test on the [`Unverified::Stale`] arm. Staleness asks "may the work after the cited
+/// call have invalidated what it showed?", which is the right question for a present-tense claim and
+/// the wrong one for a past-tense claim: "the note was there before cleanup" is not made false by
+/// the cleanup — the removal *is what created the pastness*. Refusing it as stale asks the run to
+/// re-check a state it deliberately left.
+///
+/// The bare copulas carry spaces so `was` cannot match inside another word. Nothing here is
+/// sufficient on its own to drop a criterion: only [`RETROSPECT_MARKERS`] does that.
+const PAST_MARKERS: &[&str] = &[
+    " was ",
+    " were ",
+    " had ",
+    "already",
+    "earlier",
+    "previously",
+    "prior to",
+    "before ",
+    "at the time",
+    "formerly",
+];
+
+/// **#898**: the retrospective anchors that make an UNCITED past claim droppable.
+///
+/// A past claim cites an earlier call and is forgiven on the stale arm; an uncited one has nothing
+/// to forgive, so it would be refused as `NoEvidence` for a state the run can no longer show. Only a
+/// claim that names a checkpoint ("before cleanup", "earlier in the turn") is dropped, which is what
+/// keeps the bare past copula honest: "the tests passed" names an engineering end-state the suite
+/// can be re-run for, so it stays a criterion, while "the note was the restart note, confirmed
+/// before removal" names a moment.
+const RETROSPECT_MARKERS: &[&str] = &[
+    "before cleanup",
+    "before removal",
+    "before the removal",
+    "before deletion",
+    "before deleting",
+    "before the delete",
+    "prior to cleanup",
+    "prior to removal",
+    "earlier in the turn",
+    "earlier in this turn",
+    "at the time of",
+    "had been read",
+    "had been verified",
+];
+
+/// **#898**: is this criterion about the agent's own context, memory or intentions?
+#[must_use]
+pub fn is_self_report(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SELF_REPORT_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// **#898**: is this criterion an explicitly past-tense claim (see [`PAST_MARKERS`])?
+#[must_use]
+pub fn is_past_claim(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    PAST_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// **#898**: is this criterion a past claim anchored to a checkpoint, so an uncited one is dropped?
+#[must_use]
+fn is_retrospective(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    RETROSPECT_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Words that make a criterion MEASURABLE — something a call can print, count or open.
 ///
 /// This is the veto list: a criterion naming one of these is provable in principle even when it is
@@ -1432,17 +1556,21 @@ const MEASURABLE_MARKERS: &[&str] = &[
 
 /// **#803: is this criterion satisfied by an absence or by process prose, so no call can cite it?**
 ///
-/// A criterion qualifies on EITHER of two arms, and must in both cases carry no measurable word:
+/// A criterion qualifies on any of three arms:
 ///
+/// 0. **#898** it is about the agent's own context/memory (`is_self_report`), or it is a past claim
+///    anchored to a checkpoint (`is_retrospective`) — see both, including why these two and not the
+///    whole of [`PAST_MARKERS`] bypass the veto; or
 /// 1. a [`SHAPE_MARKERS`] phrase — process-and-nothing-else ("run in a single thread", "no
 ///    fan-out"); or
 /// 2. a [`PROCESS_MARKERS`] word **and** an [`ABSENCE_MARKERS`] word — "no subtasks were spawned",
 ///    "no background agents were launched".
 ///
-/// The [`MEASURABLE_MARKERS`] veto is what keeps "no failing tests" and "no errors in the build
-/// log" — negatives that are entirely provable — from being dropped. It is applied as a veto rather
-/// than as a third required signal so a criterion naming a count stays even when its wording is
-/// otherwise process-shaped.
+/// For arms 1 and 2 the [`MEASURABLE_MARKERS`] veto applies: it is what keeps "no failing tests" and
+/// "no errors in the build log" — negatives that are entirely provable — from being dropped. It is
+/// applied as a veto rather than as a third required signal so a criterion naming a count stays even
+/// when its wording is otherwise process-shaped. Arm 0 runs before it, for the reason given at the
+/// top of that list.
 ///
 /// **What it can wrongly drop:** a criterion that mixes an unprovable clause with a provable one
 /// ("no subagent was launched"). That is a missed catch, never a false refusal — the same direction
@@ -1453,6 +1581,15 @@ const MEASURABLE_MARKERS: &[&str] = &[
 #[must_use]
 pub fn is_self_evident(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    // **#898 first, and BEFORE the veto.** A self-report ("… retained in the session context") or a
+    // past claim anchored to a checkpoint ("… before cleanup") names no re-openable artifact however
+    // many [`MEASURABLE_MARKERS`] its prose happens to contain, so it cannot be defeated by the veto
+    // — "retained in the session context" would otherwise be kept on the strength of containing
+    // nothing measurable at all, which is luck rather than a rule. Both tests are narrow on purpose
+    // (see their own docs) so the ordinary workspace criterion is not swept in beside them.
+    if is_self_report(&lower) || is_retrospective(&lower) {
+        return true;
+    }
     if MEASURABLE_MARKERS
         .iter()
         .any(|needle| lower.contains(needle))
@@ -1581,6 +1718,12 @@ pub fn depends_on_outside_actor(text: &str) -> bool {
 /// An uncited self-evident criterion is the unprovable shape; a cited one is left to #600, which
 /// grades the citation it has. Ties the two facts together here rather than in [`is_self_evident`]
 /// because "cites nothing" is a property of the [`DerivedCriterion`], not of its text.
+///
+/// **#898** makes this filter do the extractor half of that issue: a criterion about the agent's own
+/// context, or a past claim anchored to a checkpoint, is dropped here when uncited, and a CITED one
+/// is left alone and instead forgiven on the [`Unverified::Stale`] arm of [`check_citations`] — the
+/// two halves together mean neither shape can be refused however the deriver answered. Acceptance
+/// (1) is exactly this function's new arm: the extractor stops raising them.
 ///
 /// A list that filters down to **nothing** is deliberately still `Some(vec![])` rather than `None`
 /// (unlike [`SpannedDeriver`]'s #651 arm). `None` means "the derivation failed open", which re-arms
@@ -2767,6 +2910,20 @@ fn check_citations_inner(
                     goal_kind(&criterion.text),
                     GoalKind::Event | GoalKind::Absence
                 ))
+            // **#898: an explicitly PAST-TENSE claim is not stale either.** The question staleness
+            // asks — "may the work after this call have invalidated what it showed?" — is the wrong
+            // question for a claim that was never about how things stand now: "the restart note
+            // exists … before cleanup" is not made false by the cleanup, the removal is what CREATED
+            // the pastness. The operator's transcript is the shape: `ls` + `head`, `Read`, `rm -f`,
+            // then four refusals demanding a re-check of a file that no longer exists by design.
+            //
+            // The citation is real and successful by construction here (the `find` above and the
+            // `!failed` arm are what let this be reached at all), so the claim is exactly what
+            // acceptance (2) says it is — a past state already shown by an in-turn tool result, whose
+            // evidence is that result rather than the present. See [`PAST_MARKERS`] for what counts
+            // and, deliberately, for what does not: a bare present-tense claim keeps the stale rule
+            // untouched, which is what stops this being "stop checking".
+            && !is_past_claim(&criterion.text)
         {
             unverified.push(Unverified::Stale {
                 text: criterion.text.clone(),
@@ -4811,6 +4968,12 @@ on it.\n\
 can ever cite that a thing did NOT happen. Only include one when the request itself asks for that \
 shape AND a call in the log shows something concrete about it; otherwise leave it out. A negative \
 clause that names something measurable (\"no failing tests\") is still a criterion — keep it.\n\
+- **#898**: do NOT emit a criterion about your OWN context, memory or intentions — \"the decision is \
+retained in the session context\", \"the run intends to …\", \"it remembers that …\". The context \
+rides in the request and no call can print it, so \"check it now\" has nothing to run. Also leave \
+out a criterion about a state that is ALREADY GONE by the time you answer because the request asked \
+for it to be removed (\"the note exists … before cleanup\" after the request said delete the note): \
+cite the call that observed it, which is enough.\n\
 - Give at most 8 criteria, most important first. If the request implies none beyond what the log \
 already shows, reply {\"criteria\":[]}.";
 
@@ -7658,6 +7821,10 @@ mod tests {
     /// The other direction, and the one that matters more: dropping a real criterion silently
     /// switches a check off. Every one of these is an ordinary end-state check the gete must keep
     /// refusing when uncited.
+    ///
+    /// **#898**: the guard row's list is here too, and deliberately — "the file exists" and "the
+    /// report is at report.html" are the past-tense fix's counterpart. If the fix had simply turned
+    /// the refusal off, one of these would have had to go.
     #[test]
     fn an_end_state_criterion_is_not_self_evident() {
         for text in [
@@ -7673,12 +7840,104 @@ mod tests {
             "the secret is absent from every file and every commit",
             "no warnings are printed",
             "the reply does not contain the secret word",
+            // **#898 guard**: present-tense claims about a file that is still there. The bare past
+            // copula alone is not enough to drop one — "the tests passed" names an end-state a suite
+            // can be re-run for — and a path is still something a call opens.
+            "the file exists",
+            "the report is at report.html",
+            "the restart note exists at /runs/RESUME.md",
+            "the tests passed",
         ] {
             assert!(
                 !is_self_evident(text),
                 "should NOT be self-evident: {text:?}"
             );
         }
+    }
+
+    /// **#898 acceptance (1)**: the four strings the operator's transcript actually refused on, plus
+    /// the nominal self-report shapes beside them. None of these names anything a later call can
+    /// answer: the context rides in the request, and the file is gone by design.
+    #[test]
+    fn a_self_report_or_a_past_checkpoint_claim_is_self_evident() {
+        for text in [
+            "Still-open items (the upstream re-pull decision awaiting the operator) are retained in \
+             the session context",
+            "The still-open upstream re-pull decision awaiting the operator is retained in the \
+             session's context",
+            "The restart note exists at /work/project/RESUME-NOTE.md before cleanup",
+            "The file being deleted was the restart note, confirmed by reading its contents before \
+             removal",
+            // The nominal neighbours, so the arm is a family rather than four strings.
+            "The open decision is retained in memory",
+            "The run intends to re-pull upstream later",
+            "The note had been read before the removal",
+            "The lane was idle prior to cleanup",
+        ] {
+            assert!(is_self_evident(text), "should be self-evident: {text:?}");
+        }
+    }
+
+    /// The classification the stale arm uses, in both directions. A past claim is forgiven a stale
+    /// citation; an ordinary present-tense claim is not, which is what keeps the forgiveness from
+    /// becoming "stop checking".
+    #[test]
+    fn only_an_explicitly_past_claim_is_past_tense() {
+        for text in [
+            "The restart note exists at /runs/RESUME.md before cleanup",
+            "The file being deleted was the restart note",
+            "The note had been read before the removal",
+            "The lane was idle earlier",
+            "Office1 was re-pulled previously",
+            "The check ran prior to the edit",
+        ] {
+            assert!(is_past_claim(text), "should read as past: {text:?}");
+        }
+        for text in [
+            "the file exists",
+            "the report is at report.html",
+            "the tests pass",
+            "hello.html is served on port 8080",
+        ] {
+            assert!(!is_past_claim(text), "should read as present: {text:?}");
+        }
+    }
+
+    /// **#898 acceptance (2)**: the past state the run observed in-turn IS the evidence, so the
+    /// later write that removed the file does not age the citation out — and a present-tense claim
+    /// on the SAME call still does go stale.
+    #[test]
+    fn a_past_claim_is_not_stale_but_a_present_one_on_the_same_call_still_is() {
+        let calls = vec![
+            ToolCall::new("Read", false, "# restart note").with_effect(0, false),
+            ToolCall::new("Bash", false, "").with_effect(1, true),
+        ];
+        assert_eq!(
+            check_citations(
+                &[citing("the note was read before removal", Some(0))],
+                &calls
+            ),
+            Vec::new(),
+            "the removal is what CREATED the pastness, so it cannot make the claim stale"
+        );
+        assert_eq!(
+            check_citations(&[citing("the note exists", Some(0))], &calls),
+            vec![Unverified::Stale {
+                text: "the note exists".to_string(),
+                id: 0,
+            }],
+            "the present-tense claim is exactly as stale as it was"
+        );
+        // A FAILED citation is still a refusal whatever the tense: this is not a waiver of the
+        // whole arm.
+        let failed = vec![ToolCall::new("Bash", true, "nope").with_effect(0, true)];
+        assert!(matches!(
+            check_citations(
+                &[citing("the note was read before removal", Some(0))],
+                &failed
+            )[0],
+            Unverified::Failed { .. }
+        ));
     }
 
     /// A cited self-evident criterion is left to #600, which grades the citation it was given —

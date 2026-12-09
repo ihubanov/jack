@@ -732,17 +732,27 @@ mod tests {
         )
     }
 
-    fn capture() -> std::collections::BTreeMap<String, Value> {
-        let raw = std::fs::read_to_string(concat!(
+    /// `None` when the capture is absent — a publish-export tree prunes `conformance/`, so absence
+    /// is an export and not only a broken checkout. The caller reports the SKIP and returns.
+    fn capture() -> Option<std::collections::BTreeMap<String, Value>> {
+        let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/tools/tools.json"
-        ))
-        .expect("the tool capture is present");
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 capture comparison cannot run; it did NOT pass vacuously"
+            );
+            return None;
+        };
         let entries: Vec<Value> = serde_json::from_str(&raw).expect("the capture parses");
-        entries
-            .into_iter()
-            .filter_map(|entry| Some((entry["name"].as_str()?.to_string(), entry)))
-            .collect()
+        Some(
+            entries
+                .into_iter()
+                .filter_map(|entry| Some((entry["name"].as_str()?.to_string(), entry)))
+                .collect(),
+        )
     }
 
     /// The advertised shape is the capture's — name, description and schema alike.
@@ -751,7 +761,9 @@ mod tests {
         let Some(substitutions) = voice_substitutions() else {
             return;
         };
-        let observed = capture();
+        let Some(observed) = capture() else {
+            return;
+        };
         let enter = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()));
         let exit = ExitWorktreeTool::new(Arc::new(WorktreeSession::new()));
         for tool in [&enter as &dyn Tool, &exit as &dyn Tool] {

@@ -295,7 +295,11 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/tools/mcp_http_probe_server.py");
         if !path.is_file() {
-            eprintln!("skipping: http probe server not found");
+            eprintln!(
+                "SKIP (#897): {} is absent (a publish-export tree prunes conformance/), so the \
+                 HTTP+SSE transport arm cannot run; it did NOT pass vacuously",
+                path.display()
+            );
             return None;
         }
         let mut child = tokio::process::Command::new("python3")

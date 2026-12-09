@@ -1138,6 +1138,33 @@ struct Session {
     pre: Option<(libc::tcflag_t, libc::tcflag_t)>,
 }
 
+/// The `(iflag, lflag)` the child's OWN tty currently has, read from the slave side.
+///
+/// Not `line_flags()`: that reads the pty MASTER, and on Linux a master keeps its own `termios`
+/// rather than mirroring the slave's — so it can report cooked (`ECHO|ICANON`, "0x8a3b") while the
+/// child is holding the very same line raw, which is exactly the false red that cost a cycle here.
+/// The child's fd 0 target IS the slave the operator's keys travel, so open that path (a fresh fd on
+/// the same line) and ask it directly. `O_NOCTTY` keeps the open from taking the pty over.
+fn slave_flags(pid: libc::pid_t) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
+    // SAFETY: `readlink` into a sized buffer, and a plain open/close whose result is checked.
+    unsafe {
+        let mut buf = [0u8; 64];
+        let path = std::ffi::CString::new(format!("/proc/{pid}/fd/0")).ok()?;
+        let n = libc::readlink(path.as_ptr(), buf.as_mut_ptr().cast(), buf.len());
+        if n <= 0 {
+            return None;
+        }
+        let target = std::ffi::CString::new(&buf[..n as usize]).ok()?;
+        let fd = libc::open(target.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        if fd < 0 {
+            return None;
+        }
+        let flags = tty_flags(fd);
+        libc::close(fd);
+        flags
+    }
+}
+
 /// `(iflag, lflag)` of a tty fd.
 fn tty_flags(fd: c_int) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
     let mut tio: libc::termios = unsafe { std::mem::zeroed() };
@@ -11990,11 +12017,16 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
     let home = private_home("431-mcp-res");
     let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../conformance/tools/mcp_probe_server.py");
-    assert!(
-        probe.is_file(),
-        "#431: probe server absent at {} — this gate would measure nothing",
-        probe.display()
-    );
+    // #897: a publish-export tree prunes `conformance/`, so absence is an export, not only a broken
+    // checkout — skip LOUDLY there rather than redding the public CI for a file it withholds.
+    if !probe.is_file() {
+        eprintln!(
+            "SKIP (#897): probe server absent at {} (a publish-export tree prunes conformance/), so \
+             this gate would measure nothing; it did NOT pass vacuously",
+            probe.display()
+        );
+        return;
+    }
     let cfg = serde_json::json!({
         "mcpServers": { "probe": { "command": "python3", "args": [probe.display().to_string()] } }
     })
@@ -18206,12 +18238,16 @@ fn gate158_the_splash_animates_during_the_load_and_settles_after() {
     let home = temp_home();
     let slow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../conformance/tools/mcp_slow_start_server.py");
-    assert!(
-        slow.is_file(),
-        "#839: slow-start MCP server absent at {} — this gate would measure a window too short \
-         to sample",
-        slow.display()
-    );
+    // #897: pruned by the publish export — skip loudly instead of redding the public CI.
+    if !slow.is_file() {
+        eprintln!(
+            "SKIP (#897): slow-start MCP server absent at {} (a publish-export tree prunes \
+             conformance/), so this gate would measure a window too short to sample; it did NOT \
+             pass vacuously",
+            slow.display()
+        );
+        return;
+    }
     let cfg = serde_json::json!({
         "mcpServers": {
             "slow": {
@@ -20183,6 +20219,137 @@ does a specific job worth naming in full\nmodel: inherit\n---\nbody\n"
     sess.quit();
 }
 
+/// GATE 156 (#902) — the listing is a STYLED table, not an IRC-ASCII one.
+///
+/// The operator's screenshot showed `/agents` drawn as `Name | Source | What it's for` over a
+/// `-----+-----+-----` rule, the one surface in Jack that looked like a different application. It
+/// is restyled to the house picker: no pipes, no dashed rule, the name in the loud token and its
+/// description dimmed, the selection on the accent. The header also carried `JACK` twice — once in
+/// the bar mark, once in the title — and now carries it once.
+///
+/// The colours are asserted from the emitted BYTES (a real SGR colour must be on the row that
+/// carries a name), not from the text, because a role-tag regression renders identically in a grid.
+#[test]
+fn gate210_the_listing_is_styled_and_carries_no_ascii_rules() {
+    let _serial = pty_lock();
+    let home = private_home("agents-902");
+
+    let root = short_root().join(format!("jack-tui-pty-902-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let manifest = root.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
+    std::fs::write(
+        manifest.join("plugin.json"),
+        "{\"name\":\"acme-project\",\"version\":\"0.0.1\"}",
+    )
+    .expect("plugin.json");
+    let agents = root.join("agents");
+    std::fs::create_dir_all(&agents).expect("agents dir");
+    for i in 0..6 {
+        std::fs::write(
+            agents.join(format!("acme-{i:02}.md")),
+            format!(
+                "---\nname: acme-{i:02}\ndescription: the acme project's number {i} helper\n\
+model: inherit\n---\nbody\n"
+            ),
+        )
+        .expect("agent file");
+    }
+    let root_arg = root.to_str().expect("root path").to_string();
+
+    let base = serve_sse("unused");
+    let sess = Session::start_with_cols(
+        &base,
+        &home,
+        &["--plugin-dir", &root_arg],
+        true,
+        &[],
+        true,
+        None,
+        100,
+        ROWS,
+    );
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked("the composer never appeared");
+    }
+
+    submit(&sess, "/agents");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("acme-00")),
+        "`/agents` never rendered the roster:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+
+    // NO PIPES: the old table joined cells with ` | `.
+    assert!(
+        !grid.contains('|'),
+        "the listing still draws `|` column rules:\n{grid}"
+    );
+
+    // NO DASHED RULE: the old `-----+-----` line. A row of nothing but `-`, `+` and spaces is it.
+    let dashed = grid.lines().find(|line| {
+        let t = line.trim();
+        t.len() > 8
+            && t.chars().all(|c| c == '-' || c == '+' || c == ' ')
+            && t.chars().any(|c| c == '-')
+            && t.chars().any(|c| c == '+')
+    });
+    assert!(
+        dashed.is_none(),
+        "the `-----+-----` rule is still drawn: {:?}\n{grid}",
+        dashed
+    );
+
+    // THE TABLE IS STILL A TABLE: each agent keeps a row of its own with its description beside it.
+    let rows: Vec<&str> = grid.lines().filter(|l| l.contains("acme-0")).collect();
+    assert!(
+        rows.len() >= 6,
+        "one row per agent ({} rows):\n{grid}",
+        rows.len()
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("helper")),
+        "no row carries its description any more:\n{grid}"
+    );
+
+    // THE TITLE SAYS JACK ONCE. The bar mark carries it; the title used to repeat it beside the
+    // tab name. Exactly one header row may mention it, and only once on that row.
+    let header = grid
+        .lines()
+        .find(|line| line.contains("JACK"))
+        .unwrap_or_else(|| panic!("no `-!-` header row at all:\n{grid}"));
+    assert_eq!(
+        header.matches("JACK").count(),
+        1,
+        "the header says JACK more than once: {header:?}"
+    );
+
+    // STYLED: the row that carries a name must carry a real SGR COLOUR (`ESC[3x`/`ESC[9x`m), which
+    // a role-less render never emits. `ESC[0m` alone is not proof, so the code must not be a reset.
+    let raw = String::from_utf8_lossy(&sess.raw_bytes()).to_string();
+    let coloured = raw
+        .split('\u{1b}')
+        .filter(|seq| seq.starts_with('['))
+        .filter_map(|seq| seq.split('m').next())
+        .any(|params| {
+            let p = params.trim_start_matches('[');
+            p.split(';').any(|code| {
+                code.strip_prefix("38;5;")
+                    .is_some_and(|n| n.parse::<u8>().is_ok())
+                    || code
+                        .strip_prefix('3')
+                        .is_some_and(|n| n.parse::<u8>().is_ok())
+                    || code
+                        .strip_prefix('9')
+                        .is_some_and(|n| n.parse::<u8>().is_ok())
+            })
+        });
+    assert!(coloured, "the frame emitted no colour at all:\n{raw:.0}");
+
+    sess.quit();
+}
+
 /// #792: the `AskUserQuestion` dialog must not be painted OVER the answer that explains it.
 ///
 /// The operator hit this live: an eight-line explanation, then a question whose dialog landed in
@@ -21439,4 +21606,292 @@ fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
          inside it (#886)"
     );
     sess.quit();
+}
+
+/// GATE 163 (#893) — a cancel that lands after the turn has ALREADY finished is a NO-OP, and the
+/// pane keeps its terminal.
+///
+/// The reported chain, in the reporter's order: a lane's turn finished normally, the pane then
+/// printed `[turn cancelled by the user]` with nobody at the keyboard, the footer went `cancelled`,
+/// and from then on Enter did nothing and Escape echoed a literal `^[` — `stty -a` showed `isig
+/// icanon echo` on the lane's pty while the process was still alive (`Sl` in a futex). The session
+/// was unusable until it was killed.
+///
+/// Two independent defects line up here, so each is measured on its own symptom:
+///
+///   (a) the LATE CANCEL. Consuming a keystroke and the turn's own result are two arms of one
+///       `select!`; when both are ready the keystroke may win, and cancelling then throws away a
+///       finished answer and commits the marker. Driver-side guard: ask the result channel before
+///       cancelling (`interactive.rs`, the #893 note on the interrupt arm).
+///   (b) the COOKED TERMINAL. The reader's raw-mode heal was gated on `SCREEN_TAKEN`, which every
+///       restore clears — so one mid-session restore disarmed the heal permanently and the pane
+///       stayed cooked for the life of the process. Guard: [`SESSION_EXITING`], set only by a
+///       restore and cleared by `Screen::enter`.
+///
+/// (b) alone would pass on the pre-fix tree for a lane whose reader happened to survive, so (a) and
+/// the drivability check below are what pin the defect. Esc is re-delivered over a short window
+/// because the reader clears `turn_active` a moment after the driver does, so ONE Esc can land in
+/// the gap between "the turn pushed its result" and "the reader stopped calling this a turn".
+#[test]
+fn gate211_a_cancel_after_the_turn_ended_is_a_no_op_and_the_pane_stays_live() {
+    let _serial = pty_lock();
+    let home = private_home("893-late-cancel");
+    // TWENTY trials, not one. The defect is a single-poll race: when the keystroke and the turn's own
+    // result are both ready, `select!` picks one at random, so ONE turn is one coin toss — measured
+    // at 2/5 red with the guard reverted, which is not a gate. Twenty independent tosses is the pin:
+    // every trial uses its own report body, so a stray frame cannot satisfy the next trial. Measured
+    // 5/5 red with the guard reverted (trials 0,2,6,9,6 — a different one each run) and 5/5 green
+    // with it in place.
+    let trials = 20;
+    let mut bodies: Vec<String> = (0..trials)
+        .map(|n| text_turn_body(&format!("LATE893_TRIAL_{n}_REPORT")))
+        .collect();
+    bodies.push(text_turn_body("LATE893_SECOND_TURN_ALIVE"));
+    let base = serve_seq(bodies);
+    let sess = boot_accept(&base, &home, &[], &[]);
+    for n in 0..trials {
+        sess.submit_prompt(&format!("trial {n} for the late cancel"));
+        await_or_block!(
+            sess.wait_until(|s| s.grid_text().contains(&format!("LATE893_TRIAL_{n}_REPORT"))),
+            "trial {n} never finished, so there was nothing to cancel late:\n{}",
+            sess.grid_text()
+        );
+        // Land the Esc just after the report renders. A turn still LIVE here would be cancelled
+        // legitimately and print the marker, so the delay is what makes a marker a defect.
+        // A STREAM of Escs, not one. The window is as short as one loop poll — from the turn thread
+        // pushing its result to the loop polling `done_rx` — so a single keystroke at a fixed offset
+        // lands inside it only by luck (measured 1/5). A stream spanning the window always has one
+        // arriving in it. An Esc that lands before the turn ends is a legitimate cancel, and the
+        // stream starts after the report is on screen, so the answer stays either way (#229 req 3
+        // keeps a streamed partial; a completed turn keeps all of it).
+        // Esc STRAIGHT AWAY, no settle: the window closes for good once the loop is back at the
+        // idle composer, so any delay measured from "the report is on screen" is pure overshoot.
+        let mut marked = 0usize;
+        for _ in 0..40 {
+            sess.send(&[0x1b]); // Esc
+            std::thread::sleep(Duration::from_millis(3));
+            if sess.grid_text().contains("turn cancelled by the user") {
+                marked += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        // Evidence that the burst really straddled the turn's end rather than landing well after it:
+        // a stream that saw the marker mid-way provably reached back into the live turn.
+        witness(&format!(
+            "893: trial {n} saw the cancel marker on {marked}/40 frames during the burst"
+        ));
+        // Asserted PER TRIAL: the grid only holds the newest turn, so a check at the end would see
+        // trial 9 and nothing before it — the earlier trials' frames are off-screen, not dropped.
+        let grid = sess.grid_text();
+        assert!(
+            !grid.contains("turn cancelled by the user"),
+            "#893: a cancel arriving after trial {n}'s turn had ended CANCELLED it — the reported \
+             line, in a pane nobody touched:\n{grid}"
+        );
+        // A cancellation on a settled turn also LOSES the answer; this is the real damage, not the
+        // cosmetic marker.
+        assert!(
+            grid.contains(&format!("LATE893_TRIAL_{n}_REPORT")),
+            "the late cancel dropped trial {n}'s finished answer from the transcript:\n{grid}"
+        );
+        assert!(
+            grid.contains(&format!("{USER_LABEL}trial {n} for the late cancel")),
+            "the late cancel dropped the operator's own prompt:\n{grid}"
+        );
+    }
+    // The terminal is still OURS: raw while the TUI is on screen and the process is alive. This
+    // reads the SLAVE, not `line_flags()`'s master — on Linux the master keeps its own line settings
+    // and does not follow the child's, so it reports cooked while the child holds the line raw.
+    let (_, lflag) =
+        slave_flags(sess.pid).expect("the child's tty is readable after the late cancel");
+    witness(&format!("893: lflag after the late cancel = {lflag:#x}"));
+    assert!(
+        is_raw(lflag),
+        "#893: after the late cancel the pty reports lflag={lflag:#x} with ECHO/ICANON set — the \
+         terminal was given back while the session kept running."
+    );
+    // THE OPERATOR-VISIBLE SYMPTOM: the pane still accepts a prompt and starts its turn.
+    sess.submit_prompt("second turn after the late cancel");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("LATE893_SECOND_TURN_ALIVE")),
+        "the pane STOPPED ACCEPTING INPUT after the late cancel (#893):\n{}",
+        sess.grid_text()
+    );
+    let (_, lflag) =
+        slave_flags(sess.pid).expect("the child's tty is readable after the follow-up turn");
+    assert!(
+        is_raw(lflag),
+        "#893: the pty is out of raw mode after the follow-up turn (lflag={lflag:#x})."
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "the session EXITED; a late cancel must be a no-op, not an exit"
+    );
+    sess.quit();
+}
+
+/// GATE 164 (#893) — a restore that happens while the process KEEPS RUNNING must not disarm the
+/// raw-mode heal.
+///
+/// This is the sharp edge of #893, and the reason its first symptom was a literal `^[`. The reader
+/// re-asserts raw mode before each read, but that heal was gated on `SCREEN_TAKEN` — which every
+/// restore clears. So ONE restore without an exit (the panic hook) permanently disarmed the heal,
+/// and the rest of the session ran with the operator's pane in cooked mode: bytes echoed literally,
+/// no key ever delivered, Enter doing nothing while the process sat in a futex.
+///
+/// The injected panic on the unjoined reader thread is the cleanest such restore: nothing outside
+/// can panic a thread on demand, so the child opts in with `JACK_TUI_TEST_PANIC_THREAD` (gate97).
+/// The panic kills the READER, so — as in the report — the key channel closes and the driver holds
+/// on to `rx.recv()` forever. Nothing else restores: correctness here is the HEAL, and the process
+/// must then still be ALIVE, or `Drop` would have done the restoring and proved nothing.
+///
+/// The fix has two halves and this gate needs both: the heal asks [`SESSION_EXITING`] (set only by
+/// the paths that END the session) instead of `SCREEN_TAKEN`, and a successful heal re-takes
+/// ownership so the exit path still owes — and performs — its restore.
+#[test]
+fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
+    let _serial = pty_lock();
+    let home = private_home("893-heal");
+    let base = serve_sse("LATE893_HEAL_STILL_RUNNING");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--debug"],
+        true,
+        &[("JACK_TUI_TEST_PANIC_THREAD", "1")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+    // The panic fires on the first key. That same key also makes the reader read once MORE, which
+    // is where the heal runs — so the tty ends raw again, and stays raw across every later key.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the panic hook never restored, so there is no mid-session restore to test; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    // Let the post-restore reads happen, and require raw mode to STAY: the restore is written by
+    // the detached panicking thread, so it can land a moment after a heal instead of before it, and
+    // a single lucky sample would call that healed. Three CONSECUTIVE raw reads is what makes the
+    // assertion about the settled state rather than a race.
+    //
+    // The panic is on a DETACHED thread (nothing joins it) and the reader itself keeps going, so the
+    // session stays up and every one of these keys is a fresh heal opportunity.
+    //
+    // These are NEWLINES, not bare letters, and that is the whole point: once the tty is cooked the
+    // reader is blocked in `read()` with `ICANON` on, and a lone `x` is line-buffered — it never
+    // wakes the read, so the heal (which runs per read, before the poll) never gets its turn and no
+    // amount of typing helps. Only Enter flushes the line. That is the same reason the operator's
+    // Enter "did nothing" in the report.
+    //
+    // The budget is generous on purpose: the restore is written by a DETACHED thread, so how long it
+    // takes to land relative to a heal pass is not ours to control, and the reader is also inside a
+    // `poll` that can hold the line for a whole tick. A tight window made this gate pass or fail on
+    // scheduling rather than on the defect.
+    let (mut raw, mut lflag) = (false, 0);
+    let mut streak = 0;
+    for _ in 0..400 {
+        sess.send(b"\n");
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some((_, got)) = slave_flags(sess.pid) {
+            lflag = got;
+            streak = if is_raw(got) { streak + 1 } else { 0 };
+            if streak >= 3 {
+                raw = true;
+                break;
+            }
+        }
+    }
+    witness(&format!(
+        "893 heal: slave lflag after the mid-session restore = {lflag:#x}"
+    ));
+    assert!(
+        raw,
+        "#893: after a mid-session restore the reader never took raw mode back (lflag={lflag:#x}, \
+         ECHO/ICANON still set) — the pane is cooked and no key can be delivered again."
+    );
+    // The heal is not the exit: the process must still be RUNNING for any of this to matter. A
+    // `Drop`-based restore would have exited and proved nothing about the heal.
+    assert!(
+        !sess.wait_exit(2),
+        "the session exited; the restore under test must be one that leaves it running"
+    );
+    // And because the heal RE-TOOK ownership, the exit path still owes its restore and performs it:
+    // a session that healed is not a session that has given the terminal away for good.
+    // This injection panics on a DETACHED thread, so the reader SURVIVES and its `tx` stays open:
+    // the channel never closes here. That is deliberate — it keeps the subject on the heal alone.
+    // The closed channel is gate165's subject, where the panic is in the reader and it dies.
+    sess.quit();
+    assert!(
+        sess.wait_exit(15),
+        "the session never exited after the heal re-took the terminal"
+    );
+    expect_full_restore(&sess, "mid-session heal then quit");
+}
+
+/// GATE 165 (#893) — a dead input loop SAYS SO and EXITS; it does not sit silent in a futex.
+///
+/// The report's third acceptance clause, and the end state it actually described: the reader was
+/// gone, so nothing could ever read a key again, and jack waited on a channel that could never
+/// yield (`Sl` in a futex, log silent). Before the fix the idle loop broke on that closure
+/// invisibly; mid-turn it was worse, since a closed channel was indistinguishable from Esc and
+/// committed `[turn cancelled by the user]` into a pane nobody had touched.
+///
+/// Gate164 cannot cover this: its panic is on a DETACHED thread, so the reader survives, its sender
+/// survives with it, and the channel never closes. `JACK_TUI_TEST_PANIC_INLINE` panics IN the
+/// reader so the sender dies with it — the same closure the report ended in, reached deliberately.
+///
+/// A dead input loop is a FAILURE (#329), so the requirements are all three: the cause reaches the
+/// screen, the process exits, and the exit status says it failed.
+#[test]
+fn gate165_a_dead_input_loop_reports_itself_and_exits() {
+    let _serial = pty_lock();
+    let home = private_home("893-dead-input");
+    let base = serve_sse("LATE893_DEAD_INPUT");
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--debug"],
+        true,
+        &[("JACK_TUI_TEST_PANIC_INLINE", "1")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+    // One key fires the panic, inside the reader. From here nothing is sent: the session has to
+    // notice its own death and leave.
+    sess.send(b"x");
+    assert_eq!(
+        sess.wait_exit_code(20),
+        Some(1),
+        "a dead input loop must report itself and exit 1 — it must not park on a closed channel; \
+         raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(900)
+            .collect::<String>()
+    );
+    expect_full_restore(&sess, "dead input loop");
+    // The reason is `eprintln!`-ed AFTER `drop(screen)` (#329) precisely so it outlives the
+    // alternate buffer — which puts it in the raw stream rather than the grid.
+    let tail = String::from_utf8_lossy(&sess.raw_bytes()).to_string();
+    assert!(
+        tail.contains("input loop is gone"),
+        "#893: the session exited without telling the operator why; raw tail = {:?}",
+        tail.chars().rev().take(900).collect::<String>()
+    );
 }
