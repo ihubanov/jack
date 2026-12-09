@@ -30,6 +30,8 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+mod common;
+
 /// The marker the cap appends to a shortened description; its presence is "this was cut".
 const MARKER: &str = "[description truncated at";
 
@@ -42,17 +44,17 @@ fn surface(cap: Option<usize>) -> BTreeMap<String, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.args(["--dump-tools", "--json"]);
     // A scratch config home and HOME so the run resolves nothing from the operator's own tree: the
-    // surface must be the build's, not this machine's.
-    let scratch = std::env::temp_dir().join(format!(
+    // surface must be the build's, not this machine's. `ScratchDir` removes it after `output()`.
+    let scratch = common::ScratchDir::new(std::env::temp_dir().join(format!(
         "jack-680desc-{}-{}",
         std::process::id(),
         match cap {
             Some(c) => c.to_string(),
             None => "off".to_string(),
         }
-    ));
-    std::fs::create_dir_all(&scratch).expect("scratch dir");
-    cmd.env("JACK_CONFIG_DIR", &scratch).env("HOME", &scratch);
+    )));
+    cmd.env("JACK_CONFIG_DIR", scratch.path())
+        .env("HOME", scratch.path());
     match cap {
         Some(cap) => cmd.env("JACK_TOOL_DESC_CAP", cap.to_string()),
         // Explicitly unset, so an operator's own export cannot leak into the control arm.
