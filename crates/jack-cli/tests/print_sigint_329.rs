@@ -19,7 +19,7 @@
 #![cfg(unix)]
 #![cfg(feature = "live-transport")]
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -69,7 +69,19 @@ fn serve_silent_gateway() -> (String, Arc<AtomicBool>) {
             let seen = Arc::clone(&seen);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
-                if sock.read(&mut buf).unwrap_or(0) > 0 {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. This gateway NEVER answers, and `arrived` is what the test
+                // waits on before sending the signal, so a judge request must not set it: doing
+                // so would fire the signal while the session was still in judge, not in the model
+                // request the test exists to interrupt. Answer it and do not touch `arrived`.
+                if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                if n > 0 {
                     seen.store(true, Ordering::SeqCst);
                 }
                 // Never answer, never close: park with the socket held.

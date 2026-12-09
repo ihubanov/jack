@@ -52,8 +52,40 @@
 //! `gpu_capable: false` so the plan reports the CPU fallback instead of claiming a device nothing
 //! can launch.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// How long ONE `--list-devices` attempt may run before it is killed and treated as a failed
+/// attempt (#890).
+///
+/// It must be a bound, not a guess at a slow host: a healthy engine answers in well under a second
+/// (measured on the operator's MX130 — `cuda_v13` returns in 0 s), so anything near this window is
+/// already broken. The failure it answers is a probe child stuck in uninterruptible `D` state
+/// (`rpm_resume` after a resume), which never returns at all: without a deadline `probe` -> `ensure`
+/// never returns and every `jack` start, `--dump-self-map` and `--invoke-tool` sits at 0% CPU
+/// forever, because the wait is BELOW `START_TIMEOUT` and so nothing else ever times out.
+///
+/// Three attempts can be tried per binary (two CUDA variants and the bare form), so this is
+/// deliberately short: the whole budget for a wedged binary stays a few seconds, not a minute.
+pub const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a killed probe child is given to exit before the caller stops waiting for it (#890).
+///
+/// `kill` alone is not enough on the failure this bounds: a child in uninterruptible `D` state
+/// (`rpm_resume`) does not run the signal handler until its syscall returns, so waiting for it is
+/// waiting for the same hang again. Measured on the build host after the deadline fired: the jack
+/// process parked in `do_wait` with its one child still `DN`, indefinitely, and the probe was no
+/// more bounded than before. So the reap is bounded too, and a child that outlives it is left to
+/// init.
+pub const DEVICE_PROBE_REAP_GRACE: Duration = Duration::from_millis(750);
+
+/// Whether the timeout line has been logged, so a wedged engine says so once per process rather
+/// than once per attempt (#890).
+static LIST_DEVICES_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Approximate resident VRAM the local embedder needs, measured on the 2 GB MX130 (#505 note: the
 /// 2026-10-28 hand run fit gte-Qwen2-1.5B and its server in 1,948 MiB).
@@ -831,9 +863,16 @@ fn best_device(
 /// callers pass explicit, install-owned paths.
 #[must_use]
 pub fn probe(bins: &[PathBuf]) -> (Vec<GpuDevice>, Inventory) {
+    probe_within(bins, LIST_DEVICES_TIMEOUT)
+}
+
+/// [`probe`] with an explicit per-attempt deadline, so the timeout arm is a unit test
+/// rather than a property only a wedged real engine could exercise (#890).
+#[must_use]
+pub fn probe_within(bins: &[PathBuf], timeout: Duration) -> (Vec<GpuDevice>, Inventory) {
     let mut probed = false;
     for bin in bins {
-        if let Some(devices) = devices_from(bin) {
+        if let Some(devices) = devices_from(bin, timeout) {
             probed = true;
             if !devices.is_empty() {
                 return (devices, Inventory::Probed);
@@ -883,7 +922,7 @@ fn list_devices_command(bin: &Path, backend: Option<&Path>) -> Command {
 /// backend errors but leaves the `Available devices:` header intact), then the bare command. The
 /// first NON-EMPTY list wins; if every attempt ran and all were empty, the machine has no usable
 /// GPU.
-fn devices_from(bin: &Path) -> Option<Vec<GpuDevice>> {
+fn devices_from(bin: &Path, timeout: Duration) -> Option<Vec<GpuDevice>> {
     let mut attempts: Vec<Option<PathBuf>> = Vec::new();
     if let Some(dir) = bin.parent() {
         for variant in ["cuda_v13", "cuda_v12"] {
@@ -897,13 +936,15 @@ fn devices_from(bin: &Path) -> Option<Vec<GpuDevice>> {
 
     let mut ran = false;
     for backend in attempts {
-        let Ok(output) = list_devices_command(bin, backend.as_deref()).output() else {
+        let command = list_devices_command(bin, backend.as_deref());
+        // #890: BOUNDED. A wedged engine is a failed attempt, not a hung caller.
+        let Some((status, stdout)) = run_bounded(command, timeout) else {
             continue;
         };
-        if !output.status.success() {
+        if !status.success() {
             continue;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         if !text.contains("Available devices:") {
             continue;
         }
@@ -918,6 +959,94 @@ fn devices_from(bin: &Path) -> Option<Vec<GpuDevice>> {
     } else {
         None
     }
+}
+
+/// Run `command`, and give up on it after `timeout` (#890).
+///
+/// `None` means the child never produced a finished status — a spawn failure or a deadline. On the
+/// deadline the child is `kill`ed and `wait`ed so it cannot outlive the probe (and, unlike a `D`
+/// state, a killed child is reaped here rather than by init).
+///
+/// Both streams are piped: `--list-devices` writes its list to stdout and its backend errors to
+/// stderr, and a pipe nobody drains fills at 64 KiB and blocks the child. stdout is therefore read
+/// on this thread while the child runs (with the deadline polled in the same loop) and stderr is
+/// drained on a short-lived thread whose handle is joined at the end.
+///
+/// A `D`-state child ignores SIGTERM but honours nothing short of the I/O returning; `kill` is
+/// still the right call — it takes effect when the syscall finally resumes, and the `wait` below is
+/// itself bounded so a wedged reaper cannot re-hang the caller.
+fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, Vec<u8>)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+
+    // Both pipes are drained on their own threads. Reading them inline would be simpler but wrong:
+    // `read` on a pipe BLOCKS until the child writes, so a silent wedged engine would park the poll
+    // loop and the deadline would never be looked at. Draining also keeps a full 64 KiB pipe from
+    // blocking the child.
+    let (sink, output) = mpsc::channel();
+    let _stdout = drain_pipe_to(child.stdout.take(), sink);
+    let _stderr = drain_pipe_to(child.stderr.take(), mpsc::channel().0);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            // NOT `child.wait()`: see DEVICE_PROBE_REAP_GRACE — a D-state child ignores the kill,
+            // and an unbounded wait here re-hangs the caller for the child's whole lifetime.
+            let grace = Instant::now() + DEVICE_PROBE_REAP_GRACE;
+            while Instant::now() < grace {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            say_list_devices_timed_out(timeout);
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // BOUNDED, never `join`: killing the child does not close the pipe when the child left a
+    // grandchild holding it (a `#!/bin/sh` stand-in leaves its `sleep`, so EOF never comes). A
+    // missed EOF costs the output, which on the deadline arm is already unused.
+    let stdout = output
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    status.map(|status| (status, stdout))
+}
+
+/// Read one child pipe to EOF on its own thread, sending what was read when the pipe closes.
+fn drain_pipe_to(
+    pipe: Option<impl Read + Send + 'static>,
+    sink: mpsc::Sender<Vec<u8>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut read = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut read);
+        }
+        let _ = sink.send(read);
+    })
+}
+
+/// Say once per process that a device probe hit the deadline (#890), so a still-wedged engine is
+/// visible in the debug log instead of only showing up as a silently CPU-placed judge.
+fn say_list_devices_timed_out(timeout: Duration) {
+    if LIST_DEVICES_TIMED_OUT.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    jack_provider::debug::log(&format!(
+        "jack-placement: a `--list-devices` probe did not answer within {timeout:?} and was \
+         killed; that backend is skipped. A probe stuck in uninterruptible sleep (D state) can \
+         otherwise hang the whole node attach (#890)."
+    ));
 }
 
 /// Parse llama.cpp's `--list-devices` text.
@@ -1875,7 +2004,8 @@ esac
             .expect("install the fake engine");
         assert!(status.success(), "the stand-in installer failed: {status}");
 
-        let devices = devices_from(&engine).expect("at least one attempt ran");
+        let devices =
+            devices_from(&engine, LIST_DEVICES_TIMEOUT).expect("at least one attempt ran");
         assert_eq!(devices.len(), 1, "{devices:?}");
         assert_eq!(devices[0].backend, Backend::Cuda);
         assert_eq!(devices[0].compute, Some((5, 0)));
@@ -1891,6 +2021,80 @@ esac
             vec!["cuda_v13".to_string(), "cuda_v12".to_string()],
             "v13 is tried first and v12 wins on compute 5.0"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #890: a probe child that NEVER exits must not hang the caller.
+    ///
+    /// This is the measured shape on the build host: `llama-server --list-devices` stuck in uninterruptible
+    /// `D` state on `rpm_resume`, which never returns and so hung every node attach. The stand-in
+    /// engine below prints a device list and then sleeps forever, exactly as a wedged child does.
+    /// The probe must give up at the deadline, treat the attempt as failed, and come back
+    /// `Unavailable` inside the budget instead of blocking for the child's lifetime.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_child_that_never_exits_is_bounded_by_the_deadline() {
+        let dir = unique_scratch("probe-wedged");
+        let engine = dir.join("llama-server");
+        // The device list IS printed before the hang, so this also pins the stronger property: a
+        // child that has already said everything it is going to say is still not waited on forever.
+        //
+        // The trap matters: a D-state child does NOT run its signal handler until the kernel
+        // syscall returns, so `kill` has no visible effect and a bounded reap is the only thing
+        // between the caller and an unbounded wait. A plain shell would die on SIGTERM and `try_wait`
+        // would reap it at once, exercising nothing.
+        let body = r#"#!/bin/sh
+trap '' TERM
+echo "Available devices:"
+echo "  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)"
+sleep 600
+"#;
+        let staging = engine.with_extension("tmp-install");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(body)
+            .arg(&engine)
+            .status()
+            .expect("install the wedged stand-in engine");
+        assert!(status.success(), "the stand-in installer failed: {status}");
+
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let devices = devices_from(&engine, timeout);
+        let elapsed = started.elapsed();
+
+        // The whole budget is the deadline plus the bounded reap: nothing may wait for a child that
+        // ignores the kill for its own lifetime.
+        let budget = timeout + DEVICE_PROBE_REAP_GRACE + Duration::from_secs(2);
+        assert!(
+            elapsed < budget,
+            "the probe waited for the child instead of its deadline + reap grace: {elapsed:?}"
+        );
+        // The attempt produced no finished status, so it is not a claim about the machine: the
+        // caller must read `Unavailable` (engine autodetect) rather than "no GPU".
+        assert_eq!(devices, None, "{devices:?}");
+
+        // The STARTUP path: `ensure` -> `probe`. Every attempt of a wedged binary fails, so the
+        // inventory must come back `Unavailable` (the engine autodetects; a GPU-less claim would be
+        // wrong) and, decisively, must still be bounded - this is the call that hung Jack.
+        let started = Instant::now();
+        let (found, inventory) = probe_within(std::slice::from_ref(&engine), timeout);
+        let startup_elapsed = started.elapsed();
+        let startup_budget = (timeout + DEVICE_PROBE_REAP_GRACE) * 3 + Duration::from_secs(2);
+        assert!(
+            startup_elapsed < startup_budget,
+            "startup hung on a wedged probe: {startup_elapsed:?}"
+        );
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(inventory, Inventory::Unavailable);
+
+        // Kill the sleeper so the test does not leak it.
+        let _ = Command::new("pkill")
+            .args(["-f", &engine.display().to_string()])
+            .status();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

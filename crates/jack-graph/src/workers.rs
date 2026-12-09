@@ -873,6 +873,15 @@ where
     Ok((outcome, spent))
 }
 
+/// The lease the split tests run under, instead of the 90 s default.
+///
+/// A [`VirtualClock`] is shared by every worker and its `wait` charges a whole
+/// [`DEFAULT_HEARTBEAT_MS`] cadence per beat, so a pool of instant executors expires a live lease
+/// on store time it never spent on work (#857). The widest case here is `workers × rows` beats of
+/// one cadence — 4 x 12 x 15 s = 720 s — so this is sized from that, not tuned to a passing run.
+#[cfg(test)]
+const SPLIT_LEASE_MS: u64 = 720_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,8 +1228,27 @@ mod tests {
     /// so this asserts the INVARIANT that holds whatever the schedule: no row is lost. Every offered
     /// row ends up either executed (`Done`) or back on offer (`Open`) with no lease still held, which
     /// is what makes "back off this round" safe rather than "drop this work".
+    ///
+    /// # Why the lease is [`BACKOFF_LEASE_MS`] and not the default (#857)
+    ///
+    /// [`VirtualClock`] is ONE clock shared by both workers, and its `wait` adds a whole
+    /// [`DEFAULT_HEARTBEAT_MS`] cadence per beat in place of the sleep it never takes. The executors
+    /// here return in microseconds, so the pool beats far more often than a real run and the shared
+    /// store clock — the one every lease is judged on — runs ahead of the work by the whole pool's
+    /// activity. At the 90 s default a row that is still being worked can therefore have its
+    /// heartbeat refused (`NotHolder`), come back [`Outcome::Lost`], and be left recorded `Running`
+    /// by the claim that `Lost` deliberately does not overwrite — which is the assert below firing
+    /// on `Some(Running)`, a state the run has already left behind.
+    ///
+    /// Not a race in the back-off: the row is claimed exactly once and no state is corrupted, only
+    /// the lease-liveness verdict. Sized from the same arithmetic the split test uses — `workers ×
+    /// rows` beats of one cadence, 2 × 4 × 15 s = 120 s — not tuned to a passing run.
     #[test]
     fn pressure_at_a_real_width_loses_no_row() {
+        const WORKERS: usize = 2;
+        const ROWS: usize = 4;
+        /// The whole pool's worst-case virtual burn, one cadence per attempt.
+        const BACKOFF_LEASE_MS: u64 = WORKERS as u64 * ROWS as u64 * DEFAULT_HEARTBEAT_MS;
         let dir = scratch("backoff-many");
         let claims = Claims::new(dir.join("claims"));
         let journal = Journal::new(dir.join("graph.jsonl"));
@@ -1228,7 +1256,8 @@ mod tests {
 
         let clock = Arc::new(VirtualClock::new(1_000));
         let pool = Pool::new(&claims, &journal)
-            .with_workers(2)
+            .with_workers(WORKERS)
+            .with_lease(BACKOFF_LEASE_MS, DEFAULT_HEARTBEAT_MS)
             .with_pace(clock.as_ref());
 
         let report = pool
@@ -1266,8 +1295,12 @@ mod tests {
                 "{id} holds no lease once the pool has returned"
             );
         }
+        assert_eq!(
+            report.lost, 0,
+            "the pool outlived no lease: a lapsed one leaves its row recorded `Running`"
+        );
         assert!(
-            (1..=4).contains(&report.claimed),
+            (1..=ROWS).contains(&report.claimed),
             "every claim is one of the four rows: {}",
             report.claimed
         );
@@ -1315,6 +1348,23 @@ mod tests {
     /// The refusal arithmetic is the check that the split was decided by the CAS and not by the
     /// order the workers happened to start in: `workers × rows` attempts, exactly `rows` of which
     /// can win.
+    ///
+    /// # Why the lease is [`SPLIT_LEASE_MS`] and not the default (#857)
+    ///
+    /// [`VirtualClock`] is ONE clock shared by every worker, and its `wait` jumps a whole
+    /// [`DEFAULT_HEARTBEAT_MS`] cadence per heartbeat to stand in for a sleep it does not take.
+    /// The executors here return in microseconds, so the pool fires far more beats than a real run
+    /// would, and the SHARED clock — hence the store time every row's lease is judged on — runs
+    /// ahead of the work by the whole pool's activity, not by any one row's.
+    ///
+    /// At the 90 s default that is enough to expire a row that is still being worked: its
+    /// heartbeat is then refused (`NotHolder`), `work` reports [`Outcome::Lost`], and the row is
+    /// claimed but never `Done` — `done` comes up one short on a real split. It is not a race in
+    /// the split: `claimed` stays 12 and `already_claimed` stays 36 throughout, so the CAS picked
+    /// exactly one winner per row and only the lease-liveness verdict was lost. At the default
+    /// lease this failed about 1 run in 200 alone and 1 in 5 under the full suite; at
+    /// [`SPLIT_LEASE_MS`] it has not failed in 200 alone. Sized from the arithmetic, not tuned: the
+    /// widest burn is `workers × rows` beats of one cadence, which is 720 s at 4 × 12.
     #[test]
     fn many_workers_split_the_board_with_exactly_one_winner_per_row() {
         const WORKERS: usize = 4;
@@ -1328,6 +1378,7 @@ mod tests {
         let clock = Arc::new(VirtualClock::new(1_000));
         let pool = Pool::new(&claims, &journal)
             .with_workers(WORKERS)
+            .with_lease(SPLIT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
             .with_pace(clock.as_ref());
         let report = pool
             .run(&subtasks, |_id| Ok(Spent::default()))
@@ -1337,6 +1388,12 @@ mod tests {
             report.claimed,
             subtasks.len(),
             "each row is won exactly once"
+        );
+        // Named before `done`, so a lost lease reports WHY the rows did not all finish instead of
+        // only that one is missing.
+        assert_eq!(
+            report.lost, 0,
+            "the pool outlived no lease: every winner kept its row to the release"
         );
         assert_eq!(report.done, subtasks.len());
         assert_eq!(
@@ -1363,9 +1420,20 @@ mod tests {
     /// bumped from inside the work, so it fails if the pool ever hands a row to a second worker —
     /// including the case where a finished row is released early and re-claimed by a peer that has
     /// not reached it yet.
+    ///
+    /// # Blind to lease loss, which is why the lease is sized here too (#857)
+    ///
+    /// This test counts executor CALLS and nothing else, so a row whose lease lapsed still counts
+    /// one: the closure ran before the heartbeat was refused. Measured 0/240 under parallel
+    /// full-suite load at the default lease and 0/10 at a 20 s lease — not because its burn is
+    /// small (4 × 12 beats × 15 s is the same 720 s the split test pays) but because it cannot see
+    /// the failure. Sized from that same arithmetic so it stays correct if an outcome assert is
+    /// ever added; see `pressure_at_a_real_width_loses_no_row` for the exposed shape.
     #[test]
     fn the_pool_executes_every_row_exactly_once_counted_by_the_executor() {
         const WORKERS: usize = 4;
+        const ROWS: usize = 12;
+        const EXECCOUNT_LEASE_MS: u64 = WORKERS as u64 * ROWS as u64 * DEFAULT_HEARTBEAT_MS;
         let dir = scratch("execcount");
         let claims = Claims::new(dir.join("claims"));
         let journal = Journal::new(dir.join("graph.jsonl"));
@@ -1376,6 +1444,7 @@ mod tests {
         let clock = Arc::new(VirtualClock::new(1_000));
         let pool = Pool::new(&claims, &journal)
             .with_workers(WORKERS)
+            .with_lease(EXECCOUNT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
             .with_pace(clock.as_ref());
 
         let calls: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =

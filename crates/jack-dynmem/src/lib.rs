@@ -209,10 +209,11 @@ pub use thread_judge::{
     report_back_check, report_back_from_verdict, reportback_enabled, reportback_enabled_from,
     retire_check, retired_from_verdicts, startup_smoke, startup_smoke_check, sufficiency_check,
     sufficiency_from_verdict, sufficiency_gate_enabled, sufficiency_gate_enabled_from,
-    sufficiency_verdict, switch_check, topic_key, verdict_permits_fold, EndpointClass,
-    HttpThreadJudge, JudgeHealth, JudgeOutcome, JudgeTransport, NoTransport, SessionJudge,
-    SufficiencyVerdictKind, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
-    STARTUP_SMOKE_TIMEOUT_MS, SUFFICIENCY_BAR, SUFFICIENCY_TIMEOUT_MS,
+    sufficiency_verdict, switch_check, topic_key, verdict_permits_fold, widen_limits,
+    EndpointClass, HttpThreadJudge, JudgeHealth, JudgeOutcome, JudgeTransport, NoTransport,
+    SessionJudge, SufficiencyVerdictKind, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS,
+    RETIRE_TIMEOUT_MS, STARTUP_SMOKE_TIMEOUT_MS, SUFFICIENCY_BAR, SUFFICIENCY_TIMEOUT_MS,
+    WIDEN_FACTOR,
 };
 pub use vector::{
     add_chunk, open_vector_store, search, search_scoped, set_vector, size, unnamespaced_rows,

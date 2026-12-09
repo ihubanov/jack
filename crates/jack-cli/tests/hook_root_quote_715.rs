@@ -22,7 +22,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// One `Bash` call that would leave `tool-ran-715.marker` behind if it were allowed to run.
 const ONE_CALL: &str = include_str!("fixtures/715/one-bash-call.sse");
@@ -58,6 +59,9 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     buf
 }
 
+/// A judge answer. The judge parses the body as JSON, so `{}` is a well-formed empty verdict.
+const JUDGE_JSON: &str = "{}";
+
 fn respond(sock: &mut std::net::TcpStream, body: &str) {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -73,10 +77,21 @@ fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        let served = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
+            let served = Arc::clone(&served);
             std::thread::spawn(move || {
-                let _ = read_full_request(&mut sock);
+                let raw = read_full_request(&mut sock);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. `n == 0` is the one-shot `ONE_CALL` turn; a judge taking it
+                // would hand the arm under test to the judge. Answer it as JSON, take no index.
+                if text.contains("/v1/judge") {
+                    respond(&mut sock, JUDGE_JSON);
+                    return;
+                }
+                let n = served.fetch_add(1, Ordering::SeqCst);
                 respond(&mut sock, if n == 0 { ONE_CALL } else { DONE });
             });
         }

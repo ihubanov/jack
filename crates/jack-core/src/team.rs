@@ -356,12 +356,16 @@ impl TeamFileLock {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
+            // #857: close-on-exec, so a child spawned by a team writer cannot inherit this fd and
+            // hold the team's lock past its release (`flock` rides the open file description).
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_CLOEXEC)
                 .open(lock_path)?;
             // SAFETY: `file` owns a valid fd for the duration of the call.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };

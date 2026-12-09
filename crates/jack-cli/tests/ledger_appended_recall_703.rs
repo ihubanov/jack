@@ -139,6 +139,17 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let body = read_request_body(&mut sock);
+                // #838: the judge rides this stub's own base URL when no judge URL is named, so
+                // its POST arrives here too. Answer it as JSON and do NOT record it — the round is
+                // chosen by recorded index, so a counted judge body fires every arm one turn early.
+                if body.trim_ascii_start().starts_with(b"{")
+                    && !String::from_utf8_lossy(&body).contains("\"messages\"")
+                {
+                    let r = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(r);
+                    let _ = sock.flush();
+                    return;
+                }
                 let n = {
                     let mut all = sink.lock().expect("recording mutex");
                     all.push(body);

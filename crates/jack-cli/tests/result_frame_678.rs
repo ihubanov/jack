@@ -74,7 +74,16 @@ fn serve_text_gateway() -> (String, Arc<AtomicBool>) {
             let served_seen = Arc::clone(&served_seen);
             std::thread::spawn(move || {
                 let mut request = [0u8; 65536];
-                let _ = sock.read(&mut request);
+                let n = sock.read(&mut request).unwrap_or(0);
+                // #838: the judge rides this stub's own base URL when no judge URL is named, so its
+                // POST arrives here too. Answer it as JSON and leave the script cursor alone — a
+                // judge body must not set the "served" flag the assertions read.
+                if String::from_utf8_lossy(&request[..n]).contains("POST /v1/judge") {
+                    let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(r.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 served_seen.store(true, Ordering::SeqCst);
                 let body = text_turn(ANSWER);
                 let response = format!(

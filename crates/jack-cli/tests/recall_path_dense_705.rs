@@ -180,6 +180,17 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             if body.is_empty() {
                 continue;
             }
+            // #838: the judge rides this stub's own base URL when no judge URL is named, so its POST
+            // arrives here too. Answer it as JSON and do NOT record it — the scripted round is
+            // indexed by count, and a judge body would consume a round and shift every later turn.
+            if body.trim_ascii_start().starts_with(b"{")
+                && !String::from_utf8_lossy(&body).contains("\"messages\"")
+            {
+                let r = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(r);
+                let _ = sock.flush();
+                continue;
+            }
             sink.lock().expect("records mutex").push(body);
             let sse = scripted_round(nth);
             nth += 1;

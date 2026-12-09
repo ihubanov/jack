@@ -1097,6 +1097,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         Some(tap) => tap,
         None => &*hook_observer,
     };
+    // #878: the `SessionStart` / `UserPromptSubmit` half of §8.2. Their hooks have already fired by
+    // now (both inside `begin_turn`), so any `additionalContext` they queued is drained here into
+    // the opening context, BEFORE the model's first call. Each line is its own meta message, so
+    // hook-supplied context is never mistaken for the operator's own words.
+    messages.extend(
+        hook_observer
+            .take_context()
+            .into_iter()
+            .map(|text| Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text }],
+                is_meta: true,
+            }),
+    );
     // #529: the plain `-p` stream-json path emits the SAME frame group the held session does, so it
     // owns the same monotonic event ids and measures the model turn once, around the loop.
     let mut frame_seq: u64 = 0;
@@ -2100,19 +2114,38 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // three zeros, and the smoke gate refused an ON arm that had never been shown any evidence.
     // Gated on the same `armed_bus()`, which is `None` when the switches are off, so the unarmed
     // held path is byte-identical to the pre-#727 one.
+    // #878 review: the held driver wired NO hook adapter at all, so `PreToolUse`/`PostToolUse`
+    // never fired on this path — which is the benchmark and every `--input-format stream-json`
+    // session. Armed here, innermost, exactly as `run_turn` does (`:1074`), so both drivers reach
+    // one seam and a hook's `additionalContext` has somewhere to be held and drained.
+    let hook_observer = std::sync::Arc::new(jack_core::hooks::HookTurnObserver::new(
+        prep.hooks.clone(),
+        // `None` when the session did not force one, exactly as `run_turn` passes it (`:1081`) —
+        // not the "default" string that `permission` was flattened to for the payloads.
+        permission_mode.map(str::to_string),
+    ));
     let companion_tap: Option<jack_core::companion::CompanionTap> =
         jack_core::companion::armed_bus().map(|bus| {
             jack_core::companion::CompanionTap::new(
                 bus,
                 jack_core::companion::AgentId::turn(),
-                std::sync::Arc::clone(&stream_observer)
+                std::sync::Arc::clone(&hook_observer)
                     as std::sync::Arc<dyn jack_core::TurnObserver>,
             )
         });
-    let held_observer: &dyn jack_core::TurnObserver = match companion_tap.as_ref() {
+    let base_held_observer: &dyn jack_core::TurnObserver = match companion_tap.as_ref() {
         Some(tap) => tap,
-        None => &*stream_observer,
+        None => &*hook_observer,
     };
+    // #878: the held driver needs the same two layers `-p` uses — the stream emitter alongside the
+    // hook adapter (#605/#621) — so the frames still stream and the hook seams actually fire. The
+    // existing `TeeObserver` is that shape exactly; it is not `-p`-specific, it forwards both
+    // sides, and only the hook side holds context, so `take_hook_context` keeps reaching it.
+    let held_tee = TeeObserver {
+        stream: &stream_observer,
+        inner: base_held_observer,
+    };
+    let held_observer: &dyn jack_core::TurnObserver = &held_tee;
     // #621: the counters the terminal frame reports, read through a handle so the session's signal
     // thread can write that same frame without borrowing `prep` (which it cannot do from its task).
     let run_counters = prep.agent.run_counters();
@@ -2205,10 +2238,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     };
     // Resolve this session's peering identity now that the inbox is bound, so outbound
     // `SendMessage to:"uds:…"` frames carry our name and our `replyTo` (#104, C4).
-    let _ = prep.peer_identity.set(crate::peer::PeerIdentity {
-        name: peer_name(&prep.cwd, &prep.session_id, name),
-        socket_path: peer.socket_path().to_path_buf(),
-    });
+    let _ = prep.peer_identity.set(crate::peer::PeerIdentity::new(
+        peer_name(&prep.cwd, &prep.session_id, name),
+        peer.socket_path().to_path_buf(),
+    ));
 
     let mut messages = match prep.session.as_ref() {
         Some(session) => match session.history() {
@@ -2383,6 +2416,20 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             content: vec![ContentBlock::Text { text: text.clone() }],
             is_meta: false,
         });
+        // #878 review: the same opening drain `run_turn` does (`:1098`) — `SessionStart` and this
+        // turn's `UserPromptSubmit` have already fired inside `begin_turn`, so their context is
+        // waiting. Drained BEFORE the model's first call, after the prompt so the operator's words
+        // still lead. Meta, so hook context is never read as the operator.
+        messages.extend(
+            held_observer
+                .take_hook_context()
+                .into_iter()
+                .map(|text| Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text }],
+                    is_meta: true,
+                }),
+        );
         if let Some(session) = prep.session.as_mut() {
             if let Err(err) = session.record_prompt(&text) {
                 eprintln!("error: session: {err}");
@@ -3703,10 +3750,21 @@ async fn prepare(
         None,
         Some(Arc::new(move || watch_wake.notify_one())),
     ));
-    set.register(Arc::new(jack_tools::WatchOutputTool::new(
-        watch_registry,
+    // #868 slice 2: the same tool handed to the agent twice — once into the set for the model,
+    // once as the armer a refused wait is converted through. The armer calls it, so a conversion
+    // inherits every guard a model-armed watcher gets instead of a second arm path to keep in step.
+    // Cloned for the tool: the armer keeps the registry itself, so the handle must outlive the
+    // move into `new`.
+    let watch_tool: Arc<dyn jack_tools::Tool> = Arc::new(jack_tools::WatchOutputTool::new(
+        watch_registry.clone(),
         watch_judge.clone(),
-    )));
+    ));
+    set.register(Arc::clone(&watch_tool));
+    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
+        Arc::clone(&watch_tool),
+        watch_registry,
+        cwd.clone(),
+    ));
     // #502: the `Skill` tool. The prompt carries a catalog of names + descriptions only, so the
     // model needs a way to load a body on demand. Registered before the final `disallow` below,
     // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
@@ -4366,6 +4424,10 @@ async fn prepare(
         agent_config,
     )
     .with_tools(tools, runner)
+    // #868 slice 2: the armer a refused wait is converted through. Both gates are required, as
+    // with every arm here — this call and the `JACK_WAIT_CONVERT` switch — so an agent built by an
+    // embedder keeps its pre-#868 behaviour.
+    .with_wait_armer(wait_armer)
     // §7 (#305): choose the advertised subset at each turn start (shortlist → judge), carry the
     // stub block on the system prompt, and age the loaded set at turn end for eviction.
     .with_tool_selector(selector)
@@ -5255,6 +5317,15 @@ impl jack_core::TurnObserver for TeeObserver<'_> {
     fn planner_stagnation(&self, repeats: usize, ready: usize, stalled: usize) {
         self.stream.planner_stagnation(repeats, ready, stalled);
         self.inner.planner_stagnation(repeats, ready, stalled);
+    }
+
+    /// #878 review: NOT both halves — this one is a drain, so asking both sides would return two
+    /// lists and only the first would mean anything. The hook adapter is the side that holds the
+    /// context (the stream emitter carries no hooks), so the tee answers with `inner`'s, exactly as
+    /// the trait contract expects. The tee is what `-p`/`stream-json` wires (`:1307`), so without
+    /// this forward every `PostToolUse` context was queued and never read on the harness path.
+    fn take_hook_context(&self) -> Vec<String> {
+        self.inner.take_hook_context()
     }
 
     /// #659: the gate's decisions reach BOTH sinks. Forwarding to `stream` writes the frame; the
@@ -8690,6 +8761,79 @@ mod hook_event_tests {
         let fired = emitter.fired.lock().unwrap();
         let names: Vec<&str> = fired.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["UserPromptSubmit"]);
+    }
+
+    /// #878 review: the `stream-json` driver tees the stream emitter OVER the hook adapter, and a
+    /// tee that forwards every callback but `take_hook_context` swallows the drain's whole point —
+    /// the loop asks the TEE, gets the trait's empty default, and the hook's `additionalContext` is
+    /// queued on a seam nobody reads. `-p` and every harness run go through this path.
+    ///
+    /// The raw adapter is asserted alongside as the control: it answers, so a failure here can only
+    /// be the tee's missing forward and not a hook that never ran.
+    #[tokio::test]
+    async fn the_stream_json_tee_forwards_hook_context() {
+        // The tee's callbacks are trait methods; the module does not import the trait.
+        use jack_core::TurnObserver as _;
+        const SENTINEL: &str = "CTX878-TEE";
+        let cwd = temp_dir("tee-context");
+        let command = format!(
+            "cat >/dev/null; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\
+             \"additionalContext\":\"{SENTINEL}\"}}}}'"
+        );
+        let mut map = serde_json::Map::new();
+        map.insert(
+            jack_hooks::POST_TOOL_USE.to_owned(),
+            serde_json::json!([
+                { "hooks": [{ "type": "command", "command": command, "timeout": 20 }] }
+            ]),
+        );
+        let config: jack_hooks::HooksConfig =
+            serde_json::from_value(serde_json::Value::Object(map)).unwrap();
+        let emitter = std::sync::Arc::new(jack_core::hooks::CommandHookEmitter::new(
+            std::sync::Arc::new(config),
+            cwd.clone(),
+            std::sync::Arc::new(jack_core::hooks_prompt::NoPromptTransport),
+            std::sync::Arc::new(jack_core::hooks_agent::NoAgentTransport),
+        ));
+        let seam = SubagentHookSeam::new(
+            emitter,
+            SESSION_ID,
+            cwd.join("transcript.jsonl").to_string_lossy(),
+            cwd.to_string_lossy(),
+        );
+        let inner = jack_core::hooks::HookTurnObserver::new(seam, None);
+        let stream = StreamJsonObserver::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            SESSION_ID.to_owned(),
+            "stub-model".to_owned(),
+            None,
+        );
+        let tee = TeeObserver {
+            stream: &stream,
+            inner: &inner,
+        };
+
+        // The adapter keys `PostToolUse` on the identity `tool_call` remembered, so the pair is
+        // driven exactly as the loop drives it.
+        let input = serde_json::json!({ "command": "echo hook6" });
+        tee.tool_call("call-tee", "Bash", &input);
+        tee.tool_result("call-tee", &serde_json::json!("hook6"), None, false);
+
+        assert_eq!(
+            inner.take_hook_context(),
+            vec![SENTINEL.to_string()],
+            "control: the adapter under the tee holds the context"
+        );
+
+        // Drain again for the tee's own answer — the adapter was emptied by the control above, so
+        // this second round proves the tee reads the SAME seam rather than a stale copy.
+        tee.tool_call("call-tee-2", "Bash", &input);
+        tee.tool_result("call-tee-2", &serde_json::json!("hook6"), None, false);
+        assert_eq!(
+            tee.take_hook_context(),
+            vec![SENTINEL.to_string()],
+            "the tee must forward the drain; without the forward this is the empty default"
+        );
     }
 }
 

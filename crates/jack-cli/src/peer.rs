@@ -35,12 +35,54 @@ use std::io;
 /// The session's own peering identity: the sender name it puts on the wire and the
 /// `uds:<path>` a peer should reply to. Resolved when the inbox binds, then read by
 /// [`SessionUdsTransport`] on each outbound `SendMessage to:"uds:…"`.
-#[derive(Clone, Debug)]
+///
+/// #841: the NAME is behind a lock, because the identity itself lives in a `OnceLock` that can be
+/// filled exactly once, while the name is not a launch constant — `/rename` changes it, and a
+/// `/resume` switch moves this window onto a session with a different title. Frozen at the launch
+/// spelling, the wire disagreed with the header and with the registry, so a receiver was told a
+/// message came from `appium-mcp-2c` while every surface on the sender said `squire-dev`.
+#[derive(Debug)]
 pub struct PeerIdentity {
     /// The sender's session name (`Frame.from`).
-    pub name: String,
+    name: std::sync::RwLock<String>,
     /// This session's bound inbox socket path.
     pub socket_path: PathBuf,
+}
+
+/// A clone copies the CURRENT name; the two locks are independent (`RwLock` is not `Clone`).
+impl Clone for PeerIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            name: std::sync::RwLock::new(self.name()),
+            socket_path: self.socket_path.clone(),
+        }
+    }
+}
+
+impl PeerIdentity {
+    /// An identity for `socket_path`, signing as `name` until something renames the session.
+    pub fn new(name: impl Into<String>, socket_path: PathBuf) -> Self {
+        Self {
+            name: std::sync::RwLock::new(name.into()),
+            socket_path,
+        }
+    }
+
+    /// The sender name an outbound frame carries right now.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.name
+            .read()
+            .map(|name| name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replace the wire name (#841) — the same string the header and the registry entry show.
+    pub fn set_name(&self, name: &str) {
+        if let Ok(mut held) = self.name.write() {
+            name.clone_into(&mut held);
+        }
+    }
 }
 
 /// The `uds:<path>` transport for `SendMessage`, backed by [`jack_peer`] (#85).
@@ -92,7 +134,7 @@ impl UdsTransport for SessionUdsTransport {
             let from_mode = jack_peer::from_mode(
                 &std::env::var("JACK_PERMISSION_MODE").unwrap_or_else(|_| "default".to_string()),
             );
-            let envelope = jack_peer::envelope(&reply_to, &identity.name, from_mode, text);
+            let envelope = jack_peer::envelope(&reply_to, &identity.name(), from_mode, text);
             return match jack_peer::send_bytes_tracked(&addr, &envelope.to_wire()) {
                 Ok(jack_peer::Reply::Frame(_)) => Ok(jack_core::DeliveryReceipt::Delivered),
                 // #844: the official runtime answers a send with its OWN receipt object
@@ -129,7 +171,7 @@ impl UdsTransport for SessionUdsTransport {
                 Err(err) => Err(format!("peer unreachable at {addr}: {err}")),
             };
         }
-        match jack_peer::send_message_tracked(&addr, &identity.name, text, &reply_to) {
+        match jack_peer::send_message_tracked(&addr, identity.name(), text, &reply_to) {
             // Any reply frame means the peer answered: `delivered` is the ack observed from a
             // Jack peer (`docs/spec/peer/peer-message-frame.md`), and a peer that answers
             // something else has still been reached.
@@ -560,10 +602,7 @@ mod tests {
 
         let identity = Arc::new(OnceLock::new());
         identity
-            .set(PeerIdentity {
-                name: "peerC-yj".into(),
-                socket_path: own.clone(),
-            })
+            .set(PeerIdentity::new("peerC-yj", own.clone()))
             .unwrap();
         let transport = SessionUdsTransport::new(identity);
 
@@ -595,6 +634,52 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jack-cli-peer-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// #841: a name set AFTER the identity cell is filled still reaches the wire.
+    ///
+    /// This is the defect the issue reports: the launch name was frozen into the identity, so a
+    /// session started with `--resume` and no `--name` signed as `appium-mcp-2c` while its title,
+    /// its header and its registry entry all said `squire-dev`. The receiver could not tell which
+    /// session wrote. The identity cell is a `OnceLock` filled exactly once, so the test fills it
+    /// the way the launch does and then renames — the wire must follow.
+    #[test]
+    fn a_renamed_session_signs_with_the_new_name() {
+        let target = scratch_socket("rename-target");
+        let own = scratch_socket("rename-own");
+        let inbox = PeerInbox::bind(&target).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = inbox.serve(move |frame| {
+            tx.send(frame).unwrap();
+            Frame::delivered()
+        });
+
+        let identity = Arc::new(OnceLock::new());
+        // The launch spelling: cwd-basename + suffix, no `--name`.
+        identity
+            .set(PeerIdentity::new("appium-mcp-2c", own.clone()))
+            .unwrap();
+        // The session's recorded title, resolved and applied the way `active_session_changed`
+        // does on the first ask, a `/rename`, or a resume.
+        identity.get().unwrap().set_name("squire-dev");
+
+        let transport = SessionUdsTransport::new(identity);
+        transport
+            .deliver(target.to_str().unwrap(), "AFTER-RENAME")
+            .unwrap();
+
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Frame::Message { from, text, .. } = got else {
+            panic!("expected a message frame, got {got:?}");
+        };
+        assert_eq!(from, "squire-dev");
+        assert_ne!(
+            from, "appium-mcp-2c",
+            "the launch spelling must not survive"
+        );
+        assert_eq!(text, "AFTER-RENAME");
+
+        drop(handle);
     }
 
     fn entry(pid: u32, name: &str, socket: &str) -> jack_peer::RegistryEntry {
@@ -775,10 +860,7 @@ mod tests {
             .unwrap();
         let identity = Arc::new(OnceLock::new());
         identity
-            .set(PeerIdentity {
-                name: "bound-self".into(),
-                socket_path: PathBuf::from(own_path),
-            })
+            .set(PeerIdentity::new("bound-self", PathBuf::from(own_path)))
             .unwrap();
         let runner = ListPeersRunner::new(&home).with_identity(identity);
         let out = runner

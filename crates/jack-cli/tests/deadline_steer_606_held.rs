@@ -158,7 +158,7 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
             let n = Arc::clone(&n);
             let bodies = Arc::clone(&bodies_srv);
             std::thread::spawn(move || {
-                let (method, body) = read_request(&mut sock);
+                let (method, path, body) = read_request(&mut sock);
                 // A `GET` is not a model call. It is answered and NOT counted: the script is
                 // indexed by model-call number, so letting a probe consume an index would shift
                 // every arm's turns and make the graded turn numbers wrong in a way that still
@@ -170,6 +170,15 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                         list.len(),
                         list
                     );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                // #838: the judge borrows this arm's own base URL. Answered and NOT counted, for
+                // the same reason a `GET` is — a judge call that took an index would fire every
+                // arm one turn early and the graded turn indexes would all be off by one.
+                if path.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
                     return;
@@ -219,17 +228,15 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// scripted turn numbers. The body is returned alone — not the head — because the marker this file
 /// grades rides in the JSON message list, and a head coincidence would make that indistinguishable
 /// from the fold.
-fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+fn read_request(sock: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         if let Some(sep) = find(&buf, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..sep]).to_string();
-            let method = head
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_ascii_uppercase();
+            let mut line = head.split_whitespace();
+            let method = line.next().unwrap_or_default().to_ascii_uppercase();
+            let path = line.next().unwrap_or_default().to_string();
             let need = head
                 .to_ascii_lowercase()
                 .lines()
@@ -237,11 +244,11 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= sep + 4 + need {
-                return (method, buf[sep + 4..sep + 4 + need].to_vec());
+                return (method, path, buf[sep + 4..sep + 4 + need].to_vec());
             }
         }
         match sock.read(&mut chunk) {
-            Ok(0) | Err(_) => return (String::new(), Vec::new()),
+            Ok(0) | Err(_) => return (String::new(), String::new(), Vec::new()),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }

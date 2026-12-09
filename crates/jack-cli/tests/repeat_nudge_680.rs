@@ -159,7 +159,17 @@ fn serve_gateway(script: Vec<Turn>) -> (String, Arc<Mutex<Vec<String>>>) {
             let bodies = Arc::clone(&bodies_srv);
             let script = Arc::clone(&script);
             std::thread::spawn(move || {
-                let (method, body) = read_request(&mut sock);
+                let (method, path, body) = read_request(&mut sock);
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. The script is indexed by model-call number, so an unrouted
+                // judge consumes a turn and the run never reaches the repeat that must carry the
+                // note. Answer it as JSON and take no index.
+                if path.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 // A `GET` is not a model call. Answered and NOT counted: the script is indexed by
                 // model-call number, so letting a probe consume an index would shift the turns.
                 if method == "GET" {
@@ -204,8 +214,8 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-/// Read one HTTP request and return its METHOD (uppercased) and its BODY.
-fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+/// Read one HTTP request and return its METHOD (uppercased), its PATH, and its BODY.
+fn read_request(sock: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -216,6 +226,11 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
                 .next()
                 .unwrap_or_default()
                 .to_ascii_uppercase();
+            let path = head
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
             let need = head
                 .to_ascii_lowercase()
                 .lines()
@@ -223,11 +238,11 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= sep + 4 + need {
-                return (method, buf[sep + 4..sep + 4 + need].to_vec());
+                return (method, path, buf[sep + 4..sep + 4 + need].to_vec());
             }
         }
         match sock.read(&mut chunk) {
-            Ok(0) | Err(_) => return (String::new(), Vec::new()),
+            Ok(0) | Err(_) => return (String::new(), String::new(), Vec::new()),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }

@@ -211,6 +211,9 @@ impl HeadlessUi {
             | UiEvent::UsageUpdated { .. }
             | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::QueuedPending { .. }
+            | UiEvent::QueuedDelivered { .. }
+            | UiEvent::QueuedDropped { .. }
             | UiEvent::MetaTurn { .. }
             | UiEvent::PeerTurn { .. }
             | UiEvent::TurnFinished { .. }
@@ -328,6 +331,9 @@ impl HeadlessUi {
             UiEvent::TurnSettled { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
+            | UiEvent::QueuedPending { .. }
+            | UiEvent::QueuedDelivered { .. }
+            | UiEvent::QueuedDropped { .. }
             | UiEvent::MetaTurn { .. }
             | UiEvent::PeerTurn { .. }
             | UiEvent::ToolCallStarted { .. }

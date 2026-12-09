@@ -45,7 +45,15 @@ fn serve_one_answer(reply: &str) -> String {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
+            let n = sock.read(&mut request).unwrap_or(0);
+            // #838: the judge rides this stub's own base URL when no judge URL is named, so its
+            // POST arrives here too. Answer it as JSON and leave the script cursor alone.
+            if String::from_utf8_lossy(&request[..n]).contains("POST /v1/judge") {
+                let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(r.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

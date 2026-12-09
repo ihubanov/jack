@@ -95,10 +95,12 @@ const RELOCATED_TAIL: usize = 1;
 
 /// Read one whole HTTP request (head + `Content-Length` body) off the socket.
 ///
-/// Returns the BODY bytes only: those are what a server-side prefix cache sees, so measuring them is
-/// the point. A partial read is not fatal — the caller's byte count is then honestly short rather
-/// than a fabricated length.
-fn read_request_body(sock: &mut TcpStream) -> Vec<u8> {
+/// Returns the request HEAD and the BODY bytes. The body is what a server-side prefix cache sees, so
+/// measuring it is the point; the head is needed to tell a model request from a judge one, because
+/// #838 points the judge at this same gateway and its `POST /v1/judge` shares the socket. A partial
+/// read is not fatal — the caller's byte count is then honestly short rather than a fabricated
+/// length.
+fn read_request_body(sock: &mut TcpStream) -> (String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -114,15 +116,20 @@ fn read_request_body(sock: &mut TcpStream) -> Vec<u8> {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= sep + 4 + need {
-                return buf[sep + 4..sep + 4 + need].to_vec();
+                return (head, buf[sep + 4..sep + 4 + need].to_vec());
             }
         } else {
             break;
         }
     }
+    // A partial read: the head may be all that arrived. Still return both, so the caller can route
+    // on the head and record the short body honestly.
     match find(&buf, b"\r\n\r\n") {
-        Some(sep) => buf[sep + 4..].to_vec(),
-        None => Vec::new(),
+        Some(sep) => (
+            String::from_utf8_lossy(&buf[..sep]).to_lowercase(),
+            buf[sep + 4..].to_vec(),
+        ),
+        None => (String::from_utf8_lossy(&buf).to_lowercase(), Vec::new()),
     }
 }
 
@@ -225,8 +232,13 @@ fn scratch_home(label: &str) -> ScratchHome {
     ScratchHome { path: home }
 }
 
-/// A scripted provider that RECORDS every request body it receives and answers with the next
+/// A scripted provider that RECORDS every model request body it receives and answers with the next
 /// scripted round. Returns the base URL and the shared recording.
+///
+/// #838 points the judge at this same gateway (`JACK_BASE_URL`), so a `POST /v1/judge` arrives here
+/// too. Those are answered with a plain JSON body and are **not recorded**: the measurement is over
+/// model requests, and letting a judge body take a scripted round would both shift every later round
+/// and put a system-less body in the table (the first request rendered an empty system text).
 fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted provider");
     let addr = listener.local_addr().expect("scripted provider addr");
@@ -237,7 +249,20 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let Ok(mut sock) = stream else { break };
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
-                let body = read_request_body(&mut sock);
+                let (head, body) = read_request_body(&mut sock);
+                if head.contains("/v1/judge") {
+                    // Parses as JSON and carries no `results` ⇒ no verdict, so the caller fails
+                    // open at once instead of reading an SSE turn as a verdict and waiting out its
+                    // whole timeout. This test measures prompts, not judgement.
+                    let reply = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 // The index is assigned under the lock, so the recording order is the order the
                 // requests were ANSWERED — the order a prefix cache would see them.
                 let n = {

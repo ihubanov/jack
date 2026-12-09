@@ -50,6 +50,7 @@ use serde_json::{json, Value};
 use crate::judge::{Effort, JudgeConfig, YesNoCheck};
 use crate::judge_deadline::JudgeBudget;
 use crate::thread::{Objective, Pin, ThreadJudge};
+use crate::virtualize::{FoldLimits, DEFAULT_CONTEXT_WINDOW};
 
 /// The probability a check must reach to act: the pin/retire bar (ledger #228 row
 /// `441614b0`, "retire a pin when the reply resolves it (bar 0.7)").
@@ -1374,10 +1375,86 @@ pub fn sufficiency_verdict(p: Option<f64>, bar: f64) -> SufficiencyVerdictKind {
     }
 }
 
-/// Whether a verdict permits the fold to commit (#549). Sufficient, and nothing else.
+/// How far one **insufficient** verdict widens the live window, as a factor (#838).
+///
+/// One bounded step, deliberately: **2×** the budget and the tail cap. The verdict says the recalled
+/// context cannot answer this cue, so more of the conversation has to ride verbatim — but the
+/// operator's bounded-growth rule still holds, which is what a factor buys and "keep everything"
+/// does not. [`widen_limits`] then caps the result well below the model window, so widening can never
+/// itself become the over-window defect.
+pub const WIDEN_FACTOR: usize = 2;
+
+/// Whether a verdict permits the fold to commit (#549, **revised by #838: all three do**).
+///
+/// #549 read `Insufficient` and `Unmeasured` as "keep the full history". On a session long enough to
+/// need folding that is unbounded, and it failed in production: a 212-message lane jumped to 1,660
+/// messages and 760k tokens, and one session reached 1,048,577 tokens and was refused outright.
+/// Keeping everything is not a context policy, it is the absence of one.
+///
+/// - `Sufficient` — fold at the session's own limits.
+/// - `Insufficient` — fold too, at the **widened** limits ([`widen_limits`]).
+/// - `Unmeasured` — fold at the session's own limits. A check that did not happen must not withhold
+///   context: otherwise a judge that times out on every fold silently disables folding, which is
+///   exactly what happened when the local judge was unloaded.
+///
+/// The distinction is not lost, it **moves**: it now decides *how wide* the kept window is instead of
+/// *whether* anything is kept.
 #[must_use]
-pub fn verdict_permits_fold(kind: SufficiencyVerdictKind) -> bool {
-    kind == SufficiencyVerdictKind::Sufficient
+pub fn verdict_permits_fold(_kind: SufficiencyVerdictKind) -> bool {
+    true
+}
+
+/// The fold limits an **insufficient** verdict uses: the window widened by one bounded step (#838),
+/// or `None` when it is already as wide as it may go.
+///
+/// Widening never **narrows**. The ceiling bounds growth only: a session whose own limits already
+/// sit past it keeps them, so the judged verdict can only ever buy context, never spend it.
+///
+/// Two bounds apply, and both matter:
+///
+/// - **The output reserve is withheld first** (`min(model_max_output, window / 4)`). The reply has to
+///   fit after the prompt; a request sized to the raw window is one the provider refuses on the
+///   response side instead.
+/// - **A quarter of what is left stays unspent.** The tail is not the whole request — the recalled
+///   attachment, the read ledger, the memory blocks and the language directive all ride alongside it,
+///   appended after the fold.
+///
+/// The trigger is floored at the widened tail cap for the reason
+/// [`crate::dynmem::fold_limits_with_threshold`] gives: a trigger below the tail cap cannot free
+/// anything, so the fold would re-fire every request and release nothing.
+#[must_use]
+pub fn widen_limits(
+    limits: FoldLimits,
+    window: usize,
+    model_max_output: u32,
+) -> Option<FoldLimits> {
+    let window = if window == 0 {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        window
+    };
+    let reserve = usize::try_from(model_max_output)
+        .unwrap_or(usize::MAX)
+        .min(window / 4);
+    let usable = window.saturating_sub(reserve);
+    // The widest the tail may ever be: three quarters of the usable window.
+    let ceiling = usable - usable / 4;
+    // `.max(limits.*)` because the ceiling is a bound on GROWTH, not a re-baseline: a session
+    // whose own limits already sit past it (a plant of 50k against a 20k window) must not be
+    // narrowed by asking to widen. Both ends then hold: never above the ceiling, never below where
+    // it already was.
+    let tail_token_cap = (limits.tail_token_cap * WIDEN_FACTOR)
+        .min(ceiling)
+        .max(limits.tail_token_cap);
+    let budget = (limits.budget * WIDEN_FACTOR)
+        .min(ceiling)
+        .max(tail_token_cap)
+        .max(limits.budget);
+    (budget != limits.budget || tail_token_cap != limits.tail_token_cap).then_some(FoldLimits {
+        budget,
+        tail_count: limits.tail_count,
+        tail_token_cap,
+    })
 }
 
 /// Whether the **sufficiency gate** is enabled (#549). **Default OFF**: absent or empty is off, and
@@ -1434,24 +1511,101 @@ mod tests {
     /// happen must never be read as consent. This is the assertion that keeps a silent-shed
     /// pipeline from becoming indistinguishable from one with no gate.
     #[test]
-    fn a_judge_that_did_not_answer_never_permits_shedding() {
+    fn a_judge_that_did_not_answer_still_permits_shedding() {
         let kind = sufficiency_verdict(None, SUFFICIENCY_BAR);
         assert_eq!(
             kind,
             SufficiencyVerdictKind::Unmeasured,
             "None is the honest 'not measured', not a fabricated zero"
         );
+        // #838 revised this: the verdict no longer decides WHETHER anything is kept, it decides how
+        // wide what is kept may be. An unmeasured check must not silently disable folding, or a
+        // judge that times out on every fold leaves the session to grow without bound.
         assert!(
-            !verdict_permits_fold(kind),
-            "an unmeasured verdict keeps the full context"
+            verdict_permits_fold(kind),
+            "an unmeasured verdict folds at the session's own limits"
         );
         assert!(
-            !verdict_permits_fold(SufficiencyVerdictKind::Insufficient),
-            "an insufficient verdict keeps the full context"
+            verdict_permits_fold(SufficiencyVerdictKind::Insufficient),
+            "an insufficient verdict folds too — at the widened limits"
         );
         assert!(
             verdict_permits_fold(SufficiencyVerdictKind::Sufficient),
-            "sufficient and only sufficient permits the fold"
+            "sufficient folds at the session's own limits"
+        );
+    }
+
+    /// #838 — the widen is one **bounded** step, and it stays under the model window.
+    ///
+    /// The whole point of the change: an insufficient verdict must buy more context without buying
+    /// an over-window request. The bounds are asserted as arithmetic, not trusted.
+    #[test]
+    fn an_insufficient_verdict_widens_by_one_bounded_step() {
+        let limits = FoldLimits {
+            budget: 10_000,
+            tail_count: 8,
+            tail_token_cap: 6_000,
+        };
+        let widened = widen_limits(limits, 200_000, 32_000).expect("room to widen");
+        assert_eq!(
+            widened.budget,
+            limits.budget * WIDEN_FACTOR,
+            "the trigger doubles — one step, not unbounded"
+        );
+        assert_eq!(
+            widened.tail_token_cap,
+            limits.tail_token_cap * WIDEN_FACTOR,
+            "the verbatim tail doubles with it"
+        );
+        assert_eq!(
+            widened.tail_count, limits.tail_count,
+            "the count is untouched"
+        );
+        assert!(
+            widened.budget >= widened.tail_token_cap,
+            "a trigger below the tail cap could not free anything"
+        );
+    }
+
+    /// #838 — a narrow window cannot be widened past itself. The output reserve and the quarter held
+    /// back for what `request_messages` appends after the fold both apply.
+    #[test]
+    fn the_widen_never_reaches_the_model_window() {
+        let limits = FoldLimits {
+            budget: 10_000,
+            tail_count: 8,
+            tail_token_cap: 6_000,
+        };
+        // A window so narrow that doubling would overshoot it many times over.
+        let window = 20_000;
+        let reserve = 5_000u32; // window / 4 — the reserve cap
+        let widened = widen_limits(limits, window, reserve).expect("room to widen");
+        let usable = window - reserve as usize;
+        let ceiling = usable - usable / 4;
+        assert!(
+            widened.tail_token_cap <= ceiling,
+            "the tail is capped at three quarters of what the reserve leaves: {} > {ceiling}",
+            widened.tail_token_cap
+        );
+        assert!(
+            widened.budget + reserve as usize <= window,
+            "the trigger plus the output reserve must fit inside the window: {} + {reserve} > {window}",
+            widened.budget
+        );
+    }
+
+    /// #838 — already at the ceiling, there is nothing to widen to and the caller keeps its limits.
+    #[test]
+    fn an_already_wide_fold_reports_nothing_to_widen() {
+        let limits = FoldLimits {
+            budget: 50_000,
+            tail_count: 8,
+            tail_token_cap: 40_000,
+        };
+        assert_eq!(
+            widen_limits(limits, 20_000, 5_000),
+            None,
+            "a budget already past every bound is returned as-is rather than silently narrowed"
         );
     }
 

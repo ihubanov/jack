@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod worktree;
+
 /// Jack's managed (policy) settings file path. Jack reads its OWN managed path
 /// (#153 class 3 — the config-dir/socket collision).
 pub const MANAGED_SETTINGS_PATH: &str = "/etc/jack/managed-settings.json";

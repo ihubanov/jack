@@ -60,6 +60,27 @@ const USER_PROMPT: &str = "operator@jack \u{276f} ";
 /// width of [`USER_PROMPT`], so a prompt spanning two lines reads as one attributed block rather
 /// than welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
 const USER_CONT: &str = "                ";
+
+/// #891: the label on a queued prompt's pending row. A text marker rather than dim colour alone,
+/// so a plain or no-colour terminal still reads the row as waiting rather than as a sent turn.
+const USER_QUEUED: &str = "(queued) ";
+/// #891: the same marker once the queue was dropped — the prompt will NOT be delivered.
+const USER_DROPPED: &str = "(dropped) ";
+/// #891: a burst row folded into the turn above it — delivered, but not as a row of its own.
+const USER_MERGED: &str = "(merged) ";
+
+/// #891: one queued prompt's pending row, as this pane drew it.
+#[derive(Clone)]
+struct QueuedRow {
+    /// The first transcript row of its block.
+    row: usize,
+    /// The exact text written there, one entry per row — the guard against a shifted row.
+    written: Vec<String>,
+    /// `true` once the model has received it. A cancelled turn puts a delivered prompt back on the
+    /// queue (#332), so its row must then survive the cancel unmarked — re-promoted in place by
+    /// the next turn instead of being left marked `(dropped)` beside a duplicate.
+    delivered: bool,
+}
 /// Jack's turn opens with its own header line (`[jack] HH:MM:SSZ`), replacing the old
 /// prose label (#319). The clock is pinned by the capture harness through
 /// [`CLOCK_ENV`]; see [`header_clock`] for why the live value must not leak into a recorded grid.
@@ -1481,6 +1502,11 @@ pub struct TuiUi<B: Backend> {
     thinking_collapsed: Mutex<bool>,
     /// #685: the notice row a run of repeats is currently rewriting.
     notice_group: Mutex<Option<NoticeGroup>>,
+    /// #891: `seq` -> (row, the text this pane wrote there) for every still-PENDING queued
+    /// prompt. Held so the row can be rewritten in place when the model receives it, or marked
+    /// when the queue is dropped. The stored text is the guard: a block collapse can shift a row,
+    /// and rewriting a stranger's row would be worse than a duplicate.
+    queued_rows: Mutex<std::collections::BTreeMap<u64, QueuedRow>>,
     /// #685: each notice row's full unredacted text, for the full-detail view.
     notice_blocks: Mutex<Vec<NoticeBlock>>,
     /// Where the transcript view sits as an **absolute** wrapped-row offset from the top of the
@@ -1797,6 +1823,7 @@ impl<B: Backend> TuiUi<B> {
             thinking_blocks: Mutex::new(Vec::new()),
             thinking_collapsed: Mutex::new(true),
             notice_group: Mutex::new(None),
+            queued_rows: Mutex::new(std::collections::BTreeMap::new()),
             notice_blocks: Mutex::new(Vec::new()),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
@@ -4328,6 +4355,160 @@ impl<B: Backend> TuiUi<B> {
             ));
         }
         spans
+    }
+
+    /// The operator's own turn as a transcript block: the exchange rule, then the prompt and its
+    /// continuation rows. Extracted (#891) so the queued-prompt fallback in
+    /// [`TuiUi::promote_queued_row`]'s caller draws exactly the same block a normal turn does.
+    fn push_user_turn(&self, text: &str) {
+        // #809: a message in the transcript is what the art yields to — the operator's own
+        // turn here, a replayed one via `begin_replay`. Either way the full picture is gone
+        // and the one-row mark takes its place.
+        self.yield_splash();
+        self.seal_thinking_block();
+        // #319: the user's turn is a typed command — a rule opens the exchange, then the
+        // shell prompt and the operator's own words. T-11: a multiline prompt renders one
+        // row per physical line (the prompt on the first, `USER_CONT` on the rest);
+        // pushing the raw text as one `Line` would weld the lines (the #186 defect).
+        self.push_exchange_rule();
+        let theme = self.theme.lock().unwrap().clone();
+        // #738: the `irc` theme speaks in the classic client's shape — one
+        // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
+        // `operator@jack \u{276f} ` command shape it has always drawn.
+        if theme.is_irc() {
+            let clock = header_clock(
+                std::env::var(CLOCK_ENV).ok().as_deref(),
+                *self.clock_zone.lock().unwrap(),
+            );
+            let nick = self.nick.lock().unwrap().clone();
+            let stamp_style = Style::default().fg(theme.resolve(Token::Timestamp));
+            let nick_style = Style::default()
+                .fg(theme.resolve(Token::NickUser))
+                .add_modifier(Modifier::BOLD);
+            let body_style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+            for (i, line) in text.split('\n').enumerate() {
+                let lead = if i == 0 {
+                    vec![
+                        Span::styled(crate::irc::stamp(&clock), stamp_style),
+                        Span::styled(format!("<{nick}> "), nick_style),
+                    ]
+                } else {
+                    vec![Span::styled(crate::irc::prompt_cont(&nick), stamp_style)]
+                };
+                let mut spans = lead;
+                spans.push(Span::styled(line.to_string(), body_style));
+                self.push_styled(spans);
+            }
+            self.seal_assistant_block();
+        } else {
+            let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+            let mut lines = text.split('\n');
+            if let Some(first) = lines.next() {
+                self.push_styled(vec![Span::styled(
+                    format!("{USER_PROMPT}{first}"),
+                    style.add_modifier(Modifier::BOLD),
+                )]);
+            }
+            for cont in lines {
+                self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
+            }
+        }
+        self.seal_assistant_block();
+    }
+
+    /// #891: the model received queued prompt `seq` — rewrite its pending row(s) in place as the
+    /// ordinary user row: same position, no `(queued)` marker, solid.
+    ///
+    /// The block is only touched when it still carries the text this pane wrote, because a block
+    /// collapse can shift rows (`splice_block`) and rewriting a stranger's row would be worse than
+    /// the duplicate this avoids. A block that cannot be verified is left alone.
+    fn promote_queued_row(&self, seq: u64, text: &str) -> bool {
+        let Some(entry) = self.queued_rows.lock().unwrap().get(&seq).cloned() else {
+            return false;
+        };
+        let (row, written) = (entry.row, entry.written);
+        let theme = self.theme.lock().unwrap().clone();
+        let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+        // The promoted block, by the same rule the pending one used.
+        let mut want = Vec::new();
+        let mut lines = text.split('\n');
+        if let Some(first) = lines.next() {
+            want.push(format!("{USER_PROMPT}{first}"));
+        }
+        for cont in lines {
+            want.push(format!("{USER_CONT}{cont}"));
+        }
+        let mut t = self.transcript.lock().unwrap();
+        let ours = want.len() == written.len()
+            && written.iter().enumerate().all(|(i, w)| {
+                t.get(row + i).is_some_and(|line| {
+                    line.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        == *w
+                })
+            });
+        // A differing line count (a re-wrap, or the prompt edited in place) still promotes, but by
+        // the text alone: only the rows we wrote are replaced.
+        let same_len = want.len() == written.len();
+        if !ours && !same_len {
+            // Unverifiable: leave the pending row and let the caller's own attribution stand.
+            return false;
+        }
+        for (i, line) in want.iter().enumerate() {
+            if let Some(slot) = t.get_mut(row + i) {
+                let bold = if i == 0 {
+                    style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                *slot = Line::from(Span::styled(line.clone(), bold));
+            }
+        }
+        drop(t);
+        // Keep the binding, marked delivered: a cancel after this point re-queues the prompt
+        // (#332) and the next turn must promote THIS row rather than draw a second one. The table
+        // is emptied at `TurnFinished`, which bounds it.
+        if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
+            entry.delivered = true;
+        }
+        self.bump_transcript_from(row);
+        true
+    }
+
+    /// #891: this row's turn was cancelled, so the row says so rather than vanishing and leaving
+    /// the operator to wonder whether the prompt went.
+    ///
+    /// The binding is KEPT and the row goes back to undelivered: #332 puts a cancelled prompt back
+    /// on the queue, so the next turn takes it and promotes this same row to solid — clearing the
+    /// marker in place. Marking and re-promoting beats a fresh row beside a stale one.
+    fn drop_queued_row(&self, seq: u64, marker: &str) {
+        let Some(entry) = self.queued_rows.lock().unwrap().get(&seq).cloned() else {
+            return;
+        };
+        let (row, written) = (entry.row, entry.written);
+        let theme = self.theme.lock().unwrap().clone();
+        let style = Style::default()
+            .fg(theme.resolve(Token::SpeakerUser))
+            .add_modifier(Modifier::DIM);
+        let mut t = self.transcript.lock().unwrap();
+        for (i, line) in written.iter().enumerate() {
+            let Some(slot) = t.get_mut(row + i) else {
+                continue;
+            };
+            // Swap the leading marker, keeping the prompt itself.
+            let shown = line.strip_prefix(USER_QUEUED).map_or_else(
+                || format!("{marker}{line}"),
+                |rest| format!("{marker}{rest}"),
+            );
+            *slot = Line::from(Span::styled(shown, style));
+        }
+        drop(t);
+        if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
+            entry.delivered = false;
+        }
+        self.bump_transcript_from(row);
     }
 
     /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
@@ -10375,59 +10556,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
-                // #809: a message in the transcript is what the art yields to — the operator's own
-                // turn here, a replayed one via `begin_replay`. Either way the full picture is gone
-                // and the one-row mark takes its place.
-                self.yield_splash();
-                self.seal_thinking_block();
-                // #319: the user's turn is a typed command — a rule opens the exchange, then the
-                // shell prompt and the operator's own words. T-11: a multiline prompt renders one
-                // row per physical line (the prompt on the first, `USER_CONT` on the rest);
-                // pushing the raw text as one `Line` would weld the lines (the #186 defect).
-                self.push_exchange_rule();
-                let theme = self.theme.lock().unwrap().clone();
-                // #738: the `irc` theme speaks in the classic client's shape — one
-                // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
-                // `operator@jack ❯ ` command shape it has always drawn.
-                if theme.is_irc() {
-                    let clock = header_clock(
-                        std::env::var(CLOCK_ENV).ok().as_deref(),
-                        *self.clock_zone.lock().unwrap(),
-                    );
-                    let nick = self.nick.lock().unwrap().clone();
-                    let stamp_style = Style::default().fg(theme.resolve(Token::Timestamp));
-                    let nick_style = Style::default()
-                        .fg(theme.resolve(Token::NickUser))
-                        .add_modifier(Modifier::BOLD);
-                    let body_style = Style::default().fg(theme.resolve(Token::SpeakerUser));
-                    for (i, line) in text.split('\n').enumerate() {
-                        let lead = if i == 0 {
-                            vec![
-                                Span::styled(crate::irc::stamp(&clock), stamp_style),
-                                Span::styled(format!("<{nick}> "), nick_style),
-                            ]
-                        } else {
-                            vec![Span::styled(crate::irc::prompt_cont(&nick), stamp_style)]
-                        };
-                        let mut spans = lead;
-                        spans.push(Span::styled(line.to_string(), body_style));
-                        self.push_styled(spans);
-                    }
-                    self.seal_assistant_block();
-                } else {
-                    let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
-                    let mut lines = text.split('\n');
-                    if let Some(first) = lines.next() {
-                        self.push_styled(vec![Span::styled(
-                            format!("{USER_PROMPT}{first}"),
-                            style.add_modifier(Modifier::BOLD),
-                        )]);
-                    }
-                    for cont in lines {
-                        self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
-                    }
-                }
-                self.seal_assistant_block();
+                self.push_user_turn(&text);
             }
             // #799: an inbound peer message opened this turn. It is an EXCHANGE (a rule opens it,
             // like the operator's) but attributed `<peer:name>` in the user speaker's colour, so
@@ -10452,6 +10581,61 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     self.push_styled(vec![Span::styled(format!("{indent}{cont}"), style)]);
                 }
                 self.seal_assistant_block();
+            }
+            // #891: a message submitted mid-turn. Drawn AT ONCE as the operator's own row, dimmed
+            // and behind a `(queued)` marker, so they can see what they queued, that it is still
+            // waiting, and that they typed it right. It is a real user block — it opens the
+            // exchange rule — because the delivery below only rewrites this row's SPANS and never
+            // has to move or re-open anything.
+            UiEvent::QueuedPending { seq, text, .. } => {
+                self.yield_splash();
+                self.seal_thinking_block();
+                self.push_exchange_rule();
+                let theme = self.theme.lock().unwrap().clone();
+                let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+                // One row per physical line, matching how the promoted user row renders, so the
+                // rewrite below never changes the row count and nothing has to be spliced.
+                let pad = " ".repeat(USER_QUEUED.len());
+                let mut rendered = Vec::new();
+                let mut lines = text.split('\n');
+                if let Some(first) = lines.next() {
+                    rendered.push(format!("{USER_QUEUED}{USER_PROMPT}{first}"));
+                }
+                for cont in lines {
+                    rendered.push(format!("{pad}{USER_CONT}{cont}"));
+                }
+                let row = self.transcript.lock().unwrap().len();
+                for line in &rendered {
+                    self.push_styled(vec![Span::styled(
+                        line.clone(),
+                        style.add_modifier(Modifier::DIM),
+                    )]);
+                }
+                self.queued_rows.lock().unwrap().insert(
+                    seq,
+                    QueuedRow {
+                        row,
+                        written: rendered,
+                        delivered: false,
+                    },
+                );
+                self.seal_assistant_block();
+            }
+            // #891: the model received it. Rewrite the pending row in place as the ordinary user
+            // row — same position, now solid and without the marker — so the steer shows on the
+            // grid exactly once (#332) and never as a second row.
+            UiEvent::QueuedDelivered { seq, text, .. } => {
+                // No pending row means this prompt was never typed into the pane (a fired
+                // schedule, a team inbox drain), so there is nothing to rewrite: draw the turn
+                // normally. Either way the text lands on the grid exactly once.
+                if !self.promote_queued_row(seq, &text) {
+                    self.push_user_turn(&text);
+                }
+            }
+            // #891: the queue was dropped. Keep the row and say so, rather than letting the text
+            // vanish and leaving the operator to wonder whether it went.
+            UiEvent::QueuedDropped { seq, merged, .. } => {
+                self.drop_queued_row(seq, if merged { USER_MERGED } else { USER_DROPPED });
             }
             // #846: a replayed harness nudge. Live these are notices, so a restored screen must
             // draw the same `-!-` row rather than a `<nick>` line with words the operator never
@@ -10811,6 +10995,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // #437: a turn's end closes its counters. A cancelled call may never deliver its
                 // `ToolCallFinished`, and a stale count would rename the NEXT turn's verb.
                 *self.tools_in_flight.lock().unwrap() = 0;
+                // #891: drop the queued-prompt bindings this turn has settled. A promoted row is
+                // done; a still-pending one belongs to a prompt the cancelled turn put back on the
+                // queue, and the next turn re-promotes it, so it stays.
+                self.queued_rows
+                    .lock()
+                    .unwrap()
+                    .retain(|_, row| !row.delivered);
                 // #293 (T-07): the same abandoned call would otherwise keep a live card that never
                 // reaches the transcript, so its header — the only row saying what Jack was doing
                 // when the turn stopped — would be lost. Commit it now, marked interrupted.

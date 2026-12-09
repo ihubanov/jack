@@ -2151,6 +2151,30 @@ mod tests {
         );
     }
 
+    /// Wait (bounded) for a released session to read as FREE (#857).
+    ///
+    /// Dropping the handle is atomic against this process but **not** against its process tree.
+    /// `Session::open` takes the lock and then spawns `git rev-parse` for `detect_git_branch`, and a
+    /// child forked between `fork` and `exec` inherits a duplicate of the lock descriptor — `flock`
+    /// lives on the shared open file description, so the lock outlives `drop` until that child
+    /// execs. Asserting free synchronously therefore races the suite's own forks, which is the same
+    /// shape #784 fixed in `jack-core` (the panic names OUR pid, so it is ours, not another test).
+    ///
+    /// 5 s is far beyond the couple of milliseconds an exec takes; the wait only ever costs that if
+    /// the release really is broken, which is what the bound is there to catch.
+    // `tui`-gated like its only caller, so a non-`tui` test build does not see it as dead code.
+    #[cfg(feature = "tui")]
+    fn wait_free(store: &jack_core::session::SessionStore, id: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while store.holder_of(id).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id} still reads in use long after its handle was dropped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// #753 items 1 and 4: a picker row shows the session's RECORDED title (what `/rename`
     /// persists) and marks it in use while another holder has it open.
     ///
@@ -2201,6 +2225,9 @@ mod tests {
         );
 
         drop(held);
+        // Not `row.in_use.is_none()` on the first read: a fork child mid-exec still holds the
+        // descriptor, so the release is not yet observable here — see `wait_free`.
+        wait_free(&store, ID);
         let rows = resume_rows(&store, None).expect("rows");
         let row = rows.iter().find(|r| r.id == ID).expect("still offered");
         assert!(

@@ -120,6 +120,16 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
+                // #838: the sufficiency judge rides this stub's own base URL when no judge URL is
+                // named, so its POST arrives here too. Answer it as JSON and leave the script
+                // cursor alone — a counted judge body becomes row 0 and the model is handed the
+                // text arm instead of the dispatch turn, so the tool never runs.
+                if text.contains("POST /v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let index = {
                     let mut rows = log.lock().unwrap();
                     rows.push(body.clone());

@@ -253,12 +253,19 @@ impl SessionLock {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
+            // #857: the lock fd must be close-on-exec. `flock` lives on the open file DESCRIPTION, so
+            // a child forked while this lock is held inherits a dup of it and keeps the session
+            // locked after we release it -- or after we exit -- for as long as that child lives (a
+            // Bash tool process, an MCP server, the SAGE node). `O_CLOEXEC` on the open itself is
+            // what cuts it; a separate `fcntl` afterwards leaves a window a racing `fork` slips in.
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_CLOEXEC)
                 .open(path)?;
             // SAFETY: `file` owns a valid fd for the duration of the call.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -1660,24 +1667,26 @@ mod tests {
         dir
     }
 
-    /// Wait, bounded, for `id` to read as FREE once its holder was dropped (#784).
+    /// Re-open `id` once the lock has been released, RETRYING the refusal (#857).
     ///
-    /// Dropping a [`Session`] closes its lock fd, which is atomic against THIS process — but not
-    /// against the rest of the process tree. `fork` dups every descriptor, and opening a session
-    /// runs `git rev-parse` (see `detect_git_branch`), so a concurrently starting test's child
-    /// sitting between `fork` and `exec` still holds this lock's open file description and the
-    /// session reads as held for those few milliseconds. Re-opening synchronously therefore races
-    /// every parallel spawn; `resume` takes the lock with `LOCK_NB`, so the loser is refused with
-    /// `WouldBlock`. Waiting costs microseconds in the ordinary case and the deadline still fails a
-    /// genuinely leaked lock instead of papering over one.
-    fn wait_free(store: &SessionStore, id: &str) {
+    /// A free-probe takes the lock and gives it back, so it is not a reservation: a `git rev-parse`
+    /// child of a concurrently starting test can win the free window
+    /// between the last probe and the re-open. So retry the operation that has to succeed. Only
+    /// `WouldBlock` retries — any other error is a real failure and is reported.
+    fn reopen_when_free(store: &SessionStore, id: &str) -> Session {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while store.holder_of(id).is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{id} never read as free after its holder was dropped"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        loop {
+            match store.resume(id) {
+                Ok(session) => return session,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{id} was never re-openable after its holder was dropped: {err:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(err) => panic!("re-open after release: {err:?}"),
+            }
         }
     }
 
@@ -1999,10 +2008,11 @@ mod tests {
 
         {
             // The first handle is dropped, but its lock fd may still be duplicated into a
-            // `git rev-parse` child that has not reached `exec` yet (see `wait_free`); `resume`
-            // takes the lock `LOCK_NB` and would otherwise be refused with `WouldBlock`.
-            wait_free(&store, &id);
-            let mut s = store.resume(&id).unwrap();
+            // `git rev-parse` child that has not reached `exec` yet; `resume` takes the lock
+            // `LOCK_NB` and would otherwise be refused with `WouldBlock`. The retry is the wait:
+            // probing for freedom alone still loses the race to a concurrent `fork` that duped the
+            // released fd (see `reopen_when_free`).
+            let mut s = reopen_when_free(&store, &id);
             assert_eq!(
                 s.history().unwrap().len(),
                 2,
@@ -2252,6 +2262,33 @@ mod lock_tests {
         }
     }
 
+    /// Re-open `id` once the lock has been released, RETRYING the refusal (#857).
+    ///
+    /// [`wait_free`] is a probe, and a probe is not a reservation: it takes the lock to find out
+    /// whether anyone holds it and releases it again, so a child of some concurrently starting test
+    /// can win the free window between the last probe and the re-open, and `resume` is then refused
+    /// with `WouldBlock` on a session nobody holds. Waiting for a probe to say "free" and then
+    /// opening synchronously is exactly the TOCTOU that reddened this in the pipeline while passing
+    /// alone. So the retry is on the operation that actually has to succeed.
+    ///
+    /// Only `WouldBlock` retries: any other error is a real re-open failure and must be reported.
+    fn reopen_when_free(store: &SessionStore, id: &str) -> Session {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match store.resume(id) {
+                Ok(session) => return session,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{id} was never re-openable after its holder was dropped: {err:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(err) => panic!("re-open after release: {err:?}"),
+            }
+        }
+    }
+
     /// The load-bearing property (#753): a second open of a HELD session fails with `WouldBlock`,
     /// so the driver can tell "in use" from any other I/O error and refuse instead of appending.
     #[test]
@@ -2297,8 +2334,8 @@ mod lock_tests {
                 .unwrap_or_else(|| panic!("round {round}: a held session must name its holder"));
             assert_eq!(holder.pid, std::process::id(), "round {round}");
             drop(first);
-            wait_free(&store, &id);
-            let again = store.resume(&id).expect("re-open after release");
+            // No `wait_free` here: the retry IS the wait (see `reopen_when_free`).
+            let again = reopen_when_free(&store, &id);
             drop(again);
         }
         std::fs::remove_dir_all(&home).ok();
@@ -2446,6 +2483,82 @@ mod lock_tests {
             "{message}"
         );
         drop(file);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #857: the lock fd is close-on-exec, so a child Jack spawns while holding the session does
+    /// not inherit it and cannot keep the session locked after Jack releases it.
+    ///
+    /// `flock` rides the open file DESCRIPTION, not the descriptor: a dup in a child is the same
+    /// lock. Without `O_CLOEXEC` that dup survives the child's `exec` and holds the session for the
+    /// whole life of a Bash tool process, an MCP server or the SAGE node — long after the release.
+    #[cfg(unix)]
+    #[test]
+    fn the_session_lock_fd_is_close_on_exec() {
+        let home = scratch("cloexec-flag");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/cloexec-cwd"));
+        let id = new_session_id();
+        let lock = store.lock_session(&id).expect("take the lock");
+
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `lock` owns a valid fd for the duration of the call.
+        let flags = unsafe { libc::fcntl(lock._file.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "F_GETFD on the lock fd");
+        assert!(
+            flags & libc::FD_CLOEXEC != 0,
+            "the lock fd must be FD_CLOEXEC, got flags {flags:#x}"
+        );
+        drop(lock);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #857, behaviourally: spawn a child WHILE holding the lock, then release and read the session
+    /// free **immediately** — no wait loop.
+    ///
+    /// The child must be past `exec` for this to mean anything, and the test proves that instead
+    /// of sleeping: it reads the child's first output line, which only exists once `/bin/sh` has
+    /// exec'd and run. A pre-exec child would hold the fd even with `O_CLOEXEC` set, so without
+    /// that handshake the test could pass or fail on timing rather than on the flag.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_spawned_under_the_lock_does_not_hold_it_past_the_release() {
+        let home = scratch("cloexec-child");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/cloexec-child-cwd"));
+        let id = new_session_id();
+        let lock = store.lock_session(&id).expect("take the lock");
+        assert!(store.holder_of(&id).is_some(), "held before the spawn");
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the child");
+        // Block until the child has exec'd and run: its first line is the proof.
+        let mut ready = String::new();
+        {
+            use std::io::Read as _;
+            let stdout = child.stdout.as_mut().expect("piped stdout");
+            let mut byte = [0u8; 1];
+            while !ready.ends_with('\n') {
+                let n = stdout.read(&mut byte).expect("read the child's ready line");
+                assert_eq!(n, 1, "child closed stdout before signalling ready");
+                ready.push(byte[0] as char);
+            }
+        }
+        assert_eq!(ready.trim(), "ready");
+        // The child is alive and exec'd, and its fd inheritance has already happened. It is kept
+        // ALIVE across the release on purpose: killing it first would close its copy of the fd and
+        // hide exactly the leak this asserts on.
+        drop(lock);
+        // Bounded wait, not a synchronous assert: the release is atomic against THIS process but
+        // not against a child some sibling test forked between `fork` and `exec`, which holds the
+        // same open file description for the few microseconds before its `exec` — #784. The leak
+        // this test is about is not that window: `wait_free`'s 5 s deadline is 30 s shorter than
+        // the child's own `sleep`, so a genuine inherited fd still fails instead of passing.
+        wait_free(&store, &id);
+
+        let _ = child.kill().is_ok();
+        let _ = child.wait();
         std::fs::remove_dir_all(&home).ok();
     }
 

@@ -323,7 +323,10 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
     let executions = Arc::new(AtomicUsize::new(0));
     let cues = executions.clone();
     let execute: GraphExecute = Arc::new(
-        move |_id: &str, _brief: &str, _writes: Option<Vec<String>>| {
+        move |_id: &str,
+              _brief: &str,
+              _writes: Option<Vec<String>>,
+              _iso: Option<jack_core::agents::Isolation>| {
             cues.fetch_add(1, Ordering::Relaxed);
             SubtaskRun::failed_with(REASON, Failure::Hard, 40)
         },
