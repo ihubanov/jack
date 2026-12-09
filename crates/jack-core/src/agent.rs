@@ -29063,6 +29063,70 @@ mod tests {
         );
     }
 
+    /// #838's residual defect: **the widen must not raise its own trigger.**
+    ///
+    /// The FIRST #838 fix made every verdict fold, but it widened `budget` as well as the tail cap —
+    /// and `budget` is not a size, it is the trigger `should_virtualize` gates on. Doubling it opened
+    /// a dead band between the session's own budget and the widened one, and a history inside that
+    /// band folded **not at all**: `fold_history` returned `Unchanged(history)` and the whole
+    /// unfolded transcript went on the wire. The gate's most emphatic answer ("the recall cannot
+    /// answer this cue") therefore bought the *largest possible* request at exactly the sizes where
+    /// it fired — the unbounded growth the issue is about, moved one band up.
+    ///
+    /// Measured on main at a 32,000-token window, budget 16,000, widened 18,000: a 13-round history
+    /// (17,246 tokens) shipped 28 of 28 messages / 17,246 tokens on an `Insufficient` verdict, and
+    /// only 14 of 28 messages / 8,015 tokens on a `Sufficient` one. That inversion — the verdict that
+    /// needs *more* context sending every byte of it while the other folds — is the assertion below.
+    ///
+    /// **What makes this red:** widen `budget` alongside the tail cap (main), or gate the fold on
+    /// the verdict, or return the full history on `Insufficient` (#549's original reading). Each
+    /// leaves the insufficient arm unfolded and `insufficient.len() == history.len()`.
+    #[test]
+    fn an_insufficient_verdict_inside_the_widened_band_still_folds() {
+        const WINDOW: usize = 32_000;
+        // 13 rounds is ~17.2k: past the 16k budget, under the 18k a doubled trigger would reach.
+        // The fixture must sit in that band or `should_virtualize` is false for both arms and this
+        // passes for the wrong reason.
+        let history = over_budget_plain_rounds(13);
+        let tokens = history_tokens(&history);
+        let limits = crate::dynmem::fold_limits_with_threshold(WINDOW, WINDOW as u32);
+        assert!(
+            tokens > limits.budget,
+            "the fixture must be over the fold trigger: {tokens} <= {}",
+            limits.budget
+        );
+
+        let sufficient = armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&history);
+        let insufficient = armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&history);
+        assert!(
+            !carries_ancient(&sufficient),
+            "the sufficient arm must fold, or the comparison below is vacuous"
+        );
+        assert!(
+            has_recalled_block(&insufficient),
+            "an insufficient verdict must still fold inside the band: no recalled attachment means \
+             the whole history was sent unfolded"
+        );
+        assert!(
+            insufficient.len() < history.len(),
+            "an insufficient verdict must release something even here: kept {} of {} messages — \
+             equal means the widened trigger switched the fold off entirely",
+            insufficient.len(),
+            history.len()
+        );
+        assert!(
+            history_tokens(&insufficient) > history_tokens(&sufficient),
+            "and it must still keep strictly MORE than sufficient: {} vs {}",
+            history_tokens(&insufficient),
+            history_tokens(&sufficient)
+        );
+        assert!(
+            history_tokens(&insufficient) < tokens,
+            "it must stay under the history it was given: {} >= {tokens}",
+            history_tokens(&insufficient)
+        );
+    }
+
     /// A judge transport that accepts the request and then stops answering for a while — the shape
     /// of a reachable judge that has wedged (#593). Distinct from [`UnreachableJudge`], which
     /// refuses **immediately** and so never exercises the waiting path at all.
