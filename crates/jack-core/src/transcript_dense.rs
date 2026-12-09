@@ -289,7 +289,7 @@ pub fn clear_live_stats() {
 /// batch's tail. With a single slot those two evict each other, so whether the FOLD found its
 /// vector depended on which background refresh happened to finish last — the folded request was
 /// dense only *sometimes*, which is the intermittency #705 exists to remove (it passed on the
-/// Jetson and failed the same commit in CI).
+/// fleet host and failed the same commit in CI).
 ///
 /// A handful of slots keeps both live without unbounded growth: one turn's cue set is small.
 const DENSE_CACHE_CUES: usize = 4;

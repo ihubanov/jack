@@ -566,7 +566,7 @@ impl Plan {
 ///
 /// It used to be read as a version risk and resolved to the oldest line (`cuda_v12`, which spans
 /// Maxwell through Hopper). That reasoning assumed the only alternatives were Jack's two names, and
-/// it is measurably wrong on a JetPack 6 Jetson AGX Orin: the box enumerates on `cuda_v12` and then
+/// it is measurably wrong on a JetPack 6 fleet host AGX Orin: the box enumerates on `cuda_v12` and then
 /// aborts `rc=134` on the first kernel (`the provided PTX was compiled with an unsupported
 /// toolchain`), while the backend that works there is the install's own `cuda_jetpack6` — a name
 /// outside Jack's vocabulary. Ollama's autodetect picks it and reports 100% GPU residency.
@@ -1918,7 +1918,7 @@ esac
     /// #580: a CUDA device whose compute capability the engine did NOT print pins NO library, so
     /// Ollama's own autodetect names the backend.
     ///
-    /// This is the measured Jetson AGX Orin shape: `--list-devices` prints
+    /// This is the measured fleet host AGX Orin shape: `--list-devices` prints
     /// `CUDA0: Orin (62840 MiB, …)` with no `Device 0:` capability block, and the old
     /// `None => pre-Turing` guess pinned `cuda_v12`, which enumerates that card and then aborts
     /// `rc=134` ("the provided PTX was compiled with an unsupported toolchain") on its first
@@ -1993,7 +1993,7 @@ esac
 
     // --- #581: a placement is only real once a load says where the work landed ---
 
-    /// The report a healthy GPU load prints, as measured on the Jetson (#581).
+    /// The report a healthy GPU load prints, as measured on the fleet host (#581).
     const GPU_LOAD: &str = "\
 llama_model_load: offloaded 29/29 layers to GPU
 llm_load_tensors:      CUDA0 model buffer size =  1564.18 MiB

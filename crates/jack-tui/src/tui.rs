@@ -1143,7 +1143,7 @@ pub struct TuiUi<B: Backend> {
     ///
     /// A frame's cost is text measurement — `heights` re-measures every transcript line and
     /// `paint_transcript_pane` re-wraps the visible rows — and `emit` pays it per event. On the
-    /// measured Jetson profile that made main-thread CPU linear in the model's delta rate (~2 ms
+    /// measured fleet host profile that made main-thread CPU linear in the model's delta rate (~2 ms
     /// per delta, 99% of a core at 500/s). Holding streamed deltas to this interval turns that
     /// law back into a fixed budget.
     ///
@@ -1597,7 +1597,7 @@ impl<B: Backend> TuiUi<B> {
     /// #478: how often a **streamed** delta may paint a frame (~60 fps).
     ///
     /// Not a cosmetic choice: a streamed delta costs ~2 ms of main-thread CPU on the measured
-    /// Jetson profile, almost all of it text measurement, and `emit` pays it per event. At 500
+    /// fleet host profile, almost all of it text measurement, and `emit` pays it per event. At 500
     /// deltas/s the renderer spent 99% of a core measuring the same conversation over and over.
     /// At this interval a fast stream paints at most 60 frames/s no matter how many deltas arrive,
     /// and every skipped delta is still applied to the state — the next frame shows it.

@@ -303,7 +303,7 @@ internal identifiers (the GitLab host, the reference-tree path); does it ship, o
 removes the whole leak class at once and keeps the gate unconditional. `redact` is fully safe and verified
 too — it is just more surface for no product value.
 
-**Beside it, a second (separate) choice:** `conformance/fixtures/beast/sage-signing-observed.json` carries
+**Beside it, a second (separate) choice:** `conformance/fixtures/jack/sage-signing-observed.json` carries
 the agent's **public identity + real signatures on purpose**, because the public key is what lets a reader
 **verify the committed goldens** (the private seed is not in the repo).
 - **Keep the goldens verifiable** → accept the public identity in the repo (the scanner exempts this file by

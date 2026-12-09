@@ -3028,7 +3028,7 @@ mod tests {
         std::fs::write(
             plugin.join("hooks").join("no-local-build.sh"),
             format!(
-                "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '{{\"decision\":\"block\",\"reason\":\"no local builds: run it on the Jetson\"}}'\n",
+                "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '{{\"decision\":\"block\",\"reason\":\"no local builds: run it on the fleet host\"}}'\n",
                 marker.display()
             ),
         )

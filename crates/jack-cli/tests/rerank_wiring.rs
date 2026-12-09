@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 /// tests running at once can therefore pick the SAME just-freed port: one child binds it and the
 /// other exits with `EADDRINUSE` — but `node_is_jacks` saw a live child and *something* answering
 /// on that address, so the loser's Jack reconciled against the WINNER's node and its own route
-/// ledger stayed empty. Measured on the Jetson (default feature set, 1 of 50 runs): `start` and
+/// ledger stayed empty. Measured on the fleet host (default feature set, 1 of 50 runs): `start` and
 /// `noblock` both selected `127.0.0.1:41069`; `noblock`'s child held it, and `start` failed with
 /// `the health check...`-class `saw: []` and a stderr naming noblock's missing
 /// `embedder.reranker` block. The same race redded `msrv-floor` job 196217 on `adopt`

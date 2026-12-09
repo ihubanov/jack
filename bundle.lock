@@ -98,7 +98,7 @@ PYTHON_RUNTIME_PRUNE=1
 # (`build`'s `sha256sum -c`, release.sh's re-verify, install.sh's `PYTHON_RUNTIME_STAGED_SHA256`)
 # proves BYTES-IDENTITY of the file it downloaded. None asks whether that ELF can EXEC on the CPU it
 # is destined for. An arm64 bundle shipping the x86_64 bytes would verify green end to end, satisfy
-# `install.sh`'s `-x` test on `python/bin/python3`, and then die at the first Hunch call on a Jetson
+# `install.sh`'s `-x` test on `python/bin/python3`, and then die at the first Hunch call on the fleet host
 # with "Exec format error". So the architecture is pinned, not inferred from a digest.
 #
 # The unsuffixed `PYTHON_RUNTIME_*` keys above remain the x86_64 pin of record and keep their exact

@@ -34,7 +34,7 @@ pub const EMBED_DIM: usize = 1536;
 /// Constant so the probe is the *same question* on every tier; a selector that asked each
 /// backend something different could not attribute a failure to the backend.
 ///
-/// It is sent **verbatim**. #475: the remote Jetson embedder appends `<|endoftext|>` in its own
+/// It is sent **verbatim**. #475: the remote fleet host embedder appends `<|endoftext|>` in its own
 /// tokenizer post-processor (issue note 25004); a client that appended it too would send a DOUBLE
 /// EOS and produce a vector from a different input than every other tier. `the_probe_text_is_sent_verbatim`
 /// pins that no caller adds a token.
@@ -45,7 +45,7 @@ pub const PROBE_TEXT: &str = "jack embed tier probe";
 /// #475 makes the remote tier the FIRST candidate, so an unreachable or wedged endpoint must cost
 /// a bounded wait before the local embedder takes over: a connect to a black-holed address, or a
 /// peer that accepts and never answers, has to give up here rather than hang the node start. Five
-/// seconds is generous for one short text (the Jetson answers in tens of milliseconds) while
+/// seconds is generous for one short text (the fleet host answers in tens of milliseconds) while
 /// keeping the worst case a few missed local polls.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 

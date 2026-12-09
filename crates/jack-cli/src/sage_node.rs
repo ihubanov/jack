@@ -135,6 +135,7 @@ use jack_sage::rerank_server::{
     RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
     MANAGED_PORT, READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
+use jack_sage::AGENT_DOMAIN;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1121,7 +1122,7 @@ fn stop_scope_unit(_unit: &str) {}
 /// The real payload pid behind an `exec`ing-or-`fork`ing `systemd-run` wrapper (#749).
 ///
 /// The librarian's assumption that `--scope` `exec`s into the payload — so `child.id()` IS the node
-/// — holds on the systemd it was measured on, but NOT on 249 (this fleet's Jetson), which forks
+/// — holds on the systemd it was measured on, but NOT on 249 (this fleet's fleet host), which forks
 /// and waits. There the pid Jack records is the wrapper, and every pid-based action acts on it:
 /// the sentinel never names a node, and the teardown at the end of a failed start kills only the
 /// wrapper, leaving the node alive and the unit occupied for the next retry to collide with.
@@ -1475,10 +1476,9 @@ fn node_operator_key_path(home: &Path) -> PathBuf {
     home.join("agent.key")
 }
 
-/// The companion agent's home domain in the genesis-only bootstrap (#335). The node grants only
-/// this ONE domain; others need a Root-signed grant. Wire value of the node, kept verbatim:
-/// a node already bootstrapped knows this string, so renaming it would strand that node.
-const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";
+// The companion agent's home domain in the genesis-only bootstrap (#335) is
+// `jack_sage::AGENT_DOMAIN`: the node grants only that ONE domain, others need a Root-signed
+// grant, and the split leaves are built on the same string, so it lives in one place.
 
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
 const VENDORED_AGENT_CLEARANCE: &str = "1";
@@ -3852,7 +3852,7 @@ enum EmbedAdoption<'a> {
 /// says what the node's OWNER measured for its own wire; it is not an instruction to this process.
 /// Adopting it while the operator pointed this session at a remote embedder overwrites that
 /// choice — exactly how two live sessions held connections to a local `llama-server` (42351) while
-/// their environment named the Jetson embedder. An UNSET env is not an override, so the fallback
+/// their environment named the fleet host embedder. An UNSET env is not an override, so the fallback
 /// (join the tier the node started) is unchanged.
 fn embed_adoption<'a>(configured: Option<&str>, recorded: &'a str) -> EmbedAdoption<'a> {
     if configured.is_some_and(|u| !u.trim().is_empty()) {
@@ -5536,7 +5536,7 @@ const RERANK_MAX_CANDIDATES_ENV: &str = "SAGE_RERANK_MAX_CANDIDATES";
 
 /// The pool a CPU-class device can score inside SAGE's default 2000 ms budget (#451).
 ///
-/// Measured on the Jetson AGX Orin CPU tier: 10 documents p50 779 ms / p95 783 ms (synthetic) and
+/// Measured on the fleet host AGX Orin CPU tier: 10 documents p50 779 ms / p95 783 ms (synthetic) and
 /// p50 1443 ms / p95 1446 ms (record-like ~110-token documents); 20 documents already exceeded
 /// 2000 ms. See `docs/provenance/sage/451-rerank-pool.md`.
 const RERANK_MAX_CANDIDATES_CPU: u32 = 10;
@@ -8450,7 +8450,7 @@ fn spawn_command(
     // #451: the rerank pool cap. Since SAGE v11.25.1 (upstream PR #528) the pool is sized from
     // the caller's `top_k` × oversample, and `SAGE_RERANK_MAX_CANDIDATES` hard-caps it — the knob
     // the 100-document pool lacked. Jack sets a DEVICE-AWARE default: 10 documents is what the
-    // Jetson CPU tier scores inside the 2000 ms budget; a GPU tier may score the full ask (40).
+    // fleet host CPU tier scores inside the 2000 ms budget; a GPU tier may score the full ask (40).
     // An operator's own value in Jack's environment is passed through untouched.
     if std::env::var_os(RERANK_MAX_CANDIDATES_ENV).is_none() {
         cmd.env(RERANK_MAX_CANDIDATES_ENV, rerank_max_candidates.to_string());
@@ -8478,10 +8478,7 @@ fn spawn_command(
     // genesis, and a node that already has one never gets it again.
     if performs_first_init(home) {
         cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
-            .env(
-                "SAGE_VENDORED_AGENT_HOME_DOMAIN",
-                VENDORED_AGENT_HOME_DOMAIN,
-            )
+            .env("SAGE_VENDORED_AGENT_HOME_DOMAIN", AGENT_DOMAIN)
             .env("SAGE_VENDORED_AGENT_CLEARANCE", VENDORED_AGENT_CLEARANCE);
     }
     // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
@@ -9500,7 +9497,7 @@ mod tests {
     #[test]
     fn an_explicit_embed_url_wins_over_the_node_record() {
         let recorded = "http://127.0.0.1:42351/v1/embeddings";
-        let configured = "http://jetson.example:9501/v1/embeddings";
+        let configured = "http://fleet.example:9501/v1/embeddings";
         assert_eq!(
             embed_adoption(Some(configured), recorded),
             EmbedAdoption::Kept,
@@ -10266,7 +10263,7 @@ mod tests {
             "an unverified tier is unknown, never a licence for the larger pool"
         );
 
-        // THE DEFECT: the Jetson places the EMBEDDER on the GPU and the RERANKER on the CPU.
+        // THE DEFECT: the fleet host places the EMBEDDER on the GPU and the RERANKER on the CPU.
         // Keyed off the embed record this yielded 40 for a CPU-only reranker; keyed off the rerank
         // target it must be the CPU bound.
         let mixed = placement::plan(
@@ -10532,7 +10529,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
-            Some(std::ffi::OsStr::new(VENDORED_AGENT_HOME_DOMAIN))
+            Some(std::ffi::OsStr::new(AGENT_DOMAIN))
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_CLEARANCE").as_deref(),

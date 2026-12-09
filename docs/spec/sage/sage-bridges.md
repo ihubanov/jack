@@ -7,7 +7,7 @@ banner** (on stderr) enumerates the beast layer's features and their toggles; (b
 **turns** through the capture/forward gateways (image and PDF reads), to observe the bridges.
 
 > Clean-room reference material. Every claim cites an **observation** of the running binary; no
-> reference source was read. Fixtures in `conformance/fixtures/beast/`.
+> reference source was read. Fixtures in `conformance/fixtures/jack/`.
 
 ---
 

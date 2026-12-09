@@ -16,8 +16,8 @@ over its `--config` JSON-RPC, with an in-process OpenAI-compatible stub backend 
 distribution**, so what is observed is the wire mapping from a probability to a result, never a weights
 file's opinion about one sentence. Both launched through `/tmp/jack-fleet/probe-run`.
 **Fixtures:** `conformance/fixtures/hunch/replaces-check-v210.txt` (new — the REPLACES check on the real
-archive); `conformance/fixtures/beast/sage-replaces-fourcall.txt` (new — the four-call protocol executed
-end to end); `conformance/fixtures/beast/sage-lane-identity-wire.json` (#537 — the signing
+archive); `conformance/fixtures/jack/sage-replaces-fourcall.txt` (new — the four-call protocol executed
+end to end); `conformance/fixtures/jack/sage-lane-identity-wire.json` (#537 — the signing
 canonicalisation, **reused**, not re-derived); `conformance/fixtures/hunch/extract-v210-not-a-kind.txt`
 and `extract-over-mcp-v210.txt` (#457 — the check-kind surface this page's `yesno` shape sits in).
 
@@ -311,8 +311,8 @@ counts challenges rather than witness reads would score all of (3) as successes.
 | Marker | What | Where |
 |---|---|---|
 | `F1` | REPLACES check on the real `hunch.pyz` v2.1.0 — a1/a2 (the inversion), a3, b1/b2/b3 (floor + null), c1 (batching) | `conformance/fixtures/hunch/replaces-check-v210.txt` |
-| `F2` | Four-call protocol on a scratch node at the held pin — (a)–(d), the witness read, second-challenge `400`, the reverse challenge, and the four search filters | `conformance/fixtures/beast/sage-replaces-fourcall.txt` |
-| — | signing canonicalisation (**reused**, not re-derived) | `conformance/fixtures/beast/sage-signing-observed.json` (#108) |
+| `F2` | Four-call protocol on a scratch node at the held pin — (a)–(d), the witness read, second-challenge `400`, the reverse challenge, and the four search filters | `conformance/fixtures/jack/sage-replaces-fourcall.txt` |
+| — | signing canonicalisation (**reused**, not re-derived) | `conformance/fixtures/jack/sage-signing-observed.json` (#108) |
 | — | the five accepted check kinds / `extract` refusal | `conformance/fixtures/hunch/extract-v210-not-a-kind.txt` (#457) |
 | — | qualification corpora (support, lastingness — **not** replacement) | `bench/judge-qualify/pairs/{support,lasting}.jsonl` |
 

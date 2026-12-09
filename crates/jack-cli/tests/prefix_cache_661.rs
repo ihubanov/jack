@@ -54,7 +54,7 @@
 //! messages instead of being spliced ahead of the ask, so every earlier message keeps its bytes and
 //! the cache keeps everything up to the previous request's end.
 //!
-//! Run it where a compile is allowed (Jetson or CI — never the dev laptop):
+//! Run it where a compile is allowed (fleet host or CI — never the dev laptop):
 //!
 //! ```text
 //! cargo test -p jack-cli --features live-transport --test prefix_cache_661 -- --nocapture

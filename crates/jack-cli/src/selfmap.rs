@@ -657,7 +657,7 @@ fn config_section(root: &Path) -> Result<Value, String> {
 /// there is not part of the surface this map describes — the spec's contract is that the map
 /// describes the shipped build (§1). Indexing them was a correctness bug *and* the churn engine:
 /// every merge that added a test file invalidated the committed artifact, so every open branch
-/// then needed a rebase plus a Jetson regen. Measured before this change: 532 of 714 rows (74%)
+/// then needed a rebase plus a fleet host regen. Measured before this change: 532 of 714 rows (74%)
 /// were test-file rows, and the drift diffs of all five failed `conformance` jobs that were traced
 /// named `tests/` paths. Dropping them shrinks `config.env_names` from ~66 KiB to ~16 KiB, which
 /// also lifts it back under the one-section cap and retires its truncation.

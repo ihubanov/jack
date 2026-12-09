@@ -3,7 +3,7 @@
 **Notation:** the `#2NN` numbers in this document are **operator item numbers under issue #303**,
 not GitLab iids; GitLab iids in that range (`#201`, `#202`, `#203`) are unrelated issues.
 
-Scope authority: issue #303 note **15730** (ihubanov, 2026-10-24T15:46:30Z), which **replaces** the
+Scope authority: issue #303 note **15730** (a maintainer, 2026-10-24T15:46:30Z), which **replaces** the
 "Required" list of note 15726. Gap 1 from 15726 (inject memory below the fold budget) is **withdrawn**
 as already-correct behaviour: below the budget the history is verbatim and the pins' source turns are
 present, so a block would duplicate them; fail-open keeps the full history when there is nothing to

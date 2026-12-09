@@ -576,7 +576,7 @@ mod browser_display;
 #[cfg(any(feature = "webfetch", test))]
 mod headless_signals;
 // #555: the DEFAULT browser host — a Squire Jack starts on this machine, with no tunnel and no
-// config. The remote endpoint stays an option (`JACK_SQUIRE_ENDPOINT`); the Jetson is only the
+// config. The remote endpoint stays an option (`JACK_SQUIRE_ENDPOINT`); the fleet host is only the
 // live test host that exercises it. Gated with `browser_display`: it starts one and owns it.
 #[cfg(feature = "webfetch")]
 mod bundled_squire;

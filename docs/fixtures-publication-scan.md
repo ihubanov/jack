@@ -77,7 +77,7 @@ The scanner's count went **50 → 31** after the fixture/evidence redactions; th
 dispositioned below. One owner per file (jack-core takes the architect-owned non-fixture files).
 
 ### REDACTED (this branch — fixtures + evidence)
-`fixtures/provider/request-wire.json`, `fixtures/provider/README.md`, `fixtures/beast/README.md`
+`fixtures/provider/request-wire.json`, `fixtures/provider/README.md`, `fixtures/jack/README.md`
 (gateway IP → `<gateway>`); `fixtures/tui/stream-json*.jsonl`, `fixtures/session/live-registry.json`,
 `fixtures/config/settings-layers.txt`, `fixtures/config/env-profile-probe.txt`,
 `evidence/65-kill-resume.transcript.jsonl`, `evidence/m5-author-run/reference-screen.txt`
@@ -188,13 +188,13 @@ identity**, so a hand-redaction (!176) could not be *kept* redacted. Same shape 
 (`agent`/`x-agent-id`/`signature`/`submitting_agent`/`nonce`/…), so it does **not** false-positive on
 the corpus's many SHA-256 digests; and an all-same-char hex (…`bbbb`) is treated as a **synthetic**
 placeholder, like `<home>`. It immediately caught seven real agent ids still in
-`conformance/fixtures/beast/sage-recall-wire.log` — the fixture is now redacted.
+`conformance/fixtures/jack/sage-recall-wire.log` — the fixture is now redacted.
 
 ---
 
 ## Accepted by design — `sage-signing-observed.json` (the verification goldens)
 
-`conformance/fixtures/beast/sage-signing-observed.json` contains the agent's **public identity** and
+`conformance/fixtures/jack/sage-signing-observed.json` contains the agent's **public identity** and
 real signatures **on purpose**: the public key is what lets a reader **verify the committed goldens**,
 so the canonicalisation is auditable. The **private seed is not in the repo** (the fixture says so). The
 `IDENTITY` rule would flag it, so it is **accepted by name**, the same class as `scan.py`. The

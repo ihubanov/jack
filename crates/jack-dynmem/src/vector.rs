@@ -113,7 +113,7 @@ pub struct Chunk {
     /// store still opens fail-open.
     ///
     /// #475: this is the **canonical** space id, not the name the endpoint happened to serve. The
-    /// Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
+    /// fleet host's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
     /// are one measured-interchangeable space, so they must share one namespace or recall splits.
     /// Which endpoint actually wrote the row is [`Chunk::producer`].
     pub model: Option<String>,
@@ -121,7 +121,7 @@ pub struct Chunk {
     ///
     /// Provenance, deliberately separate from [`Chunk::model`]: the namespace is shared so both
     /// embedders serve one recall, but an operator still needs to know which one wrote a given
-    /// vector (the Jetson vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
+    /// vector (the fleet host vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
     /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
     /// sparse-only rows.
     pub producer: Option<String>,
@@ -1252,7 +1252,7 @@ pub fn unnamespaced_rows(store: &VectorStore) -> usize {
 /// space** (#475).
 ///
 /// Compared through [`crate::embed::canonical_namespace`] on BOTH sides, never as raw strings: the
-/// Jetson serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop `gte-Qwen2-1.5B-instruct`,
+/// fleet host serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop `gte-Qwen2-1.5B-instruct`,
 /// and they are one measured-interchangeable space (cosine 0.999+). A raw comparison split recall
 /// in two, so a remote-written vector was invisible to a locally embedded query. Canonicalising
 /// both sides also keeps rows written BEFORE this change matching.
@@ -1292,7 +1292,7 @@ fn dense_comparable(chunk: &Chunk, query: QueryVector<'_>) -> bool {
     // than prefix-scored.
     //
     // #475: the namespace comparison is canonical, like `in_namespace`. Two spellings of one
-    // measured-interchangeable space (the Jetson's HF id, the laptop's bare name) must score.
+    // measured-interchangeable space (the fleet host's HF id, the laptop's bare name) must score.
     namespace_of(chunk).is_some_and(|model| same_space(model, query.model))
         && !chunk.vec.is_empty()
         && chunk.vec.len() == query.vec.len()
@@ -1663,7 +1663,7 @@ mod tests {
 
     /// #475: the two spellings of ONE measured-interchangeable gte space must not split recall.
     ///
-    /// The Jetson writes through `Alibaba-NLP/gte-Qwen2-1.5B-instruct`; this laptop embeds the query
+    /// The fleet host writes through `Alibaba-NLP/gte-Qwen2-1.5B-instruct`; this laptop embeds the query
     /// through `gte-Qwen2-1.5B-instruct`. Raw string comparison put those in two namespaces, so a
     /// remote-written vector was invisible to a local query — the store returned nothing and read
     /// as "no memory" rather than "wrong space". Canonicalising both sides fixes it, and the
@@ -1673,7 +1673,7 @@ mod tests {
         let d = tmpdir("canonical-ns");
         let mut s = open_vector_store(&d);
 
-        // Written on the Jetson (the HuggingFace id the vLLM endpoint serves).
+        // Written on the fleet host (the HuggingFace id the vLLM endpoint serves).
         let mut remote = mk("remote", "the convention is tabs", vec![1.0, 0.0]);
         remote.model = Some("Alibaba-NLP/gte-Qwen2-1.5B-instruct".into());
         add_chunk(&mut s, remote).unwrap();

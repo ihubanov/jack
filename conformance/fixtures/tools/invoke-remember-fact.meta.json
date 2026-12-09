@@ -24,5 +24,5 @@
       ]
     }
   },
-  "notes": "The observed model-facing `remember_fact` record tool (name/description/schema verbatim from fixtures/tools/tools.json); invoking it returns the staging result captured in fixtures/beast/remember-fact.json. Recording is turn-scoped and verification-gated; the staging shape is the authoritative client-side result (spec \u00a73.2)."
+  "notes": "The observed model-facing `remember_fact` record tool (name/description/schema verbatim from fixtures/tools/tools.json); invoking it returns the staging result captured in fixtures/jack/remember-fact.json. Recording is turn-scoped and verification-gated; the staging shape is the authoritative client-side result (spec \u00a73.2)."
 }

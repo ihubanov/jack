@@ -78,13 +78,10 @@ crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => Ok(Box::new(	Match 
 crates/jack-provider/src/lib.rs	            AnthropicWire::with_transport(base_url, transport)	The `AnthropicWire` dispatch arm carrying the run's per-run thinking mode (#640 stage 3)
 crates/jack-provider/src/lib.rs	        ADAPTER_ANTHROPIC => {	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
 
-crates/jack-sage/src/wire.rs	pub const OBSERVED_PROVIDER: &str = "beast-sage";	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept). External-system identifier, not our naming (#242 ruling 2).
-crates/jack-sage/src/wire.rs	pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`). External-system identifier, not our naming (#242 ruling 2).
 
 crates/jack-cli/src/plugin_ident.rs	pub const MANIFEST_DIR: &str = ".claude-plugin";	`MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the ONE definition of the literal (#159/#160), reused by the reader, the load path and install, so the gate excuses one line per concept, not one per use site
 crates/jack-cli/tests/cli.rs	    let manifest = dir.join(".claude-plugin");	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const (#242 ruling 2).
 
-crates/jack-cli/src/sage_node.rs	const VENDORED_AGENT_HOME_DOMAIN: &str = "beast-sage.v2.agents";	`VENDORED_AGENT_HOME_DOMAIN` — the peer-required `beast-sage.v2.agents` bootstrap domain (#335): an external-system identifier the SAGE node accepts, not our product naming.
 
 crates/jack-core/src/dispatch.rs	        || name.starts_with("mcp__claude-code-explorer__")	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
 crates/jack-core/src/hooks.rs	pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];	`PLUGIN_ROOT_ENVS` — the plugin-manifest environment-variable name a hook command expands (#388); an external contract identifier, not our naming
@@ -177,3 +174,19 @@ crates/jack-peer/src/official.rs	            r#"it is also connected via Remote 
 crates/jack-tools/src/edit.rs	/// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is	The phrase “byte-pinned to the reference” in Edit's stale-read-refusal doc — the reference CLI is named by the wording itself (#887)
 crates/jack-skills/fixtures/skill-frontmatter-yaml.json	  "not_established": "Whether the reference CLI's own YAML parser chomps exactly as below was not probed; the expectations here are YAML 1.2 semantics, and the acceptance is that a skill using >- shows its full description in the catalogue."	The `not_established` note recording that the reference CLI's YAML chomping was not probed, so the fixture documents its own provenance (#883)
 
+
+# ---------------------------------------------------------------------------------------------
+# Upstream GitHub URLs (#860). The org segment is the operator's account, which the voice gate now
+# denies. These are REAL, resolvable upstream/release coordinates — rewriting them would break the
+# clone, the release download and the bundled-asset fetch — so each exact line is pinned instead.
+# A CHANGED line is a new unlisted hit and orphans its pin (both RED), which is the intent: moving
+# a pin means re-checking that it is still a URL and not prose.
+NOTICE	  https://github.com/ihubanov/hunch. MIT License, Copyright (c) 2026 Infosec	Hunch upstream attribution URL — a real clone target/API-compatibility clone-equivalence target, not our naming (a bundled asset's upstream)
+NOTICE	  https://github.com/ihubanov/appium-mcp. Apache License 2.0. Copyright its	Squire upstream attribution URL — its Apache-2.0 §4(d) NOTICE content travels into ours
+bundle.lock	HUNCH_REPO=https://github.com/ihubanov/hunch	Hunch bundle pin — the repo `ops/build-hunch-zipapp.sh` clones at build time
+bundle.lock	SQUIRE_REPO=https://github.com/ihubanov/appium-mcp	Squire bundle pin — the repo the bundle's npm asset comes from
+bundle.lock	HERDR_WEB_REPO=https://github.com/ihubanov/herdr-web	herdr-web bundle pin — the repo the browser-pane asset comes from
+install.ps1	    Release base URL. Default: https://github.com/ihubanov/jack/releases/download	Windows installer's documented release-download base URL
+install.ps1	    [string]$BaseUrl = "https://github.com/ihubanov/jack/releases/download",	Windows installer's SAME default as a parameter value (a second, differently-indented occurrence)
+scripts/build-hunch-zipapp.sh	# HUNCH_SOURCE may name an existing checkout of github.com/ihubanov/hunch. Without it the script	Doc comment naming the checkout the script accepts (a URL, not prose about a place)
+scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihubanov/hunch.git}	The clone URL the script actually uses — resolvable, so it cannot be neutralised

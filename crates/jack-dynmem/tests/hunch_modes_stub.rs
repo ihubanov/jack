@@ -96,7 +96,7 @@ fn judge_model_key() -> &'static str {
 }
 
 /// The `one_token` mode, read from a real probe payload shape: constraint enforced, logprobs
-/// present, the model answers first. This is the self-hosted case measured on the Jetson.
+/// present, the model answers first. This is the self-hosted case measured on the fleet host.
 #[test]
 fn one_token_is_selected_from_a_constraint_enforcing_payload() {
     let payload = serde_json::json!({

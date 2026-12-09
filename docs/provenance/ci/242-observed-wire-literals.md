@@ -28,7 +28,7 @@ a pre-existing pin, none new wording. The fix is positional, not allowlist churn
 the end of the module so no allowlisted line moves. Absorbing a shift by editing the allowlist
 would launder a real gate signal into a number.
 
-**Out of scope.** `conformance/fixtures/beast/**` is a path-name hit and is excluded from the export
+**Out of scope.** `conformance/fixtures/jack/**` is a path-name hit and is excluded from the export
 by `conformance/` in `ops/publish-exclude.txt` (a path is never allowlistable). The integration test
 `crates/jack-sage/tests/wire.rs` `include_str!`s that fixture and is likewise excluded from the
 export, so the exported tree carries nothing that cannot compile.

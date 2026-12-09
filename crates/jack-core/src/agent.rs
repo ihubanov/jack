@@ -17852,7 +17852,7 @@ mod tests {
     ///
     /// Module scope rather than inside the test body: a nested `impl ToolRunner` written inside an
     /// `async fn` trips E0195 (the async-desugared lifetime does not match the trait's), which is
-    /// what the Jetson check caught. Both stall loop tests share this one runner.
+    /// what the fleet host check caught. Both stall loop tests share this one runner.
     #[derive(Debug)]
     struct FailingEdit;
 

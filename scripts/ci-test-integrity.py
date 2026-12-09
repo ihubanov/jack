@@ -270,7 +270,7 @@ def toml_parser():
     Why it is load-bearing rather than a nicety: without a parser `crate_binary_stems` returns
     `{}`, `ran_modules_by_crate` cannot attribute anything, and the gate silently reverts to the
     old GLOBAL module-name matching — which is exactly the #591 false red. That degradation was
-    silent, so on the jetson's `/usr/bin/python3` (3.10.12, no `tomllib`) the self-test went red
+    silent, so on the fleet's `/usr/bin/python3` (3.10.12, no `tomllib`) the self-test went red
     at fixture K with no hint that the interpreter was the cause (shadow run 47529272929).
     """
     try:
@@ -444,7 +444,7 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
     if not stems:
         # Say it out loud. The silent version of this cost a whole shadow run: the only symptom
         # was fixture K of the self-test failing with a message about crate scoping, while the
-        # real cause was the interpreter (#709, shadow run 47529272929 — jetson python 3.10.12).
+        # real cause was the interpreter (#709, shadow run 47529272929 — fleet python 3.10.12).
         print(
             "integrity: NO TOML PARSER (no `tomllib` and no `tomli`; needs Python >= 3.11) — "
             "falling back to GLOBAL module-name matching, so a same-named module in another crate "
@@ -534,7 +534,7 @@ def self_test(quiet: bool = False) -> int:
     # Refuse to run the fixtures without a TOML parser. Every fixture below would still "pass" the
     # ones it can and only fixture K would fail — with a message about crate scoping, which points
     # at the wrong thing. Naming the interpreter here turns a confusing red into a one-line fix
-    # (#709: the jetson's /usr/bin/python3 is 3.10.12 and has no `tomllib`).
+    # (#709: the fleet's /usr/bin/python3 is 3.10.12 and has no `tomllib`).
     if toml_parser() is None:
         print(
             "SELFTEST FAILED: no TOML parser — `tomllib` (Python >= 3.11) and the `tomli` backport "

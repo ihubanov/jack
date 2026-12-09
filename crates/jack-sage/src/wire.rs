@@ -111,14 +111,14 @@ pub const NON_SEMANTIC_EMBEDDING_SPACE: &str = "hash";
 /// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
 /// `docs/provenance/core/140-sage-kanban-wiring.md`).
 pub const TASKS_PATH: &str = "/v1/memory/tasks";
-/// The `provider` value the SAGE node expects on recall (and submit). Kept verbatim: it is an
-/// identifier of the node's own protocol, not of this product, so renaming it would break
-/// interop with a node already running (#242 ruling 2 — the value stays, the name is ours).
-pub const OBSERVED_PROVIDER: &str = "beast-sage";
-/// The agent domain the node's own writes carry (submit requires a non-empty domain; recall
-/// with `domain_tag: ""` searches across domains). Protocol value of the node, kept verbatim
-/// for the same reason as [`OBSERVED_PROVIDER`].
-pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";
+/// The `provider` principal Jack writes and recalls under. The node stores it verbatim and
+/// only echoes it back, so it is Jack's own namespace, not a node protocol constant.
+pub const PROVIDER: &str = "jack";
+/// The base domain Jack's own writes carry (submit requires a non-empty domain; recall with
+/// `domain_tag: ""` searches across domains). The split leaves ([`FACTS_LEAF`], [`TASKS_LEAF`],
+/// [`OBSERVATIONS_LEAF`]) hang off it, and the genesis bootstrap grants the companion exactly
+/// this domain as its owned home — so the spawn side reads it from HERE and the two cannot drift.
+pub const AGENT_DOMAIN: &str = "jack.agents";
 
 /// The `facts` leaf appended to the base knowledge domain (#436 S3).
 pub const FACTS_LEAF: &str = "facts";
@@ -139,7 +139,7 @@ pub fn split_base_domain() -> String {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string())
+        .unwrap_or_else(|| AGENT_DOMAIN.to_string())
 }
 
 /// One split domain: the base plus `leaf`.
@@ -1096,7 +1096,7 @@ impl HttpSageConfig {
             embedding_provider,
             min_confidence: OBSERVED_MIN_CONFIDENCE,
             top_k: OBSERVED_TOP_K,
-            provider: OBSERVED_PROVIDER.to_string(),
+            provider: PROVIDER.to_string(),
             domain_tag,
             // §13.8 (`:530`): `remember` **stages**; the harness commits at the verified turn
             // end. `true` here wrote a mid-turn fact with no verified bit, which is the exact
@@ -2519,7 +2519,7 @@ impl HttpSageTransport {
             .clone()
             .or_else(|| self.config.domain_tag.clone())
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string())
+            .unwrap_or_else(|| AGENT_DOMAIN.to_string())
     }
 
     /// One signed `GET /v1/memory/{memory_id}`: the record's status, domain, and content as the
@@ -3270,7 +3270,7 @@ impl HttpSageTransport {
             .clone()
             .or_else(|| self.config.domain_tag.clone())
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
+            .unwrap_or_else(|| AGENT_DOMAIN.to_string());
         // The node's own client takes ONE STRING per half and silently drops anything else (an
         // array of two `dos` strings stores no `[DO]` memory at all). Refuse loudly rather than
         // serialise a shape the node throws away.

@@ -813,7 +813,7 @@ def print_axis_report(axis: str, summary: dict, backend: Backend) -> None:
 
 
 def summarize_misses(axis: str, summary: dict, rows: list[Row], backend: Backend, gate: float, limit: int) -> None:
-    """Show the worst individual failures so hubanov can eyeball the mode."""
+    """Show the worst individual failures so a maintainer can eyeball the mode."""
     if limit <= 0:
         return
     if backend.probabilistic:

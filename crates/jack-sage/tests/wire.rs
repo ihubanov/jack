@@ -134,7 +134,7 @@ fn config(endpoint: String) -> HttpSageConfig {
         embedding_provider: "openai-compatible:test:3".into(),
         min_confidence: 0.7,
         top_k: 5,
-        provider: "beast-sage".into(),
+        provider: "jack".into(),
         domain_tag: None,
         commit_on_remember: false,
         verify_write: false,
@@ -693,7 +693,7 @@ fn msg_hex(m: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 const SIGNING_FIXTURE: &str =
-    include_str!("../../../conformance/fixtures/beast/sage-signing-observed.json");
+    include_str!("../../../conformance/fixtures/jack/sage-signing-observed.json");
 
 #[derive(serde::Deserialize)]
 struct SigningFixture {

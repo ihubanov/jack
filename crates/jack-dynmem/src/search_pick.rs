@@ -725,7 +725,7 @@ mod tests {
 
     fn request(candidates: usize) -> PickRequest {
         PickRequest {
-            question: "which power mode is the jetson default".to_string(),
+            question: "which power mode is the fleet default".to_string(),
             candidates: (0..candidates)
                 .map(|i| format!("https://ex.test/{i}"))
                 .collect(),

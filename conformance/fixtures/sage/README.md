@@ -5,7 +5,7 @@ SAGE setup and governance (the design half is `docs/spec/sage/sage-setup.md`). E
 capture from a **controlled run** of the running oracle (`claude-local`), not from its source.
 
 The four payloads below are **opaque captures** (no `*.meta.json`): the oracle's SAGE setup has no
-replay driver yet, so they are recorded as evidence, matching `fixtures/beast/`. The **design** half
+replay driver yet, so they are recorded as evidence, matching `fixtures/jack/`. The **design** half
 (`docs/spec/sage/sage-setup.md` §5 — "the gate") additionally carries **tracked `pending`
 manifests** (see below): §5 is Jack's own design, not reference behavior, so its assertions are
 pinned as cases the runner lists and counts today and activates when Jack's own brain lands.

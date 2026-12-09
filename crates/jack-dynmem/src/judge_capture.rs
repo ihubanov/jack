@@ -166,7 +166,7 @@ const CAPTURE_QUEUE: usize = 64;
 /// and [`crate::judge::judge_yes_no`] is `async`, so calling it from inside that future put a
 /// blocking syscall on the async runtime. A task parked in a syscall never polls, so *nothing* on
 /// that runtime advances: the judge's reply sits unread in the socket and no tokio timer can fire —
-/// the reported pair of symptoms from one cause. Measured directly on the Jetson: with
+/// the reported pair of symptoms from one cause. Measured directly on the fleet host: with
 /// `JACK_JUDGE_CAPTURE` pointed at a FIFO (so `open(2)` blocks with no reader) the caller hung for
 /// the full 10 s watchdog. Moving the write to `spawn_blocking` with a `tokio::time::timeout` did
 /// **not** rescue it — the caller was still parked when the watchdog fired, because the timer also

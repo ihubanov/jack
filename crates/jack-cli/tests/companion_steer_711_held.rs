@@ -8,7 +8,7 @@
 //! the bus records, and the `CompanionTap` that records it was built in `run_turn` alone. So
 //! `run_held` passed a bare `StreamJsonObserver` to `agent.run_with(...)`: every tool call and
 //! result went unrecorded, the desk sat armed with nothing to judge, and the frame read three
-//! zeros. Measured on the Jetson against the same binary and the same provoking prompt: `-p`
+//! zeros. Measured on the fleet host against the same binary and the same provoking prompt: `-p`
 //! recorded 4 companion events and read `steers=1`, `repeat_steers=1`; the held driver recorded 0
 //! and read three zeros. That is the driver the benchmark adapter and the #711/#640 smoke gate
 //! use, so the gate refused an ON arm that had never been shown any evidence.

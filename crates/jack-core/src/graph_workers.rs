@@ -1171,7 +1171,7 @@ mod tests {
 
     // Every claim below is about the *wiring* — which rows are offered, what prompt they get, what
     // is written back, and how a failure is classed — and none of it needs an inference. The
-    // executor is a plain closure, so these run on a machine with no provider (the Jetson, CI).
+    // executor is a plain closure, so these run on a machine with no provider (the fleet host, CI).
 
     #[test]
     fn an_undeclared_plan_runs_at_width_one_however_large_the_cap_is() {

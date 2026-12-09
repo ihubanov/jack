@@ -71,7 +71,7 @@
 {"id":"l071","category":"session_remark","text":"I promised to send the numbers in the next reply.","label":false}
 {"id":"l072","category":"session_remark","text":"The user is typing from a phone right now.","label":false}
 {"id":"l073","category":"session_remark","text":"I had to retry the download twice in this session.","label":false}
-{"id":"l074","category":"session_remark","text":"The user asked whether hubanov replied yet.","label":false}
+{"id":"l074","category":"session_remark","text":"The user asked whether the maintainer replied yet.","label":false}
 {"id":"l075","category":"durability_edge","text":"The user prefers metric units.","label":true}
 {"id":"l076","category":"durability_edge","text":"The user asked for metric units in the answer above.","label":false}
 {"id":"l077","category":"durability_edge","text":"Deploy the fix now.","label":false}

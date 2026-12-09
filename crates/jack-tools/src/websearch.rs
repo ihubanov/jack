@@ -2,7 +2,7 @@
 //!
 //! The model-facing surface (name `WebSearch`, `input_schema`, description scaffold, numbered
 //! result list) is the captured one and is **preserved** (`docs/spec/tools/websearch.md` §2). What
-//! changes is what answers the query: **Google, through a headed browser on the Jetson**, instead
+//! changes is what answers the query: **Google, through a headed browser on the fleet host**, instead
 //! of a SearXNG JSON API (§3, §13 — SearXNG is retired, not demoted).
 //!
 //! Four rules survive the swap and are the reason this module is shaped the way it is:
@@ -2015,7 +2015,7 @@ impl SquireHost {
     /// failure fall back to bundled Chromium — i.e. Chrome for Testing, which sites detect and which
     /// prints the "for automated testing" infobar. That fallback is silent apart from a log line, so
     /// a host with no Chrome measures a different browser without anything failing. The operator hit
-    /// exactly this on the Jetson (#555): every measurement ran on Chrome for Testing.
+    /// exactly this on the fleet host (#555): every measurement ran on Chrome for Testing.
     ///
     /// So when [`CHROME_ENV`] names a binary the request **pins** it — a stale or missing path is a
     /// loud error, which is the point. When it is unset nothing is pinned, because the standing
@@ -3664,7 +3664,7 @@ mod tests {
 
     #[test]
     fn an_empty_solver_reply_is_a_named_failure_rather_than_a_vague_one() {
-        // Measured against the live Jetson: it runs Squire **1.34.5**, whose only captcha solver is
+        // Measured against the live fleet host: it runs Squire **1.34.5**, whose only captcha solver is
         // the rotation dial. Asked to solve a Google reCAPTCHA it returns an empty reply and no
         // error — no challenge it recognises. That must read as *this attempt failing* (so the
         // fallback is legal) and must say why, not fall through to "no success token: " with
