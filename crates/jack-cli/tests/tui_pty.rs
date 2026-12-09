@@ -16530,7 +16530,7 @@ fn gate209_a_literal_multiline_brief_on_an_idle_session_starts_exactly_one_turn(
     std::thread::sleep(Duration::from_millis(400));
     let started = std::time::Instant::now();
     sess.send(b"\r");
-    let submitted = sess.wait_until(|s| *count.lock().unwrap() >= 1);
+    let submitted = sess.wait_until(|_s| *count.lock().unwrap() >= 1);
     let grid = sess.grid_text();
     assert!(
         submitted,
