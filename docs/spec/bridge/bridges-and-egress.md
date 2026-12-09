@@ -8,7 +8,7 @@ proxy and the requests it actually sends (after each `Read`) are inspected byte-
 reference source read.
 
 > Clean-room. The bridges are **send-site behavior**: what the observed CLI does to an image/document
-> between `Read` returning and the model API call. Fixtures in `conformance/fixtures/beast/`
+> between `Read` returning and the model API call. Fixtures in `conformance/fixtures/jack/`
 > (`document-bridge.json`, `vision-bridge.json`) and `conformance/fixtures/tools/webfetch.json`.
 
 ---

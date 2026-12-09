@@ -11,7 +11,7 @@ ordinary `agents` table has zero rows, and all committed memories carry
 `memories.submitting_agent = 1adbefc9…`. The node is behaving correctly; the defect is that Jack
 spawned its node with only `SAGE_HOME`, so the node's generated `config.yaml` resolved
 `agent_key_file` to the same file Jack signs with. Jack also never called the observed
-`POST /v1/agent/register` (present in `conformance/fixtures/beast/sage-recall-wire.json`).
+`POST /v1/agent/register` (present in `conformance/fixtures/jack/sage-recall-wire.json`).
 
 **Behaviour now.** On a node that has **not** been initialized (`<SAGE_HOME>/config.yaml` absent),
 Jack passes `SAGE_IDENTITY_PATH=<SAGE_HOME>/node-identity.key` to `sage-gui serve`, so the node owns

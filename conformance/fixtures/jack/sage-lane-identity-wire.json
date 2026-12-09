@@ -3,7 +3,7 @@
   "captured_against": "sage-gui v11.23.27 (commit 76ba18d, built 2026-10-20T14:19:24Z, max-app-v28, auto-vote-v28) — the SAGE node binary the reference bundle vendors at <claude-local>/vendor/sage/bin/sage-gui — served from a SCRATCH SAGE_HOME under /tmp with its own ports. Captured 2026-11-11.",
   "reference_version_string": "1.0.0-local+g5d70b8000.dirty.20261110 (Claude Code) — the running reference launcher (run.sh) reports the build; the SAGE node it vendors reports v11.23.27. NOT the held pin 77c04285d (20261004); the pin is not advanced by this capture.",
 
-  "oracle": "CONTROLLED OBSERVATION AGAINST A SCRATCH NODE, NOT the operator's node. A sage-gui was started under /tmp/spec537-probe with SAGE_HOME=/tmp/spec537-probe/scratch-home and REST_ADDR=127.0.0.1:18099 (plus TLS 18443, CometBFT RPC 18657, P2P 18656), all launched through /tmp/jack-fleet/probe-run so the fleet-wide one-run-at-a-time interlock bounded concurrency. Every request was signed by a Python instrument with an EPHEMERAL / SCRATCH-ONLY Ed25519 key generated in this session; no key on the operator's node was read, and port 8080/8099 (the operator's live node) is refused by the instrument by construction. The signing canonicalisation is NOT re-derived here — it is reused from the committed controlled observation in conformance/fixtures/beast/sage-signing-observed.json (issue #108).",
+  "oracle": "CONTROLLED OBSERVATION AGAINST A SCRATCH NODE, NOT the operator's node. A sage-gui was started under /tmp/spec537-probe with SAGE_HOME=/tmp/spec537-probe/scratch-home and REST_ADDR=127.0.0.1:18099 (plus TLS 18443, CometBFT RPC 18657, P2P 18656), all launched through /tmp/jack-fleet/probe-run so the fleet-wide one-run-at-a-time interlock bounded concurrency. Every request was signed by a Python instrument with an EPHEMERAL / SCRATCH-ONLY Ed25519 key generated in this session; no key on the operator's node was read, and port 8080/8099 (the operator's live node) is refused by the instrument by construction. The signing canonicalisation is NOT re-derived here — it is reused from the committed controlled observation in conformance/fixtures/jack/sage-signing-observed.json (issue #108).",
   "no_reference_source_read": "Only the RUNNING node was observed: its HTTP responses, its --help/upgrade status output, and its own request log. No SAGE and no claude-local source file was opened.",
 
   "redaction": {
@@ -54,7 +54,7 @@
     "repeat_register_same_name": {
       "status": 200,
       "body": {"status": "already_registered", "registered_name": "jack-spec", "role": "member", "name": "jack-spec"},
-      "note": "200 (not 202) and `status: already_registered`; the older committed capture conformance/fixtures/beast/sage-recall-wire.json records 202 for the same route from the reference client — both are accepted by the node; a client must treat 200/201/202/409 as 'enrolled'."
+      "note": "200 (not 202) and `status: already_registered`; the older committed capture conformance/fixtures/jack/sage-recall-wire.json records 202 for the same route from the reference client — both are accepted by the node; a client must treat 200/201/202/409 as 'enrolled'."
     }
   },
 

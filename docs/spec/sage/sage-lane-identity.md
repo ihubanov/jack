@@ -11,9 +11,9 @@ driven by signed HTTP requests from a throwaway-Key Python instrument; (b) the n
 `--help` / `upgrade status` output; (c) the operator's **live** node probed read-only for the two
 header-only refusals (no key read, nothing written). Every run went through
 `/tmp/jack-fleet/probe-run`, so the fleet-wide one-run-at-a-time interlock bounded load.
-**Fixtures:** `conformance/fixtures/beast/sage-lane-identity-wire.json` (new, this page's capture);
-`conformance/fixtures/beast/sage-signing-observed.json` (#108 — the signing canonicalisation this
-page **reuses**, not re-derives); `conformance/fixtures/beast/sage-recall-wire.json` + `.log`
+**Fixtures:** `conformance/fixtures/jack/sage-lane-identity-wire.json` (new, this page's capture);
+`conformance/fixtures/jack/sage-signing-observed.json` (#108 — the signing canonicalisation this
+page **reuses**, not re-derives); `conformance/fixtures/jack/sage-recall-wire.json` + `.log`
 (the earlier reference-client capture, cited where it agrees and where it differs).
 
 > **Why this page exists.** Issue #537 says the board is unusable on a Jack lane: `sage_turn` has no
@@ -354,7 +354,7 @@ is consistent — reflect is fitness feedback, not a task.
 ## 9. Evidence index — what each `F<n>` marker points at
 
 Every `F<n>` in this page resolves to a key in
-`conformance/fixtures/beast/sage-lane-identity-wire.json`, and every one of those keys is a recorded
+`conformance/fixtures/jack/sage-lane-identity-wire.json`, and every one of those keys is a recorded
 HTTP exchange against the scratch node. No marker resolves to the issue text, to the reference
 source, or to an inference.
 

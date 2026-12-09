@@ -1,4 +1,4 @@
-# conformance/fixtures/beast
+# conformance/fixtures/jack
 
 Evidence for issue **#11** (`docs/spec/beast/beast-sage-bridges.md`). All of it is **observed** by
 running the reference (launcher banner on stderr; entrypoint turns through the capture/forward

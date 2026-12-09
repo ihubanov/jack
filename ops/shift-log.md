@@ -1998,7 +1998,7 @@ demonstrated three times in one night.
 **Then I corrected #108's premise, which would otherwise have produced either guesswork or a premature
 not-reproduced clause.** Reading the spec instead of its summary:
 
-- **§2.1/§2.2 are captured live**, with `conformance/fixtures/beast/sage-recall-envelope.json` (1609 bytes,
+- **§2.1/§2.2 are captured live**, with `conformance/fixtures/jack/sage-recall-envelope.json` (1609 bytes,
   carrying `captured_against` and `oracle`). The **tool-level** recall contract is pinned.
 - **§7** is narrower than "unobserved": *"the wire between the client and the SAGE node — not captured
   (no proxy in front of `SAGE_API_URL`)"*.
@@ -2057,9 +2057,9 @@ at `state::ready`; asked the architect to close it or say what remains. Leaks 7,
 **jack-spec made the capture and it worked.** !162 puts the proxy in front of `SAGE_API_URL` and pins the
 real client↔node recall wire. I verified the artifacts rather than the summary:
 
-- `conformance/fixtures/beast/sage-recall-wire.json` — **5657 bytes**, with `captured_against` and `oracle`
+- `conformance/fixtures/jack/sage-recall-wire.json` — **5657 bytes**, with `captured_against` and `oracle`
   naming the exact invocation (`wire_capture_proxy.py 8879 127.0.0.1 8099`)
-- `conformance/fixtures/beast/sage-recall-wire.log` — **11538 bytes** of raw both-direction traffic
+- `conformance/fixtures/jack/sage-recall-wire.log` — **11538 bytes** of raw both-direction traffic
 - a provenance fragment `beast/108-sage-wire.md` citing **the capture**, never a source
 - §7 rewritten from *"not captured"* to **"(captured)"**
 
@@ -2621,7 +2621,7 @@ SAGE as separate, and keep the two real duties (provenance labelling, licence).
 
 **But two fixes from the same hour now collide, and the dangerous resolution is the obvious one.** !176 removed the
 agent-id from the recall log and !179 adds an **IDENTITY** rule to catch bare hex identities — while !175's new
-fixture `conformance/fixtures/beast/sage-signing-observed.json` **contains that identity by design**, with real
+fixture `conformance/fixtures/jack/sage-signing-observed.json` **contains that identity by design**, with real
 signatures:
 
 ```
