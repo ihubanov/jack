@@ -21008,7 +21008,7 @@ fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate163)");
     // The judge-model seed runs on this path and, with no local store to reuse, COPIES ~1 GB of
-    // blobs into the scratch home — ~105 s on the Jetson, because /tmp is tmpfs and the hardlink
+    // blobs into the scratch home — ~105 s on the build host, because /tmp is tmpfs and the hardlink
     // attempt fails across filesystems. Linking the scratch store at the operator's real managed
     // store makes the seed find the pinned entry already present, so it writes nothing. With no
     // such store (a fresh machine) the link is skipped and LOAD_BUDGET_886 absorbs the copy.

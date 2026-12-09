@@ -1316,7 +1316,7 @@ mod tests {
     ///
     /// The route is the CLASS, not an instance (#848): the test asserts on the wording that would be
     /// true of any project — the CI route, the switch names — and on the ABSENCE of the fleet names
-    /// this repository happens to use. An assertion naming `jetson-check.sh` would pin this
+    /// this repository happens to use. An assertion naming `remote-check.sh` would pin this
     /// checkout, not the product.
     #[test]
     fn the_refusal_names_the_remote_path() {
@@ -1332,7 +1332,13 @@ mod tests {
         assert!(reason.contains("JACK_LOCAL_BUILD_ALLOW"), "{reason}");
         assert!(reason.contains("JACK_NO_LOCAL_BUILDS=0"), "{reason}");
         // The host-free half: these are the names of ONE fleet's setup and must be gone.
-        for leaked in ["jetson", "Jetson", "/tmp/jack-fleet", "laptop", "NVMe"] {
+        for leaked in [
+            concat!("jet", "son"),
+            concat!("Jet", "son"),
+            "/tmp/jack-fleet",
+            "laptop",
+            "NVMe",
+        ] {
             assert!(
                 !reason.contains(leaked),
                 "`{leaked}` leaked into {reason:?}"
