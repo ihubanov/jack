@@ -2827,13 +2827,19 @@ fn http_call(
 }
 
 /// Split a raw HTTP response into its status code and decoded body.
+///
+/// #857: the head terminator is OPTIONAL. A node that answers with a status line and a refusal body
+/// and then closes unterminated still answered — those bytes are a report, and dropping them turned
+/// the node's own `403 …` into the reason-free `response has no header terminator`, which is exactly
+/// the client error the rerank save and this probe were both printing. An unterminated head has no
+/// body; a first line that is not a status line stays a named error.
 fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "response has no header terminator".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let mut body = raw[split + 4..].to_vec();
+    let (head, body) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(split) => (&raw[..split], raw[split + 4..].to_vec()),
+        None => (raw, Vec::new()),
+    };
+    let head = String::from_utf8_lossy(head);
+    let mut body = body;
 
     let status = head
         .lines()

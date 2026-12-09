@@ -4174,22 +4174,30 @@ mod tests {
         // must offer it again rather than walking past it.
         store.record("sess", "sess:u0", "a chunk long enough to be a real one");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut queued_or_landed = false;
+        let mut offered = false;
         while std::time::Instant::now() < deadline {
+            // Offered means the row reached ANY of the three states the offer can put it in, and
+            // the third one is what made this flaky. The worker takes its batch off `queued` and
+            // parks the vector in `pending`; `pending` is only applied by a LATER `record` or by
+            // `flush`, so for a window the queue is empty and the row is still sparse — neither of
+            // the old two probes sees anything, and the loop burned all 10 s and failed. It failed
+            // ~1 run in 3 whichever branch it ran on, since the poll narrows with the worker's
+            // speed rather than with the code under test.
             let queued = !store.queued.lock_ok().is_empty();
+            let parked = !store.pending.lock_ok().is_empty();
             let dense = store
                 .store
                 .lock_ok()
                 .chunks
                 .iter()
                 .any(|chunk| chunk.id == "sess:u0" && !chunk.vec.is_empty());
-            if queued || dense {
-                queued_or_landed = true;
+            if queued || parked || dense {
+                offered = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(queued_or_landed, "a still-sparse row is offered again");
+        assert!(offered, "a still-sparse row is offered again");
 
         // Drain whatever is left, so the row is on disk dense.
         store.flush();
