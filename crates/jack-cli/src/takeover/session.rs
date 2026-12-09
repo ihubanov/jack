@@ -121,6 +121,11 @@ pub fn scan_slug(slug_dir: &Path, source_slug: &str) -> Vec<SessionEntry> {
 /// # Errors
 ///
 /// [`std::io::Error`] if the transcript is missing or cannot be removed.
+// `tui`-gated like its only caller: this exists FOR the picker — `takeover::session_pick` calls it
+// from inside its interactive arm — so a default-feature build has no use for it and `-D warnings`
+// rejects it as dead code. It stays a free function rather than inlining into that arm so the
+// transcript-plus-sidecars rule stays separately testable.
+#[cfg(feature = "tui")]
 pub fn delete_files(path: &Path) -> std::io::Result<()> {
     if !path.is_file() {
         return Err(std::io::Error::new(
