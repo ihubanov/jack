@@ -314,7 +314,15 @@ mod tests {
     fn probe_server() -> Option<std::path::PathBuf> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/tools/mcp_probe_server.py");
-        path.is_file().then_some(path)
+        if !path.is_file() {
+            eprintln!(
+                "SKIP (#897): {} is absent (a publish-export tree prunes conformance/), so the \
+                 stdio handshake cannot run; it did NOT pass vacuously",
+                path.display()
+            );
+            return None;
+        }
+        Some(path)
     }
 
     fn python_available() -> bool {

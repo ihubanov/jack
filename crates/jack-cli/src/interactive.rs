@@ -719,6 +719,33 @@ fn parse_paste_placeholder(s: &str) -> Option<(u32, usize)> {
 /// Jack's own annotation, never model output.
 const CANCELLED_TURN: &str = "[turn cancelled by the user]";
 
+/// #893: what to tell the operator when the key reader is GONE and the driver is still running.
+///
+/// The reported defect had one cause behind three symptoms. The key reader thread ended mid-session,
+/// so nothing read the tty again: a prompt sat in the composer, Enter did nothing, and the pane was
+/// unusable. Its `tx` dropped with it, so `rx.recv()` then answered `None` — and the turn arm read
+/// that closure as somebody pressing Esc, committing [`CANCELLED_TURN`] into a pane nobody had
+/// touched, while the idle loop broke on the same closure in silence.
+///
+/// A dead input loop is a FAILURE, not a quit (#329): this sentence reaches the transcript as a
+/// warning, `failed` carries it so the exit status is 1 and the reason is printed once the screen is
+/// restored, and the process EXITS rather than parking on a channel that can never yield again.
+const INPUT_LOOP_DEAD: &str =
+    "the terminal input loop is gone — this session can no longer read keys, exiting (relaunch \
+     with --continue)";
+
+/// #893: what a CLOSED input channel resolves to on every driver path.
+///
+/// `None` from `rx.recv()` means the reader has ended, so nothing will ever arrive again. Routing it
+/// through #329's `Fatal` arm is what makes the death audible: the cause is recorded, the loop
+/// breaks, and the reason is printed after the screen has been restored. Left as a bare `break`, the
+/// process simply sat there — the silence in the report.
+fn dead_input() -> InputEvent {
+    InputEvent::Fatal {
+        reason: INPUT_LOOP_DEAD.to_string(),
+    }
+}
+
 /// Takes over the terminal for the interactive session: enables raw mode, switches to the
 /// alternate screen, and hides the cursor (#128, #132). Dropping it restores the terminal, so
 /// every normal exit path is clean. The `\u{1b}[?1049h` it writes is the observable marker that
@@ -777,6 +804,21 @@ static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// chain the restore hook onto itself and recurse.
 static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this session has DECIDED to give the terminal back for good (#893).
+///
+/// Set by the paths that END the session — the signal handler and `Drop` — and cleared again by
+/// [`Screen::enter`]. Deliberately NOT set by [`restore_line_settings`], because not every caller of
+/// it is an exit: the panic hook restores while the process keeps RUNNING, and setting the flag
+/// there would have left the pane cooked for the rest of the session.
+///
+/// It is also deliberately not the same question as [`SCREEN_TAKEN`]. `SCREEN_TAKEN` means "we still
+/// hold the terminal", and the heal below used to be gated on it — so the moment ANY restore ran,
+/// the reader could no longer take the terminal back, and a pane restored *under* a live session
+/// stayed cooked for the rest of its life: bytes echoed literally, no key ever delivered. That is
+/// #893. The heal's real question is "has this session finished with the terminal", and only the
+/// terminating paths answer it.
+static SESSION_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// #745 (2): the id of the tool call the turn thread announced most recently, so the key reader's
 /// raw-mode self-heal can NAME the command that knocked the pane out of raw mode.
 ///
@@ -832,13 +874,18 @@ fn tty_raw_state() -> Option<bool> {
 /// `^L`. This is the cheap, always-on backstop for the residue: the reader owns the terminal while
 /// the session runs, so it can take it back.
 ///
-/// ## The guard: only while the terminal is OURS
+/// ## The guard: only until the session has FINISHED with the terminal
 ///
-/// [`SCREEN_TAKEN`] is the session's own answer to "do we still own the terminal". A restore
-/// (signal, panic hook, `Drop`) swaps it to `false`, and from that moment re-asserting raw mode
-/// would be *undoing the restore* the session is trying to perform — which would break #557's
-/// guarantee, and its pty gate, where the reader keeps running after the panic hook has restored.
-/// So the heal is armed only while the screen is taken: an exit path is never fought.
+/// The question is not "do we own the terminal" but "has this session given it back for good", and
+/// [`SESSION_EXITING`] is that answer. The distinction is #893: [`SCREEN_TAKEN`] is cleared by EVERY
+/// restore, including the panic hook's, which runs while the process keeps RUNNING — so gating on it
+/// meant one mid-session restore disarmed the heal for the rest of the session, and the operator's
+/// pane stayed cooked with jack alive.
+///
+/// Only the terminating paths (the signal handler, and `Drop` when the session ends) set
+/// `SESSION_EXITING`. Until then the heal stays armed: re-asserting raw mode after a panic-hook
+/// restore is the *point*, not an undo. A successful heal re-takes [`SCREEN_TAKEN`] so the exit path
+/// still owes a restore and does not skip it believing one already happened.
 ///
 /// ## One report per knock-out, not one per tick
 ///
@@ -854,10 +901,17 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
         return;
     }
     // #557: an exit path has given the terminal back. Restoring it again is the opposite of a heal.
-    if !SCREEN_TAKEN.load(std::sync::atomic::Ordering::SeqCst) {
+    // #893: the question is the DECISION, not `SCREEN_TAKEN` — see [`SESSION_EXITING`]. Gating on
+    // "still holding it" meant any restore disarmed the heal permanently, so a mid-session restore
+    // left the operator's pane cooked with the session still running and no way back.
+    if SESSION_EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     if reassert_raw_mode() {
+        // #893: the mode is OURS again, so say so — the restore that cleared `SCREEN_TAKEN` (a
+        // panic-hook restore, with the process still running) must not leave the exit path
+        // believing it owes no restore.
+        SCREEN_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
         *reported_failure = false;
         // The blame line. The wording is #745's own ("terminal left raw mode, restored"), so the
         // issue's phrase is what an operator greps for and what a pty gate can assert on. A
@@ -1023,6 +1077,10 @@ fn write_stdout(bytes: &[u8]) {
 /// jack). `restore_line_settings` stays here because it is async-signal-safe and must be immediate.
 #[cfg(unix)]
 extern "C" fn restore_on_signal(sig: libc::c_int) {
+    // #893: sticky, and set ONLY on the paths that END the session — see [`SESSION_EXITING`]. The
+    // panic hook deliberately does not set it: a panic on the reader thread leaves the process
+    // RUNNING, and the terminal must be able to come back to raw mode if it does.
+    SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
     restore_line_settings();
     // #791: the third exit path, after the panic hook and `Drop`. `restore` is `dup2`/`close`
     // only, both on POSIX's async-signal-safe list, so it is valid in this context.
@@ -1067,6 +1125,8 @@ impl Screen {
         // here on (panic hook, signal, `Drop`) knows a restore is owed. Set on BOTH platforms —
         // `SAVED_SET` records only that the unix termios was captured, which is a different fact.
         SCREEN_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        // #893: this session holds the terminal again, so a later heal may re-take it.
+        SESSION_EXITING.store(false, std::sync::atomic::Ordering::SeqCst);
         crossterm::terminal::enable_raw_mode()?;
         // Take the alternate screen and hide the cursor.
         //
@@ -1129,6 +1189,8 @@ impl Drop for Screen {
         // forgotten in the others. It writes the TERMINAL_MODES_OFF constant and pops the keyboard
         // level only if one was pushed; its at-most-once guard makes this a no-op when a panic hook
         // already restored, which is exactly the repetition this used to emit.
+        // #893: the session is over, so a later heal must not take the terminal back.
+        SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
         restore_line_settings();
     }
 }
@@ -3847,7 +3909,7 @@ pub async fn run_interactive(
                     )));
                     match rx.recv().await {
                         Some(event) => (event, false),
-                        None => break,
+                        None => (dead_input(), false),
                     }
                 }
             }
@@ -3900,7 +3962,7 @@ pub async fn run_interactive(
                                 } else {
                                     match rx.recv().await {
                                         Some(event) => (event, false),
-                                        None => break,
+                                        None => (dead_input(), false),
                                     }
                                 }
                             }
@@ -3910,7 +3972,7 @@ pub async fn run_interactive(
                         // reader sends no event per keystroke, so block on the submit itself.
                         match rx.recv().await {
                             Some(event) => (event, false),
-                            None => break,
+                            None => (dead_input(), false),
                         }
                     }
                 }
@@ -3919,7 +3981,7 @@ pub async fn run_interactive(
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
-                    None => break,
+                    None => (dead_input(), false),
                 },
                 // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
                 // into a relay above; a non-empty one leaves it queued for the user's turn end.
@@ -5231,6 +5293,14 @@ pub async fn run_interactive(
                         }
                         ev = rx.recv() => match ev {
                             Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => {
+                                // #893: `None` is the input channel CLOSING — the reader ended and
+                                // dropped its sender — not a keystroke. Folding the two together is
+                                // how a pane nobody was touching committed CANCELLED_TURN. The turn
+                                // is aborted either way, but a dead reader is a FAILURE, so it is
+                                // named here, reported, and the process exits after this turn.
+                                if ev.is_none() {
+                                    failed = Some(INPUT_LOOP_DEAD.to_string());
+                                }
                                 // #435: stop the lead's OWN turn on an interrupt. This is the
                                 // signal the turn thread is raced against, so a model call already
                                 // in flight is dropped now rather than running to completion in an
@@ -5242,7 +5312,21 @@ pub async fn run_interactive(
                                 // those the EXIT PATH kills the live shell groups and counts them
                                 // (#396) — dropping the turn future first could retire a child the
                                 // exit path still has to find.
+                                // #893: THE LATE CANCEL. A finished turn has already pushed its
+                                // result onto `done_rx`; when the keystroke and that result are both
+                                // ready, `select!` may pick this arm, and cancelling then throws away
+                                // a real answer and commits `[turn cancelled by the user]` into a
+                                // pane nobody touched — the reported line, ~30 s after the final
+                                // report. Ask the channel first: a result sitting there means the
+                                // turn is ALREADY over, so this arm is a no-op and the turn takes its
+                                // normal, completed path (children included — a finished turn's
+                                // foreground work is done, so there is nothing to stop).
                                 if matches!(&ev, Some(InputEvent::Interrupt)) {
+                                    match done_rx.try_recv() {
+                                        Ok(finished) => break Some(finished),
+                                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {}
+                                    }
                                     turn_cancel.cancel();
                                 }
                                 // Fail CLOSED if the session ends with a prompt unanswered, so the
@@ -7627,8 +7711,15 @@ fn spawn_key_reader<
     // hook fire only once the session is demonstrably live (a key can only arrive after the screen
     // is up). Unset in every ordinary run, and read once so the check costs nothing per event.
     let panic_thread = std::env::var_os("JACK_TUI_TEST_PANIC_THREAD").is_some();
+    // #893: the SAME injection, but panicking IN the reader instead of on a detached thread. The
+    // difference is the whole point and it is not cosmetic: a detached panic leaves the reader
+    // alive, so its `tx` survives and the input channel never closes — the #557 shape. A panic in
+    // the reader takes the sender with it, so `rx.recv()` starts answering `None` for good, which
+    // is the state the #893 report ended in. Unset in every ordinary run.
+    let panic_inline = std::env::var_os("JACK_TUI_TEST_PANIC_INLINE").is_some();
     std::thread::spawn(move || {
-        let mut panic_injected = !panic_thread;
+        // Either switch arms the hook once; with neither set there is nothing to inject.
+        let mut panic_injected = !(panic_thread || panic_inline);
         // #745 (2): whether a FAILED raw-mode heal has already been reported. See
         // [`ensure_raw_mode`] — the first failure is logged, the rest stay silent until a heal
         // succeeds, so a terminal that genuinely cannot be taken back does not flood the log at
@@ -7799,6 +7890,11 @@ fn spawn_key_reader<
                     // this point cannot have come from an unwind.
                     if !panic_injected {
                         panic_injected = true;
+                        if panic_inline {
+                            panic!(
+                                "JACK_TUI_TEST_PANIC_INLINE: injected panic in the reader (#893)"
+                            )
+                        }
                         std::thread::spawn(|| {
                             panic!("JACK_TUI_TEST_PANIC_THREAD: injected panic (#557)")
                         });

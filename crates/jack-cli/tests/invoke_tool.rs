@@ -94,13 +94,18 @@ fn edit_without_a_prior_read_is_error_but_exit_zero() {
     assert_eq!(code, Some(0));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["status"], "error");
-    assert_eq!(
-        v["content"],
-        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    // #895: a temp file outside the session's readable scope gets the scope-naming variant of
+    // the not-read refusal; either variant must still be the not-read refusal.
+    let content = v["content"].as_str().unwrap_or_default();
+    assert!(
+        content.starts_with("<tool_use_error>File has not been read yet")
+            && content.ends_with("</tool_use_error>"),
+        "{content}"
     );
-    assert_eq!(
-        v["data"],
-        "Error: File has not been read yet. Read it first before writing to it."
+    let data = v["data"].as_str().unwrap_or_default();
+    assert!(
+        data.starts_with("Error: File has not been read yet"),
+        "{data}"
     );
 }
 

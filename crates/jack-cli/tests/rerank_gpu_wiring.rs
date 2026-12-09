@@ -412,6 +412,7 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("gpu");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -573,6 +574,7 @@ fn a_fresh_env_adopted_node_confirms_the_effective_settings_and_never_saves() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("fresh");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -638,6 +640,7 @@ fn a_stale_effective_endpoint_triggers_the_operator_save() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("stale-effective");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -688,6 +691,7 @@ fn a_refused_save_leaves_reranking_off_loudly() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("refused-save");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -737,6 +741,7 @@ fn a_cuda_device_launches_the_bundled_engine_with_the_backend_env() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("cuda-engine");
+    common::guard_thread(&dir);
     // The install record still names the Vulkan prebuilt (it must exist for `locate`), but the
     // CUDA device + Ollama runtime must win.
     let record_engine = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
@@ -824,6 +829,7 @@ fn a_fresh_home_launches_the_shipped_cuda_engine() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("fresh-cuda-engine");
+    common::guard_thread(&dir);
     let cuda = write_executable(&dir.join("engine/cuda/llama-server"), FAKE_ENGINE);
     let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -880,6 +886,7 @@ fn an_over_budget_engine_is_rejected_and_the_next_engine_serves() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("over-budget-walk");
+    common::guard_thread(&dir);
     let cuda = write_executable(&dir.join("engine/cuda/llama-server"), FAKE_ENGINE);
     let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -944,6 +951,7 @@ fn every_over_budget_engine_leaves_reranking_off_and_never_starts_the_cpu_sideca
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("over-budget-all");
+    common::guard_thread(&dir);
     let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
@@ -1018,6 +1026,7 @@ fn a_cold_engine_does_not_block_the_node_start() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("cold-engine");
+    common::guard_thread(&dir);
     let vulkan = write_executable(&dir.join("engine/vulkan/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
@@ -1257,6 +1266,7 @@ fn a_configured_remote_reranker_starts_no_engine_and_reaches_the_node() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("remote");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -1346,6 +1356,7 @@ fn an_unreachable_remote_turns_reranking_off_without_a_local_engine() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("remote-down");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);
@@ -1495,6 +1506,7 @@ fn a_tei_remote_reranker_is_probed_in_its_own_dialect() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = scratch("remote-tei");
+    common::guard_thread(&dir);
     let engine = write_executable(&dir.join("engine/llama-server"), FAKE_ENGINE);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &engine)]);

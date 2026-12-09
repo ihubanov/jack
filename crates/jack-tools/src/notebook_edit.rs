@@ -589,14 +589,21 @@ mod tests {
 
     #[test]
     fn the_description_is_the_captured_bytes() {
-        let fixture: Value = serde_json::from_str(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../conformance/fixtures/tools/tools.json"
-            ))
-            .expect("capture present"),
-        )
-        .expect("capture parses");
+        // #897: read at RUNTIME, not `include_str!`, and skipped when absent — the publish export
+        // prunes `conformance/`, so an embed made the exported test binary unbuildable and a bare
+        // `expect` redded it instead (#304 is the same rule for the same reason).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/tools/tools.json"
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 NotebookEdit capture comparison cannot run; it did NOT pass vacuously"
+            );
+            return;
+        };
+        let fixture: Value = serde_json::from_str(&raw).expect("capture parses");
         let entry = fixture
             .as_array()
             .expect("array")

@@ -629,11 +629,10 @@ impl SteerDesk {
     /// keeps seeing every call is one it learns to ignore.
     pub fn take_directive(&self) -> Option<String> {
         let mut inner = self.inner.lock_ok();
-        let directive = inner.directive.take();
         // Delivery is already recorded at the queue site; taking it here must not clear or re-set
         // it. A LATCH, not an assignment: later assemblies of the turn all get `None`, and an
         // assignment would un-deliver the steer under the repeat that is judging it.
-        directive
+        inner.directive.take()
     }
 
     /// Record or revoke the delivery of the current directive.

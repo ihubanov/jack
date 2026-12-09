@@ -12,6 +12,7 @@ JACK_BASH_OBSERVE	experimental	off	#696
 JACK_BASH_SCRIPT	never	unset	none		carries a command's own script text
 JACK_BASH_SHIM_PATH	never	unset	none		carries the shell shim dir into a child shell
 JACK_BASH_TMPDIR	never	unset	none		carries the scratch dir into a child shell
+JACK_BIN	never	unset	none		a harness knob: pins the binary the SAGE watchdog child runs
 JACK_BUILD_COMMIT	never	unset	none		baked at build time
 JACK_BUILD_DATE	never	unset	none		baked at build time
 JACK_BUILD_DIRTY	never	unset	none		baked at build time
@@ -198,6 +199,7 @@ JACK_TUI_CLOCK	never	unset	none		a capture harness pins the clock value
 JACK_TUI_CLOCK_ZONE	never	local	none		selects local or utc rendering
 JACK_TUI_ELAPSED_MS	never	unset	none		a capture harness pins the elapsed time
 JACK_TUI_EPOCH	never	unset	none		a capture harness pins the instant
+JACK_TUI_TEST_PANIC_INLINE	never	unset	none		a test harness knob
 JACK_TUI_TEST_PANIC_THREAD	never	unset	none		a test harness knob
 JACK_VERIFY_CI_WAITING	proven	on	none	true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn	
 JACK_VERIFY_CONFIRM	experimental	on	none	wrong verifications caught by the confirm pass	

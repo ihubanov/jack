@@ -837,7 +837,11 @@ mod tests {
         let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/tools/mcp_probe_server.py");
         if !probe.is_file() {
-            eprintln!("skipping: probe server absent at {}", probe.display());
+            eprintln!(
+                "SKIP (#897): {} is absent (a publish-export tree prunes conformance/), so the \
+                 spawn-once check cannot run; it did NOT pass vacuously",
+                probe.display()
+            );
             return;
         }
         if !std::process::Command::new("python3")

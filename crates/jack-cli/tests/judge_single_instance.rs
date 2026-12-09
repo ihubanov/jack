@@ -1174,6 +1174,7 @@ fn signal(pid: u64, sig: libc::c_int) {
 fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     let _serial = serial();
     let dir = scratch("single-judge");
+    common::guard_thread(&dir);
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     for name in ["ollama", "llama-server"] {
         write_executable(&dir.join(name), FAKE_JUDGE);
@@ -1379,6 +1380,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
 fn an_engine_owned_by_another_instance_is_not_adopted() {
     let _serial = serial();
     let dir = scratch("foreign-judge");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");
@@ -1477,6 +1479,7 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
 fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
     let _serial = serial();
     let dir = scratch("fresh-ollama");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let ollama_bin = write_executable(&dir.join("fake-ollama"), FAKE_OLLAMA);
@@ -1656,6 +1659,7 @@ fn judge_model_boots(node_env: &str) -> Vec<String> {
 fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
     let _serial = serial();
     let dir = scratch("fresh-derive-gpu");
+    common::guard_thread(&dir);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
@@ -1768,6 +1772,7 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
 fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
     let _serial = serial();
     let dir = scratch("fresh-derive-cpu");
+    common::guard_thread(&dir);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
@@ -1879,6 +1884,7 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
 fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
     let _serial = serial();
     let dir = scratch("adopt-ollama");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let device_probe = write_executable(&dir.join("device-probe"), FAKE_DEVICE);
@@ -2073,6 +2079,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
 fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     let _serial = serial();
     let dir = scratch("adopt-gpu-plan");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let device_probe = write_executable(&dir.join("device-probe"), FAKE_DEVICE);
@@ -2235,6 +2242,7 @@ fn warm_up_recorded(routes: &Path, secs: u64) -> bool {
 fn a_started_node_warms_the_judge_in_the_background() {
     let _serial = serial();
     let dir = scratch("judge-warm-background");
+    common::guard_thread(&dir);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
@@ -2305,6 +2313,7 @@ fn a_started_node_warms_the_judge_in_the_background() {
 fn a_gate_off_node_is_not_warmed() {
     let _serial = serial();
     let dir = scratch("judge-warm-gate-off");
+    common::guard_thread(&dir);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
@@ -2366,6 +2375,7 @@ fn a_gate_off_node_is_not_warmed() {
 fn a_failed_warm_up_is_logged_and_does_not_fail_the_session() {
     let _serial = serial();
     let dir = scratch("judge-warm-failed");
+    common::guard_thread(&dir);
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
     let (mut embedder, embed_url) = start_remote_embedder(&dir);
@@ -2488,6 +2498,7 @@ fn write_judge_store_tag(store: &Path, tag: &str, note: Option<&str>) -> PathBuf
 fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
     let _serial = serial();
     let dir = scratch("seed-judge-model");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");
@@ -2571,6 +2582,7 @@ fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
 fn an_already_seeded_judge_store_is_not_reseeded() {
     let _serial = serial();
     let dir = scratch("seed-judge-noop");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");
@@ -2629,6 +2641,7 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
 fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots() {
     let _serial = serial();
     let dir = scratch("upgrade-seed-judge-model");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");
@@ -2828,6 +2841,7 @@ fn write_managed_runtime(root: &Path, version: &str) {
 fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
     let _serial = serial();
     let dir = scratch("seed-ollama-runtime");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     // The SAGE binary pins 0.31.1; the scratch source carries the same version.
     write_executable(&dir.join("sage-gui"), &fake_node_pinned("0.31.1"));
@@ -2927,6 +2941,7 @@ fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
 fn a_fresh_install_without_a_local_runtime_downloads_it() {
     let _serial = serial();
     let dir = scratch("seed-ollama-nosource");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");
@@ -2983,6 +2998,7 @@ fn a_fresh_install_without_a_local_runtime_downloads_it() {
 fn a_complete_local_runtime_of_another_version_is_not_reused() {
     let _serial = serial();
     let dir = scratch("seed-ollama-mismatch");
+    common::guard_thread(&dir);
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let routes = dir.join("routes.txt");

@@ -8568,14 +8568,21 @@ mod hook_event_tests {
         }
     }
 
-    fn fixture() -> Value {
+    /// #897: `None` when the capture is absent (a publish-export tree prunes `conformance/`), so
+    /// the caller reports it and skips rather than panicking on a fixture the export withholds.
+    fn fixture() -> Option<Value> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/hooks/hook-payloads.json"
         );
-        let raw = std::fs::read_to_string(path)
-            .expect("the hook-payload observation record must be present on this base");
-        serde_json::from_str(&raw).expect("hook-payloads.json must parse")
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 observed-quartet turn check cannot run; it did NOT pass vacuously"
+            );
+            return None;
+        };
+        Some(serde_json::from_str(&raw).expect("hook-payloads.json must parse"))
     }
 
     /// The fixture's full field set for `event`: the common four plus that event's extra fields.
@@ -8605,7 +8612,9 @@ mod hook_event_tests {
 
     #[test]
     fn turn_loop_fires_the_observed_quartet_with_the_fixture_payloads() {
-        let fixture = fixture();
+        let Some(fixture) = fixture() else {
+            return;
+        };
         let home = temp_dir("home");
         let cwd = temp_dir("cwd");
         let store = SessionStore::new(home.clone(), cwd.clone());
