@@ -104,6 +104,9 @@ JACK_REWRITE_PLAN.md
 STATE.md
 reference.lock
 
+# Lane scratch notes: internal working state that names hosts and paths freely, never product prose.
+PARKED-897.md
+
 # The license-DECISION workspace (#101) — the drafted options and the internal rationale. The
 # APPLIED licence publishes instead: the root LICENSE + NOTICE (+ CONTRIBUTING.md).
 licensing/

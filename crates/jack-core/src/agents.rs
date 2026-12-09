@@ -4614,11 +4614,17 @@ mod tests {
 
     #[test]
     fn agent_schema_matches_the_fixture_structure() {
-        let raw = std::fs::read_to_string(concat!(
+        let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/agents/tools-agents.json"
-        ))
-        .expect("agents fixture present");
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 Agent-schema capture comparison cannot run; it did NOT pass vacuously"
+            );
+            return;
+        };
         let fixture: Value = serde_json::from_str(&raw).unwrap();
         let agent = fixture["tools"]
             .as_array()

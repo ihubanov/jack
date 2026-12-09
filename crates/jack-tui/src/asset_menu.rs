@@ -12,9 +12,11 @@
 //! `/list` output, not a chat-app card. So there is no rounded border and no wasted row —
 //!
 //! * a titled frame with the `-!-` header idiom the rest of the TUI already speaks;
-//! * dense rows of plain, ALIGNED columns (the `|` rule, which is what an IRC client's list looks
-//!   like), each column sized to its own widest cell so the table stays a table at any width;
-//! * the animated `JACK` wordmark in the header, ticking only while the menu is up;
+//! * dense rows of ALIGNED columns, each sized to its own widest cell so the table stays a table at
+//!   any width. #902 dropped the `|` separators and the `----+----` rule for the house picker look:
+//!   the columns are held apart by spacing, the name carries the theme's primary colour and the
+//!   description is dimmed, so the grid reads without an ASCII frame around it;
+//! * a `JACK` bar mark in the header (the underlined block, not a second `JACK` word);
 //! * a status line at the bottom carrying the key hints, and a one-line count summary beside the
 //!   title.
 //!
@@ -30,6 +32,13 @@
 //! `/model` picker (`crate::model_picker`).
 
 use crate::irc;
+
+/// The gap between table columns (#902).
+///
+/// Two spaces, not the ` | ` an IRC list used: the columns are already sized to their own widest
+/// cell, so the alignment alone holds them apart and the row loses three cells of ASCII per column
+/// for the pane to spend on the description.
+const COLUMN_GAP: &str = "  ";
 
 /// The tabs, in the order the header prints them and the left/right keys cycle them.
 ///
@@ -140,6 +149,55 @@ impl Tab {
             "↑↓ select · Enter details · / filter · ←→ tabs · Esc close"
         }
     }
+}
+
+/// What a rendered line of the menu *is*, so the drawing edge knows how to colour it.
+///
+/// This module is compiled with and without the `tui` feature and names no terminal type, so it
+/// cannot return a styled string. Each line carries a role instead and the renderer
+/// (`tui::render_menu_overlay`) maps the role to a theme [`Token`]. Before #902 the list was plain
+/// ASCII — `|` between cells and a `----+----` rule — which is the one surface in Jack that looked
+/// like a different application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRole {
+    /// The `-!-` header line.
+    Header,
+    /// The tab bar.
+    Tabs,
+    /// A group heading (`plugin:squire (2):`).
+    Group,
+    /// The headings row of the table.
+    Headings,
+    /// An ordinary, unselected row.
+    Row,
+    /// The row under the cursor.
+    Selected,
+    /// A row's name cell — the loudest part of the row.
+    Name,
+    /// The name cell of the row under the cursor.
+    SelectedName,
+    /// A dimmed descriptive cell.
+    Detail,
+    /// The key-hint status line.
+    Hints,
+    /// A blank spacer row.
+    Blank,
+}
+
+/// One rendered line of the menu: its text and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuLine {
+    /// The line's text, already width-fitted.
+    pub text: String,
+    /// What the line is, for the drawing edge.
+    pub role: MenuRole,
+    /// For a table row: the byte offset in [`Self::text`] where the NAME run ends and the dimmed
+    /// remainder begins. `0` means the whole line is one role.
+    ///
+    /// The name is what the eye scans for, so it is painted with the loud token while the
+    /// description behind it recedes — the split is computed here, where the column widths are
+    /// known, rather than re-derived by the renderer.
+    pub name_len: usize,
 }
 
 /// What Enter (or an acting key) does with a row.
@@ -392,23 +450,48 @@ impl AssetMenu {
     /// `width` is the pane's; every cell is truncated to fit rather than wrapped, because a wrapped
     /// row would break the column alignment that makes this a table.
     #[must_use]
-    pub fn lines(&self, width: usize, counts: &[(Tab, usize)]) -> Vec<String> {
-        let mut out = vec![self.header(width, counts), self.tab_bar(), String::new()];
+    pub fn lines(&self, width: usize, counts: &[(Tab, usize)]) -> Vec<MenuLine> {
+        let mut out = vec![
+            MenuLine {
+                text: self.header(width, counts),
+                role: MenuRole::Header,
+                name_len: 0,
+            },
+            MenuLine {
+                text: self.tab_bar(),
+                role: MenuRole::Tabs,
+                name_len: 0,
+            },
+            MenuLine {
+                text: String::new(),
+                role: MenuRole::Blank,
+                name_len: 0,
+            },
+        ];
         match self.detail {
             Some(index) => out.extend(self.detail_lines(width, index)),
             None => out.extend(self.table(width)),
         }
-        out.push(String::new());
-        out.push(self.status_line(width));
+        out.push(MenuLine {
+            text: String::new(),
+            role: MenuRole::Blank,
+            name_len: 0,
+        });
+        out.push(MenuLine {
+            text: self.status_line(width),
+            role: MenuRole::Hints,
+            name_len: 0,
+        });
         out
     }
 
-    /// The `-!-` header: the wordmark, the title and the count summary.
+    /// The `-!-` header: the bar mark, the title and the count summary.
     ///
     /// The mark is drawn only where the pane can hold it beside the title; below that the title
-    /// stands alone rather than being pushed off the frame.
+    /// stands alone rather than being pushed off the frame. The title is the TAB alone — it used to
+    /// carry a second `JACK`, which put the word twice on one line beside the mark's own `JACK`.
     fn header(&self, width: usize, counts: &[(Tab, usize)]) -> String {
-        let title = format!("JACK \u{2014} {}", self.tab.title());
+        let title = self.tab.title().to_string();
         let fitted = irc::fit_wordmark(width);
         let summary = AssetMenu::summary(counts);
         match fitted {
@@ -434,12 +517,14 @@ impl AssetMenu {
             .collect()
     }
 
-    /// The table: a headings row, a rule, then the rows — under a source heading when the tab
-    /// groups (#796).
+    /// The table: a headings row, then the rows — under a source heading when the tab groups
+    /// (#796).
     ///
-    /// The columns are sized to their own widest cell across headings AND rows, so the `|` rules
-    /// line up — an IRC list is a grid, and a grid whose rules wander is not one.
-    fn table(&self, width: usize) -> Vec<String> {
+    /// The columns are sized to their own widest cell across headings AND rows, so they stay
+    /// aligned. #902 dropped the `|` separators and the `----+----` rule: the columns are held
+    /// apart by two spaces and the grid is read from the alignment itself, which is what every
+    /// other Jack picker does.
+    fn table(&self, width: usize) -> Vec<MenuLine> {
         let visible = self.visible();
         // A grouped tab prints its source as a heading once per group, so the `Source` column is
         // dropped from the grid — otherwise all 22 rows of one plugin repeat `plugin:<project>`
@@ -452,7 +537,7 @@ impl AssetMenu {
         };
         // A column with no cell anywhere (Agents' `Tools`/`Model`, an unfilled `Shadowed by`) is
         // dropped too: its heading is a fact the listing does not have, it takes width from the
-        // description, and it leaves every row ending in a dangling ` | `. With no rows there is
+        // description, and it leaves every row trailing aligned blanks. With no rows there is
         // nothing to measure, so the tab's own column count is kept.
         let kept: Vec<usize> = (0..self.tab.columns().len())
             .filter(|i| Some(*i) != hidden)
@@ -468,8 +553,7 @@ impl AssetMenu {
             .iter()
             .map(|i| self.tab.columns()[*i].to_string())
             .collect();
-        // Widest cell per drawn column, over the heading and every visible row. A column is never
-        // narrower than its own heading, so the rule under it always fits.
+        // Widest cell per drawn column, over the heading and every visible row.
         let mut widths: Vec<usize> = headings.iter().map(|h| h.chars().count()).collect();
         for row in &visible {
             let cells = row.all_cells();
@@ -486,22 +570,23 @@ impl AssetMenu {
             .position(|col| *col == self.tab.flexible_column());
         shrink_to_fit(&mut widths, width, flexible);
 
-        // The rule spans every column whole, but `join_cells` leaves the LAST cell unpadded (rows
-        // have no trailing space), so the headings row is padded to the rule's width here. Without
-        // this the rule outruns its own headings whenever the last drawn column is not the widest.
-        let rule = rule_line(&widths);
-        let mut headings_line = join_cells(&headings, &widths);
-        let pad = rule
-            .chars()
-            .count()
-            .saturating_sub(headings_line.chars().count());
-        headings_line.push_str(&" ".repeat(pad));
-        let mut out = vec![headings_line, rule];
+        // The gutter is two cells and every gap between columns is two more, so the headings row
+        // is laid out to the same budget as the rows below it.
+        let headings_line = join_cells(&headings, &widths);
+        let mut out = vec![MenuLine {
+            text: headings_line,
+            role: MenuRole::Headings,
+            name_len: 0,
+        }];
         if visible.is_empty() {
-            out.push(if self.filter.is_empty() {
-                format!("  nothing to list under {}", self.tab.title())
-            } else {
-                format!("  no {} match {:?}", self.tab.title(), self.filter)
+            out.push(MenuLine {
+                text: if self.filter.is_empty() {
+                    format!("  nothing to list under {}", self.tab.title())
+                } else {
+                    format!("  no {} match {:?}", self.tab.title(), self.filter)
+                },
+                role: MenuRole::Detail,
+                name_len: 0,
             });
             return out;
         }
@@ -513,13 +598,21 @@ impl AssetMenu {
             if let Some(group) = row.group.as_deref() {
                 if current != Some(group) {
                     if current.is_some() {
-                        out.push(String::new());
+                        out.push(MenuLine {
+                            text: String::new(),
+                            role: MenuRole::Blank,
+                            name_len: 0,
+                        });
                     }
                     let n = visible
                         .iter()
                         .filter(|r| r.group.as_deref() == Some(group))
                         .count();
-                    out.push(truncate(&format!("{group} ({n}):"), width));
+                    out.push(MenuLine {
+                        text: truncate(&format!("  {group} ({n}):"), width),
+                        role: MenuRole::Group,
+                        name_len: 0,
+                    });
                     current = Some(group);
                 }
             }
@@ -533,37 +626,54 @@ impl AssetMenu {
                 })
                 .collect();
             let line = join_cells(&drawn, &widths);
-            // The cursor is the `>` in the left gutter, the IRC list idiom — no box around it.
-            out.push(if i == self.selected {
-                format!("> {line}")
-            } else {
-                format!("  {line}")
+            // The cursor is the `>` in the left gutter — no box around it. The row is one line but
+            // is painted in two runs (the NAME loud, everything behind it dim), so it carries the
+            // name's end offset and a role pair rather than one role for the whole line.
+            let selected = i == self.selected;
+            let gutter = if selected { "> " } else { "  " };
+            out.push(MenuLine {
+                text: format!("{gutter}{line}"),
+                role: if selected {
+                    MenuRole::Selected
+                } else {
+                    MenuRole::Row
+                },
+                name_len: gutter.len() + drawn.first().map_or(0, |n| n.len()),
             });
         }
         out
     }
 
     /// One row's detail: the name, every column by name, and the untruncated detail text.
-    fn detail_lines(&self, width: usize, index: usize) -> Vec<String> {
-        let Some(row) = self.visible().get(index).copied() else {
-            return vec!["  the row went away".to_string()];
+    fn detail_lines(&self, width: usize, index: usize) -> Vec<MenuLine> {
+        let detail = |text: String| MenuLine {
+            text,
+            role: MenuRole::Detail,
+            name_len: 0,
         };
-        let mut out = vec![format!(
-            "  {}",
-            truncate(&row.name, width.saturating_sub(3))
-        )];
+        let Some(row) = self.visible().get(index).copied() else {
+            return vec![detail("  the row went away".to_string())];
+        };
+        let mut out = vec![MenuLine {
+            text: format!("  {}", truncate(&row.name, width.saturating_sub(3))),
+            role: MenuRole::Selected,
+            name_len: 0,
+        }];
         for (heading, cell) in self.tab.columns().iter().skip(1).zip(row.cells.iter()) {
             if cell.is_empty() {
                 continue;
             }
-            out.push(format!("  {heading}: {cell}"));
+            out.push(detail(format!("  {heading}: {cell}")));
         }
-        out.push(String::new());
+        out.push(detail(String::new()));
         for line in row.detail.lines() {
-            out.push(format!("  {}", truncate(line, width.saturating_sub(3))));
+            out.push(detail(format!(
+                "  {}",
+                truncate(line, width.saturating_sub(3))
+            )));
         }
-        out.push(String::new());
-        out.push("  Esc back".to_string());
+        out.push(detail(String::new()));
+        out.push(detail("  Esc back".to_string()));
         out
     }
 
@@ -694,12 +804,12 @@ fn truncate(text: &str, width: usize) -> String {
 /// `flexible` is the descriptive column — the only one that may be squeezed. The identifying
 /// columns keep their width even in a narrow pane, so a truncated cell is always the long prose
 /// rather than a name, and a row is never cut mid-name. When `flexible` runs out the remaining
-/// columns give way from the last, and a column never shrinks below one cell, so the rules stay
-/// visible.
+/// columns give way from the last, and a column never shrinks below one cell, so the columns stay
+/// distinguishable.
 fn shrink_to_fit(widths: &mut [usize], width: usize, flexible: Option<usize>) {
     let budget = width.saturating_sub(2);
-    // Rules and padding: ` | ` between columns.
-    let fixed = widths.len().saturating_sub(1) * 3;
+    // The two-space gap between columns (there is no ` | ` rule since #902).
+    let fixed = widths.len().saturating_sub(1) * COLUMN_GAP.len();
     let mut total: usize = widths.iter().sum::<usize>() + fixed;
     if widths.is_empty() {
         return;
@@ -727,7 +837,7 @@ fn join_cells(cells: &[String], widths: &[usize]) -> String {
     for (i, cell) in cells.iter().enumerate() {
         let width = widths.get(i).copied().unwrap_or(0);
         if i > 0 {
-            out.push_str(" | ");
+            out.push_str(COLUMN_GAP);
         }
         out.push_str(cell);
         if i + 1 < cells.len() {
@@ -736,15 +846,6 @@ fn join_cells(cells: &[String], widths: &[usize]) -> String {
         }
     }
     out
-}
-
-/// The rule under the headings: `-` per column, `-+-` between them.
-fn rule_line(widths: &[usize]) -> String {
-    widths
-        .iter()
-        .map(|w| "-".repeat(*w))
-        .collect::<Vec<_>>()
-        .join("-+-")
 }
 
 #[cfg(test)]
@@ -781,6 +882,16 @@ mod tests {
     }
 
     #[test]
+    fn the_title_says_jack_once() {
+        // #902: the title used to read `JACK — agents` beside a bar mark that also says `JACK`, so
+        // one header line carried the word twice.
+        let m = menu();
+        let h = m.header(200, &[(Tab::Agents, 2)]);
+        assert_eq!(h.matches("JACK").count(), 1, "one JACK in the header: {h}");
+        assert!(!h.contains('\u{2014}'), "no em dash title: {h}");
+    }
+
+    #[test]
     fn a_narrow_pane_drops_the_mark_rather_than_the_title() {
         let m = menu();
         let h = m.header(10, &[(Tab::Agents, 2)]);
@@ -792,16 +903,30 @@ mod tests {
     }
 
     #[test]
-    fn the_table_aligns_its_rules_under_the_headings() {
+    fn the_table_aligns_its_columns_without_pipes() {
         let m = menu();
         let lines = m.table(200);
-        let headings = &lines[0];
-        let rule = &lines[1];
+        let headings = &lines[0].text;
+        let first_row = &lines[1].text;
         assert!(headings.starts_with("Name"), "{headings}");
         assert!(headings.contains("What it's for"), "{headings}");
-        // The rule is the headings' shape: the same `-+-` joints at the same columns.
-        assert_eq!(rule.matches("-+-").count(), headings.matches(" | ").count());
-        assert_eq!(rule.chars().count(), headings.chars().count());
+        // #902: no `|` and no dashed rule — the grid is held by alignment alone.
+        assert!(
+            !headings.contains('|'),
+            "no pipes in the headings: {headings}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.text.contains("---")),
+            "no dashed rule: {lines:?}"
+        );
+        // The column the description sits in starts at the same cell on the headings and the row.
+        // A row carries a two-cell cursor gutter the headings do not, so it is measured past it.
+        let col = headings.find("What it's for").unwrap();
+        assert_eq!(
+            &first_row[col + 2..col + 6],
+            "runs",
+            "the row lines up under it"
+        );
     }
 
     #[test]
@@ -809,8 +934,15 @@ mod tests {
         for tab in Tab::ALL {
             let m = AssetMenu::new(tab, Vec::new());
             let headings = m.table(200);
+            // Headings are joined by a two-space gap and nothing else, so the count of drawn
+            // columns is the number of separated runs — the same count the tab declares.
+            let drawn = headings[0]
+                .text
+                .split("  ")
+                .filter(|s| !s.is_empty())
+                .count();
             assert_eq!(
-                headings[0].matches(" | ").count() + 1,
+                drawn,
                 tab.columns().len(),
                 "{} headings match its columns",
                 tab.title()
@@ -819,12 +951,48 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_is_a_gutter_mark_not_a_box() {
+    fn the_name_cell_is_the_loud_run_and_the_rest_is_dim() {
+        let m = menu();
+        let lines = m.table(200);
+        // The cursor starts on row 0, so `lines[1]` is the selected row; its gutter is part of the
+        // loud run, which is why the run is checked for the NAME rather than for an exact prefix.
+        let row = &lines[1];
+        assert!(row.name_len > 0, "a row marks where its name ends");
+        let (name, rest) = row.text.split_at(row.name_len);
+        assert!(name.contains("alpha"), "the run is the name: {name:?}");
+        assert!(!rest.is_empty(), "and the rest is behind it");
+    }
+
+    #[test]
+    fn a_line_carries_the_role_the_renderer_paints_it_by() {
+        let m = menu();
+        assert_eq!(m.lines(80, &[])[0].role, MenuRole::Header);
+        let table = m.table(80);
+        assert_eq!(table[0].role, MenuRole::Headings, "headings are their own");
+        // The cursor starts on row 0, so the FIRST row is the selected one and the second is not.
+        assert_eq!(table[1].role, MenuRole::Selected, "the cursor row");
+        assert_eq!(table[2].role, MenuRole::Row, "an unselected row");
         let mut m = menu();
         m.move_cursor(1);
+        assert_eq!(m.table(80)[2].role, MenuRole::Selected, "the cursor moved");
+    }
+
+    #[test]
+    fn the_cursor_is_a_gutter_mark_not_a_box() {
+        let m = menu();
         let lines = m.table(200);
-        assert!(lines[2].starts_with("  "), "row 0 unselected: {}", lines[2]);
-        assert!(lines[3].starts_with("> "), "row 1 selected: {}", lines[3]);
+        assert!(
+            lines[1].text.starts_with("> "),
+            "row 0 carries the cursor: {:?}",
+            lines[1].text
+        );
+        assert!(
+            lines[2].text.starts_with("  "),
+            "row 1 is unselected: {:?}",
+            lines[2].text
+        );
+        // The cursor is a `>` in the gutter only — no box surrounds the row.
+        assert!(!lines[1].text.contains('['), "no box: {:?}", lines[1].text);
     }
 
     #[test]
@@ -880,7 +1048,11 @@ mod tests {
             ..menu()
         };
         let lines = m.table(80);
-        assert!(lines[2].contains("no agents match"), "{}", lines[2]);
+        assert!(
+            lines[1].text.contains("no agents match"),
+            "{}",
+            lines[1].text
+        );
         let status = m.status_line(80);
         assert!(status.contains("Backspace"), "{status}");
     }
@@ -912,16 +1084,19 @@ mod tests {
         // The detail is width-fitted, so it is given a pane wide enough to hold the whole 300-cell
         // text: the point of the case is that the DETAIL does not cut what the ROW's column did.
         let lines = m.detail_lines(400, 0);
-        assert!(lines.iter().any(|l| l.contains("short")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.text.contains("short")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains(long.trim_end())),
+            lines.iter().any(|l| l.text.contains(long.trim_end())),
             "the detail carries the row's full text: {lines:?}"
         );
         assert!(
-            !lines.iter().any(|l| l.contains('\u{2026}')),
+            !lines.iter().any(|l| l.text.contains('\u{2026}')),
             "no ellipsis in detail"
         );
-        assert!(lines.iter().any(|l| l.contains("Esc back")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.text.contains("Esc back")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -954,14 +1129,14 @@ mod tests {
     fn the_frame_ends_with_the_status_line_and_fits_the_width() {
         let m = menu();
         let lines = m.lines(80, &[(Tab::Agents, 2)]);
-        let last = lines.last().unwrap();
+        let last = &lines.last().unwrap().text;
         assert!(last.contains("Esc close"), "the hints stay: {last}");
         for line in &lines {
             assert!(
-                line.chars().count() <= 80,
+                line.text.chars().count() <= 80,
                 "{} is {} cells",
-                line,
-                line.chars().count()
+                line.text,
+                line.text.chars().count()
             );
         }
     }

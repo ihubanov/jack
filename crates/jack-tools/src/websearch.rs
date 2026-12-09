@@ -3533,7 +3533,13 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/tools/google_serp_rows.json"
         );
-        let raw = std::fs::read_to_string(path).expect("captured fixture must be present");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 captured-SERP redirect check cannot run; it did NOT pass vacuously"
+            );
+            return;
+        };
         let doc: Value = serde_json::from_str(&raw).expect("fixture must be JSON");
         let rows = doc
             .get("rows")

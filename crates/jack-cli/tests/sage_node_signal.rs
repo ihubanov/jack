@@ -391,6 +391,7 @@ fn exit_state_report(dir: &Path, child: &mut Child, node_pid: u64) -> String {
 #[test]
 fn sigterm_runs_the_teardown() {
     let dir = scratch("term");
+    common::guard_thread(&dir);
     let node = write_fake_node(&dir);
     let (mut child, node_pid) = spawn_attached(&dir, &node);
     let jack_pid = u64::from(child.id());
@@ -430,6 +431,7 @@ fn sigterm_runs_the_teardown() {
 #[test]
 fn sigkill_leaves_the_node_for_the_next_attacher() {
     let dir = scratch("kill");
+    common::guard_thread(&dir);
     let node = write_fake_node(&dir);
     let (mut first, node_pid) = spawn_attached(&dir, &node);
     let first_pid = u64::from(first.id());

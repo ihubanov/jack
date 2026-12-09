@@ -80,15 +80,20 @@ fn manifest_tools() -> Vec<String> {
     tools
 }
 
-fn stub_server() -> PathBuf {
+/// #897: `None` when the stub is absent — a publish-export tree prunes `conformance/`, so absence
+/// is an export, not only a broken checkout. The caller reports the SKIP and returns.
+fn stub_server() -> Option<PathBuf> {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/tools/squire_stub_server.py");
-    assert!(
-        path.is_file(),
-        "#431: the stub server is absent at {} — the callable arm would measure nothing",
-        path.display()
-    );
-    path
+    if !path.is_file() {
+        eprintln!(
+            "SKIP (#897): stub server absent at {} (a publish-export tree prunes conformance/), so \
+             the callable arm would measure nothing; it did NOT pass vacuously",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
 }
 
 /// An SSE text turn.
@@ -229,15 +234,15 @@ fn write_settings(home: &Path, doc: &serde_json::Value) {
 }
 
 /// A settings override pointing the built-in squire at the local stub with `extra` stub flags.
-fn stub_settings(extra: &[&str]) -> serde_json::Value {
-    let stub = stub_server();
+fn stub_settings(extra: &[&str]) -> Option<serde_json::Value> {
+    let stub = stub_server()?;
     let mut args = vec![stub.display().to_string()];
     args.extend(extra.iter().map(|flag| (*flag).to_string()));
-    serde_json::json!({
+    Some(serde_json::json!({
         "mcpServers": {
             "squire": { "command": "python3", "args": args }
         }
-    })
+    }))
 }
 
 /// Put a recording `npx` first on `PATH`, plus the real PATH behind it.
@@ -423,7 +428,10 @@ fn the_shipped_roster_is_advertised_and_nothing_is_spawned() {
 #[test]
 fn a_call_reaches_a_local_stub_and_its_answer_reaches_the_model() {
     let home = scratch_home("callable");
-    write_settings(&home, &stub_settings(&["--tool", TOOL]));
+    let Some(settings) = stub_settings(&["--tool", TOOL]) else {
+        return;
+    };
+    write_settings(&home, &settings);
     let input = serde_json::json!({ "platform": "web" }).to_string();
     let (url, bodies) = serve_gateway(vec![
         tool_turn("sq-a", WIRE_TOOL, &input),
@@ -481,7 +489,10 @@ fn a_call_reaches_a_local_stub_and_its_answer_reaches_the_model() {
 #[test]
 fn a_server_that_advertises_nothing_offers_no_squire_tools() {
     let home = scratch_home("no-tools");
-    write_settings(&home, &stub_settings(&["--no-tools"]));
+    let Some(settings) = stub_settings(&["--no-tools"]) else {
+        return;
+    };
+    write_settings(&home, &settings);
     let (url, bodies) = serve_gateway(vec![text_turn("SQUIRE_431_EMPTY_OK")]);
 
     let out = run_turn(&home, &url, "which squire tools do you have?", None);
@@ -504,7 +515,10 @@ fn a_server_that_advertises_nothing_offers_no_squire_tools() {
 #[test]
 fn a_failing_stub_call_does_not_produce_the_sentinel() {
     let home = scratch_home("error-on-call");
-    write_settings(&home, &stub_settings(&["--tool", TOOL, "--error-on-call"]));
+    let Some(settings) = stub_settings(&["--tool", TOOL, "--error-on-call"]) else {
+        return;
+    };
+    write_settings(&home, &settings);
     let input = serde_json::json!({ "platform": "web" }).to_string();
     let (url, bodies) = serve_gateway(vec![
         tool_turn("sq-e1", WIRE_TOOL, &input),
@@ -541,7 +555,9 @@ fn a_failing_stub_call_does_not_produce_the_sentinel() {
 #[test]
 fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
     let home = scratch_home("fallback");
-    let stub = stub_server();
+    let Some(stub) = stub_server() else {
+        return;
+    };
     // Stand-in for what a previous start recorded. `JACK_CONFIG_DIR` is the scratch home, so the
     // config home IS `home` here (not `home/.jack`) — see `resolve_config_home`.
     let last_good = "1.31.2";

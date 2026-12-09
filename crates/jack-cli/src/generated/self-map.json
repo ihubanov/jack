@@ -184,6 +184,10 @@
           "path": "crates/jack-tools/src/bash.rs"
         },
         {
+          "name": "JACK_BIN",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
           "name": "JACK_BUILD_COMMIT",
           "path": "crates/jack-tui/build.rs"
         },
@@ -990,6 +994,10 @@
         {
           "name": "JACK_TUI_EPOCH",
           "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
+          "name": "JACK_TUI_TEST_PANIC_INLINE",
+          "path": "crates/jack-cli/src/interactive.rs"
         },
         {
           "name": "JACK_TUI_TEST_PANIC_THREAD",

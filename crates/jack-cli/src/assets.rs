@@ -144,6 +144,15 @@ pub(crate) fn menu_rows_for(
                 _ => Kind::Skills,
             };
             let rows = rows_for(kind, config_home, cwd, plugin_dirs);
+            // #902: an installed plugin's agents are discovered TWICE — once through the plugin
+            // root (`plugin:squire`) and once through the Squire package (`squire-plugin:0.9.18`)
+            // — so the same agent listed under two sources drew two rows and counted twice. Keep
+            // one row per agent per plugin (skills genuinely differ by layer and stay as they are).
+            let rows = if tab == Tab::Agents {
+                dedupe_same_agent(rows)
+            } else {
+                rows
+            };
             // #796: the source becomes a heading of its own and the NAME column carries the short
             // name, exactly as the text listing renders it. Printing `plugin:<project>` on all
             // 22 rows of one plugin is what put three names on one wrapped line at 80 columns.
@@ -721,6 +730,29 @@ fn clashing_bare_names(rows: &[Row]) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// Drop the rows that list the SAME agent of the SAME plugin under a second source spelling
+/// (#902).
+///
+/// Drop the rows whose NAME is repeated (#902).
+///
+/// An installed plugin is reached through two doors: its `--plugin-dir` root (`source =
+/// plugin:squire`, name `squire:reviewer`) and the package the Squire resolver reads
+/// (`source = squire-plugin:0.9.18`, the same name). Both doors describe one file, so the table
+/// drew the agent twice and counted it twice. The first discovery wins and the later row is
+/// dropped.
+///
+/// The key is the NAME, because the doors differ only in `source` and the same agent must collapse
+/// across them. A genuinely different agent carries a different name — another plugin's
+/// `other:reviewer` is prefixed differently — so it survives.
+#[cfg(any(feature = "tui", test))]
+#[must_use]
+fn dedupe_same_agent(rows: Vec<Row>) -> Vec<Row> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    rows.into_iter()
+        .filter(|row| seen.insert(row.name.clone()))
+        .collect()
+}
+
 /// The one-line per-source count summary, e.g. `skills: 5 total (built-in 4 · user 1)`.
 ///
 /// This is the tail `/takeover config` prints so the operator sees what landed where. #796 picked
@@ -1123,6 +1155,40 @@ mod tests {
         assert!(
             text.contains("solo-one") && !text.contains("acme:solo-one"),
             "a unique name stays short:\n{text}"
+        );
+    }
+
+    /// #902: one plugin is reachable through two doors — its `--plugin-dir` root and the package
+    /// the Squire resolver reads — so the same agent arrived twice and the header counted it twice.
+    /// The pair whose NAME *and* SOURCE repeat collapses to the first discovery; a genuinely
+    /// different name keeps both rows.
+    #[test]
+    fn the_same_agent_from_two_doors_is_listed_once() {
+        let mk = |name: &str, source: &str| Row {
+            name: name.to_string(),
+            source: source.to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+            description: "d".to_string(),
+        };
+        let rows = vec![
+            mk("squire:reviewer", "plugin:squire"),
+            mk("squire:reviewer", "plugin:squire"),
+            mk("squire:reviewer", "squire-plugin:0.9.18"),
+            mk("squire:tester", "plugin:squire"),
+            // The same bare name from a DIFFERENT plugin is a real second agent, not a duplicate.
+            mk("other:reviewer", "plugin:other"),
+        ];
+        let kept = dedupe_same_agent(rows);
+        assert_eq!(kept.len(), 3, "one row per agent: {kept:#?}");
+        assert_eq!(
+            kept.iter().filter(|r| r.name == "squire:reviewer").count(),
+            1,
+            "the repeated agent is collapsed"
+        );
+        assert!(
+            kept.iter().any(|r| r.name == "other:reviewer"),
+            "a same-named agent of another plugin survives"
         );
     }
 

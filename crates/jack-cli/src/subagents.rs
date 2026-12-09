@@ -2568,9 +2568,16 @@ mod tests {
 
     /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
     /// that must not appear in publishable source (the export's voice gate denies it), so the root
-    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
-    /// absent so a moved/renamed fixture fails loudly instead of making the test vacuous.
-    fn shipped_jack_dev_root() -> PathBuf {
+    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out.
+    ///
+    /// `None` when the whole home is absent, which is the EXPORT's normal state: the private
+    /// home is pruned by `ops/publish-exclude.txt`, so a relocated/renamed fixture and an export both
+    /// look like "not found here" and the caller reports the SKIP (#897). Absence is also why this
+    /// is a layout search rather than a literal path — a literal would be pruned with the tree.
+    ///
+    /// This is a directory walk, not a `CARGO_MANIFEST_DIR` + literal read, so
+    /// `conformance/gates/export-fixture-pairing` cannot see it; the guard is by hand.
+    fn shipped_jack_dev_root() -> Option<PathBuf> {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         for ancestor in manifest.ancestors().skip(1).take(4) {
             let Ok(entries) = std::fs::read_dir(ancestor) else {
@@ -2581,14 +2588,11 @@ mod tests {
                     .path()
                     .join("plugins/jack-marketplace/plugins/jack-dev");
                 if candidate.join("hooks/hooks.json").is_file() {
-                    return candidate;
+                    return Some(candidate);
                 }
             }
         }
-        panic!(
-            "the shipped jack-dev plugin root must sit under a workspace ancestor of {}",
-            manifest.display()
-        );
+        None
     }
 
     /// Spawn a child of `subagent_type` with the given plugin definitions loaded, and return the
@@ -2669,7 +2673,11 @@ mod tests {
     /// cannot pass this test (that is the vacuous-pass shape: "the spawn succeeded" is not the claim).
     #[tokio::test]
     async fn a_spawned_plugin_agent_runs_on_its_own_body_and_tools() {
-        let defs = crate::plugin_cmd::plugin_agent_definitions(&[shipped_jack_dev_root()]);
+        let Some(root) = shipped_jack_dev_root() else {
+            eprintln!("SKIP (#897): the shipped plugin home is absent; it did NOT pass vacuously");
+            return;
+        };
+        let defs = crate::plugin_cmd::plugin_agent_definitions(&[root]);
         assert!(
             defs.iter().any(|agent| agent.name == "jack-dev:jack-core"),
             "the shipped jack-dev root must advertise jack-dev:jack-core, saw {:?}",

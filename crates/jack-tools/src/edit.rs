@@ -32,6 +32,46 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// Refused when the file was never read AND a `Read` of it would be refused on scope (#895).
+///
+/// The not-read refusal is byte-pinned, so this is a second string rather than an edit of it: a
+/// call that lands here would be refused identically by `Read`, and "read it first" is therefore
+/// advice the model cannot act on. It names the gate that actually stands in the way and the two
+/// ways to open it. Reported through the same `--debug` line as its sibling.
+pub(crate) const OUT_OF_SCOPE: &str =
+    "<tool_use_error>File has not been read yet, and it is outside the session's readable scope \
+     (the workspace root and any --add-dir root), so a Read of it was refused and re-reading \
+     cannot help. Restart with --add-dir on its directory, or enable the outside-read switch.\
+     </tool_use_error>";
+
+/// Whether `Read` would refuse `path` on SCOPE grounds — i.e. whether "read it first" is advice
+/// the caller cannot act on (#895).
+///
+/// [`ToolContext::permits_read`] is the pre-#680 scope rule alone, and on its own it is the wrong
+/// test here: it says nothing about the two narrowings `Read` also honours, so a path this session
+/// `Bash`-created or one inside its scratch tree would be called out of scope even though a
+/// re-`Read` of it succeeds. Those must fall through to the plain not-read refusal.
+///
+/// The outside-read switch is *not* consulted: `Edit` holds no gate, but with the gate open the
+/// `Read` records unconditionally (#889), so a file that reached here unrecorded was not admitted
+/// by it. Where the two disagree the OUT_OF_SCOPE advice is merely suboptimal, never wrong — both
+/// strings tell the model to widen its launch.
+fn read_would_refuse_scope(
+    ctx: &ToolContext,
+    created: &CreatedPaths,
+    path: &std::path::Path,
+) -> bool {
+    if ctx.permits_read(path) {
+        return false;
+    }
+    if crate::ledger::created(created, path) {
+        return false;
+    }
+    !ctx.scratch_tmpdir.as_ref().is_some_and(|scratch| {
+        crate::canonical_or_self(path).starts_with(crate::canonical_or_self(scratch))
+    })
+}
+
 /// Refused when the file moved underneath the model after it was read (#887).
 ///
 /// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is
@@ -256,6 +296,13 @@ impl Tool for Edit {
         // #673: `~` is the running user's home for every file tool, this one included.
         let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         if !ledger::has(&self.ledger, &path) {
+            // #895: name the gate that actually refused. Out of scope, the `Read` itself was
+            // refused and "read it first" is advice that cannot work — the old single message sent
+            // lanes round a re-read loop that could never break.
+            if read_would_refuse_scope(ctx, &self.created, &path) {
+                refuse_not_read(&self.ledger, &path);
+                return Outcome::error(OUT_OF_SCOPE);
+            }
             refuse_not_read(&self.ledger, &path);
             return Outcome::error(NOT_READ);
         }
@@ -635,6 +682,179 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "now-present\n");
+    }
+
+    /// #895 repro: a real `Read` THROUGH THE TOOL, sharing the ledger, must license the `Edit`.
+    ///
+    /// The live loop this pins is `Read` (windowed, `offset`/`limit`) → `Edit` refused, repeated
+    /// 69 times on one lane. Recording by hand (`ledger::record`) is what every other test here
+    /// does, so none of them would catch a `Read` that fails to record on some path.
+    #[tokio::test]
+    async fn a_real_windowed_read_licenses_the_edit() {
+        let path = file("windowed-license", "present\nkeep\nmore\n");
+        let ledger = new_ledger();
+        let read = crate::Read::new(ledger.clone());
+        let out = read
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 1, "limit": 2 }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "read failed: {out:?}");
+
+        let edit = Edit::new(ledger);
+        let out = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { .. } => {}
+            other => panic!("a read that succeeded must license the edit, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "changed\nkeep\nmore\n"
+        );
+    }
+
+    /// #895 acceptance: a file dropped from the read set (as a fold does) and then re-`Read` — the
+    /// re-read must re-establish the licence, so the `Edit` after it succeeds.
+    ///
+    /// The dedup is what made this look unfixable: it answers a repeat `Read` with a note instead of
+    /// the file, and the fear was that a dedup-answered read no longer counts. It is not a note
+    /// delivered in place of the tool call — the tool still runs and still records — so this pins
+    /// the property rather than the mechanism.
+    #[tokio::test]
+    async fn a_reread_after_the_file_leaves_the_read_set_relicenses_the_edit() {
+        let path = file("relicensed", "present\n");
+        let ledger = new_ledger();
+        let read = crate::Read::new(ledger.clone());
+
+        let first = read
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
+            .await;
+        assert!(
+            matches!(first, Outcome::Ok { .. }),
+            "read failed: {first:?}"
+        );
+        assert!(ledger::has(&ledger, &path));
+
+        // The fold: the read set loses the file while the transcript keeps the result.
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&crate::canonical_or_self(&path));
+        assert!(!ledger::has(&ledger, &path), "the fold dropped the entry");
+
+        // The re-read, which in a live session is the call the dedup annotates.
+        let again = read
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
+            .await;
+        assert!(
+            matches!(again, Outcome::Ok { .. }),
+            "re-read failed: {again:?}"
+        );
+        assert!(
+            ledger::has(&ledger, &path),
+            "a dedup-answered re-read must record the file again"
+        );
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the re-read must license the edit, got {out:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    }
+
+    /// #895 acceptance, the reverse: a file changed on disk since the read is still refused, and
+    /// with the STALE reason — the new arm must not swallow it.
+    #[tokio::test]
+    async fn a_changed_file_still_refuses_with_the_stale_reason() {
+        let path = file("changed-reason", "present\n");
+        let ledger = new_ledger();
+        crate::Read::new(ledger.clone())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
+            .await;
+        std::fs::write(&*path, "present\nexternally appended\n").unwrap();
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("expected the stale refusal, got {other:?}"),
+        }
+    }
+
+    /// #895 acceptance: an out-of-scope file that was never read refuses with OUT_OF_SCOPE, naming
+    /// the real obstacle — a plain "read it first" sends the model round a loop that cannot end.
+    #[tokio::test]
+    async fn an_unread_out_of_scope_file_names_the_scope_gate() {
+        let root = std::env::temp_dir().join(format!("jack-edit-root-{}", std::process::id()));
+        let elsewhere = std::env::temp_dir().join(format!("jack-edit-out-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let path = elsewhere.join("notes.md");
+        std::fs::write(&path, "present\n").unwrap();
+
+        let mut ctx = ctx();
+        ctx.workspace_root = root.clone();
+        ctx.cwd = root.clone();
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, OUT_OF_SCOPE),
+            other => panic!("expected the out-of-scope refusal, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// #895: the arm must not over-fire. A file inside the session's SCRATCH tree was never read
+    /// either, but `Read` admits it, so the refusal is the ordinary not-read one.
+    #[tokio::test]
+    async fn an_unread_scratch_file_still_gets_the_plain_not_read_refusal() {
+        let root = std::env::temp_dir().join(format!("jack-edit-sroot-{}", std::process::id()));
+        let scratch =
+            std::env::temp_dir().join(format!("jack-edit-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let path = scratch.join("frame.txt");
+        std::fs::write(&path, "present\n").unwrap();
+
+        let mut ctx = ctx();
+        ctx.workspace_root = root.clone();
+        ctx.cwd = root.clone();
+        ctx.scratch_tmpdir = Some(scratch.clone());
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected the plain not-read refusal, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// #887: an append OUTSIDE the read window. The `old_string` still matches — the append moved

@@ -314,6 +314,8 @@ small-gates:
       bash ops/combined-gates.sh required ip-publication <<'GATE'
       bash conformance/gates/ip-fixtures/run.sh --self-test
       bash conformance/gates/ip-fixtures/run.sh
+      bash conformance/gates/export-fixture-pairing/run.sh --self-test
+      bash conformance/gates/export-fixture-pairing/run.sh
       bash ops/publish-gate.sh --self-test
       GATE
     - |
@@ -621,6 +623,21 @@ lint-gates:
     # wired only to its own paths is one narrowed `changes:` rule away from going silent.
     - echo "=== sage-node-scope-gate (#603) ==="
     - bash ops/sage-node-scope-gate.sh --self-test
+    #
+    # #903 — the node LEAK gate. The scope gate above asks where a node is placed; this one asks
+    # whether the suite leaves it there. A leaked scope sits outside the test process tree, so
+    # nothing reaps it; 1,650 of them wedged the build host on 2026-12-09.
+    #
+    # Only `--self-test` runs here, for the same reason as the scope gate: the live comparison
+    # needs a user systemd manager and a running node, which a container has not. CI therefore
+    # grades the COMPARISON LOGIC — no units is clean, a surviving unit is not a leak, a new unit
+    # and a leak from empty are both caught — and never a live count. The script's header says so
+    # too, so a green here cannot be misread as "the suite does not leak".
+    #
+    # Named for the standing reason: the `gate-wiring` step enumerates `ops/*gate*.sh` and reds on
+    # any gate nothing executes.
+    - echo "=== sage-node-leak-gate (#903) ==="
+    - bash ops/sage-node-leak-gate.sh --self-test
     #
     # #661 — the trial-timeline reader. A speed finding that is not measured from a real trial is a
     # hypothesis, so this tool turns ONE captured trial (a `stream-json` file plus its `--debug`
@@ -3537,6 +3554,105 @@ test:
       - artifacts/tui-capture-80x40-u8-words/
       - artifacts/squint/
       - artifacts/child-seam/
+
+# #879 — FEATURE-GATED TEST TARGETS GET COMPILED ON THE PIPELINE THAT CAN BREAK THEM.
+#
+# The incident (main 13470, after !2062 merged GREEN): a `#[cfg(feature = "tui")]` test double that
+# did not compile (E0195, E0559) reached main because NOTHING on the MR compiled it. `test` and
+# `fmt-clippy` build the default features, and the one job that builds `--all-targets --features
+# tui` (`msrv-floor`) is path-gated on MANIFESTS, so a source-only edit never created it.
+#
+# #884 has since folded `feature-tui`/`feature-live-transport` into `test`, so the `tui` and
+# `live-transport` legs of jack-cli ARE compiled on an MR today. What is still open, and what this
+# job closes, is the OTHER four legs: `jack-tools` `webfetch`, `jack-tools` `grep-tool`,
+# `jack-sandbox` `linux-sandbox`, `jack-mcp` `remote-transport`. Each is created only by its own
+# crate's paths, so editing a crate they DEPEND on compiles none of them.
+#
+# WITHOUT A HEAVY JOB ON EVERY MR. The job is one arm on `*rust-inputs`, but what it COMPILES is
+# derived per-diff by `ops/ci-feature-compile-plan.py`: the legs whose gated code the changed paths
+# can reach (the crate itself, or a crate it depends on), MINUS any leg a job already created for
+# this diff compiles — so a diff that creates `test` does not re-build `tui` here. A docs-only
+# change creates no job at all (`*rust-inputs` excludes docs).
+#
+# COMPILE-ONLY, then the cheap execution. The verb is `--all-targets` for the reason `msrv-floor`
+# gives: it compiles the TEST targets, which is the whole hole. Execution is `--lib` only —
+# in-process, no pty, no network — because the suites below already execute every one of these
+# legs on their own paths and re-running them here would be paid twice for the same signal.
+feature-compile:
+  extends: .cargo-job
+  stage: test
+  timeout: 20m
+  needs: []
+  rules:
+    # ONE arm, IDENTICAL on both shapes, so ci-shape-parity RULE B has no asymmetry to declare and
+    # a main-shaped pipeline is not narrowed. `changes: *rust-inputs` is LAST and widest: the
+    # coverage gate reads a job's changes LAST-wins.
+    - changes: *rust-inputs
+  script:
+    # Prove the planner still agrees with this file BEFORE it is trusted to plan a diff (§6.4.1: a
+    # gate only ever seen to pass is a claim). The self-test replays the !2062 shape against a
+    # throwaway tree and requires the derivation to name `tui`; the parity assert requires this
+    # job's own rules to create it for the same paths on both shapes.
+    - python3 ops/ci-feature-compile-plan.py --self-test
+    - python3 ops/ci-feature-compile-plan.py --assert-parity
+    # The diff this pipeline is about. MR pipelines carry it; a branch push compares against the
+    # pre-push commit. `git diff --name-only` on a depth-20 clone is enough: the planner only asks
+    # which PATHS moved, never what changed inside them.
+    - |
+      set -o pipefail
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}"
+      if [ -n "$base" ] && git rev-parse --verify -q "$base^{commit}" >/dev/null; then
+        git diff --name-only "$base" HEAD > feature-compile-changed.txt
+      else
+        # No base (a tag, or the first push of a branch): grade a wide set rather than silently
+        # compiling nothing, which is exactly the vacuous-green shape this job exists to stop.
+        echo "no diff base — planning every leg"
+        printf '%s\n' "crates/jack-cli/src/lib.rs" "crates/jack-tools/src/lib.rs" \
+          "crates/jack-sandbox/src/lib.rs" "crates/jack-mcp/src/lib.rs" \
+          "crates/jack-core/src/lib.rs" > feature-compile-changed.txt
+      fi
+      sed -n '1,40p' feature-compile-changed.txt
+    # The plan, PRINTED and then executed from that same output (#111: a skip that is not printed
+    # is indistinguishable from a mistake).
+    - |
+      set -o pipefail
+      python3 ops/ci-feature-compile-plan.py \
+        --changed-file feature-compile-changed.txt --shape "$CI_PIPELINE_SOURCE" > plan.txt
+      cat plan.txt
+      awk '/^plan \(compile-only/ {p=1; next} p && /^  cargo build/ {sub(/^  /,""); print}' plan.txt > plan.sh
+      if [ ! -s plan.sh ]; then
+        echo "FEATURE_COMPILE_RESULT=no-affected-legs"
+        exit 0
+      fi
+      echo "planned $(wc -l < plan.sh) leg(s): $(tr '\n' ';' < plan.sh)"
+    # Compile every affected leg, `--all-targets` so the TEST code is what is graded. A failure
+    # here IS the job: it is the !2062 red, caught before merge.
+    - |
+      set -o pipefail
+      if [ ! -s plan.sh ]; then printf 'FEATURE_COMPILE_RESULT=no-affected-legs\n' > feature-compile-result.txt; exit 0; fi
+      while IFS= read -r cmd; do
+        echo "== $cmd"
+        $cmd
+      done < plan.sh
+      printf 'FEATURE_COMPILE_RESULT=compiled %s leg(s)\n' "$(wc -l < plan.sh)" > feature-compile-result.txt
+    # Only once everything compiled: run the cheap in-process suite for the same legs. `--lib`
+    # keeps it off the pty and the network; `--no-fail-fast` so one red does not hide the rest.
+    - |
+      set -o pipefail
+      if [ ! -s plan.sh ]; then exit 0; fi
+      while IFS= read -r cmd; do
+        run=$(printf '%s\n' "$cmd" | sed 's/^cargo build/cargo test --lib/; s/ --all-targets//')
+        echo "== $run"
+        $run -- --no-fail-fast
+      done < plan.sh
+      echo "FEATURE_COMPILE=green"
+  artifacts:
+    # The plan is the evidence: which legs this diff reached, and which it skipped.
+    when: always
+    expire_in: 1 week
+    paths:
+      - plan.txt
+      - feature-compile-result.txt
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `scripts/release.sh` builds it with all

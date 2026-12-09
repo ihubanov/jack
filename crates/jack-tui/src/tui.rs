@@ -3554,7 +3554,7 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// The menu's frame lines, for the renderer. Empty when no menu is open.
-    fn menu_lines(&self, width: usize) -> Option<Vec<String>> {
+    fn menu_lines(&self, width: usize) -> Option<Vec<crate::asset_menu::MenuLine>> {
         let counts = self.menu_counts.lock().unwrap().clone();
         let menu = self.pending_menu.lock().unwrap();
         menu.as_ref().map(|m| m.lines(width, &counts))
@@ -6853,7 +6853,7 @@ impl<B: Backend> TuiUi<B> {
                 // #847: the menu owns the WHOLE frame, so it goes last — after the pager body and
                 // every picker it would otherwise be drawn under.
                 if let Some(lines) = &menu_lines {
-                    render_menu_overlay(f, lines);
+                    render_menu_overlay(f, lines, &theme);
                 }
                 // #387: this view has no activity pane, so the previous frame's agent-row click
                 // targets are not on screen — a stale row must not steal the press.
@@ -7797,7 +7797,7 @@ impl<B: Backend> TuiUi<B> {
             }
             // #847: last, because the menu takes the whole frame.
             if let Some(lines) = &menu_lines {
-                render_menu_overlay(f, lines);
+                render_menu_overlay(f, lines, &theme);
             }
         });
         // #442: send the erase and the frame above to the tty together, as one flush.
@@ -7998,10 +7998,51 @@ fn render_session_overlay(f: &mut ratatui::Frame, picker: &SessionPicker, select
 /// the whole pane: a `Clear` and the menu's own lines, no border of its own (the `-!-` header IS the
 /// frame). The shared dialog box would have cost two rows of chrome and centred a table that wants
 /// the full width.
-fn render_menu_overlay(f: &mut ratatui::Frame, lines: &[String]) {
+///
+/// #902: the lines arrive role-tagged (`asset_menu::MenuRole`) because that module compiles without
+/// this feature and cannot name a `Style`. The mapping to theme tokens lives HERE, at the drawing
+/// edge — the name run is painted loud, the description behind it dim, the selected row in the
+/// accent — so the table reads like every other Jack picker instead of a plain ASCII grid.
+fn render_menu_overlay(
+    f: &mut ratatui::Frame,
+    lines: &[crate::asset_menu::MenuLine],
+    theme: &Theme,
+) {
+    use crate::asset_menu::MenuRole;
+    let styled: Vec<Line> = lines
+        .iter()
+        .map(|line| {
+            let (role_token, name_token) = match line.role {
+                MenuRole::Header => (Token::RoleLabel, Token::RoleLabel),
+                MenuRole::Tabs => (Token::Hint, Token::Hint),
+                MenuRole::Group => (Token::ToolLine, Token::ToolLine),
+                MenuRole::Headings => (Token::Hint, Token::Hint),
+                MenuRole::Selected => (Token::DimDetail, Token::SpeakerJack),
+                MenuRole::SelectedName => (Token::DimDetail, Token::SpeakerJack),
+                MenuRole::Name => (Token::StatusText, Token::StatusText),
+                MenuRole::Detail | MenuRole::Blank => (Token::DimDetail, Token::DimDetail),
+                MenuRole::Hints => (Token::Hint, Token::Hint),
+                MenuRole::Row => (Token::StatusText, Token::StatusText),
+            };
+            let base = Style::default().fg(theme.resolve(role_token));
+            // A table row is one line in two runs: the NAME loud, the rest receding behind it.
+            if line.name_len > 0 && line.name_len < line.text.len() {
+                let (name, rest) = line.text.split_at(line.name_len);
+                Line::from(vec![
+                    Span::styled(
+                        name.to_string(),
+                        Style::default().fg(theme.resolve(name_token)),
+                    ),
+                    Span::styled(rest.to_string(), base),
+                ])
+            } else {
+                Line::from(Span::styled(line.text.clone(), base))
+            }
+        })
+        .collect();
     let area = f.area();
     f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(lines.join("\n")), area);
+    f.render_widget(Paragraph::new(styled), area);
 }
 
 /// The `AskUserQuestion` dialog's title — the model's first header. The observed frame carried no
@@ -9371,6 +9412,10 @@ fn local_offset_secs(secs: u64) -> Option<i64> {
         if libc::localtime_r(&t, &mut tm).is_null() {
             return None;
         }
+        // An `as` cast plus a scoped allow: `tm_gmtoff` is already `i64` on a 64-bit target, where
+        // Clippy calls the cast unnecessary, but it is narrower on a 32-bit one, where dropping the
+        // cast would not compile. `i64::from` only moves the same complaint to `useless_conversion`.
+        #[allow(clippy::unnecessary_cast)]
         Some(tm.tm_gmtoff as i64)
     }
 }

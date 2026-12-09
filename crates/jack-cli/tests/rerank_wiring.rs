@@ -555,6 +555,7 @@ fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
 fn disabled_reranking_posts_the_off_save_despite_a_masked_read_and_a_foreign_sidecar() {
     let _serial = serial();
     let dir = scratch("off-saved-pref");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -649,6 +650,7 @@ fn disabled_reranking_posts_the_off_save_despite_a_masked_read_and_a_foreign_sid
 fn disabled_reranking_posts_the_off_save_even_when_every_read_says_off() {
     let _serial = serial();
     let dir = scratch("off-all-reads-off");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -691,6 +693,7 @@ fn disabled_reranking_posts_the_off_save_even_when_every_read_says_off() {
 fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let _serial = serial();
     let dir = scratch("start");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -768,6 +771,7 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
 fn an_adopted_sidecar_is_not_started_again() {
     let _serial = serial();
     let dir = scratch("adopt");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -820,6 +824,7 @@ fn an_adopted_sidecar_is_not_started_again() {
 fn a_sidecar_owned_by_another_instance_is_not_adopted() {
     let _serial = serial();
     let dir = scratch("foreign");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -884,6 +889,7 @@ fn a_sidecar_owned_by_another_instance_is_not_adopted() {
 fn a_running_unmanaged_sidecar_is_marked_managed() {
     let _serial = serial();
     let dir = scratch("persist");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -921,6 +927,7 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
 fn no_managed_reranker_is_loud() {
     let _serial = serial();
     let dir = scratch("unavailable");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
@@ -957,6 +964,7 @@ fn no_managed_reranker_is_loud() {
 fn a_health_without_the_reranker_block_is_reported_unverified() {
     let _serial = serial();
     let dir = scratch("noblock");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
