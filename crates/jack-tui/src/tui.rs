@@ -3194,14 +3194,18 @@ impl<B: Backend> TuiUi<B> {
     /// [`TuiUi::apply_rewind_key`].
     ///
     /// Returns the [`QuestionOutcome`] when the key moved the dialog to a decision
-    /// (`Answered`/`Declined`), and `None` while it is still being answered — including for a key
-    /// that only moved the cursor (the caller redraws unconditionally, so a `Continue` needs no
-    /// signal). On a decision the dialog is cleared and the frame redrawn.
+    /// (`Answered`/`Declined`/`FreeText`/`Discuss`), and `None` while it is still being answered —
+    /// including for a key that only moved the cursor (the caller redraws unconditionally, so a
+    /// `Continue` needs no signal). On a decision the dialog is cleared and the frame redrawn.
+    ///
+    /// #899: `FreeText` and `Discuss` are DECISIONS, not redraws. `FreeText` only arrives once a
+    /// non-empty field is submitted, so treating it like `Continue` (which this did before) left a
+    /// fully typed answer sitting in a dialog that never closed.
     pub fn apply_question_key(&self, key: QuestionKey) -> Option<QuestionOutcome> {
         let mut pending = self.pending_question.lock().unwrap();
         let dialog = pending.as_mut()?;
         match dialog.apply(key) {
-            QuestionOutcome::Continue | QuestionOutcome::FreeText { .. } => {
+            QuestionOutcome::Continue => {
                 drop(pending);
                 self.draw();
                 None
@@ -3213,6 +3217,41 @@ impl<B: Backend> TuiUi<B> {
                 Some(decided)
             }
         }
+    }
+
+    /// Type `c` into the open question dialog's inline field (#899) and redraw. A no-op when no
+    /// field is open, so a stray printable character cannot corrupt the list.
+    pub fn question_type(&self, c: char) {
+        if let Some(dialog) = self.pending_question.lock().unwrap().as_mut() {
+            dialog.type_char(c);
+        }
+        self.draw();
+    }
+
+    /// Paste `text` into the open question dialog's field as one edit (#899).
+    pub fn question_paste(&self, text: &str) {
+        if let Some(dialog) = self.pending_question.lock().unwrap().as_mut() {
+            dialog.paste(text);
+        }
+        self.draw();
+    }
+
+    /// Backspace the open question dialog's field (#899).
+    pub fn question_backspace(&self) {
+        if let Some(dialog) = self.pending_question.lock().unwrap().as_mut() {
+            dialog.backspace();
+        }
+        self.draw();
+    }
+
+    /// Whether the open question dialog's inline field is taking text (#899) — the key reader asks
+    /// this before treating a printable key or a paste as a dialog verb.
+    pub fn question_is_typing(&self) -> bool {
+        self.pending_question
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|dialog| dialog.typing())
     }
 
     /// Move the open rewind picker's selection by `delta` rows, clamped to the checkpoint count
@@ -16384,6 +16423,63 @@ mod tests {
         assert!(
             text.contains("Esc to cancel · Tab to amend"),
             "frame=\n{text}"
+        );
+    }
+
+    /// #899: `FreeText` is a DECISION, so the key reader's answer survives the dialog. Before the
+    /// fix `apply_question_key` treated it like `Continue` and returned `None` — the typed answer
+    /// was dropped on the floor with the dialog left open, which is the stall the issue reports.
+    ///
+    /// The `None`s on the way in are the point: opening the field, typing and the first empty
+    /// `Enter` are all redraws, and only the submitted text decides anything.
+    #[tokio::test]
+    async fn a_submitted_free_text_answer_is_a_decision_and_clears_the_dialog() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_question(vec![crate::DialogQuestion {
+            question: "Which colour?".into(),
+            header: "Colour".into(),
+            options: vec![
+                crate::DialogChoice {
+                    label: "Red".into(),
+                    description: "A warm accent".into(),
+                    preview: None,
+                },
+                crate::DialogChoice {
+                    label: "Blue".into(),
+                    description: "A cool accent".into(),
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        }]);
+        // Onto `Type something.` (two rows below the first option) and open the field.
+        assert_eq!(ui.apply_question_key(QuestionKey::Down), None);
+        assert_eq!(ui.apply_question_key(QuestionKey::Down), None);
+        assert_eq!(ui.apply_question_key(QuestionKey::Select), None);
+        assert!(ui.question_is_typing(), "the field never opened (#899)");
+
+        // An EMPTY Enter is a redraw, never a decision — this is the #899 stall, asserted first so
+        // the field is still empty when it runs.
+        assert_eq!(ui.apply_question_key(QuestionKey::Select), None, "empty Enter");
+        assert!(ui.question_is_typing(), "an empty Enter closed the field (#899)");
+
+        // Typing is a redraw too.
+        for c in "Mauve".chars() {
+            ui.question_type(c);
+        }
+
+        // The submitted text IS the decision, and it carries exactly what was typed.
+        assert_eq!(
+            ui.apply_question_key(QuestionKey::Select),
+            Some(QuestionOutcome::FreeText {
+                index: 0,
+                text: "Mauve".into()
+            })
+        );
+        // …and the dialog is gone, so nothing is left holding the keys.
+        assert!(
+            !ui.modal_is_question(),
+            "the dialog stayed open after the answer (#899)"
         );
     }
 
