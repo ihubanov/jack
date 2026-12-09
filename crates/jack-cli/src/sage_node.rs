@@ -122,7 +122,6 @@
 //! the figure that made the burn invisible in the first place.
 
 use jack_sage::configured_rerank_target;
-use jack_sage::AGENT_DOMAIN;
 use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
 use jack_sage::embed_tier::{Candidate, EmbedTier, HttpProbe};
@@ -136,6 +135,7 @@ use jack_sage::rerank_server::{
     RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
     MANAGED_PORT, READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
+use jack_sage::AGENT_DOMAIN;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -8478,10 +8478,7 @@ fn spawn_command(
     // genesis, and a node that already has one never gets it again.
     if performs_first_init(home) {
         cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
-            .env(
-                "SAGE_VENDORED_AGENT_HOME_DOMAIN",
-                AGENT_DOMAIN,
-            )
+            .env("SAGE_VENDORED_AGENT_HOME_DOMAIN", AGENT_DOMAIN)
             .env("SAGE_VENDORED_AGENT_CLEARANCE", VENDORED_AGENT_CLEARANCE);
     }
     // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
