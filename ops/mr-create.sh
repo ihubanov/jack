@@ -33,15 +33,28 @@ LABEL="by-jack"
 die() { echo "mr-create: $*" >&2; exit "${2:-1}"; }
 warn() { echo "mr-create: WARNING: $*" >&2; }
 
-# verify — assert exactly one open MR for $2 carries the label in $1, from the JSON in $3.
+# verify — assert exactly one open MR for $2 carries the label in $1, from the JSON in the FILE $3.
 # Split out from main so --self-test can drive it with synthetic JSON (a check only ever seen to
-# pass is a claim, not a gate). The JSON is an ARGUMENT, not stdin: the script below is itself
-# delivered on stdin by the heredoc, so a pipe would be silently swallowed and parse as empty.
+# pass is a claim, not a gate).
+#
+# The JSON arrives as a FILE PATH, not as argv (#857). It cannot come on stdin: the parser below is
+# itself delivered on stdin by the heredoc, so a pipe would be silently swallowed and parse as
+# empty. Argv then looked like the answer, but `per_page=100` of real MRs is well past a comfortable
+# argument and the read-back died with `python3: Argument list too long` — AFTER the create had
+# already succeeded, so the MR went up unverified and the script reported a bare shell error instead
+# of the label verdict it exists to give. A file has no such ceiling.
 verify() {
   python3 - "$1" "$2" "$3" <<'PY'
 import json, sys
 
-label, src, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+label, src = sys.argv[1], sys.argv[2]
+path = sys.argv[3]
+try:
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        raw = handle.read()
+except OSError as exc:
+    sys.stderr.write("mr-create: could not read back the MR list from %r (%s)\n" % (path, exc))
+    sys.exit(3)
 
 
 def bad(code, msg):
@@ -81,8 +94,11 @@ PY
 self_test() {
   local fail=0 src="jack-dev/self-test"
   check() { # <name> <expect:pass|fail> <json>
-    local name="$1" expect="$2" json="$3" rc=0
-    verify "$LABEL" "$src" "$json" >/dev/null 2>&1 || rc=$?
+    local name="$1" expect="$2" json="$3" rc=0 file
+    file="$(mktemp)"
+    printf '%s' "$json" > "$file"
+    verify "$LABEL" "$src" "$file" >/dev/null 2>&1 || rc=$?
+    rm -f "$file"
     if { [ "$expect" = pass ] && [ "$rc" -ne 0 ]; } || { [ "$expect" = fail ] && [ "$rc" -eq 0 ]; }; then
       echo "self-test FAIL: $name (expected $expect, rc=$rc)" >&2
       fail=1
@@ -151,6 +167,10 @@ out="$(glab mr create \
 printf '%s\n' "$out" | tail -3
 
 # Read it back. The create's exit code proves nothing about the label.
-json="$(glab api "projects/$PROJECT/merge_requests?state=opened&per_page=100" 2>/dev/null)" \
+# Into a file, not a shell variable handed on as argv: `per_page=100` of real MRs overruns the
+# argument list (#857). Removed on every exit path.
+json_file="$(mktemp)"
+trap 'rm -f "$json_file"' EXIT
+glab api "projects/$PROJECT/merge_requests?state=opened&per_page=100" >"$json_file" 2>/dev/null \
   || die "could not read back the MR list (GET projects/$PROJECT/merge_requests)" 3
-verify "$LABEL" "$SRC" "$json"
+verify "$LABEL" "$SRC" "$json_file"

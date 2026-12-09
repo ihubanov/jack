@@ -160,6 +160,17 @@ fn serve_gateway() -> String {
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge` arrives
+                // here too. It carries a `model`, so without this check it would be counted as a
+                // LEAD turn and consumed the script's turn 0 — the subagent spawn — leaving the
+                // real lead to get turn 1's reply. No spawn meant no child, no child `Read`, and
+                // coverage zero. Answer it as JSON and consume nothing.
+                if text.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 if text.starts_with("GET ") && text.contains("/v1/models") {
                     let list = serde_json::json!({
                         "data": [{ "id": LEAD_MODEL }, { "id": CHILD_MODEL }]

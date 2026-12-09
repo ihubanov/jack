@@ -43,19 +43,23 @@ const ROUNDS: usize = 20;
 
 /// The window the run is pinned to.
 ///
-/// Two constraints set this, and they pull against each other:
+/// Three constraints set this, and they pull against each other:
 ///
-/// * **Above ~42k or the fold is unreachable.** [`jack_core::dynmem::fold_limits_with_threshold`]
-///   adopts the window-percentage trigger only when it exceeds the tail cap, which resolves to
-///   `window > 40_000`; below that the window-derived budget (`window / 2`) stands, and `min`-ing
-///   the two is what keeps the tail from being larger than the trigger.
 /// * **Above ~22k or nothing is sent at all.** The system prompt, skills and tool definitions are
 ///   ~22k tokens of fixed overhead, and a request whose window cannot hold even that is refused
 ///   before it reaches the wire — a 1,000-token window fails with "fixed overhead alone exceeds the
 ///   context window" and the request under test never exists.
-///
-/// 60,000 clears both: the budget derives to ~20,000 and the tail cap to ~15,000.
-const WINDOW: &str = "60000";
+/// * **Low enough that the fixture clears the budget.** That threshold budget derives to roughly a
+///   third of the window (the §5.1 threshold is `min`-ed with the tail cap), so it has to stay well
+///   under the ~60k the rounds cost or the switch never engages.
+/// * **High enough that the CONTROL arm is not itself cut.** #838 added a last-line
+///   `fit_request_to_window`, which bounds a request that does not fit `window - max_tokens` (the
+///   reserve is `min(32_000, window / 4)`). At the original 60,000 the reserve was 15,000, so only
+///   45,000 was allowed against ~60k of history and the control — the arm whose whole contract is
+///   "sent WHOLE" — was silently folded to round 15 by the net, not by the switch under test.
+///   110,000 leaves 82,500 allowed against that same ~60k, so the net is inert here and the control
+///   really is whole, while the budget still derives far below the fixture.
+const WINDOW: &str = "110000";
 
 /// A fresh scratch directory per run.
 fn scratch(name: &str) -> PathBuf {
@@ -141,6 +145,22 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let body = read_request_body(&mut sock);
+                // #838: the judge borrows this provider's own base URL. Answered and NOT recorded —
+                // the assertions read `records.last()`, so a judge body pushed last would be taken
+                // for the model's request and carry no round markers at all. Read from the request
+                // LINE, so a prompt merely quoting `/v1/judge` is not mistaken for the judge.
+                let is_judge = body
+                    .split(|b| *b == b'\n')
+                    .next()
+                    .map(|line| String::from_utf8_lossy(line).to_string())
+                    .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
+                    .is_some_and(|path| path.contains("/v1/judge"));
+                if is_judge {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 sink.lock().expect("recording mutex").push(body);
                 let reply = text_sse("CUE-LESS-707: done.");
                 let response = format!(

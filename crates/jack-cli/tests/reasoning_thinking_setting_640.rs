@@ -95,6 +95,25 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
+                // #838: the sufficiency judge consults this stub's own base URL. Answer and do NOT
+                // record it — every assertion here reads `bodies.first()`, the run's FIRST request,
+                // and a judge body recorded first would be read as that request. It carries no
+                // `thinking` field at all (the consult is not a model turn), so the parse below
+                // would report the setting as absent no matter what the run actually sent.
+                //
+                // A judge body is JSON with a `checks` payload; a model turn carries `messages`.
+                // Read from the body, not the request line, because the cue-less pin judge posts
+                // bare and unprompted.
+                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                    let verdict = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",
+                        verdict.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 log.lock().unwrap().push(body);
                 respond(&mut sock, &sse_text("640-STAGE3-ACK"));
             });

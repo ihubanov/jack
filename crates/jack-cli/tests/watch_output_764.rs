@@ -80,10 +80,29 @@ const SILENT_SCRIPT: &str = "sleep 8";
 /// A command that prints one line and exits cleanly.
 const CLEAN_SCRIPT: &str = "sleep 1; echo 'LINK-OK-764'; exit 0";
 
+/// The stall window for every arm that is **not** grading the stall tier itself (#857).
+///
+/// A run is not as long as its hold: each `[no-tool-turn]` continuation holds another `hold_ms`, and
+/// under CI load those stretches overshoot. Measured on the build host under parallel full-suite
+/// load plus CPU oversubscription, runs of the progress arm reached 9.5-13.1 s, and its own 8 s
+/// stall then fired FIRST — the relay carried `stalled — no new output for 8s` while
+/// `judge_calls >= 1` had already proved the window was looked at and judged as progress. The arm
+/// then failed for a tier it is not grading. 30 s is far past any run these arms produce.
+const QUIET_STALL: f64 = 30.0;
+
+/// The look ceiling for every arm that is not grading the ceiling (#857).
+///
+/// The ceiling is itself a `stalled` wake, so reaching it inside the hold is the same defect. At the
+/// 0.3 s interval the old `20` and `40` bought only 6 s and 12 s of looks — both inside a 9-13 s
+/// run, and 12 s was reached by a loaded one. This buys ~60 s.
+const ROOMY_MAX: u64 = 200;
+
 /// Ordinary chatter: healthy, unremarkable, and never news. It must OUTLIVE the run's hold
 /// (`3_000` ms), or the command's exit — which is always news — would wake the lead and the arm
-/// would grade the exit tier instead of the progress tier.
-const PROGRESS_SCRIPT: &str = "sleep 1; echo 'PROGRESS-764 step 3 of 9'; sleep 20";
+/// would grade the exit tier instead of the progress tier. The tail is far past that floor on
+/// purpose (#857): a loaded run could otherwise reach the exit at 21 s and grade the exit tier by
+/// the slower route, since an exit outranks everything.
+const PROGRESS_SCRIPT: &str = "sleep 1; echo 'PROGRESS-764 step 3 of 9'; sleep 60";
 
 /// Eighteen ordinary lines over about 9 s — longer than the hold, so no exit ends the watch early
 /// and every look is caused by the interval alone.
@@ -444,8 +463,8 @@ fn an_unpredicted_error_line_wakes_needs_attention_with_no_hint() {
         ERROR_SCRIPT,
         "watch the build",
         0.3,
-        8.0,
-        20,
+        QUIET_STALL,
+        ROOMY_MAX,
         3_500,
         0.97,
     );
@@ -548,8 +567,8 @@ fn a_clean_exit_wakes_done_success_with_the_exit_code() {
         CLEAN_SCRIPT,
         "watch the linking build",
         0.3,
-        8.0,
-        20,
+        QUIET_STALL,
+        ROOMY_MAX,
         2_500,
         0.02,
     );
@@ -583,9 +602,10 @@ fn a_clean_exit_wakes_done_success_with_the_exit_code() {
 /// and judged, so "no wake" cannot pass by the watcher never running. Exactly the dispatch request
 /// and its answer are made, and neither carries a report.
 ///
-/// `max` is well above the ten looks 3 s at a 0.3 s interval produces, because the look CEILING is
-/// itself a `stalled` wake: a ceiling reached inside the hold would be graded as the progress tier
-/// but reported as news, and the arm would prove the wrong thing.
+/// The stall window and the look ceiling are both pushed out of the run's way (#857), because each
+/// is independently reported as `stalled` news: `QUIET_STALL` (30 s) is far past a run, and
+/// `ROOMY_MAX` (200 looks, ~60 s at 0.3 s) is past the ceiling. Under load a run reached 13.1 s
+/// and its own 8 s stall fired first, so the arm failed for a tier it was not grading.
 #[test]
 fn progress_lines_never_wake_the_lead() {
     let run = run_case(
@@ -593,8 +613,8 @@ fn progress_lines_never_wake_the_lead() {
         PROGRESS_SCRIPT,
         "watch the progress build",
         0.3,
-        8.0,
-        40,
+        QUIET_STALL,
+        ROOMY_MAX,
         3_000,
         0.02,
     );

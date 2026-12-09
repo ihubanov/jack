@@ -744,6 +744,13 @@ impl TurnObserver for CompanionTap {
         self.inner.tool_round_complete(messages);
     }
 
+    /// #878: forwarded, not answered here — the tap carries no hooks, so only the wrapped observer
+    /// can hold `additionalContext`. Without this forward the desk tap (layered over the hook
+    /// observer on both drivers) swallowed every drained line and the model never saw it.
+    fn take_hook_context(&self) -> Vec<String> {
+        self.inner.take_hook_context()
+    }
+
     /// Forwarded, not answered here: only the wrapped observer knows whether the transcript
     /// reaches durable storage (#277 R2), and a `false` from the tap would silently disable the
     /// mid-run release for a journaling chain.

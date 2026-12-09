@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The cap an undeclared deployment keeps — `AgentConfig::DEFAULT_MAX_TOKENS`.
@@ -81,15 +81,34 @@ impl Scripted {
         let addr = listener.local_addr().expect("scripted gateway addr");
         let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&bodies);
+        // `Arc` so the per-connection threads (which must be `'static`) can read the script while
+        // the index is only decided once the path is known.
+        let script = Arc::new(script);
         std::thread::spawn(move || {
-            for (n, stream) in listener.incoming().enumerate() {
+            let n = Arc::new(AtomicUsize::new(0));
+            for stream in listener.incoming() {
                 let Ok(mut sock) = stream else { break };
                 let seen = Arc::clone(&seen);
-                let body = script[n.min(script.len() - 1)].clone();
+                let n = Arc::clone(&n);
+                let script = Arc::clone(&script);
                 std::thread::spawn(move || {
-                    let request = read_request_body(&mut sock);
-                    if let Ok(text) = String::from_utf8(request) {
-                        seen.lock().expect("bodies").push(text);
+                    let raw = read_full_request(&mut sock);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                    // arrives here too. It must neither take a scripted turn nor be RECORDED:
+                    // `max_tokens()` parses every recorded body and asserts it carries a cap, and
+                    // a judge body carries none — that assertion is what reported the judge as a
+                    // model turn "missing max_tokens". Answer it as JSON and return early.
+                    if text.contains("/v1/judge") {
+                        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = sock.write_all(response.as_bytes());
+                        let _ = sock.flush();
+                        return;
+                    }
+                    let body =
+                        script[n.fetch_add(1, Ordering::SeqCst).min(script.len() - 1)].clone();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        seen.lock().expect("bodies").push(text[i + 4..].to_string());
                     }
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -123,8 +142,9 @@ impl Scripted {
     }
 }
 
-/// Read one whole HTTP request (head + `Content-Length` body) off the socket.
-fn read_request_body(sock: &mut TcpStream) -> Vec<u8> {
+/// Read one whole HTTP request (head + `Content-Length` body) off the socket, keeping the head so
+/// the caller can see the path — needed to spot the judge, whose body carries no `max_tokens`.
+fn read_full_request(sock: &mut TcpStream) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -136,7 +156,7 @@ fn read_request_body(sock: &mut TcpStream) -> Vec<u8> {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= sep + 4 + need {
-                return buf[sep + 4..sep + 4 + need].to_vec();
+                return buf[..sep + 4 + need].to_vec();
             }
         }
         match sock.read(&mut chunk) {

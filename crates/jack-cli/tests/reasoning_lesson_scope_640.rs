@@ -25,6 +25,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Text only a RECOVERY consultation sends (the domain's decision prompt).
@@ -117,9 +118,11 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        let served = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
+            let served = Arc::clone(&served);
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
@@ -127,6 +130,19 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
+                let consult = body.contains(DIRECTIVE_MARKER) || body.contains(DECISION_MARKER);
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too and must not take the one-shot first turn. But a RECOVERY
+                // CONSULT is also a `/v1/judge` call, and the reply below is chosen by body
+                // marker — so a consult keeps the scripted path, and only a generic judge is
+                // answered with an empty verdict here (it must still be pushed to `log`).
+                if !consult && text.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                let n = served.fetch_add(1, Ordering::SeqCst);
                 let reply = if n == 0 {
                     failing_read_turn()
                 } else if body.contains(DIRECTIVE_MARKER) {

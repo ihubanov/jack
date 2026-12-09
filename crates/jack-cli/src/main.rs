@@ -212,6 +212,10 @@ mod worktree_tools;
 // list` parse plus `git` subprocess calls, std only, so the default build stays green and the
 // contract gate can drive the binary the project actually ships rather than a feature nobody sets.
 mod worktree_gc;
+// #880: the worktree lifecycle under the one managed root — the registry, the session-end sweep
+// and `jack worktrees list`. UNCONDITIONAL like `worktree_gc` above: `git` subprocesses and
+// `std::fs` only, so the default build stays green.
+mod worktrees;
 // #604: the litter sweep — `jack gc`. UNCONDITIONAL like `worktree_gc` above, for the same reason:
 // a `git worktree list` parse, `git` subprocesses and `std::fs`, so the default build stays green.
 // It REPORTS by default and removes only with `--delete`.
@@ -245,6 +249,12 @@ mod watch_hunch;
 // #764: the session half of a watch's wake — the report deposit and the waker, in that order.
 #[cfg(feature = "live-transport")]
 mod watch_relay;
+// #868 slice 2: the session half of a converted wait — the armer the core calls when the floor
+// refuses a long sleep. An adapter over `WatchOutput`, so a conversion reuses the one wake path.
+// Gated with its two users, `turn` (the `-p` driver) and `interactive` (the TUI): a default build
+// is neither, and an ungated module is dead code there — `-D warnings` reds it.
+#[cfg(feature = "live-transport")]
+mod wait_convert;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays
@@ -1190,6 +1200,12 @@ enum TopSubcommand {
     /// Reclaim stale worktrees and scratch dirs (reports unless --delete)
     #[command(hide = true)]
     Gc(crate::gc::GcArgs),
+    // #880: `worktrees` is the VIEW of the one managed root. HIDDEN like `gc`/`worktree-gc`: it is
+    // fleet maintenance, so the pinned `--help` command list is unchanged. `list` is the only leaf
+    // so far and it is read-only.
+    /// List worktrees under the managed root
+    #[command(hide = true)]
+    Worktrees(crate::worktrees::WorktreesArgs),
     // #798 item 4: `review-queue` ACTS — the operator surface over memories the SAGE gate holds.
     // HIDDEN like `gc`/`sage`/`herdr`: it is the headless twin of the TUI's `/review-queue` slash
     // command, so the pinned `--help` command list is unchanged. Its `rejudge` leaf re-asks the
@@ -1386,6 +1402,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #604: `gc` is Jack's OWN command and it ACTS — `run()` handles it before this is
             // ever called. Reaching here means the dispatch order regressed.
             unreachable!("`gc` acts; refused_reason is never called with TopSubcommand::Gc")
+        }
+        TopSubcommand::Worktrees(_) => {
+            // #880: `worktrees` is Jack's OWN command and it ACTS — `run()` handles it before this
+            // is ever called. Reaching here means the dispatch order regressed.
+            unreachable!("`worktrees` acts; refused_reason is never called with TopSubcommand::Worktrees")
         }
         TopSubcommand::ReviewQueue(_) => {
             // #798 item 4: `review-queue` is Jack's OWN command and it ACTS — `run()` handles it
@@ -1788,6 +1809,11 @@ async fn run(cli: Cli) -> ExitCode {
     // and removes only with `--delete`, so an unqualified call is read-only by construction.
     if let Some(TopSubcommand::Gc(args)) = &cli.command {
         return gc::run(args);
+    }
+    // #880: the managed root, and the `git worktree add` guard's own answer for a path. Below the
+    // plugin-dir guard with every other acting arm (#280); read-only.
+    if let Some(TopSubcommand::Worktrees(args)) = &cli.command {
+        return worktrees::run(args);
     }
     // #798 item 4: `review-queue` ACTS — the held-memory operator surface. Below the plugin-dir
     // guard like every acting arm (#280) and before the bucket-D block, which would otherwise print

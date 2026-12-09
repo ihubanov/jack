@@ -97,7 +97,7 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         &mut cache,
     );
     let (prefix, tail) = match out1 {
-        FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+        FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail),
         other => panic!("first fold should fold, got {other:?}"),
     };
     assert_eq!(prefix, attachment1);
@@ -183,7 +183,7 @@ fn sub_agent_thread_folds_under_its_own_key_on_real_messages() {
         &mut cache,
     );
     let (prefix, tail) = match out {
-        FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+        FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail),
         other => panic!("a sub-agent thread must fold, got {other:?}"),
     };
     assert_eq!(prefix, assistant_text("sub-prefix"));

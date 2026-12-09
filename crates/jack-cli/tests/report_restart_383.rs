@@ -155,6 +155,27 @@ fn serve_gateway(
                     .ok()
                     .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
                     .unwrap_or_default();
+                // #838: the sufficiency judge consults this stub's own base URL, and
+                // `JACK_VERIFY_GATE=0` does not stop the consult — only the verdict's effect.
+                // Answer it and leave the log untouched, for the same reason `GET /v1/models` is
+                // excused above: the routes below are chosen by the recorded row's INDEX, so a
+                // judge body recorded as a row shifts `fail_relay_at` onto the consult and leaves
+                // `rows[0]` (what the resume arm asserts on) as the consult rather than the model's
+                // first request.
+                //
+                // A judge body is JSON with a `checks` payload and no `model`; a model turn is SSE
+                // carrying `messages`. Read from the body, not the request line, because the
+                // cue-less pin judge posts bare and unprompted.
+                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                    let verdict = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",
+                        verdict.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 if model == child_model {
                     // The delay is the point: the child must finish AFTER the dispatch turn, so
                     // its report can only be folded by the relay turn.

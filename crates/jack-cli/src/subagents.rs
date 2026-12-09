@@ -1141,10 +1141,19 @@ impl Worktree {
         if !probe.status.success() {
             return Err(format!("{} is not a git repository", repo.display()));
         }
-        let root = repo.join(".jack").join("worktrees");
+        // #880: one managed root, NOT `<repo>/.jack/worktrees` — a checkout inside the project tree
+        // both pollutes it and hides from `jack worktrees`. The root is per-REPOSITORY under the
+        // machine-wide managed root, so two projects' checkouts are never siblings and a name
+        // collision between them cannot happen.
+        let root = jack_config::worktree::repo_root(
+            &jack_config::worktree::worktree_root_from_env(),
+            repo,
+        );
         std::fs::create_dir_all(&root)
             .map_err(|err| format!("could not create {}: {err}", root.display()))?;
-        let path = root.join(agent_id);
+        let path = root.join(jack_config::worktree::slug_for(std::path::Path::new(
+            agent_id,
+        )));
         // The agent id is per-process; the pid keeps two sessions' branches from colliding.
         let branch = format!("jack-wt-{}-{agent_id}", std::process::id());
         let out = std::process::Command::new("git")
@@ -1160,6 +1169,11 @@ impl Worktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        // #880: remembered so the session end can re-examine it. A child's own `Drop` removes a
+        // checkout whose work exists nowhere else, but a stopped child — and anything a
+        // model-issued `git worktree add` made — outlives its maker, and that is where the
+        // accumulated worktrees came from.
+        crate::worktrees::register(repo, &root, &path, &branch);
         Ok(Self {
             repo: repo.to_path_buf(),
             path,
@@ -1535,7 +1549,10 @@ pub fn agent_tool_runner(
     let pool_execute: jack_core::graph_workers::GraphExecute = {
         let shared = Arc::clone(&shared);
         Arc::new(
-            move |id: &str, prompt: &str, declared: Option<Vec<String>>| {
+            move |id: &str,
+                  prompt: &str,
+                  declared: Option<Vec<String>>,
+                  isolation: Option<jack_core::Isolation>| {
                 let spec = jack_core::SubagentSpec {
                     description: format!("graph subtask {id}"),
                     prompt: prompt.to_string(),
@@ -1545,7 +1562,10 @@ pub fn agent_tool_runner(
                     name: None,
                     team_name: None,
                     mode: None,
-                    isolation: None,
+                    // #880: the pool widened the round because this subtask claimed a checkout, so
+                    // honour the claim — otherwise each worker lands in the session's one checkout
+                    // and the isolation the schedule was bought for never happens.
+                    isolation,
                     // #609 (3): the node's own claim rides into the child, which is where the
                     // enforcement can actually see the paths a write names.
                     write_set: declared,
@@ -3682,7 +3702,10 @@ mod tests {
             a.display()
         );
         assert!(
-            a.starts_with(repo.join(".jack").join("worktrees")),
+            a.starts_with(jack_config::worktree::repo_root(
+                &jack_config::worktree::worktree_root_from_env(),
+                &repo
+            )),
             "the child checkout is not a worktree of the session repo: {}",
             a.display()
         );

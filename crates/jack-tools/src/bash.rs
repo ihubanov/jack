@@ -501,6 +501,37 @@ struct LastPoll {
     output: String,
 }
 
+/// #880: the refusal for a `git worktree add` that would land outside the managed root, or `None`
+/// when the command is fine (or is not a worktree add at all).
+///
+/// The rule is the operator's — *make it not create them in the first place* — so the checkout is
+/// stopped BEFORE the shell runs, while the exact path it belongs at is still in hand to say. A
+/// silent rewrite was the alternative and was rejected by the issue: the model only learns where
+/// the root is if it is told, and a quiet substitution leaves the scattered habit intact.
+///
+/// Deliberately a lexical guard on the call seam, not a shell parser — the same posture as the
+/// `--debug` sink guard above. An unparsed `worktree add` falls through rather than being rewritten
+/// into something wrong.
+fn worktree_root_refusal(command: &str, cwd: &Path) -> Option<String> {
+    // #880 A: the repository TOP-LEVEL — from the command's `-C` when it gives one, else from the
+    // cwd — not the cwd itself. A session sitting in a subdirectory, or pointing at another checkout
+    // with `-C`, must still land on `<root>/<repo>/<slug>` and not `<root>/<subdir>/<slug>`.
+    let anchor = jack_config::worktree::anchor_dir(command, cwd);
+    let root =
+        jack_config::worktree::repo_root(&jack_config::worktree::worktree_root_from_env(), &anchor);
+    match jack_config::worktree::guard(command, cwd, &root) {
+        jack_config::worktree::Verdict::NotWorktreeAdd
+        | jack_config::worktree::Verdict::AlreadyUnderRoot => None,
+        jack_config::worktree::Verdict::Refused { path, suggested } => Some(format!(
+            "<tool_use_error>Bash: `git worktree add` is refused — worktrees live under one managed \
+             root, and this one would land outside it (#880). Create it at {path} instead:\n\n    \
+             {suggested}\n\nThe root is {root} (override with JACK_WORKTREE_ROOT).</tool_use_error>",
+            path = path.display(),
+            root = root.display(),
+        )),
+    }
+}
+
 /// #816: the comparison key for "the same poll". Whitespace runs collapse to one space — the fleet
 /// examples differ only in that, and a command whose words are identical is the same poll.
 fn poll_shape(command: &str) -> String {
@@ -825,6 +856,11 @@ impl Tool for Bash {
         // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
         // log tamper-proof. A command that merely READS the sink is untouched.
         if let Some(refusal) = crate::debug_sink::bash_refusal_for(command) {
+            return Outcome::error(refusal);
+        }
+        // #880: one managed worktree root. Checked here, beside the sink guard and before the
+        // spawn, so a scattered checkout never gets created in the first place.
+        if let Some(refusal) = worktree_root_refusal(command, &ctx.cwd) {
             return Outcome::error(refusal);
         }
         let timeout_ms = input
@@ -3379,6 +3415,73 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert!(!target.exists(), "the refused command still ran");
+    }
+
+    /// The root both #880 tests below pin. One value for both, so their `set_var` calls cannot
+    /// race each other in the shared test process.
+    fn guard_root() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("jack-880-bash-{}", std::process::id()));
+        std::env::set_var(jack_config::worktree::WORKTREE_ROOT_KEYS[0], &root);
+        root
+    }
+
+    /// Where the guard actually wants the checkout: the root is per-REPOSITORY, and `ctx()` runs in
+    /// the temp dir, so the refusal adds that repo level. Computed the same way the guard does so
+    /// the assertion cannot drift from it.
+    fn expected_under_root(root: &std::path::Path, slug: &str) -> std::path::PathBuf {
+        jack_config::worktree::repo_root(root, &std::env::temp_dir()).join(slug)
+    }
+
+    /// #880: the guard is wired into `Bash::call`, not merely tested as a pure rule. A `worktree
+    /// add` outside the managed root is refused BEFORE the shell runs, and the refusal names the
+    /// path under the root. The root is pinned through `JACK_WORKTREE_ROOT` so the assertion does
+    /// not depend on where this machine keeps its home.
+    #[tokio::test]
+    async fn a_worktree_add_outside_the_managed_root_is_refused_before_it_runs() {
+        let root = guard_root();
+
+        let out = Bash::new()
+            .call(
+                json!({ "command": "git worktree add ../scattered-wt" }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#880"), "{message}");
+                // The refusal must be actionable: the exact path under the root, ready to re-run.
+                let expected = expected_under_root(&root, "scattered-wt");
+                assert!(
+                    message.contains(&expected.display().to_string()),
+                    "the refusal must name {expected:?}: {message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// #880: a command already under the root runs untouched, and anything that is not a
+    /// `worktree add` is not the guard's business.
+    #[tokio::test]
+    async fn a_worktree_add_under_the_root_and_other_commands_are_not_refused() {
+        let root = guard_root();
+        let inside = expected_under_root(&root, "inside");
+
+        for command in [
+            format!("git worktree add {}", inside.display()),
+            "echo hello".to_string(),
+            "git worktree list".to_string(),
+        ] {
+            let out = Bash::new()
+                .call(json!({ "command": command }), &ctx())
+                .await;
+            assert!(
+                !matches!(&out, Outcome::Error { message } if message.contains("#880")),
+                "{command} was refused: {out:?}"
+            );
+        }
     }
 
     #[tokio::test]

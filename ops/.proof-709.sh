@@ -10,7 +10,7 @@
 #
 # e_machine values are DECIMAL in this file; mkelf takes HEX. x86_64 = 62 = 0x3e, aarch64 = 183 = 0xb7.
 set -uo pipefail
-W=/media/data/fun-noSync/tools/jack-wt/709-build-arch
+W=$(cd "$(dirname "$0")/.." && pwd)   # the checkout this copy of the proof lives in
 T=$(mktemp -d "${W}/.proof.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
@@ -46,7 +46,21 @@ scene() {  # scene <triple> <stage-dir> <interp> [path-prefix] [simulate-host-ar
         echo \"qemu=\${PY_EXEC_QEMU:-}\"" 2>&1
 }
 
-BASE=/usr/bin/python3.11   # a genuine x86_64 ELF to clone and re-label
+# shellcheck disable=SC1091
+. "$W/scripts/py-run-mode.sh"
+
+# A genuine x86_64 ELF to clone and re-label. Any ELF of THIS arch will do, so resolve one rather
+# than pinning a path only this laptop has: the running `python3` first, then the usual locations.
+# `BASE` may be set by the caller — an aarch64 host (the Jetson) still has to prove an x86_64
+# artifact, and its own python3 is the wrong arch.
+if [ -z "${BASE:-}" ]; then
+    for cand in "$(command -v python3 2>/dev/null)" /usr/bin/python3.11 /usr/bin/python3 /bin/ls; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        [ "$(pymode_elf_emachine "$cand" 2>/dev/null)" = 62 ] && { BASE=$cand; break; }
+    done
+fi
+[ -n "${BASE:-}" ] && [ -x "$BASE" ] ||
+    { echo "FATAL: no x86_64 ELF on this host to clone as a fixture (set BASE=)" >&2; exit 1; }
 mkelf() {  # mkelf <path> <emachine-hex> — real ELF, chosen e_machine (LE u16 at offset 18)
     cp "$BASE" "$1"
     python3 - "$1" "$2" <<'PY'
@@ -59,9 +73,6 @@ open(p, 'wb').write(b)
 PY
     chmod +x "$1"
 }
-
-# shellcheck disable=SC1091
-. "$W/scripts/py-run-mode.sh"
 
 echo "== host =="
 echo "uname -m (real)      = $(uname -m)"
@@ -110,7 +121,9 @@ out=$(TRIPLE=x86_64-unknown-linux-musl bash -c "
     pymode_run '$T/x86' -c 'import sys;print(\"EXEC=\"+sys.executable)'" 2>&1)
 ck "the run happened under inspection" "mode=inspect" "$out"
 ck "and it was NOT the staged file that ran" "EXEC=/" "$out"
-ck "specifically, not the staged path" "mode=inspect EXEC=/home" "$out"
+# The stand-in is whichever host python the mode resolved, so compare against THAT rather than
+# the laptop's `/home/...` path — the runner's is /usr/local/bin or /usr/bin.
+ck "specifically, not the staged path" "mode=inspect EXEC=$(pymode_host_python 2>/dev/null)" "$out"
 
 echo
 echo "== B4 an installed qemu for the target is PREFERRED over inspection, and is explicit =="
@@ -170,7 +183,21 @@ ck "the note now marks start-up UNVERIFIED" "UNVERIFIED" "$out"
 echo
 echo "== B8 no fake pass: a witness the host python cannot produce fails loudly =="
 mkdir -p "$T/oldpath"
-ln -sf /bin/bash "$T/oldpath/bash"; ln -sf /usr/bin/od "$T/oldpath/od"; ln -sf /usr/bin/python3.10 "$T/oldpath/python3"
+ln -sf /bin/bash "$T/oldpath/bash"; ln -sf /usr/bin/od "$T/oldpath/od"
+# A 3.10-STAND-IN rather than a link to /usr/bin/python3.10: the runner image installs only
+# `python3` (3.11.2 on bookworm), so a link to the exact 3.10 path dangles there — `command -v`
+# then finds no python3 at all and the "lists what IS present" case fails for want of a file
+# the case is not about. The stub answers the two shapes the resolver uses: the tomllib probe
+# (unavailable on 3.10) and --version. The 3.10-host condition is thereby simulated exactly.
+cat > "$T/oldpath/python3" <<'STUB'
+#!/bin/bash
+case "${1:-}" in
+  -c) case "${2:-}" in *tomllib*) exit 1 ;; *) exit 0 ;; esac ;;
+  --version) echo "Python 3.10.12" ;;
+esac
+exit 0
+STUB
+chmod +x "$T/oldpath/python3"
 out=$(PATH="$T/oldpath" TRIPLE=x86_64-unknown-linux-musl bash -c "
     . '$W/scripts/py-run-mode.sh'; pymode_host_arch() { echo aarch64; }
     pymode_setup '$T/x86' '$T'; echo rc=\$?" 2>&1)

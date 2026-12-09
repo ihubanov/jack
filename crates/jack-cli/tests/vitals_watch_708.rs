@@ -22,6 +22,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -167,10 +168,20 @@ fn recall_gateway() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind model gateway");
     let addr = listener.local_addr().expect("model gateway addr");
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        let round = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
+            let round = Arc::clone(&round);
             std::thread::spawn(move || {
-                let _ = read_full_request(&mut sock);
+                let raw = read_full_request(&mut sock);
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. `n` is handed to `recall_sse`, so a judge taking round 0
+                // would shift every recall round's content by one. Answer it as JSON, no round.
+                if String::from_utf8_lossy(&raw).contains("/v1/judge") {
+                    respond(&mut sock, "200 OK", "application/json", "{}");
+                    return;
+                }
+                let n = round.fetch_add(1, Ordering::SeqCst);
                 let body = if n < RECALL_ROUNDS {
                     recall_sse(n)
                 } else {

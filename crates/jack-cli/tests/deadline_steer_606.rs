@@ -172,7 +172,16 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
             let n = Arc::clone(&n);
             let bodies = Arc::clone(&bodies_srv);
             std::thread::spawn(move || {
-                let (method, body) = read_request(&mut sock);
+                let (method, path, body) = read_request(&mut sock);
+                // #838: the judge borrows this arm's own base URL. Answered here and NOT counted,
+                // for the same reason a `GET` is: the script is indexed by model-call number, and a
+                // judge call that took an index would fire every arm's fire point one turn early.
+                if path.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 // A `GET` is not a model call. It is answered and NOT counted: the script is
                 // indexed by model-call number, so letting a probe consume an index would shift
                 // every arm's turns and make the graded turn numbers wrong in a way that still
@@ -233,7 +242,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// arm's scripted turn numbers. The body is returned alone — not the head — because the marker
 /// this file grades rides in the JSON message list, and a head coincidence would make that
 /// indistinguishable from the fold.
-fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+fn read_request(sock: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -244,6 +253,13 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
                 .next()
                 .unwrap_or_default()
                 .to_ascii_uppercase();
+            // #838: the path, so a `POST /v1/judge` is distinguishable from `POST /v1/messages`.
+            // Without it the judge is answered from the script and consumes an index.
+            let path = head
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
             let need = head
                 .to_ascii_lowercase()
                 .lines()
@@ -251,11 +267,11 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= sep + 4 + need {
-                return (method, buf[sep + 4..sep + 4 + need].to_vec());
+                return (method, path, buf[sep + 4..sep + 4 + need].to_vec());
             }
         }
         match sock.read(&mut chunk) {
-            Ok(0) | Err(_) => return (String::new(), Vec::new()),
+            Ok(0) | Err(_) => return (String::new(), String::new(), Vec::new()),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }

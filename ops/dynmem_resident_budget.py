@@ -246,6 +246,22 @@ def serve(stub: Stub):
             length = int(self.headers.get("Content-Length") or 0)
             if length:
                 self.rfile.read(length)
+            # The judge rides the session's own base URL, so its `POST /v1/judge` lands here too.
+            # It must NOT take a `next_response()` slot: that index counts two model calls per
+            # prompt, so a judge call would shift the ToolUse/text pairing for every later turn and
+            # the arm would stop writing at all (measured: a flat `pre=0 post=0` on every turn,
+            # against 4.8 MB per turn when the judge is not in the way). Answer it as JSON with no
+            # `results` — no verdict, so the caller fails open — and leave the index alone.
+            if self.path.rstrip("/").endswith("/v1/judge"):
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
             body = stub.next_response()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

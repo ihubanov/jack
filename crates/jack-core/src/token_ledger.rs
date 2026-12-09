@@ -84,7 +84,14 @@ impl SentSplit {
 /// is a `Vec<Message>` the items are rendered text, and "recall" versus "decisions" would have to be
 /// re-parsed out of the renderer's tags. Pricing from the items is the only reading that is about
 /// the source rather than about the rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// #834: it is also the carrier for the **request shape** a degenerate reply is logged against. The
+/// measured defect was a reply that looped, and the operator could not tell from the one line the
+/// incident left whether the request had been folded at all, how big it was, or what the tail held
+/// — so the fields below are stamped by the fold and by the request builder, and read by
+/// `degenerate-reply` when a reply is unusable. Every one of them is bounded: the preview is
+/// truncated, so the record cannot grow with the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapeFacts {
     /// Tokens of the transcript-tier items.
     pub recall: u64,
@@ -94,7 +101,32 @@ pub struct ShapeFacts {
     pub path: &'static str,
     /// Whether this request was fold-shaped.
     pub folded: bool,
+    /// Estimated tokens of the request **as shaped**, or `0` when the request was never built (the
+    /// fold ran and the call failed before assembly).
+    pub request_tokens: u64,
+    /// Content blocks in the request as shaped, or `0` when it was never built.
+    pub request_blocks: u64,
+    /// Which fold arm this request took: `folded` / `continued` / `none-cue-bound` / `unfolded`.
+    /// A closed vocabulary, like [`Self::path`], so a log reader can count arms.
+    pub fold_outcome: &'static str,
+    /// Items the fold dropped as **repeated tool-result payloads** (#834).
+    pub fold_deduped: u64,
+    /// Items the fold dropped to the tail's token cap.
+    pub fold_trimmed: u64,
+    /// Items in the tail the fold kept verbatim.
+    pub tail_items: u64,
+    /// A bounded preview of the tail's last text — enough to recognise a repeat loop, short enough
+    /// to read on one log line.
+    pub tail_preview: String,
+    /// #834: this request was built as a **degenerate retry**, with the fold tightened and the
+    /// sampling changed. Stamped so both the wire options and the log line can read the decision
+    /// from one place instead of re-deriving it.
+    pub tightened: bool,
 }
+
+/// How much of the tail's last text the record keeps. A repeat loop is recognisable from a few
+/// dozen characters; the whole block would be a page of log per degenerate reply.
+pub const TAIL_PREVIEW_CHARS: usize = 160;
 
 impl Default for ShapeFacts {
     /// No memory block was built: zero tokens, and `none` rather than an empty string — the field
@@ -105,8 +137,66 @@ impl Default for ShapeFacts {
             decisions: 0,
             path: "none",
             folded: false,
+            request_tokens: 0,
+            request_blocks: 0,
+            fold_outcome: "unfolded",
+            fold_deduped: 0,
+            fold_trimmed: 0,
+            tail_items: 0,
+            tail_preview: String::new(),
+            tightened: false,
         }
     }
+}
+
+/// How much tighter a **degenerate retry** folds: the tail cap and the engage budget are cut to
+/// this fraction of the session's. A quarter is the smallest change that reliably moves the
+/// request off the shape that looped without starving the retry — halving leaves a repeat loop
+/// carrying near-instance-sized rounds, and a cap much below a quarter starts evicting the round
+/// the model is actually working on.
+pub const RETRY_TIGHTEN_DIVISOR: usize = 4;
+
+/// The limits a **degenerate retry** uses for its request, or `None` when no tighter request is
+/// possible (#834).
+///
+/// The point of the retry changing its input is that the operator never has to reach for a manual
+/// compact or a fresh session: when a reply came back degenerate, re-asking the *same* request is
+/// most likely to reproduce it, so both the engage budget and the tail cap are cut. Everything is
+/// floored at **1** so a small model window cannot resolve a limit to `0`, which would disable the
+/// trim it was tightening.
+#[must_use]
+pub fn tightened_limits(limits: jack_dynmem::FoldLimits) -> Option<jack_dynmem::FoldLimits> {
+    let budget = (limits.budget / RETRY_TIGHTEN_DIVISOR).max(1);
+    let tail_token_cap = (limits.tail_token_cap / RETRY_TIGHTEN_DIVISOR).max(1);
+    let tail_count = (limits.tail_count / RETRY_TIGHTEN_DIVISOR).max(1);
+    (budget != limits.budget || tail_token_cap != limits.tail_token_cap).then_some(
+        jack_dynmem::FoldLimits {
+            budget,
+            tail_count,
+            tail_token_cap,
+        },
+    )
+}
+
+/// The temperature a **degenerate retry** samples at, in tenths (`6` = `0.6`).
+///
+/// Chosen to be plainly hotter than the session's default without tipping into incoherence: a
+/// repeat loop is a low-entropy failure, and a small lift is what breaks the tie back to the same
+/// tokens. It rides `CallOptions::temperature_tenths`, so it is a per-call override and the
+/// session's own `JACK_TEMPERATURE` stands on every other call.
+pub const RETRY_TEMPERATURE_TENTHS: u32 = 6;
+
+/// The tail's last text, cut to [`TAIL_PREVIEW_CHARS`] on a char boundary.
+///
+/// A repeat loop is recognisable from its opening words, and one line per degenerate reply is the
+/// whole budget — so this is a bounded prefix of the newest text block, not the block.
+#[must_use]
+pub fn tail_preview<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let last = texts
+        .filter(|text| !text.trim().is_empty())
+        .last()
+        .unwrap_or("");
+    last.trim().chars().take(TAIL_PREVIEW_CHARS).collect()
 }
 
 /// The sent half of one request, snapshotted before dispatch and carried to the write.

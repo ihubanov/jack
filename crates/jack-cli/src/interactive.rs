@@ -63,7 +63,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
-    Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
+    Agent, AgentConfig, MutexExt, NotificationChannel, ToolOutput, ToolRunner, TurnObserver,
+    TurnOutcome,
 };
 use jack_perm::{
     BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext, PermissionEngine,
@@ -499,7 +500,9 @@ async fn settle_relay_burst(
 /// prompt, or a batch that contains a `/slash` or `!shell` line, takes only the oldest: a command
 /// must reach the submit-site intercept on its own, exactly as before, so it is never welded into a
 /// model brief. `None` when nothing is queued.
-fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
+fn take_queued_turn(
+    queued: &jack_core::PromptQueue,
+) -> Option<(String, Vec<jack_core::QueuedPrompt>)> {
     let pending = queued.peek();
     let is_plain = |prompt: &jack_core::QueuedPrompt| {
         !matches!(
@@ -508,10 +511,15 @@ fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
         )
     };
     if pending.len() > 1 && pending.iter().all(is_plain) {
-        let texts: Vec<String> = queued.take_all().into_iter().map(|p| p.text).collect();
-        Some(jack_core::coalesce_user_prompts(&texts))
+        let taken = queued.take_all();
+        let texts: Vec<String> = taken.iter().map(|p| p.text.clone()).collect();
+        Some((jack_core::coalesce_user_prompts(&texts), taken))
     } else {
-        queued.take_one().map(|prompt| prompt.text)
+        // #891: the taken prompt comes back whole, not just its text — the turn start needs its
+        // `seq` to turn the pending row it already drew into the real user row.
+        queued
+            .take_one()
+            .map(|prompt| (prompt.text.clone(), vec![prompt]))
     }
 }
 
@@ -1842,10 +1850,21 @@ pub async fn run_interactive(
         }),
         Some(Arc::new(move || watch_wake.notify_one())),
     ));
-    set.register(Arc::new(jack_tools::WatchOutputTool::new(
-        watch_registry,
+    // #868 slice 2: the same tool twice — into the set for the model, and as the armer a refused
+    // wait is converted through. The armer calls it, so a conversion gets the panel row, the wake
+    // and every cap this registration already set up.
+    // Cloned for the tool: the armer keeps the registry itself, so the handle must outlive the
+    // move into `new`.
+    let watch_tool: Arc<dyn jack_tools::Tool> = Arc::new(jack_tools::WatchOutputTool::new(
+        watch_registry.clone(),
         watch_judge.clone(),
-    )));
+    ));
+    set.register(Arc::clone(&watch_tool));
+    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
+        Arc::clone(&watch_tool),
+        watch_registry,
+        cwd.clone(),
+    ));
     // #502: the `Skill` tool — the prompt carries a catalog of names + descriptions only, so the
     // body is loaded on demand. Registered before the `--disallowed-tools` removal below, so a
     // session that removes `Skill` still loses it (#348 ordering rule).
@@ -3186,6 +3205,9 @@ pub async fn run_interactive(
     // Cloned, not moved: the turn boundary re-advertises into this same binding when a node comes
     // up (#885), and `with_tools` takes ownership.
     .with_tools(tools.clone(), runner)
+    // #868 slice 2: the armer a refused wait is converted through — this call AND the
+    // `JACK_WAIT_CONVERT` switch, as with every arm on this chain.
+    .with_wait_armer(wait_armer)
     // §7 (#305): the live session's advertised set is chosen per turn — semantic shortlist →
     // judge gate — and ages between turns so a tool that stopped being relevant drops out.
     // Cloned: the turn boundary widens this same selector when a node comes up (#885), and
@@ -3547,11 +3569,12 @@ pub async fn run_interactive(
     let _peer_guard = peer.clone().map(PeerCleanup);
     if let Some(peer) = peer.as_ref() {
         // The outbound identity `SendMessage to:"uds:…"` uses: this session's reported name and
-        // its own reply socket.
-        let _ = peer_identity.set(crate::peer::PeerIdentity {
-            name: crate::turn::peer_name(&cwd, &plan.id, name),
-            socket_path: peer.socket_path().to_path_buf(),
-        });
+        // its own reply socket. `active_session_changed` below re-points the NAME at whatever the
+        // session is actually called (#841), so the wire follows a `/rename` or a switch.
+        let _ = peer_identity.set(crate::peer::PeerIdentity::new(
+            crate::turn::peer_name(&cwd, &plan.id, name),
+            peer.socket_path().to_path_buf(),
+        ));
     }
 
     // #737/#761: which session this window is -- `<name> · <short id>`, on the header and (in its
@@ -3562,6 +3585,7 @@ pub async fn run_interactive(
     active_session_changed(
         &*ui,
         peer.as_ref(),
+        Some(&peer_identity),
         name,
         session.as_ref(),
         &plan.id,
@@ -3768,7 +3792,11 @@ pub async fn run_interactive(
         // user is idle); while the user is typing the report stays queued in `reports_inbox` and
         // is delivered after their turn ends. Nothing is ever lost, and a relay never overtakes
         // the user's own turn.
-        let (event, autonomous) = if let Some(text) = take_queued_turn(&queued_prompts) {
+        // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
+        // promote rather than draw afresh. Empty for every other kind of turn.
+        let mut promote_seqs: Vec<u64> = Vec::new();
+        let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
+            promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
                 InputEvent::Submit {
                     text,
@@ -4463,6 +4491,7 @@ pub async fn run_interactive(
                                                 active_session_changed(
                                                     &*ui,
                                                     peer.as_ref(),
+                                                    Some(&peer_identity),
                                                     None,
                                                     session.as_ref(),
                                                     &plan.id,
@@ -4652,6 +4681,7 @@ pub async fn run_interactive(
                                                     active_session_changed(
                                                         &*ui,
                                                         peer.as_ref(),
+                                                        Some(&peer_identity),
                                                         Some(arg),
                                                         Some(session),
                                                         &plan.id,
@@ -4753,17 +4783,48 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
+                // #891: these prompts were taken off the queue, so their pending rows are already
+                // on the pane — from a submit the previous turn never got to peek. Turn them solid
+                // now rather than letting the `UserTurn` below draw a second copy. A coalesced
+                // burst keeps ONE solid row: the folded-away ones are marked `(merged)` because
+                // they did reach the model, just not on a row of their own.
+                let promoted = !promote_seqs.is_empty();
+                if promoted {
+                    let last = promote_seqs.pop();
+                    for seq in promote_seqs.drain(..) {
+                        ui.emit(UiEvent::QueuedDropped {
+                            turn,
+                            seq,
+                            merged: true,
+                        })
+                        .await;
+                    }
+                    if let Some(seq) = last {
+                        ui.emit(UiEvent::QueuedDelivered {
+                            turn,
+                            seq,
+                            text: text.clone(),
+                        })
+                        .await;
+                    }
+                }
                 if !autonomous && !peer_is_wake {
                     // #718: show the operator what they SAW. A large paste was echoed to the
                     // transcript as its expanded blob (~100 wrapped rows for 8 kB), which scrolled
                     // the turn's own attribution row off the viewport; the compact placeholder is
                     // what belongs on screen. The history below keeps the full text.
-                    let shown = if display.trim().is_empty() {
-                        text.clone()
-                    } else {
-                        display.clone()
-                    };
-                    ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                    //
+                    // #891: a promoted turn already has its row (the pending one, now solid), so
+                    // only the DRAW is skipped — the history push, the session record and the goal
+                    // seed below must still run, exactly as they did for a queued turn before.
+                    if !promoted {
+                        let shown = if display.trim().is_empty() {
+                            text.clone()
+                        } else {
+                            display.clone()
+                        };
+                        ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                    }
                     // #740: the prompt's text first, then one real image block per attachment —
                     // the model must RECEIVE the picture, not a `[Image #N]` description of one.
                     // The label stays in the text so the operator's own turn reads as they wrote
@@ -4794,6 +4855,7 @@ pub async fn run_interactive(
                     active_session_changed(
                         &*ui,
                         peer.as_ref(),
+                        Some(&peer_identity),
                         name,
                         session.as_ref(),
                         &plan.id,
@@ -4960,7 +5022,22 @@ pub async fn run_interactive(
                     ),
                 };
                 let turn_agent = Arc::clone(&agent);
-                let turn_history = history.clone();
+                let mut turn_history = history.clone();
+                // #878 review: this driver built a hook adapter but nothing ever drained its
+                // `additionalContext`, so on the TUI path the text was queued and dropped.
+                // `SessionStart`/`UserPromptSubmit` have already fired inside `begin_turn`, so the
+                // opening context is waiting; drained here, before the model's first call and after
+                // the operator's prompt. Meta, so hook context never reads as the operator's words.
+                turn_history.extend(
+                    observer
+                        .take_hook_context()
+                        .into_iter()
+                        .map(|text| Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text { text }],
+                            is_meta: true,
+                        }),
+                );
                 std::thread::spawn(move || {
                     let result = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -5263,13 +5340,23 @@ pub async fn run_interactive(
                             // so a mid-turn submit looked exactly like a lost message (dogfood:
                             // #379 saw no queued indicator and the text never reached the model).
                             //
-                            // The note deliberately does NOT echo the prompt: the text gets its own
-                            // user row when it lands, and #332's acceptance row pins that the steer
-                            // appears in the transcript exactly ONCE (`accept_332_…`,
-                            // tests/tui_pty.rs). Echoing would count twice without adding a fact.
+                            // #891: the note stays, but it is no longer the only evidence — the
+                            // prompt itself is drawn at once as a dimmed pending row and turned
+                            // solid IN PLACE when the model receives it, so the text bounces once
+                            // on the grid (#332) and never twice. That in-place rewrite is why the
+                            // note itself still does not echo the prompt: a second copy would be a
+                            // row to keep in step with the first.
                             Some(InputEvent::Submit { text, .. }) => {
                                 if !text.trim().is_empty() {
-                                    queued_prompts.enqueue(jack_core::QueuedPrompt::new(text));
+                                    let prompt = jack_core::QueuedPrompt::new(text.clone());
+                                    let seq = prompt.seq();
+                                    queued_prompts.enqueue(prompt);
+                                    ui.emit(jack_tui::UiEvent::QueuedPending {
+                                        turn,
+                                        seq,
+                                        text,
+                                    })
+                                    .await;
                                     ui.emit(jack_tui::UiEvent::Notice {
                                         level: jack_tui::NoticeLevel::Info,
                                         message: "queued — the model sees it at the next tool \
@@ -5385,6 +5472,17 @@ pub async fn run_interactive(
                         // have gone down with it (the history above is re-read from disk), so it
                         // must not be treated as delivered — it stays queued and gets its own turn.
                         queued_prompts.clear_delivered();
+                        // #891: this turn was torn down, so anything it had not yet folded in is
+                        // not going to arrive. Mark those rows rather than letting the text vanish
+                        // and leave the operator unsure whether it went.
+                        for prompt in queued_prompts.peek() {
+                            ui.emit(UiEvent::QueuedDropped {
+                                turn,
+                                seq: prompt.seq(),
+                                merged: false,
+                            })
+                            .await;
+                        }
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock_ok();
                             match session.history() {
@@ -5731,6 +5829,7 @@ pub async fn run_interactive(
                                 active_session_changed(
                                     &*ui,
                                     peer.as_ref(),
+                                    Some(&peer_identity),
                                     None,
                                     session.as_ref(),
                                     &plan.id,
@@ -5953,6 +6052,30 @@ pub async fn run_interactive(
     // #725: the empty-stream counts at the interactive session's exit. The other two drivers write
     // the same line, so a lane stalled in the TUI leaves the same evidence as one stalled in `-p`.
     jack_core::empty_stream::emit_session_exit(agent.empty_stream_stats());
+    // #880 item 4: the session-end sweep of what THIS session created. A child's own `Drop` already
+    // removes a checkout whose work exists nowhere else, but a stopped child and anything a
+    // model-issued `git worktree add` made outlive their maker. Clean AND merged goes; everything
+    // else is kept and named once, because a kept checkout nobody is told about is litter nobody
+    // can find. Fail-soft: the sweep runs through the session's own root and a git that may be
+    // absent, and no housekeeping may turn a finished session into a failed one.
+    // #880 A: the repository TOP-LEVEL, not the cwd — the guard creates under the top-level's slug,
+    // so the sweep has to look there or a subdirectory session leaves its own checkouts unswept.
+    // The anchor is also the repo every `git -C` below runs in, which is what makes this correct
+    // when the session itself sat in a subdirectory.
+    let sweep_anchor = jack_config::worktree::anchor_dir("", &cwd);
+    let sweep_root = jack_config::worktree::repo_root(
+        &jack_config::worktree::worktree_root_from_env(),
+        &sweep_anchor,
+    );
+    let kept = crate::worktrees::sweep_at_session_end(&sweep_anchor, &sweep_root);
+    if !kept.is_empty() {
+        crate::notice_sink::emit(&format!(
+            "#880: {} worktree(s) kept under {} — {}",
+            kept.len(),
+            sweep_root.display(),
+            kept.join(", ")
+        ));
+    }
     ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
 }
 
@@ -6413,6 +6536,14 @@ impl LiveObserver {
 }
 
 impl jack_core::TurnObserver for LiveObserver {
+    /// #878 review: the loop's observer IS this one, and it is the only holder of the hook
+    /// adapter (see the `hooks` field), so the drain has to come through here — otherwise the
+    /// interactive path queues `additionalContext` that nobody reads and drops it. `AgentTreeObserver`
+    /// is the session-long child callback seam and sees no turn loop, so it cannot do this.
+    fn take_hook_context(&self) -> Vec<String> {
+        self.hooks.take_hook_context()
+    }
+
     /// #782: the pool is about to block the turn thread on `subtasks` rows — arm the row's wait so
     /// it says `waiting on N subtasks` with a running clock instead of a frozen `Thinking…`.
     fn pool_wait_started(&self, subtasks: usize) {
@@ -6467,6 +6598,17 @@ impl jack_core::TurnObserver for LiveObserver {
     fn user_message_injected(&self, text: &str) {
         self.send(UiEvent::UserTurn {
             turn: self.turn,
+            text: text.to_string(),
+        });
+    }
+
+    /// #891: the same seam, but the prompt came off the QUEUE, so the pane already holds a pending
+    /// row for it. Send the delivery instead of a plain `UserTurn`: the renderer rewrites that row
+    /// in place and only draws afresh when it has no row for this `seq`.
+    fn user_message_injected_seq(&self, seq: u64, text: &str) {
+        self.send(UiEvent::QueuedDelivered {
+            turn: self.turn,
+            seq,
             text: text.to_string(),
         });
     }
@@ -6821,6 +6963,7 @@ fn session_display_name(
 fn active_session_changed<B: Backend>(
     ui: &TuiUi<B>,
     peer: Option<&crate::peer::SessionPeer>,
+    identity: Option<&Arc<OnceLock<crate::peer::PeerIdentity>>>,
     preferred_name: Option<&str>,
     session: Option<&Arc<Mutex<Session>>>,
     plan_id: &str,
@@ -6833,6 +6976,14 @@ fn active_session_changed<B: Backend>(
     let short = short_id(&sid).to_string();
     ui.set_session_label(jack_tui::irc::session_field(Some(&shown), &short));
     ui.set_session_display(format!("{shown} \u{b7} {short}"));
+
+    // #841: the wire name is a THIRD surface of the same fact. Left at the launch spelling it
+    // disagreed with the header and the registry, so a peer was told the message came from
+    // `appium-mcp-2c` while every local surface said `squire-dev`. The identity cell is filled
+    // once, so the name inside it is what gets re-pointed here.
+    if let Some(identity) = identity.and_then(|cell| cell.get()) {
+        identity.set_name(&shown);
+    }
 
     // The placeholder is not a name: writing `(unnamed)` into the registry would tell `ListPeers`
     // a session is called that. `None` leaves the field absent, exactly as `bind` writes it.
@@ -8913,7 +9064,12 @@ mod tests {
         queue.enqueue(jack_core::QueuedPrompt::new("part two"));
         queue.enqueue(jack_core::QueuedPrompt::new("part three"));
 
-        let turn = take_queued_turn(&queue).expect("a plain burst yields a turn");
+        let (turn, taken) = take_queued_turn(&queue).expect("a plain burst yields a turn");
+        assert_eq!(
+            taken.len(),
+            3,
+            "every row of the burst comes back to be promoted"
+        );
         let a = turn.find("part one").expect("one");
         let b = turn.find("part two").expect("two");
         let c = turn.find("part three").expect("three");
@@ -8930,8 +9086,19 @@ mod tests {
     #[test]
     fn a_single_queued_prompt_is_verbatim() {
         let queue = jack_core::PromptQueue::new();
-        queue.enqueue(jack_core::QueuedPrompt::new("solo"));
-        assert_eq!(take_queued_turn(&queue).as_deref(), Some("solo"));
+        let solo = jack_core::QueuedPrompt::new("solo");
+        let seq = solo.seq();
+        queue.enqueue(solo);
+        let (turn, taken) = take_queued_turn(&queue).expect("a solo prompt yields a turn");
+        assert_eq!(turn, "solo");
+        // #891: the prompt itself comes back — its `seq` rebinds the pending row already on the
+        // pane, so the turn start promotes that row instead of drawing a duplicate.
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            taken[0].seq(),
+            seq,
+            "the taken prompt keeps the seq it was queued with"
+        );
         assert!(queue.is_empty());
         assert_eq!(take_queued_turn(&queue), None, "nothing left to take");
     }
@@ -8946,15 +9113,18 @@ mod tests {
         queue.enqueue(jack_core::QueuedPrompt::new("part two"));
         queue.enqueue(jack_core::QueuedPrompt::new("part three"));
 
-        assert_eq!(take_queued_turn(&queue).as_deref(), Some("!echo hi"));
+        let (cmd, taken) = take_queued_turn(&queue).expect("the command comes first");
+        assert_eq!(cmd, "!echo hi");
+        assert_eq!(taken.len(), 1, "a command turn takes only its own prompt");
         assert_eq!(
             queue.len(),
             2,
             "the plain tail stays queued for later turns"
         );
 
-        let next = take_queued_turn(&queue).expect("the plain pair coalesces");
+        let (next, taken) = take_queued_turn(&queue).expect("the plain pair coalesces");
         assert!(next.contains("part two") && next.contains("part three"));
+        assert_eq!(taken.len(), 2, "both folded prompts come back to be marked");
         assert!(queue.is_empty());
     }
 
