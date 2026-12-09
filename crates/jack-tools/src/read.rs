@@ -84,35 +84,44 @@ impl Read {
 
     /// Record `path` as read, so a later `Edit`/`Write` is licensed (#41).
     ///
-    /// #680: ONLY a path the pre-#680 scope already admitted is recorded. The ledger's whole use is
-    /// to license a write, and `Write`/`Edit` have no scope gate of their own — they refuse an
-    /// out-of-workspace file precisely because the `Read` that would have licensed it was refused.
-    /// So recording a read that the new switch (or the created set) let in would widen the WRITE
-    /// surface as a side effect of widening the read one, which this issue does not do.
+    /// #889: **every read the scope gate allowed is recorded**, including one outside the session
+    /// scope. The gate has already run and returned by the time this is reached — all six call
+    /// sites sit below it — so reaching here IS the permission. `Edit`/`Write` have no scope gate of
+    /// their own: they refuse an out-of-workspace file precisely because the `Read` that would have
+    /// licensed it was refused, and the ledger is their only licence (#41, §1).
     ///
-    /// #780: the ONE narrow exception is the session's own scratch subtree (`/tmp` scratch remap
-    /// from #604), which is out of the workspace by construction. It is recorded even though the
-    /// explicit rule is not met, because the alternative is a file Jack itself placed that no
-    /// `Edit` can ever touch — the exact complaint in #780. The exception is stated, not silent:
-    /// [`Self::record_read`] logs it under `--debug`.
+    /// #680 chose the narrower rule — record only what the pre-#680 scope admitted — to keep the
+    /// WRITE surface from widening as a side effect of widening the READ one. Reproduced, that
+    /// narrower rule contradicts the gate it sits behind: the #680 switch, a `--add-dir` root, the
+    /// created set and the scratch remap all let a read THROUGH, and every one of those reads then
+    /// produced a file no `Edit` could touch. Symmetrically, an out-of-scope directory the operator
+    /// added was readable and permanently uneditable — the #780 scratch complaint one level out.
     ///
-    /// The consequence for everything else is stated rather than papered over: with the switch on
-    /// you may read `/etc/nginx/nginx.conf`, and editing it still refuses with the
-    /// read-before-write message.
+    /// So the licence now follows the read, and the widening is stated in the `--debug` log rather
+    /// than silent: an out-of-scope record is logged with the rule that admitted it. Write
+    /// PERMISSION is unchanged (it was never checked here, and still is not), the `Edit`-time scope
+    /// check and its byte-pinned refusal are unchanged, and a file never read is still refused.
     fn record_read(&self, ctx: &ToolContext, path: &std::path::Path) {
         if self.scope.in_scope_explicitly(ctx, path) {
             ledger::record(&self.ledger, path);
             return;
         }
-        if self.scope.in_scratch(ctx, path) {
-            let line = format!(
-                "read ledger: recorded out-of-scope SCRATCH read {} (the #604 session temp tree; \
-                 an Edit of it is now licensed)",
-                path.display()
-            );
-            jack_provider::debug::log(&line);
-            ledger::record(&self.ledger, path);
-        }
+        // Out of the explicit scope but allowed to be read: name WHY, so a report of an unexpected
+        // edit can say which widening licensed it instead of "the ledger recorded it, somewhere".
+        let why = if self.scope.in_scratch(ctx, path) {
+            "the #604 session temp tree"
+        } else if self.scope.in_created(path) {
+            "written earlier by this session"
+        } else {
+            "the outside-read switch or an --add-dir root"
+        };
+        let line = format!(
+            "read ledger: recorded out-of-scope read {} (admitted by {why}; an Edit of it is now \
+             licensed)",
+            path.display()
+        );
+        jack_provider::debug::log(&line);
+        ledger::record(&self.ledger, path);
     }
 }
 
@@ -600,6 +609,7 @@ fn window(text: &str, input: &Value) -> (String, String, usize, usize, usize) {
 mod tests {
     use super::*;
     use crate::ledger::new_ledger;
+    use crate::outside_read::{OutsideRead, Posture, SessionScope};
     use std::io::Write;
     use std::path::Path;
 
@@ -623,6 +633,169 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
         path
+    }
+
+    /// A unique directory, so two tests in one binary cannot collide.
+    fn outside_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-889-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ctx_with(root: &Path, scratch: Option<&Path>) -> ToolContext {
+        ToolContext {
+            workspace_root: root.to_path_buf(),
+            cwd: root.to_path_buf(),
+            call_id: "read-889".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: scratch.map(Path::to_path_buf),
+            shim_path: None,
+        }
+    }
+
+    /// A `Read` whose scope admits out-of-scope paths, as the `#680` switch does.
+    fn open_read(ledger: ReadLedger) -> Read {
+        Read::with_scope(
+            ledger,
+            &crate::description::DescriptionEnv::captured(),
+            SessionScope::new(
+                crate::ledger::new_created(),
+                OutsideRead::new(true, Posture::Unprompted),
+            ),
+        )
+    }
+
+    /// #889: a read the gate ALLOWED is recorded, even though it is outside the workspace. Before
+    /// this, the switch let the read through and then produced a file no `Edit` could ever touch —
+    /// the ledger is a write's only licence, and `Edit` has no scope gate to fall back on.
+    #[tokio::test]
+    async fn an_allowed_out_of_scope_read_is_recorded() {
+        let root = outside_dir("root");
+        let outside = outside_dir("elsewhere");
+        let path = outside.join("nginx.conf");
+        std::fs::write(&path, "server {}\n").unwrap();
+
+        let ledger = new_ledger();
+        let out = open_read(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap() }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(
+            ledger::has(&ledger, &path),
+            "an allowed out-of-scope read must be recorded"
+        );
+    }
+
+    /// The whole point of recording it: the edit that follows the read is accepted. Before #889
+    /// this refused with `NOT_READ` even though the file had just been read.
+    #[tokio::test]
+    async fn an_allowed_out_of_scope_read_licenses_an_edit() {
+        let root = outside_dir("root2");
+        let outside = outside_dir("elsewhere2");
+        let path = outside.join("notes.md");
+        std::fs::write(&path, "original\n").unwrap();
+
+        let ledger = new_ledger();
+        let out = open_read(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap() }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+
+        let out = crate::edit::Edit::new(ledger)
+            .call(
+                json!({
+                    "file_path": path.to_str().unwrap(),
+                    "old_string": "original",
+                    "new_string": "changed",
+                }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "edit must be licensed: {out:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    }
+
+    /// A read REFUSED by the gate still records nothing — the licence is the allowed read, not the
+    /// attempt.
+    #[tokio::test]
+    async fn a_refused_out_of_scope_read_is_not_recorded() {
+        let root = outside_dir("root3");
+        let outside = outside_dir("elsewhere3");
+        let path = outside.join("secret.conf");
+        std::fs::write(&path, "x\n").unwrap();
+
+        let ledger = new_ledger();
+        // Closed gate: the same explicit scope only.
+        let out = Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap() }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }), "{out:?}");
+        assert!(
+            !ledger::has(&ledger, &path),
+            "a refused read records nothing"
+        );
+    }
+
+    /// The in-scope case is untouched — the ordinary read still records, as it always did.
+    #[tokio::test]
+    async fn an_in_scope_read_is_still_recorded() {
+        let root = outside_dir("root4");
+        let path = root.join("inside.md");
+        std::fs::write(&path, "inside\n").unwrap();
+
+        let ledger = new_ledger();
+        let out = Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap() }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert!(ledger::has(&ledger, &path));
+    }
+
+    /// A file never read stays refused by `Edit` — the precondition this issue must not weaken.
+    #[tokio::test]
+    async fn a_never_read_file_stays_refused() {
+        let root = outside_dir("root5");
+        let path = root.join("unread.md");
+        std::fs::write(&path, "unread\n").unwrap();
+
+        let out = crate::edit::Edit::new(new_ledger())
+            .call(
+                json!({
+                    "file_path": path.to_str().unwrap(),
+                    "old_string": "unread",
+                    "new_string": "changed",
+                }),
+                &ctx_with(&root, None),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unread\n");
     }
 
     #[tokio::test]
