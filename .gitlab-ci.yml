@@ -1379,51 +1379,94 @@ fmt-clippy:
     when: on_failure
     expire_in: 1 week
     paths: [artifacts/rustfmt.patch]
-
 test:
   extends: .cargo-job
   stage: test
-  # #283: the child-seam witness test writes the RAW `PreToolUse`/`PostToolUse` lines it asserts on
-  # to this path when the env var is set, and the job publishes them as an artifact. Setting it
-  # HERE (not on the runner) makes the capture reproducible from the repo alone, and leaving it
-  # unset in every other job means no other job writes the file.
+  # #884 — THE ONE JOB. `test`, `feature-tui`, `tui-parity` and `feature-live-transport` each
+  # compiled the SAME crate graph on the SAME runner and differed only in which suite they then
+  # ran, which cost ~159 runner-minutes per crate-touching MR (36% of the fleet's nightly spend)
+  # to compile that graph four times over. They are one job now: a single union compile
+  # (`jack-cli/tui` implies `live-transport`) that every suite below reuses, run in sequence.
   #
-  # `ops/capture-child-seam-fixture.py` turns that artifact into
-  # `conformance/fixtures/hooks/child-seam-sequence.json`, so from #283 the fixture is GENERATED
-  # from the observation instead of transcribed from the test's assertions.
+  # Why one job and not a `target/` artifact handed between jobs: on this fleet the only runner is
+  # a 4-slot docker executor, so a cached artifact is still a multi-GB transfer per consumer and it
+  # buys the consumers parallelism they cannot use — an MR pipeline's critical path is already the
+  # longest single job, and the four suites were never the long pole together. Compiling once,
+  # in-process, is the cheapest thing that removes the duplication.
+  #
+  # NOTHING IS DROPPED. Every gate below is the original gate, unchanged in what it asserts, and
+  # each still fails the job by name: the integrity gate and the 147-arm floor (from `test`), the
+  # sharded live-transport run with its per-shard executed-target check and its failing-test
+  # negative control (from `feature-live-transport`), the real-pty gates with their 145-gate floor
+  # and the two `interactive_startup` gates (from `feature-tui`), and the full parity + capture
+  # chain (from `tui-parity`). `main` and tag pipelines are untouched: they ran all four before
+  # and they run this one, with the same `changes:` coverage — which is the UNION of what the four
+  # carried, so no path that created any one of them stopped creating a job.
+  #
+  # `GIT_STRATEGY: clone` and `needs: []` are `tui-parity`'s (deleted-branch proof, #281; start at
+  # t=0, #570) and now cover the whole job. The `parallel: 2` of the old live-transport job is
+  # gone: a parallel job re-runs the ENTIRE job body, which would re-run the pty and parity suites
+  # twice over for the one thing sharding helped. The sharder still runs against a single node and
+  # its `--verify` still proves the union of targets is complete.
   variables:
-    # A DIRECTORY, not a file: the control arm's evidence is an absence (no `hooks.log` at all),
-    # so the capture has to carry both arms. The test writes `firing.log` (the raw child lines) and
-    # `control.log` (what the control arm produced) here.
-    #
-    # ABSOLUTE on purpose: `cargo test` runs each test binary with its PACKAGE directory as the
-    # working directory, so a repo-relative path would land in `crates/jack-core/artifacts/...` and
-    # the `artifacts/` upload below would find nothing.
+    GIT_STRATEGY: clone
     JACK_CHILD_SEAM_CAPTURE: "$CI_PROJECT_DIR/artifacts/child-seam"
-  # THE ONE CACHE WRITER (see `variables:` at the top of this file). This is the only job that
-  # uploads the cargo archive, and only from a default-branch push: it compiles exactly the
-  # dev/test profile every MR job pulls, so main keeps the cache warm and MR pipelines only read.
-  # `rules:variables:` is evaluated before the job runs, so `cache:policy` resolves `pull-push`
-  # here and `pull` everywhere else. Both arms are gated on `.rust-inputs` (#309): a docs-only
-  # push runs neither the tests nor the cache write, and the write is only needed when the
-  # inputs the cache is keyed to could have moved.
+  needs: []
   rules:
+    # The UNION of the four former `changes:` sets. `*rust-inputs` covers everything `test`,
+    # `feature-tui` and the crate half of `feature-live-transport`; the two narrow arms carry what
+    # only those last two named — `ops/**/*`, whose guards these suites execute, and the parity
+    # tool/fixture paths the parity chain reads.
+    #
+    # Each arm is deliberately NOT MR-only. A `main` or tag push must still create this job on
+    # every input that created any one of the four, or the fold would have narrowed `main`'s
+    # coverage as a side effect — which the issue forbids. Only the FIRST arm sets `pull-push`:
+    # this stays the one cache WRITER, on the rust inputs and on the default branch alone, exactly
+    # as `test` was; the narrow arms' old jobs only read the cache and still only read it.
+    #
+    # ARM ORDER IS LOAD-BEARING IN TWO DIRECTIONS AT ONCE, do not reorder:
+    #   * GitLab is FIRST-match: the cache-writer arm must stay first, or a main push touching
+    #     rust AND an `ops/` guard would match the `ops/` arm and lose `pull-push`.
+    #   * `ops/gated-test-coverage.py` reads LAST-wins, taking the final `changes:` as the job's
+    #     whole set. So the WIDEST arm (`*rust-inputs`) must sit last, or the parser concludes this
+    #     job no longer triggers on `crates/**` and reds every `tui`-gated module (#578). That is a
+    #     real regression, not a parser quirk to route around: measured, it went red when the
+    #     widest arm was moved off the end.
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes: *rust-inputs
       variables:
         CACHE_POLICY: "pull-push"
+    # Split from the parity list below: `/ci/lint` caps one `changes:` at 50 entries.
+    - changes: ["ops/**/*"]
+    - changes: ["conformance/tools/tui_parity_gate.py", "conformance/tools/tui_parity_slice_check.sh", "conformance/tools/tui_parity_script.txt", "conformance/tools/tui_parity_tool_result_script.txt", "conformance/tools/tui_parity_tool_fold_script.txt", "conformance/tools/tui_parity_reasoning_script.txt", "conformance/tools/tui_parity_long_reply_script.txt", "conformance/tools/tui_parity_newline_reply_script.txt", "conformance/tools/tui_parity_markdown_reply_script.txt", "conformance/tools/tui_parity_fence_reply_script.txt", "conformance/tools/tui_parity_para_reply_script.txt", "conformance/tools/tui_parity_words_reply_script.txt", "conformance/tools/tui_parity_fault_script.txt", "conformance/tools/capture_tui.py", "conformance/tools/tui_screenshot.py", "conformance/fixtures/tui/**/*"]
     - changes: *rust-inputs
   script:
     # Printed BEFORE the build so the trace says which policy this job resolved: the runner's own
     # "Checking cache for ..." / "Not uploading because of policy" lines are the proof of the
     # write side, and this line is the proof of what the job asked for.
     - 'echo "cargo cache policy for this job: ${CACHE_POLICY:-<unset>}"'
+    # #884 THE UNION COMPILE — the one place the crate graph is built. `--features tui` is the
+    # union set: `jack-cli/tui` implies `live-transport`, so this single feature selection covers
+    # the pty, parity and transport suites below instead of each one compiling its own graph.
+    # `--tests` builds every integration target as well as the bins, which is what lets the parity
+    # chain use `target/debug/jack` (the very binary the other suites' tests link against) with no
+    # second `cargo build`. Each `cargo test`/`cargo build` below then re-invokes cargo on the SAME
+    # feature set, so they only link what is already compiled.
+    #
+    # Not `cargo build` alone: the parity chain needs the binary, but the unit and integration
+    # suites need their test harnesses, and building both here is strictly cheaper than letting
+    # four `cargo test` calls each discover the same delta.
+    - cargo build -p jack-cli --features tui --tests --bins
     # #369: without `jack-tui/tui` this job compiles `crates/jack-tui/src/lib.rs:56-57` with the
     # module cfg'd OUT, so every `tui::tests` arm is ABSENT from the required merge gate (measured:
     # 137 lib unittests here vs 225 in `feature-tui`; the 88-arm delta is all `tui::tests::`). The
-    # namespaced `pkg/feature` form is valid under resolver 2 and enables ONLY jack-tui's `tui` set
-    # — deliberately not `jack-cli/tui`, which implies `live-transport` and drags the reqwest tree
-    # (needs >=1.88) into a job that must keep building on the default image.
+    # namespaced `pkg/feature` form is valid under resolver 2 and enables ONLY jack-tui's `tui` set.
+    #
+    # #884: this job now ALSO carries the `jack-cli/tui` set, which implies `live-transport` and
+    # drags in the reqwest tree (needs >=1.88). That is the whole point of the fold — the graph is
+    # compiled ONCE here, for every suite below, instead of four times in four jobs. The image is
+    # `rust:1-bookworm` (>=1.88), so the tree builds; the old split existed to keep the lighter
+    # `test` job dep-light, and there is no lighter job left to protect.
     #
     # The trace is teed so the floor guard below can count what RAN. `pipefail` is set inside the
     # block rather than assumed: without it the pipeline's status is `tee`'s, and a red suite would
@@ -1458,7 +1501,7 @@ test:
         --trace target/test-trace.log \
         --sources crates \
         --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}" \
-        --test-cmd "cargo test --workspace --features jack-tui/tui"
+        --test-cmd "cargo test --workspace --features jack-tui/tui,jack-cli/tui"
     # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
     # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
     # count below the floor — and PROVE the refusal fires, because a guard only ever seen to pass
@@ -1498,462 +1541,7 @@ test:
     # configuration in which fewer than 147 arms legitimately run.
     - bash ops/tui-arm-floor.sh --self-test
     - bash ops/tui-arm-floor.sh target/test-trace.log 147
-  # #283: the child-seam witness's raw observation, so the fixture can be GENERATED from it.
-  # `when: always` because a red job's capture is exactly when it is most useful (the same reason
-  # `tui-parity` does it), and `expire_in` keeps it from accumulating. The capture is only written
-  # when the witness test reached its end, so a missing file is itself information — the script
-  # below refuses to build a fixture from nothing rather than emitting an empty one.
-  artifacts:
-    when: always
-    expire_in: 1 week
-    paths: [artifacts/child-seam/]
-
-# #374: the `#[cfg(windows)]` arms of the !856 port have no pre-merge grader. Every GitLab
-# row is Linux-hosted: the default build cfgs those arms OUT by construction, and
-# `sage-node-darwin` is a GOOS=cross build on the same Linux host, so neither compiles them.
-# The only Windows compiler is GitHub `windows.yml`, which runs AFTER the gated sync — a red
-# there is a forward fix on main, never a merge veto.
-#
-# `cargo check` does not LINK, so no `link.exe` and no Windows host are needed: `rustup
-# target add` installs only the msvc `rust-std` rlibs, and the check resolves
-# `#[cfg(windows)]` and compiles those arms, reporting E0308 / E0433 / name-resolution
-# errors. Nothing is pushed, so the publish boundary is untouched.
-#
-# SCOPE, narrowed by decision on !1004: this row grades ONLY the members that do not reach
-# `ring`. `ring` builds its own C and per-platform assembly and has no msvc arm a `cargo check`
-# can resolve here, so the workspace-wide form could not come back green — it graded nothing and
-# vetoed every merge instead. `ring` enters this tree through exactly ONE member, `jack-sage`
-# (Ed25519 for the SAGE request-auth scheme), and `jack-cli` inherits it through the path
-# dependency, so those two are the excluded set. A LATER job takes them; until it exists, their
-# `#[cfg(windows)]` arms stay ungraded by Windows CI and both are PRINTED below.
-#
-# The excluded set is DERIVED from cargo on every run, not hand-copied: `cargo tree -i ring`
-# names the reachers for this exact target and edge set, so a crate that gains or drops the
-# `ring` edge cannot silently re-enter the graded set (undoing this decision) or silently leave
-# it while the comment still claims it is graded. Membership comes from cargo the same way: a
-# new workspace crate is scheduled by existing, never by being added to a list here.
-#
-# Deliberately BARE `cargo check` — not `--all-targets`. The arms live in `src`;
-# `--all-targets` would also pull `jack-cli`'s `forkpty` pty dev-dependency, giving the row
-# a second, unrelated way to be red. A gate that can fail for two reasons grades neither.
-windows-msvc-check:
-  extends: .cargo-job
-  stage: test
-  # #309: registry-only restore. This job compiles for `x86_64-pc-windows-msvc` into a target dir of
-  # its own, and no job anywhere writes an msvc `target/` into the shared archive (the sole writer is
-  # `test`, dev profile). So the `target/` half of the restore provably cannot be used here, while
-  # `registry/` can. Same key, same read-only policy.
-  cache:
-    key:
-      files: [Cargo.lock]
-      prefix: cargo-v2
-    paths: [.cargo/registry/]
-    policy: $CACHE_POLICY
-  rules:
-    - changes: *rust-inputs
-  script:
-    # Printed bare BEFORE the assertion: a check piped into grep leaves no legible record of
-    # which toolchain and target actually ran, so image drift would be undetectable after
-    # the fact. A green here then means "compiled for msvc", not merely "a job exited 0".
-    - rustc --version
-    # #861: the workspace now has C dependencies — `rusqlite`(bundled) and `sqlite-vec` — and BOTH
-    # compile a `.c` through cc-rs. With no `CC_<target>` set, cc-rs falls back to the HOST `cc`,
-    # and this runner is arm64: an aarch64 gcc given `-m64` for an msvc target answers
-    # `unrecognized command-line option '-m64'` and the job dies in a build script, not in Rust
-    # (job 351756). So a real cross compiler is required, exactly as `scripts/release.sh` already
-    # requires `musl-gcc` for the musl shapes.
-    #
-    # `mingw-w64`'s `gcc` rather than `clang-cl`: it is a plain apt package (no MSVC install), and
-    # cc-rs already treats a set `CC_<target>` as authoritative and stops reaching for a toolchain
-    # of its own. `llvm-ar` rather than the mingw `ar` because cc-rs drives the archiver with MSVC
-    # syntax (`-out:`, `-nologo`), which GNU ar rejects — proven both ways on the Jetson before
-    # either was written here.
-    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 llvm
-    - |
-      # Named resolution BEFORE cargo: an image that stopped shipping either tool would otherwise
-      # degrade to the host compiler and fail with the confusing cc-rs error this fix exists for.
-      for t in x86_64-w64-mingw32-gcc llvm-ar; do
-        command -v "$t" >/dev/null || { echo "cross C tool '$t' is missing — the msvc arms cannot be graded (#861)"; exit 1; }
-      done
-      x86_64-w64-mingw32-gcc --version | head -1
-      llvm-ar --version | head -1
-      export CC_x86_64_pc_windows_msvc=x86_64-w64-mingw32-gcc
-      export AR_x86_64_pc_windows_msvc=llvm-ar
-      echo "cross cc: $CC_x86_64_pc_windows_msvc / ar: $AR_x86_64_pc_windows_msvc"
-    - rustup target add x86_64-pc-windows-msvc
-    - rustup target list --installed
-    - rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc' || { echo "msvc target std is not installed — this row cannot grade the windows arms (#374)"; exit 1; }
-    - |
-      set -euo pipefail
-      # Everything below is asked of cargo, so it answers for THIS manifest and lockfile.
-      tree() { cargo tree --workspace --edges normal,build --target x86_64-pc-windows-msvc "$@"; }
-      # Workspace members: package lines are `name vX.Y.Z (path)`, so `$2 ~ /^v/` skips any
-      # section header cargo may print.
-      all=$(tree --depth 0 --prefix none | awk '$2 ~ /^v/ {print $1}' | sort -u)
-      # The reachers of `ring` — the crates this row must NOT grade. Sourced from the inverse
-      # tree so the exclusion is the measured closure, not a belief about the manifests. Ring's
-      # PRESENCE and its member closure are kept apart deliberately: a successful `-i ring` is
-      # what proves ring is in this graph, and the checks below key on that flag, not on the
-      # closure having come out non-empty (an empty closure while ring IS present is a broken
-      # matcher, and must refuse rather than grade everything).
-      ring_present=0; reach=""
-      if reach_out=$(tree -i ring --prefix none 2>&1); then
-        ring_present=1
-        reach=$(printf '%s\n' "$reach_out" | sed -n 's|^.*/crates/\([A-Za-z0-9_-]*\))$|\1|p' | sort -u)
-      elif printf '%s' "$reach_out" | grep -q 'did not match any packages'; then
-        # `ring` absent from this target's graph: nothing to exclude, everything is gradable.
-        echo "ring is not in the msvc graph at all — every member is graded"
-      else
-        printf '%s\n' "$reach_out"
-        echo "cannot establish the ring closure — refusing to grade a selection that might still contain it"
-        exit 1
-      fi
-      sel_flags=""; sel_members=""; n_sel=0
-      for p in $all; do
-        if printf '%s\n' "$reach" | grep -qxF -e "$p"; then continue; fi
-        sel_flags="$sel_flags -p $p"; sel_members="$sel_members $p"; n_sel=$((n_sel + 1))
-      done
-      # `grep -c` exits 1 on zero matches, which `set -e` would turn into a silent abort of the
-      # row; the counts must be READABLE, not fatal. `n_sel` is counted, never re-derived from
-      # `sel_members` — that is one space-joined LINE, so a line count would read 1 and the
-      # partition check below would refuse every run.
-      n_all=$(printf '%s\n' "$all" | grep -c . || true)
-      n_ex=$(printf '%s\n' "$reach" | grep -c . || true)
-      echo "workspace members:     $n_all"
-      echo "excluded, reach ring:  $n_ex ->$(printf '%s' "$reach" | sed 's/^/ /' | tr '\n' ' ')"
-      echo "graded for msvc:       $n_sel ->$sel_members"
-      # Non-vacuity, both directions: an empty selection grades nothing and would pass green
-      # forever, and a partition that does not add up means the loop above dropped a member
-      # into neither set — the shape that silently ungrades a crate whose arms are supposed to
-      # be covered. Both are refused rather than reported.
-      [ "$n_sel" -gt 0 ] || { echo "empty selection: nothing would be graded — refusing"; exit 1; }
-      [ $((n_sel + n_ex)) -eq "$n_all" ] || { echo "graded ($n_sel) + excluded ($n_ex) != members ($n_all) — refusing"; exit 1; }
-      # Canary for the DETECTION, not for ring itself: while `ring` IS in the graph the closure
-      # must still name a known reacher. Keyed on `ring_present`, NOT on `n_ex` — an empty
-      # closure with ring present means the matcher broke, and that is exactly the case in which
-      # this row would quietly grade `jack-sage`, the crate the decision says not to grade.
-      if [ "$ring_present" -eq 1 ]; then
-        printf '%s\n' "$reach" | grep -qxF -e 'jack-sage' || { echo "ring is in the msvc graph but the closure did not name jack-sage — the exclusion detection is broken, refusing"; exit 1; }
-      fi
-      cargo check $sel_flags --target x86_64-pc-windows-msvc
-
-# Export test-compile gate (#304). The publish export is NOT this tree: `ops/publish-export.sh`
-# archives HEAD and prunes `ops/publish-exclude.txt`. A test that `include_str!`s a pruned path
-# compiles here and fails only on the mirror — which is how the Windows CI stayed red from
-# 2026-11-02: `crates/jack-cli/src/worktree_tools.rs` embedded `ops/tool-voice-substitutions.json`
-# (pruned with `ops/`, because it names the vendor) and the jack-cli test binaries could not build.
-# This job builds the exported tree with the SAME tool the sync uses and compiles ITS tests, so the
-# class is caught pre-merge. It is deliberately NOT a `--self-test`-only gate: the export is built
-# and compiled here, in a throwaway dir, and the mirror is never touched.
-export-test-compile:
-  extends: .cargo-job
-  stage: test
-  rules:
-    - changes:
-        - "crates/**/*"
-        - "Cargo.toml"
-        - "Cargo.lock"
-        - "ops/publish-exclude.txt"
-        - "ops/publish-export.sh"
-        - ".gitlab-ci.yml"
-  script:
-    # Printed FIRST and bare, so the trace names the toolchain that graded the export.
-    - cargo --version
-    - exp="$(mktemp -d)"
-    - bash ops/publish-export.sh "$exp"
-    # Non-vacuity: the only meaningful thing to compile is the PUBLISHED tree. The voice
-    # declaration names the vendor and lives under the pruned `ops/`; if the export still carries
-    # either, this job is grading the wrong tree and must refuse rather than report a green.
-    - |
-      if [ -e "$exp/ops/tool-voice-substitutions.json" ]; then
-        echo "the export carries ops/tool-voice-substitutions.json — this job is not grading the published tree (#304)"
-        exit 1
-      fi
-      if [ -d "$exp/ops" ]; then
-        echo "the export carries ops/ — this job is not grading the published tree (#304)"
-        exit 1
-      fi
-      echo "export graded from source HEAD $(git rev-parse HEAD)"
-      echo "export files: $(find "$exp" -type f | wc -l)"
-    # `cd` into the export so BOTH the manifest and the relative test paths resolve against the
-    # published tree. The feature set mirrors the required `test` job, so the same cfg surface is
-    # compiled. `--no-run` compiles every test target (unit tests included) without executing.
-    - cd "$exp"
-    - cargo test --no-run --workspace --features jack-tui/tui
-
-# MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
-# default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
-# #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
-# the floor and BUILDS every feature set the declaration CLAIMS, PLAINLY (no
-# --ignore-rust-version) and with `--all-targets` so the TEST CODE is held to the floor too — so
-# the README's "covers all seven feature sets" is RE-PROVEN on every change, not a one-time hand
-# measurement (#124). The declared NUMBER is operator-reserved; this job enforces it. If a set
-# cannot hold the floor, pin the offending dep or narrow the claim — do not delete the set from
-# the job. It is COMPILE-ONLY by design (#309); the argument for that, and the stable job that
-# executes each of the seven suites instead, is stated at the `script:` below.
-msrv-floor:
-  stage: test
-  image: rust:1.86-bookworm
-  # #570: start at t=0 instead of behind the `test` STAGE BARRIER. Measured on 9946 (green, 59
-  # jobs, 57.7 min): thirteen lint jobs held this job until +14.2 min and it then ran 34.6 min, so
-  # its finish at +48.9 min was what the pipeline actually waited on — and NOTHING in this file
-  # declares `needs: [msrv-floor]`. It builds all seven feature sets and restores only
-  # `.cargo/registry/` on its own 1.86 toolchain, so it consumes no artifact and no upstream job.
-  # `needs: []` moves it to the front and changes nothing it proves; its `rules:` are untouched.
-  needs: []
-  # #309: restore ONLY the registry, not `target/`. There is a single cargo archive (default,
-  # `paths: [.cargo/registry/, target/]`) shared by ~18 cargo jobs whose compilers are mutually
-  # incompatible — this one runs rustc 1.86, while the sole writer (`test`, main push only) leaves a
-  # `target/` built by the 1.9x dev profile. A `target/` from a different rustc has a different
-  # metadata hash, so none of it can be reused: this job paid the multi-GB restore and threw the
-  # `target/` half away. `registry/` IS toolchain-agnostic and still gets restored. Same key, same
-  # read-only policy — this narrows what is downloaded and changes nothing this job proves.
-  cache:
-    key:
-      files: [Cargo.lock]
-      prefix: cargo-v2
-    paths: [.cargo/registry/]
-    policy: $CACHE_POLICY
-  # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
-  # of the MANIFEST + dependency TREE, so it only needs re-proving when those move.
-  #
-  # #309-B: THREE arms, and the split between them is the whole of this change (see the two anchor
-  # definitions above for why the sets differ).
-  #   * `$CI_COMMIT_TAG` — a release, and THE MSRV guarantee: every tag pipeline builds and tests
-  #     all seven sets at 1.86 before `publish` ships it. Made an EXPLICIT rule here. It was
-  #     previously reached through the bare `changes:` arm, which GitLab happens to evaluate as
-  #     TRUE on a tag pipeline because a tag has no comparison base — verified on p8949/job183095,
-  #     msrv-floor ran and passed on tag v0.2.0. Relying on that accident means a GitLab behaviour
-  #     change could silently stop a release proving its own floor, so it is now stated outright.
-  #   * the DEFAULT BRANCH — keeps the WIDE `crates/**/*` set, i.e. exactly today's behaviour. This
-  #     is what makes narrowing the MR arm safe: a source-only floor break is still paid for on the
-  #     merged tree, at no additional cost relative to today (a docs-only main push still skips it).
-  #   * everything else (MR pipelines, `api`) — the NARROW declaration-only set. A crate's SOURCE
-  #     cannot move the floor; its Cargo.toml, the lockfile and the image can.
-  #
-  # #722(a) — WHY THE MR ARM IS STILL NARROW, MEASURED RATHER THAN ASSUMED.
-  # #722 asks for "msrv-floor, or a stable-toolchain jack-cli --tests job, when crates/** or Cargo.*
-  # change" on MR pipelines. That requirement is ALREADY MET, by a different job: `test` above runs
-  # `cargo test --workspace --features jack-tui/tui` on the default (`rust:1-bookworm`) toolchain on
-  # every MR that touches `crates/**/*` or `Cargo.*` — the exact trigger #722 names. Confirmed on the
-  # MR 1830 pipeline 12041: `test` (job 300972) SUCCEEDED in 377 s, and `feature-live-transport`
-  # (job 300975, 408 s) — which runs `cargo test -p jack-cli --features live-transport` — also ran on
-  # that same MR and SUCCEEDED. `feature-live-transport` is gated on `crates/jack-cli/**/*` with an
-  # explicit MR arm (#309/#596). So the stable-toolchain CLI test is NOT missing from MRs.
-  #
-  # The three citations that stood here first were WRONG and are corrected here, because the
-  # difference decides whether this half of #722 is done (measured from the job traces, 2026-11-30):
-  #   * "all TEN `*_628` payload-directory arms" — there are NINE. `grep -oE 'fn [a-z_0-9]*628' on
-  #     crates/jack-cli/tests/cli.rs` returns 9 fns, and job 300972's trace has 9 `... ok` rows.
-  #   * "the arms that main later failed" — misleading. Those two arms (a_bin_/a_docs_
-  #     payload_directory_is_refused_628) PASSED in job 301183 at 22:50:52 and failed in the SAME
-  #     job at 22:55:45, and they passed on the MR in BOTH the `test` and `feature-live-transport`
-  #     jobs. So main 12048 was NOT a coverage hole: the same job, on the same pass, proved it before
-  #     merge. It is order-dependence inside one binary (both panicked at cli.rs:883 on one shared
-  #     `unknown-kind` stderr line), which is a flake to chase on its own issue, not evidence for
-  #     widening this job.
-  #   * the runner-minute figures were recomputed over the last 20 pipelines: 1129.1 total, of which
-  #     `msrv-floor` is 94.3 (8.4%) and `publish-surface` 3.4 (0.3%).
-  #
-  # What an MR arm here would ADD is only the SECOND toolchain (1.86). That cost has just fallen a
-  # long way: the job is COMPILE-ONLY now (#309), so the ~1050 s figure it used to carry was
-  # overwhelmingly the suite EXECUTION this change removed (~21.6 min of a ~20.7 min job was test
-  # execution on job 247045; the seven feature builds were 2.13 min). What remains is a build of
-  # seven feature sets with `--all-targets`. Widening the MR arm to `crates/**/*` would still put
-  # that build on essentially every code MR, against a floor that a SOURCE edit cannot move — the
-  # floor is a property of the manifests and the dependency tree, and those are in `.msrv-inputs`,
-  # which the MR arm already matches.
-  #
-  # So the residual risk is unchanged in kind and narrower in cost: a SOURCE-level 1.86-only
-  # regression (a std API newer than the floor used in a `.rs` file) is not caught pre-merge. It IS
-  # caught on the merged tree by the default-branch arm, at today's width, and it is caught there
-  # at a fraction of what it used to cost because the arm no longer re-executes the suites.
-  #
-  # NOTE the `C msrv-floor` declaration that used to sit in
-  # `conformance/gates/ci-shape-parity/declared-gaps.txt` is GONE, because the asymmetry it
-  # described is gone: there is no longer a `merge_request_event` guard that proves less than main,
-  # so this job is now IDENTICAL on the MR and main shapes and rule C has nothing to declare. That
-  # is the gate's own preference — a declaration is for a real asymmetry, not a permanent fixture.
-  rules:
-    - if: '$CI_COMMIT_TAG'
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      changes: *msrv-main-inputs
-    - changes: *msrv-inputs
-  script:
-    # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
-    # WHICH rustc ran, so a re-tagged/drifted image would be undetectable after the fact. MSRV
-    # evidence must be READABLE (#111; the "invisible assertion" class — a check that passes
-    # without recording what it checked is indistinguishable from one that never ran).
-    - rustc --version
-    - rustc --version | grep -q '1\.86' || { echo "msrv-floor image is not 1.86 — fix the image tag"; exit 1; }
-    # All SEVEN feature sets the declaration claims, built PLAINLY at the floor (#124), with EVERY
-    # TARGET COMPILED — test targets included. One command per set, not two.
-    #
-    # #309 (compile-only): what this job OWES is "the code COMPILES on rustc 1.86, per feature set".
-    # `--all-targets` is what makes that claim true for the TEST code as well as the product: it
-    # compiles every target the manifest declares, unit and integration tests included, so the
-    # floor hazard #125 — a TEST-ONLY dependency whose own `rust-version` exceeds 1.86, a
-    # `[dev-dependencies]` edge resolved only when the test target is built — still fails here.
-    #
-    # HONEST SCOPE OF THE WIDENING: for the seven sets this job names, `--all-targets` compiles
-    # exactly the targets `cargo build` + `cargo test --no-run` compiled between them (jack-cli:
-    # bin + tests; jack-sandbox, jack-tools: lib + bin + tests; jack-mcp: lib). None of the seven
-    # declares a bench or an example (checked with `cargo metadata`: the only example in the
-    # workspace is jack-dynmem's `open_store`, and jack-dynmem is not one of the seven). So the
-    # change is NOT "wider"; it is the SAME guard stated ONCE instead of in two lists that could
-    # drift apart, in half the commands — and it picks up a future bench/example for free where
-    # `cargo test --no-run` alone would not.
-    #
-    # Why `build --all-targets` and not `check --all-targets`: `check` stops before codegen and
-    # linking, so it would prove the tree TYPE-CHECKS rather than BUILDS. The declared promise
-    # (README, `rust-version`) is a toolchain a user can BUILD on, so the stronger verb is the
-    # honest one. Execution is a separate question, and it is answered below.
-    #
-    # EXECUTION IS DELIBERATELY NOT PART OF THIS JOB (#309). Running the suites at 1.86 re-proves
-    # behaviour the STABLE jobs already prove on the same tree, unless a test exercises a toolchain
-    # DIFFERENCE — and none does: no test in the tree carries a `cfg(version)`/`rustc_version` gate
-    # (grep is empty; the 1.86/1.87 mentions in `crates/**` are comments), so no test can assert a
-    # 1.86-vs-stable divergence. Which stable job runs each suite is recorded here, because
-    # "someone else runs it" is exactly the claim that decays silently:
-    #   * jack-cli default        — `test` (`cargo test --workspace --features jack-tui/tui`)
-    #   * jack-cli live-transport — `feature-live-transport` (full, sharded, `--verify`-checked)
-    #   * jack-cli tui            — `feature-tui`: `--test tui_pty` (145-gate floor) AND
-    #                               `--test interactive_startup`, added in this change for the reason
-    #                               given there — before it, those two gates had NO stable job
-    #   * jack-sandbox linux-sandbox — `feature-linux-sandbox` (build + `--nocapture` suite)
-    #   * jack-tools webfetch / grep-tool — `feature-webfetch` / `feature-grep-tool`
-    #   * jack-mcp remote-transport      — `feature-mcp-remote`
-    # The incident that motivated the execute arm does not survive re-reading. It was !1552 /
-    # `275e9712`, where `gate12_a_tool_calling_turn_renders_whole_under_the_pane` failed in this
-    # job (250143) while passing in `feature-tui` (250148) on the SAME sha — which was read as
-    # "only the MSRV sees it". Commit `c936fb74c` re-diagnosed it: the `expand` await at :2189
-    # succeeded and the failure was a later read of a footer captured as a bare rule, because the
-    # spinner owns the footer row until the turn ends (#358) — so grading one frame and asserting
-    # on another is a RACE, not a toolchain difference. Every msrv-floor execution failure on
-    # record is of that shape (p6657/100533 a node-start timeout that `test` passed on the same
-    # commit; p8299/155937 an `embed_tier_wiring` port race; 76722 a `fork`-window
-    # `ExecutableFileBusy`), so the execute arm was a flake source at ~21.6 min a run, not a signal
-    # source. Removed here with the `MSRV_TEST_MODE` split and the `lt ⊆ tui` scope guard that
-    # existed only to ration that execution (see `ops/msrv-floor-test-scope.py`, now uncalled).
-    - cargo build --all-targets -p jack-cli                             # default
-    - cargo build --all-targets -p jack-cli     --features live-transport
-    - cargo build --all-targets -p jack-cli     --features tui
-    - cargo build --all-targets -p jack-sandbox --features linux-sandbox
-    - cargo build --all-targets -p jack-tools   --features webfetch
-    - cargo build --all-targets -p jack-tools   --features grep-tool
-    - cargo build --all-targets -p jack-mcp     --features remote-transport   # the `mcp-remote` set
-    # Say what this run PROVED, in the trace. A job whose scope was narrowed must not leave the
-    # reader to infer the narrowing from an absent line (#111's "invisible assertion" class).
-    - |
-      echo "MSRV_FLOOR_MODE=compile-only — all seven sets, --all-targets, at rustc 1.86."
-      echo "PROVED here: every target of all seven sets (lib, bins, unit + integration tests,"
-      echo "            benches, examples) COMPILES and LINKS at the declared floor."
-      echo "NOT PROVED here, by design (#309): that the suites PASS at 1.86. That is behaviour,"
-      echo "            proved by the stable-toolchain jobs on the same tree; see the note above."
-    # #309 (compile-only): the execute arm and its `MSRV_TEST_MODE` split are GONE. Running the
-    # suites at 1.86 re-proved behaviour the stable jobs prove on the same tree (no test in this
-    # repo is toolchain-conditional — see the note above), and every execution failure on record
-    # was a race (same sha passing in another job), so the arm was a flake source at ~21.6 min a
-    # run. The floor itself is untouched: all seven sets COMPILE with `--all-targets` above,
-    # plainly, on every pipeline that creates this job.
-    #
-    # The guard this arm needed is gone with it: `ops/msrv-floor-test-scope.py` existed ONLY to
-    # ration the three `cargo test` passes (`lt ⊆ tui`, #570) and its committed name baseline
-    # `conformance/fixtures/ci/msrv-floor-test-names.json` existed only to check that rationing.
-    # Both are deleted in this change rather than left behind uncalled — an uncalled guard is the
-    # "gate nobody executes" shape this repo keeps clearing (#188/#330).
-    #
-    # Nothing that was EXECUTED only here is lost: the two tui-gated gates that had no stable job
-    # (`tests/interactive_startup.rs`) are added to `feature-tui`, which is where the rest of the
-    # tui surface's stable coverage already lives. Every other set was already executed by a named
-    # stable job, listed in the note above the builds.
-
-# MSRV TIGHTNESS (#117). msrv-floor proves the declared floor (1.86) builds PLAINLY; this proves
-# 1.86 is also the MINIMUM on the SAME notion: a plain build one below (1.85) must NOT satisfy the
-# promise. `--ignore-rust-version` is deliberately ABSENT — with that flag 1.85 BUILT both sets and
-# the job reported "declaration too high", the opposite of what a user gets. At the 1.86 declaration
-# a plain 1.85 build is refused; the refusal must NAME the toolchain requirement
-# ("requires rustc 1.86") rather than merely exit non-zero — otherwise any breakage satisfies it.
-# The promise is the CONJUNCTION of both sets building, so the floor is tight iff that conjunction
-# FAILS one below; if BOTH still build at 1.85, the finding is to LOWER rust-version (operator-
-# reserved) — never delete the job.
-msrv-tightness:
-  stage: test
-  image: rust:1.85-bookworm
-  # #570: same unconsumed barrier as `msrv-floor` (see the note there). Nothing needs this job
-  # either, and it restores registry-only on its own 1.85 toolchain. `needs: []` only moves its
-  # START; the tightness verdict and its `rules:` are unchanged.
-  needs: []
-  # #309: registry-only restore, for the same reason as `msrv-floor` — this job runs rustc 1.85, so
-  # the dev-profile `target/` in the shared archive is unusable here. See the note there.
-  cache:
-    key:
-      files: [Cargo.lock]
-      prefix: cargo-v2
-    paths: [.cargo/registry/]
-    policy: $CACHE_POLICY
-  # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
-  # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
-  # gating, and it must move in step with `msrv-floor` or the pair reports on different trees.
-  # #309: a docs-only push no longer runs it on main.
-  # #309-B: mirrors `msrv-floor` exactly — TAG unconditional (a release proves its own floor AND
-  # that it is tight), default branch on the wide set, everything else on the narrow set. The two
-  # jobs are a conjunction: `msrv-floor` says 1.86 BUILDS, `msrv-tightness` says 1.85 REFUSES. If
-  # one ran and the other did not, the surviving half would not be interpretable.
-  rules:
-    - if: '$CI_COMMIT_TAG'
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      changes: *msrv-main-inputs
-    - changes: *msrv-inputs
-  script:
-    - rustc --version
-    - rustc --version | grep -q '1\.85' || { echo "msrv-tightness image is not 1.85 — fix the tag"; exit 1; }
-    - |
-      built=0; total=0; broken=0
-      for feat in "" "--features live-transport"; do
-        total=$((total + 1))
-        if out="$(cargo build -p jack-cli $feat 2>&1)"; then
-          echo "jack-cli $feat BUILT PLAINLY on 1.85"; built=$((built + 1))
-        elif printf '%s' "$out" | grep -q 'requires rustc 1\.86'; then
-          echo "expected: jack-cli $feat does NOT build plainly on 1.85 (refused: requires rustc 1.86)"
-        else
-          echo "UNEXPECTED: jack-cli $feat failed on 1.85 for a reason OTHER than the rustc-1.86 requirement:"
-          printf '%s\n' "$out" | tail -6
-          broken=1
-        fi
-      done
-      [ "$broken" -eq 0 ] || { echo "FAIL: a set failed for the wrong reason — refusing to be satisfied by any breakage"; exit 1; }
-      if [ "$built" -eq "$total" ]; then
-        echo "UNEXPECTED: BOTH feature sets BUILT PLAINLY on 1.85 — the declared floor (1.86) is too high; LOWER rust-version instead of deleting this job"; exit 1
-      fi
-      echo "expected: the plain-build promise does not hold on 1.85 — 1.86 is the tight floor"
-
-# Feature-gated build (#27): the live HTTP transport pulls reqwest+rustls, whose tree needs
-# rustc >= 1.88 — heavier than the workspace's declared 1.75 floor and the local default
-# toolchain (1.87). So it lives behind a `live-transport` feature: the core stays dep-light
-# and local default builds are unaffected, while CI (1.98) still verifies the feature.
-# The guard below builds+tests the feature once the crate DECLARES it, and skips cleanly
-# while it is absent — it never masks a real failure, it only skips a feature that isn't
-# there yet. (Block scalar on purpose: avoids unquoted `: ` YAML traps.)
-feature-live-transport:
-  extends: .cargo-job
-  stage: test
-  # #309: this job is 88-97% TEST EXECUTION, not compile. On pipeline 12240 it spent ~6 s
-  # compiling and ran 84 test binaries ONE AFTER ANOTHER (job 306795: the libtest blocks sum to
-  # 365 s of a 410 s job). `cargo test` runs targets serially, so the only way to shorten that
-  # chain is disjoint target sets in parallel nodes.
-  parallel: 2
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    # #596 re-land: `crates/jack-core/**/*` belongs here. jack-core carries the agent
-    # loop these tests drive, and without it a jack-core-only MR produced a pipeline
-    # with NO feature-live-transport job at all — which is how #596 merged green while
-    # breaking the three background-relay tests. A gate that does not run cannot fail.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
-    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", "ops/**/*", Cargo.toml, Cargo.lock, .gitlab-ci.yml]
-  script:
+  # --- the live-transport suite (#27), unchanged in what it asserts --------------------------------
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
         echo "live-transport feature present — building + testing it"
@@ -1962,8 +1550,13 @@ feature-live-transport:
         #
         # #309: `cargo test -p jack-cli` runs its ~83 integration binaries SERIALLY. Measured in
         # job 306795 that is 365 s of the job's 410 s, with only ~6 s of compiling — the job is
-        # execution, not build. It is therefore split across `parallel: 2` nodes by measured
-        # weight (ops/test-weights.json), each node running a disjoint half.
+        # execution, not build. It was split across `parallel: 2` nodes by measured weight
+        # (ops/test-weights.json), each node running a disjoint half.
+        #
+        # #884: `parallel` is GONE, because a parallel job re-runs the ENTIRE body — the pty and
+        # parity suites would have run twice, doubling the very work the fold exists to remove.
+        # The sharder is kept anyway, at one node: it is what makes the target list and its
+        # `--verify`/`--self-test`/executed-target guards exist at all, and it costs nothing here.
         #
         # `--verify` refuses to proceed unless the two halves are EXACTLY the full suite: a target
         # no node ran is a green that executed less — the #330/#566 vacuous-pass class — and it is
@@ -1977,7 +1570,14 @@ feature-live-transport:
         total=${CI_NODE_TOTAL:-1}
         python3 ops/shard-test-targets.py --verify --total "$total"
         python3 ops/shard-test-targets.py --self-test
-        tests="$(python3 ops/shard-test-targets.py --node "$idx" --total "$total")"
+        # #884: the shard runs the union feature set, so `tui_pty` and `interactive_startup` —
+        # which used to compile to ZERO tests here under `--features live-transport` — are now live
+        # in it. Both have their own floored block below (145 gates and 2 gates), so they are taken
+        # OUT of the shard rather than run twice: one run, one verdict, and the floor guards stay
+        # the single owner of their counts. `--verify` above still checks the whole list, which is
+        # what proves no target is lost overall.
+        tests="$(python3 ops/shard-test-targets.py --node "$idx" --total "$total" \
+          | grep -vxF -e tui_pty -e interactive_startup)"
         echo "shard $idx/$total: $(printf '%s\n' "$tests" | wc -l) integration targets"
         set --
         for t in $tests; do set -- "$@" --test "$t"; done
@@ -1986,7 +1586,7 @@ feature-live-transport:
         # nothing still exits 0, so "requested" has to be checked against "executed" — libtest
         # prints one `Running tests/<name>.rs` line per binary it starts, which is that proof.
         set +e
-        cargo test -p jack-cli --features live-transport "$@" > /tmp/shard.log 2>&1
+        cargo test -p jack-cli --features tui "$@" > /tmp/shard.log 2>&1
         rc=$?
         set -e
         cat /tmp/shard.log
@@ -2013,7 +1613,7 @@ feature-live-transport:
           cargo build -p jack-provider --features live-transport
           cargo test  -p jack-provider --features live-transport
           # The bin's own unit tests, restored by an explicit target selection.
-          cargo test -p jack-cli --features live-transport --bins
+          cargo test -p jack-cli --features tui --bins
           # #566: the judge's HTTP arm must never wedge a turn. `crates/jack-dynmem/**/*` is in this
           # job's `changes:` for exactly this reason — before it was added, dynmem's live-transport
           # tests ran in NO job: the required `test` job builds the workspace without this feature, so
@@ -2045,7 +1645,7 @@ feature-live-transport:
             'fn the_probe_must_fail() {' \
             '    assert_eq!(1, 2, "canary: a failing test must fail the shard");' \
             '}' > "$probe"
-          if cargo test -p jack-cli --features live-transport --test zz_shard_failure_probe \
+          if cargo test -p jack-cli --features tui --test zz_shard_failure_probe \
                > /tmp/probe.log 2>&1; then
             echo "FAIL: a failing test did NOT fail the job — this shard would vouch for broken code" >&2
             exit 1
@@ -2066,275 +1666,13 @@ feature-live-transport:
 # descriptors guarded by the launch pin, but no job ever started that launch and nothing asserted
 # that a session OFFERS one of those tools or can CALL one. A committed manifest proves a file
 # exists; it proves nothing about reachability. This job is the missing observation, and it is
-# offline by construction so it can run on every change:
-#
-#   * the model endpoint is a loopback scripted-SSE server the test opens itself, so no gateway,
-#     no `JACK_BASE_URL` from the environment, and no egress (a runner with no network is fine);
-#   * the MCP server is `conformance/tools/squire_stub_server.py` — stdio JSON-RPC, no browser,
-#     no Node, no socket. `npx -y @sniffski/squire@1.31.2` is deliberately NOT executed: it needs
-#     Node and registry access, and a network-dependent gate would be flaky by construction.
-#
-# Two arms and two negative controls, in one test target: the shipped roster is advertised with
-# no child process, a call completes a round trip to the stub and its answer reaches the model,
-# and then an empty-roster stub and an `isError` stub each FAIL to produce what the arms assert.
-# Without those controls a green would mean "the strings are in a file", not "the tool is
-# reachable". `docs/gates/squire-stub-gate.md` §4 lists what this job does NOT claim.
-#
-# The named job exists BESIDE `feature-live-transport` (which picks the target up for free via
-# `cargo test -p jack-cli --features live-transport`) so the measurement is attributable: a red
-# here names Squire rather than a 40-minute suite. The binary is asserted present because the
-# arms drive the SHIPPED `jack` through `CARGO_BIN_EXE_jack` — a harness-only pass would be a
-# green that measured nothing, so it refuses instead (§6.4.1).
-squire-stub-gate:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # `crates/jack-mcp/**/*` is included because this gate drives the shipped binary through the
-    # stdio MCP transport, which lives there: a change to that transport can break every arm here
-    # without touching `jack-cli`. Without the path, a dead-child regression in the transport — the
-    # #309 hang this row was narrowed to expose — would go ungraded by the only job that watches it.
-    - changes: ["crates/jack-graph/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
-  script:
-    - python3 --version
-    # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
-    # unrelated to the roster, so name it before the build rather than inside a test panic.
-    - python3 -c "import ast,sys; ast.parse(open('conformance/tools/squire_stub_server.py').read()); print('stub parses')"
-    - cargo build -p jack-cli --features live-transport
-    - |
-      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
-        cargo test -p jack-cli --features live-transport --test squire_stub_431 -- --nocapture
-      else
-        echo "squire-stub-gate LIMIT: no binary at target/debug/jack — the arms drive the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
-        exit 1
-      fi
-
-# #661 suspect 1: how much of each request a server-side prefix cache could reuse, turn to turn.
-# Separate from `msrv-floor` on purpose. Two reasons, both about the numbers being USABLE:
-#   1. `msrv-floor` is COMPILE-ONLY since #309 — it never executes this suite at all, so the table
-#      would not appear in its log for the older reason (libtest swallowing a passing test's
-#      stdout without `--nocapture`) but for the plainer one that there is no run to capture.
-#      A measurement nobody can read is not a measurement, and quoting it from an artifact we
-#      cannot see is how a number gets made up rather than observed.
-#   2. so a red here names the cache question instead of a three-pass suite.
-# It drives the SHIPPED binary through `CARGO_BIN_EXE_jack`, so the binary is asserted present: a
-# harness-only green would measure nothing, the same refusal `squire-stub-gate` makes and for the
-# same reason (§6.4.1).
-prefix-cache-gate:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # `crates/**/*`, not a named few. Rule D of ci-shape-parity is the reason: `cargo build -p
-    # jack-cli` compiles jack-cli's whole direct-dependency set, so a `changes:` that names only
-    # some of them leaves the job unscheduled for an edit that changes what it builds — the !1543
-    # shape this gate exists to catch. Naming the trio I expected to matter was exactly that
-    # mistake, caught by CI on this MR rather than by me. `.gitlab-ci.yml` because this row is what
-    # turns the table on, and `Cargo.lock` because a dependency bump changes the binary too.
-    - changes: ["crates/**/*", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
-  script:
-    - cargo build -p jack-cli --features live-transport
-    - |
-      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
-        echo "prefix-cache-gate LIMIT: no binary at target/debug/jack — this test drives the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
-        exit 1
-      fi
-    - cargo test -p jack-cli --features live-transport --test prefix_cache_661 -- --nocapture
-
-# first-set gate (#127 items 1–3; #136). The RUNTIME half of #127: given only `JACK_BASE_URL`, does
-# the shipped binary actually target it? The static half — no direct vendor env read in non-test
-# src — is enforced by the `anthropic-trace` job (#130). CI runs `--self-test` FIRST (no binary; it
-# proves the probes FIRE on a pre-#127 stub and on an always-succeeding one — a gate only ever seen
-# to pass is a claim, §6.4.1), then builds jack-cli with `live-transport` and runs `--live` (dead-
-# port probes; no gateway). A missing binary is EXPLICIT (exit 1), never a silent self-test-only
-# PASS reported as coverage. Wiring this was the whole of #136: the gate existed and ran nowhere.
-first-set-gate:
-  extends: .cargo-job
-  stage: test
-  rules:
-    - changes: ["crates/jack-graph/**/*", "crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
-  script:
-    - bash ops/first-set-gate.sh --self-test
-    - cargo build -p jack-cli --features live-transport
-    - |
-      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
-        JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/first-set-gate.sh --live
-      else
-        echo "first-set-gate LIMIT: no binary at target/debug/jack — the --live probes CANNOT run here; refusing to report a self-test-only PASS as coverage." >&2
-        exit 1
-      fi
-
-# Feature-gated remote MCP transports (#89): jack-mcp's SSE/HTTP transports are the only
-# consumers of reqwest, whose tree (url -> idna -> idna_adapter -> icu_* 2.3.x) needs rustc
-# >= 1.88. They are therefore off by default (feature `remote-transport`), which keeps the
-# DEFAULT 1.87 whole-workspace build green; this job builds+tests them on CI's 1.98 so the
-# gated transport tests still EXECUTE. Same self-guard (skips while undeclared).
-feature-mcp-remote:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
-  script:
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
-        echo "remote-transport feature present — building + testing it"
-        cargo test -p jack-mcp --features remote-transport
-      else
-        echo "remote-transport feature not declared yet — skipping"
-      fi
-
-# Feature-gated sandbox (#44): the native Linux backend pulls landlock+seccompiler, kept
-# behind `linux-sandbox` so the default workspace build stays dep-light. This job builds +
-# tests that feature (and, once #45 lands, the adversarial escape suite) so the SECURITY
-# tests actually EXECUTE in CI, not just locally. Same self-guard as above — skips cleanly
-# while the crate does not declare the feature; never masks a failure. Deps build on the
-# default image, so `.cargo-job` suffices (no 1.98 needed).
-#
-# #709: a host that cannot confine SKIPS the cases with a witness instead of hard-failing them —
-# and the job still fails if a capable host proves nothing, so the skip can never become the
-# silent-green it was meant to replace. `bundle-sandbox-gate` below stays advisory for the older
-# host reason (x86 kernel under Docker-on-macOS); this job is on a real Linux runner and does not
-# take `allow_failure`.
-feature-linux-sandbox:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # #428: `Bash` is the sandbox's first consumer, so a change to the tool crate can break the
-    # confinement path (or the reverse) without touching `crates/jack-sandbox/**` at all. Both are
-    # listed, so neither side can drift while this job stays silently unrun.
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-  script:
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
-        echo "linux-sandbox feature present — building + testing it"
-        cargo build -p jack-sandbox --features linux-sandbox
-        # `-- --nocapture` so the escape suite's output — including the capability verdict,
-        # the `namespaces_supported()` probe, the skip witnesses and the not-attempted
-        # disclosure — is RECORDED in the CI log (cargo hides a *passing* test's stdout
-        # otherwise, which would leave the security proof's environment unrecorded and its
-        # gaps invisible).
-        LOG=$(mktemp)
-        if ! cargo test -p jack-sandbox --features linux-sandbox -- --nocapture >"$LOG" 2>&1; then
-          cat "$LOG"
-          echo "ERROR: the confinement suite failed (see the log above)"
-          exit 1
-        fi
-        cat "$LOG"
-        # #709 non-vacuity, the other half of the skip: an unprovable host must SAY so (the suite
-        # prints `CAPABILITY: unproven — <mechanism>`), and a capable host must have proven at
-        # least one class — otherwise a suite that skipped everything, or whose gate silently
-        # stopped running, would report green having proved nothing. The escape/failure verdicts
-        # are unaffected: a wrong result still exits non-zero above.
-        if grep -q 'CAPABILITY: capable' "$LOG"; then
-          proven=$(grep -c '^PROVEN: ' "$LOG" || true)
-          if [ "${proven:-0}" -eq 0 ]; then
-            echo "ERROR: this host is capable of confinement but no class was PROVEN —" \
-                 "the suite is green and vacuous"
-            exit 1
-          fi
-          echo "non-vacuity: capable host, $proven class(es) proven"
-        elif grep -q 'CAPABILITY: unproven' "$LOG"; then
-          echo "non-vacuity: host cannot confine — unproven, witness:"
-          grep -m1 'CAPABILITY: unproven' "$LOG"
-          echo "non-vacuity: classes disclosed, not denied: $(grep -c '^DISCLOSED: ' "$LOG" || true)"
-        else
-          echo "ERROR: neither capability verdict was printed — the gate did not run"
-          exit 1
-        fi
-      else
-        echo "linux-sandbox feature not declared yet — skipping"
-      fi
-    # #428: the tool-path half. `jack-tools` FORWARDS the feature to `jack-sandbox`, so this
-    # builds and RUNS `Bash` against the real backend — the permitted command, the write outside
-    # the roots, the socket with network off, and the refused model bypass. Same self-guard as
-    # above: it skips cleanly while the feature is undeclared rather than masking a failure, and
-    # this is the only place the confinement suite runs outside a lane (lanes cannot compile).
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
-        echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
-        cargo test -p jack-tools --features linux-sandbox -- --nocapture
-      else
-        echo "jack-tools does not forward linux-sandbox — skipping"
-      fi
-
-# Feature-gated tools (jack-tools): non-1.87-compatible deps kept behind features so the
-# default workspace build stays local-1.87-clean; these build+test the features on CI's 1.98.
-# Same self-guard (skips while undeclared). Block scalars — no `: ` YAML trap.
-feature-webfetch:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-  script:
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
-        echo "webfetch feature present — building + testing it"
-        cargo test -p jack-tools --features webfetch
-      else
-        echo "webfetch feature not declared yet — skipping"
-      fi
-
-feature-grep-tool:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
-  script:
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
-        echo "grep-tool feature present — building + testing it"
-        cargo test -p jack-tools --features grep-tool
-      else
-        echo "grep-tool feature not declared yet — skipping"
-      fi
-
-# Feature-gated TUI (jack-tui, #73): ratatui/crossterm live behind the off-by-default `tui`
-# feature so the default workspace build stays lean; this builds+tests the gated shell on CI.
-#
-# #233 — the REAL-PTY TUI gates live in jack-cli's integration test `tests/tui_pty.rs`, behind the
-# SAME `tui` feature. They drive the shipped binary through forkpty (rendered bytes, arrow-key bytes),
-# which no unit run can see. Run them HERE so an MR touching the TUI gets pre-merge pty coverage.
-# This job is now their ONLY home: `msrv-floor` used to run `cargo test -p jack-cli --features tui`
-# as a backstop, and #309 made that job compile-only, so nothing else executes them. The rule
-# therefore fires on jack-cli changes too: the pty gate's INPUT is `crates/jack-cli/**/*`, not just
-# `crates/jack-tui/**/*`. The same job also runs `tests/interactive_startup.rs`, which the removed
-# MSRV execute arm was the only other runner of (#309).
-feature-tui:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
-    # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
-    #
-    # `jack-core` and `jack-dynmem` are here because these gates assert the SHAPE of records those
-    # crates define, so a change wholly inside them can red this job while touching no file below
-    # `jack-cli`. !1961 (#789) added a field to the shadow pin record — `jack-core` + `jack-dynmem`
-    # only — and this job never ran on it or on main, so a main-redding break went unfound until
-    # every later TUI MR failed on it. A gate must run on the files whose change it can catch.
-    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", "crates/jack-core/**/*", "crates/jack-dynmem/**/*", "crates/jack-sage-testkit/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
-  script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
         echo "tui feature present — running the real-pty gates"
-        # jack-tui's own `tui::tests` are NOT re-run here: `test` runs them under the identical
-        # `--features jack-tui/tui` (line 1458) behind its own 147-arm floor, and `test`'s
-        # `.rust-inputs` globs are a strict SUPERSET of this job's `changes:` list, so there is no
-        # MR on which this job runs while `test` does not. Re-running them here cost ~11 min of
-        # duplicate compile+run on every TUI-touching MR (#309).
+        # jack-tui's own `tui::tests` are NOT re-run here: the integrity suite at the top of this
+        # job runs them under the identical `--features jack-tui/tui` behind its own 147-arm floor
+        # (#309 kept them out of this block for ~11 min of duplicate compile+run, and #884 kept
+        # that decision when it merged the jobs).
         # #233: the real-pty gates. `--features tui` is REQUIRED — `tests/tui_pty.rs` opens with
         # `#![cfg(feature = "tui")]`, so without the feature the target compiles to ZERO tests and
         # passes vacuously (the "check exists by name, not by function" class this repo keeps
@@ -2442,308 +1780,6 @@ feature-tui:
 # `jack-herdr`'s compile on every MR — including the large majority that never touch the bridge.
 # A named job keeps the red attributable: a failure here names herdr rather than a 40-minute suite.
 #
-# #594 — before this job, nothing in CI passed `--features herdr` or `jack-tui/herdr`:
-# `test` passes `--features jack-tui/tui`, and `jack-cli` depends on `jack-tui` with no features at
-# all, so `crates/jack-tui/src/herdr.rs:117` compiled to ZERO tests under every CI configuration and
-# the job still exited 0 — the vacuous-pass class of #330/#578. `ops/gated-coverage-known-gaps.txt`
-# carried that as a DECLARED gap; this job closes it, and the declaration is removed in the same
-# change because the gate REDs a declaration that has stopped being true.
-feature-herdr:
-  extends: .cargo-job
-  stage: test
-  rules:
-    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it (a CI change that redefines
-    # a gate must be able to reach the gate it redefines). `crates/jack-herdr/**/*` is the bridge's
-    # own producer-server crate: a change there can break every arm here without touching jack-tui.
-    - changes: ["crates/jack-tui/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
-  script:
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
-        echo "herdr feature present — building + testing the pane bridge"
-        # `pipefail` inside the block, not assumed: without it the pipeline status is `tee`'s and a
-        # RED suite would be laundered into a green job — the shape the #233/#330 guards exist to
-        # stop, and the reason this run is teed at all.
-        set -o pipefail
-        log=$(mktemp)
-        cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
-        # Non-vacuity guard (#594): a feature/cfg drift compiles the module to ZERO tests and the
-        # `cargo test` above would still exit 0. Count the herdr result lines and refuse a count
-        # below the floor — a run that executed nothing must not read as coverage.
-        ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
-        # Negative control: a 0-count must be REJECTED, proved here rather than asserted (a guard
-        # only ever seen to pass is a claim, not a gate — §6.4.1).
-        require_min_herdr() { # $1 = observed count, $2 = floor
-          if [ "$1" -lt "$2" ]; then
-            echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
-            return 1
-          fi
-        }
-        if require_min_herdr 0 1; then
-          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
-        fi
-        require_min_herdr "$ran" 1 || { rm -f "$log"; exit 1; }
-        echo "herdr: $ran test(s) ran, floor 1"
-        rm -f "$log"
-      else
-        echo "herdr feature not declared yet — skipping"
-      fi
-
-# The conformance gate (§13, required): replay the golden fixtures. Kept independent of
-# `.cargo-job` so its rule is not entangled with the Cargo.toml guard.
-# #309: this used to be `exists: ["conformance/**/*"]` — a PRESENCE check, so the job ran on
-# every pipeline, including docs-only pushes, and it carries the heaviest build in the file
-# (`cargo build --workspace --all-features`). Its real inputs are the workspace it builds and
-# the fixtures it replays; both are listed below. (The old comment warned that a bare
-# `conformance/` directory pattern does not match — that trap belonged to `exists:`, and a
-# `changes:` glob matches the same way, which is why the wildcard is explicit.)
-# #314: the generated self-map is also checked here (`--check` at the end of `script:`), because
-# this job already builds the shipped feature set and the dump is tree-dependent. Its inputs are
-# the `crates/` walk + root `Cargo.toml` (inside `crates/**/*` / `Cargo.toml`) and
-# `mcp-servers.lock`, which is why those two extra entries below are load-bearing.
-conformance:
-  # #635: amd64 pin, the same line every artifact consumer carries (.artifact-gate, kanban-e2e,
-  # install-smoke). This is what makes the artifact EXECUTABLE here: `build` runs on this fleet's
-  # arm64 hosts but cross-compiles the SHIPPED x86_64 musl binary (job 306132's trace:
-  # `target/x86_64-unknown-linux-musl/release/jack: ELF 64-bit LSB pie executable, x86-64 ...
-  # static-pie linked`). Unpinned, this job gets an arm64 container and that binary would need host
-  # binfmt; pinned amd64 it runs under the image's own emulation, which is the configuration
-  # kanban-e2e and install-smoke already prove on this fleet. The emulation cost is bounded because
-  # the artifact path performs NO compilation — only the fixture replay, which is ~9 s.
-  image:
-    name: amd64/rust:1-bookworm
-    docker:
-      platform: linux/amd64
-  # #635: STAGE MOVED `conformance` -> `build`, and that is load-bearing, not cosmetic.
-  # `stages:` is `[lint, test, conformance, build]`, so `build` is the LAST stage. GitLab accepts a
-  # `needs:` edge only to an EARLIER or the SAME stage — a `conformance`-stage job naming `build`
-  # is rejected at pipeline creation ("'build' is not in any previous stage"), which is the #204
-  # wall: a config mistake that creates ZERO pipelines rather than a red one. Every other consumer
-  # of this artifact (.artifact-gate, kanban-e2e, install-smoke) sits in the `build` stage with
-  # `needs: [build]` for exactly this reason; this job now follows the same convention.
-  # `tui-parity` stays in the `conformance` stage: it consumes no artifact (see its own note).
-  stage: build
-  # #281 — fetch by CLONE, not the default ref-fetch. The runner's default `get_sources` names the
-  # branch in its refspec (`git fetch origin +refs/heads/<branch>:…`, depth 20 — job 243994's
-  # trace: "Fetching changes with git depth set to 20..." then "Checking out <sha> as detached
-  # HEAD (ref is refs/merge-requests/1498/head)"). When an MR merges with
-  # `force_remove_source_branch`, that ref dies at merge, and a push-pipeline job still sitting in
-  # `created` starts and fails IN THAT PHASE with
-  #
-  #     fatal: couldn't find remote ref refs/heads/<branch>
-  #
-  # before one line of any suite runs. Measured on !632 / p5932 @ f560a8a4: exactly this, on
-  # `openai-observe`, `conformance` and `tui-parity` — 3 rows with allow_failure FALSE, so a
-  # pipeline whose suite never executed reported as a red build.
-  #
-  # `clone` fetches ALL heads and names no single branch, then checks out `$CI_COMMIT_SHA` by
-  # VALUE. A commit sha is not deleted with its branch: once merged it is reachable from the
-  # default branch, so there is no ref left to be missing. `clone` rather than `empty` because
-  # `restore_cache` runs AFTER `get_sources` (job 243994's section order) and the cache key is
-  # `files: [Cargo.lock]` — under `empty` that file would not exist to hash, so every job would
-  # silently start cold.
-  #
-  # Cost, measured against this remote: `--depth 20` across all heads is 10.8 s and 31 MB, and
-  # contains both the merge (`4e8652a5`) and the deleted branch tip (`f560a8a4`). The premise is
-  # re-checked offline on every push by `ops/ci-sha-vs-ref-witness.sh --self-test` (`lint-gates`).
-  variables:
-    GIT_STRATEGY: clone
-  # #570: start at t=0 instead of behind the `test` stage barrier. Measured on 9946: this job sat
-  # `created` until +48.9 min — the entire test stage, whose long pole was `msrv-floor` — then ran
-  # 6.5 min. It consumed nothing from `test`, and no job declares `needs: [conformance]`.
-  # The `changes:` list below is untouched, so it runs on exactly the inputs it always did.
-  #
-  # #635: consume the `build` job's SHIPPED artifact instead of recompiling the whole workspace.
-  # `build` compiles `--release --workspace --all-features` (scripts/release.sh:320) and publishes
-  # `dist/jack-*.tar.gz`, whose root `jack` IS the shipped binary (release.sh:404). This job needs
-  # the same feature set and nothing else, so that binary is exactly what this suite grades — and
-  # grading the SHIPPED binary is strictly better evidence than a debug rebuild of the same tree.
-  #
-  # The #570 measurement above was taken when that 6.5 min was dominated by the local compile. The
-  # compile is what #635 removes on this arm: job 306125's trace shows the whole job at 26.6 s, of
-  # which `cargo build --workspace --all-features` was 17.74 s. So the wall-clock win here is
-  # modest (~18 s/job); the load-bearing gains are that the suite now grades the binary that SHIPS
-  # and that a `crates/**/*` MR no longer compiles the workspace a second time.
-  #
-  # `optional: true`, required by `ci-needs-coherence` once a job's `rules:` are its own (#204):
-  # this job's `changes:` list is WIDER than `*release-inputs` (a `conformance/**/*`-only edit
-  # creates this job and no `build`), so a hard `needs: [build]` would make that pipeline
-  # UNRUNNABLE. Absence of `build`, and an artifact binary that will not EXECUTE on this runner,
-  # are both handled in `script:` by falling back to a local build, so this gate always runs.
-  needs: [{job: build, optional: true}]
-  rules:
-    - changes:
-        - "conformance/**/*"
-        - "crates/**/*"
-        - "Cargo.toml"
-        - "Cargo.lock"
-        - "mcp-servers.lock"
-        - "ops/self-map-regen.sh"
-        - ".gitlab-ci.yml"
-  script:
-    # Prove the runner's OWN logic discriminates, before the (slow) build. Pure python, sub-second,
-    # and it carries a load-bearing negative control — #251: a `cli-cases` manifest `setup` tree
-    # must make a probe case PASS, and the SAME case must FAIL when `setup` is absent (so the pass
-    # is proven to come from the tree, not the environment). Every conformance GATE runs
-    # `run.sh --self-test` in this file; without this line the runner's self-test is the one
-    # negative-controlled check that nothing executes — #194's "gate exists, ran nowhere".
-    - python3 conformance/runner.py --self-test
-    # #635: consume the SHIPPED binary when `build` produced one, else fall back to a local build.
-    #
-    # Both arms compile the SAME feature set: `build` runs `--release --workspace --all-features`
-    # (scripts/release.sh:320) and stages that binary as the tarball's root `jack` (release.sh:404);
-    # the arm below is the identical `--workspace --all-features`. So the suite grades the binary
-    # that SHIPS rather than a debug rebuild of the same tree — better evidence for the same
-    # assertions, and one fewer full workspace compile on an MR.
-    #
-    # The fallback is NOT decorative: `conformance` has a WIDER `changes:` list than
-    # `*release-inputs`, so a `conformance/**/*`-only MR creates this job and no `build`. There the
-    # artifact is absent, and silently skipping the gate would be the #194 "gate exists, ran nowhere"
-    # failure — so an absent artifact BUILDS, and the arm that ran is printed either way.
-    #
-    # The musl target is a static executable, so it runs unchanged inside this glibc rust image.
-    - |
-      set -eu
-      # ONE rule drives every branch below: a binary this runner cannot EXECUTE is not a verdict
-      # about the tree, so it is never allowed to become a red.
-      #
-      # Belt and braces, because `build` cross-compiles: this fleet is arm64-only (runners 6 and 7)
-      # and `build` still emits the x86_64 musl binary for the shipped bundle. The amd64 pin above
-      # is what normally makes it runnable, but a pin is a CONFIGURATION claim and this block is the
-      # BEHAVIOURAL one — so the candidate is EXECUTED, and only a probe that WORKS is used to
-      # grade. If the pin ever stops resolving to amd64 (or the runner's binfmt changes), this
-      # falls back to a binary built to run here instead of turning an arch mismatch into a red
-      # that says nothing about the tree.
-      build_local() {
-        echo "conformance: building locally — $1"
-        cargo build --workspace --all-features
-        export JACK_BIN="$CI_PROJECT_DIR/target/debug/jack"
-      }
-      ART=$(ls dist/jack-*-linux-x64.tar.gz 2>/dev/null | head -1 || true)
-      if [ -z "${ART:-}" ]; then
-        build_local "build was not created for this change set, so there is no dist/ artifact"
-      else
-        mkdir -p artifact
-        # A tarball that does not CARRY the binary is a defect in the artifact, not an arch
-        # mismatch, so this arm fails closed rather than quietly grading a different binary.
-        if ! tar -xzf "$ART" -C artifact ./jack; then
-          echo "conformance: $ART carries no ./jack — refusing to score a different binary" >&2
-          exit 1
-        fi
-        CAND="$CI_PROJECT_DIR/artifact/jack"
-        if [ -x "$CAND" ] && "$CAND" --version >/dev/null 2>&1; then
-          export JACK_BIN="$CAND"
-          echo "conformance: using the SHIPPED binary from $ART (#635): $("$JACK_BIN" --version 2>&1 | head -1)"
-        else
-          build_local "the artifact binary does not execute on this runner (arch mismatch), so it cannot grade here"
-        fi
-      fi
-      echo "conformance: JACK_BIN=$JACK_BIN"
-    # Every `script:` line shares one shell, so the exported JACK_BIN above carries over. The
-    # `:?` guard is deliberate and is the honest half of this change: if the export ever stopped
-    # carrying, `run.sh` would fall back to `target/debug/jack`, find nothing, and quietly run its
-    # own `cargo build` — recompiling exactly what this job exists to stop recompiling, while the
-    # trace still looked green. FAIL CLOSED instead: no binary from the selection step, no run.
-    # Absolute path by construction: the runner `cd`s into conformance/, so a relative JACK_BIN
-    # would resolve under conformance/ and miss the repo-root binary.
-    - |
-      set -eu
-      : "${JACK_BIN:?JACK_BIN did not carry over from the artifact-selection step}"
-      echo "conformance: grading $JACK_BIN"
-      bash conformance/run.sh
-    # #314: the committed self-map must equal what THIS feature set emits. The mode is an EXACT
-    # match in ops/self-map-regen.sh: an unknown option exits 2 as a usage error and never
-    # writes, so do not edit this flag casually. The artifact is committed in the tree, so this
-    # is a real gate read: the script regenerates from the tree and `cmp`s against the committed
-    # file, and a MISSING artifact REDs rather than passing vacuously.
-    #
-    # Same JACK_BIN as the suite above (one arm, one binary), and the same command the job always
-    # ran — only the binary's PROVENANCE changed. `self-map-regen.sh` refuses to compile (#412), so
-    # whichever arm ran above must have produced a binary; both do.
-    - bash ops/self-map-regen.sh --check
-
-# TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
-# mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
-# its rendered pyte grid step-by-step against the RECORDED reference grids in
-# `conformance/fixtures/tui/parity`. This is the gate #72 never had: M5 closed green while the
-# TUI could not echo a keystroke, because the suite compared Jack to a spec written from partial
-# observation, never to the thing Jack reimplements.
-#
-# Recorded oracle, not the live one: the reference is a ~1-in-4 startup-crash flaky oracle, and
-# even reference-vs-reference diverged under a fixed settle window. The baseline removes it from
-# the scored path while `--self-test` proves the diff still discriminates (a diverged step, an
-# empty grid, and an exit mismatch are each rejected before the real run).
-#
-# pyte is pinned to 0.8.2 — the version in the venv that RECORDED the baseline. Both sides must
-# be rendered by the same emulator: a different pyte could change cells on BOTH sides and still
-# compare equal, turning a version drift into a vacuous PASS. Re-record the baseline if the pin
-# moves (see conformance/fixtures/tui/parity/README.md).
-#
-# The pipeline is built with the SAME feature gate as `feature-tui` (`-p jack-cli --features tui`):
-# without it the binary has no interactive path and the gate fails with an empty grid, which is a
-# divergence, not a skip. Non-coverage (declared): resize, scrollback, wide/CJK text, any key
-# sequence not in `tui_parity_script.txt`, and live-model reply wording (masked to `<REPLY>`).
-#
-# `jack-core`/`jack-provider` are inputs too, and leaving them out was a measured hole: the loop and
-# the streaming wire decide WHAT the TUI renders (row kinds, thinking/status rows, reply framing), so
-# a core-only change could reach green main having never been rendered through this gate. Cost is
-# honest: it now fires on most core MRs. This gate is the only thing measuring Jack's rendered grid,
-# so that is the price of the measurement being real.
-tui-parity:
-  extends: .cargo-job
-  stage: conformance
-  # #281 — same fetch hazard as `conformance` above: this job was one of the three af=false reds on
-  # p5932 that died in `get_sources` with "couldn't find remote ref" after the MR's branch was
-  # deleted at merge, having run zero suite lines. `clone` fetches all heads and checks out
-  # `$CI_COMMIT_SHA` by value, so no branch ref is named and none can be missing. It reads no git
-  # history: `tui_parity_gate.py` only `git init`s throwaway repos of its own.
-  variables:
-    GIT_STRATEGY: clone
-  # #570: same unconsumed barrier as `conformance` above — measured `created` until +49.0 min, ran
-  # 8.7 min, and finished LAST in the pipeline at +57.7 min purely because it waited for `test`.
-  # It builds its own `cargo build -p jack-cli --features tui` and needs no upstream artifact.
-  needs: []
-  rules:
-    - changes:
-        - "crates/jack-graph/**/*"
-        - "crates/jack-tui/**/*"
-        - "crates/jack-cli/**/*"
-        - "crates/jack-sage-testkit/**/*"
-        - "crates/jack-core/**/*"
-        - "crates/jack-provider/**/*"
-        - "conformance/tools/tui_parity_gate.py"
-        - "conformance/tools/tui_parity_slice_check.sh"
-        - "conformance/tools/tui_parity_script.txt"
-        - "conformance/tools/tui_parity_tool_result_script.txt"
-        - "conformance/tools/tui_parity_tool_fold_script.txt"
-        - "conformance/tools/tui_parity_reasoning_script.txt"
-        - "conformance/tools/tui_parity_long_reply_script.txt"
-        - "conformance/tools/tui_parity_newline_reply_script.txt"
-        - "conformance/tools/tui_parity_markdown_reply_script.txt"
-        - "conformance/tools/tui_parity_fence_reply_script.txt"
-        - "conformance/tools/tui_parity_para_reply_script.txt"
-        - "conformance/tools/tui_parity_words_reply_script.txt"
-        - "conformance/tools/tui_parity_fault_script.txt"
-        - "conformance/tools/capture_tui.py"
-        - "conformance/tools/tui_screenshot.py"
-        - "conformance/fixtures/tui/parity/**/*"
-        - "conformance/fixtures/tui/capture-160x40/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u6/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u6-fold/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u1/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-marked/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-fence/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-quote/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-para/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u8-words/**/*"
-        - "conformance/fixtures/tui/capture-80x40-u8-words/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
-        - "conformance/fixtures/tui/capture-160x40-u7/**/*"
-        - ".gitlab-ci.yml"
-        - Cargo.toml
-        - Cargo.lock
-  script:
     # python3 itself is not in the rust image (same reason `hunch-zipapp` installs it); egress
     # runs through the default authenticated proxy. `git` is needed by the gate's clean-repo
     # fixture, not by the build.
@@ -2755,7 +1791,6 @@ tui-parity:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv git fonts-dejavu-core
     - python3 -m venv /tmp/ptyenv
     - /tmp/ptyenv/bin/pip install --quiet "pyte==0.8.2" pillow
-    - cargo build -p jack-cli --features tui
     # Prove the gate discriminates BEFORE scoring the product: pure python, no PTY.
     - /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --self-test
     # The measurement. `--baseline` compares against the committed reference grids; a FAIL here
@@ -4214,8 +3249,15 @@ tui-parity:
       assert scolours>1 and spainted>=2000, "%r is flat (%d colour(s), %d painted px)" % (S,scolours,spainted)
       print("SQUINT RENDER OK: %s %dx%d %d bytes, %d colour(s), %d painted px, 4 captioned panels stacked" % (S,sw,sh,os.path.getsize(S),scolours,spainted))
       print("SQUINT SHEET OK: before dark only (no colour existed pre-change), after dark + light + the 80x40 small-size frame; the before caption names itself a reconstruction")'
+  # Two artifact families, both `when: always` because a red job's evidence is exactly when it is
+  # most useful, and `expire_in` keeps them from accumulating:
+  #
+  # * the #295 capture grids — a red parity run's screenshots are the finding itself;
+  # * the #283 child-seam witness's raw observation, so the fixture can be GENERATED from it. The
+  #   capture is only written when that test reached its end, so a missing file is itself
+  #   information — `ops/capture-child-seam-fixture.py` refuses to build a fixture from nothing
+  #   rather than emitting an empty one.
   artifacts:
-    # Always: a red job's capture grids are the most useful thing it produces.
     when: always
     expire_in: 1 week
     paths:
@@ -4235,6 +3277,920 @@ tui-parity:
       - artifacts/tui-capture-u8-words/
       - artifacts/tui-capture-80x40-u8-words/
       - artifacts/squint/
+      - artifacts/child-seam/
+
+# The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
+# (#99) and it must arrive as ONE artifact (#100). `scripts/release.sh` builds it with all
+# features (only the local dev default stays lean, to keep the fleet's 1.87 build green) and
+# wraps it — with `install.sh` — as `dist/jack-<version>-linux-x64.tar.gz` (+ .sha256).
+# It runs on every pipeline (not just main/tags) so the artifact and its installer are proven
+# on each MR; the tags-only publish to the generic package registry is #100's job.
+# Release-surface inputs — the packaging job, the SAGE node it bundles, and the crates. Shared by
+# `sage-node`, `build` and `sage-bundle` so their `needs` DAG never has a SKIPPED dependency. It
+# also carries the paths of the gates that CONSUME the shipped artifact — `kanban-e2e/`,
+# `ops/sage-url-ownership-gate.sh`, `ops/plugin-confinement-gate.sh` and
+# `ops/plugin-payload-kinds-gate.sh` — so editing one of those
+# gates runs the job that executes it
+# (one anchor, never a copied `changes:` list; ci-needs-coherence enforces the subset).
+#
+# DRAFT MRs SKIP this whole anchor — `sage-node`, `build`, `sage-bundle`, `install-smoke`, the five
+# `.artifact-gate` consumers, `kanban-e2e`, `sage-url-ownership`, `plugin-confinement` and
+# `plugin-payload-kinds` — UNLESS the MR carries the
+# `run-build` label. A draft is not a merge candidate: the musl `build` is the heaviest job (~9 min)
+# and the artifact it ships does not need to exist yet, so the whole build stage is capacity the
+# fleet can spend elsewhere. Draft is detected with `CI_MERGE_REQUEST_DRAFT` (GitLab >= 17.10; this
+# fleet's instance is 18.9.2) — NOT a title regex, which drifts with the `Draft:` / `[Draft]` /
+
+
+# #374: the `#[cfg(windows)]` arms of the !856 port have no pre-merge grader. Every GitLab
+# row is Linux-hosted: the default build cfgs those arms OUT by construction, and
+# `sage-node-darwin` is a GOOS=cross build on the same Linux host, so neither compiles them.
+# The only Windows compiler is GitHub `windows.yml`, which runs AFTER the gated sync — a red
+# there is a forward fix on main, never a merge veto.
+#
+# `cargo check` does not LINK, so no `link.exe` and no Windows host are needed: `rustup
+# target add` installs only the msvc `rust-std` rlibs, and the check resolves
+# `#[cfg(windows)]` and compiles those arms, reporting E0308 / E0433 / name-resolution
+# errors. Nothing is pushed, so the publish boundary is untouched.
+#
+# SCOPE, narrowed by decision on !1004: this row grades ONLY the members that do not reach
+# `ring`. `ring` builds its own C and per-platform assembly and has no msvc arm a `cargo check`
+# can resolve here, so the workspace-wide form could not come back green — it graded nothing and
+# vetoed every merge instead. `ring` enters this tree through exactly ONE member, `jack-sage`
+# (Ed25519 for the SAGE request-auth scheme), and `jack-cli` inherits it through the path
+# dependency, so those two are the excluded set. A LATER job takes them; until it exists, their
+# `#[cfg(windows)]` arms stay ungraded by Windows CI and both are PRINTED below.
+#
+# The excluded set is DERIVED from cargo on every run, not hand-copied: `cargo tree -i ring`
+# names the reachers for this exact target and edge set, so a crate that gains or drops the
+# `ring` edge cannot silently re-enter the graded set (undoing this decision) or silently leave
+# it while the comment still claims it is graded. Membership comes from cargo the same way: a
+# new workspace crate is scheduled by existing, never by being added to a list here.
+#
+# Deliberately BARE `cargo check` — not `--all-targets`. The arms live in `src`;
+# `--all-targets` would also pull `jack-cli`'s `forkpty` pty dev-dependency, giving the row
+# a second, unrelated way to be red. A gate that can fail for two reasons grades neither.
+windows-msvc-check:
+  extends: .cargo-job
+  stage: test
+  # #309: registry-only restore. This job compiles for `x86_64-pc-windows-msvc` into a target dir of
+  # its own, and no job anywhere writes an msvc `target/` into the shared archive (the sole writer is
+  # `test`, dev profile). So the `target/` half of the restore provably cannot be used here, while
+  # `registry/` can. Same key, same read-only policy.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
+  rules:
+    - changes: *rust-inputs
+  script:
+    # Printed bare BEFORE the assertion: a check piped into grep leaves no legible record of
+    # which toolchain and target actually ran, so image drift would be undetectable after
+    # the fact. A green here then means "compiled for msvc", not merely "a job exited 0".
+    - rustc --version
+    # #861: the workspace now has C dependencies — `rusqlite`(bundled) and `sqlite-vec` — and BOTH
+    # compile a `.c` through cc-rs. With no `CC_<target>` set, cc-rs falls back to the HOST `cc`,
+    # and this runner is arm64: an aarch64 gcc given `-m64` for an msvc target answers
+    # `unrecognized command-line option '-m64'` and the job dies in a build script, not in Rust
+    # (job 351756). So a real cross compiler is required, exactly as `scripts/release.sh` already
+    # requires `musl-gcc` for the musl shapes.
+    #
+    # `mingw-w64`'s `gcc` rather than `clang-cl`: it is a plain apt package (no MSVC install), and
+    # cc-rs already treats a set `CC_<target>` as authoritative and stops reaching for a toolchain
+    # of its own. `llvm-ar` rather than the mingw `ar` because cc-rs drives the archiver with MSVC
+    # syntax (`-out:`, `-nologo`), which GNU ar rejects — proven both ways on the Jetson before
+    # either was written here.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 llvm
+    - |
+      # Named resolution BEFORE cargo: an image that stopped shipping either tool would otherwise
+      # degrade to the host compiler and fail with the confusing cc-rs error this fix exists for.
+      for t in x86_64-w64-mingw32-gcc llvm-ar; do
+        command -v "$t" >/dev/null || { echo "cross C tool '$t' is missing — the msvc arms cannot be graded (#861)"; exit 1; }
+      done
+      x86_64-w64-mingw32-gcc --version | head -1
+      llvm-ar --version | head -1
+      export CC_x86_64_pc_windows_msvc=x86_64-w64-mingw32-gcc
+      export AR_x86_64_pc_windows_msvc=llvm-ar
+      echo "cross cc: $CC_x86_64_pc_windows_msvc / ar: $AR_x86_64_pc_windows_msvc"
+    - rustup target add x86_64-pc-windows-msvc
+    - rustup target list --installed
+    - rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc' || { echo "msvc target std is not installed — this row cannot grade the windows arms (#374)"; exit 1; }
+    - |
+      set -euo pipefail
+      # Everything below is asked of cargo, so it answers for THIS manifest and lockfile.
+      tree() { cargo tree --workspace --edges normal,build --target x86_64-pc-windows-msvc "$@"; }
+      # Workspace members: package lines are `name vX.Y.Z (path)`, so `$2 ~ /^v/` skips any
+      # section header cargo may print.
+      all=$(tree --depth 0 --prefix none | awk '$2 ~ /^v/ {print $1}' | sort -u)
+      # The reachers of `ring` — the crates this row must NOT grade. Sourced from the inverse
+      # tree so the exclusion is the measured closure, not a belief about the manifests. Ring's
+      # PRESENCE and its member closure are kept apart deliberately: a successful `-i ring` is
+      # what proves ring is in this graph, and the checks below key on that flag, not on the
+      # closure having come out non-empty (an empty closure while ring IS present is a broken
+      # matcher, and must refuse rather than grade everything).
+      ring_present=0; reach=""
+      if reach_out=$(tree -i ring --prefix none 2>&1); then
+        ring_present=1
+        reach=$(printf '%s\n' "$reach_out" | sed -n 's|^.*/crates/\([A-Za-z0-9_-]*\))$|\1|p' | sort -u)
+      elif printf '%s' "$reach_out" | grep -q 'did not match any packages'; then
+        # `ring` absent from this target's graph: nothing to exclude, everything is gradable.
+        echo "ring is not in the msvc graph at all — every member is graded"
+      else
+        printf '%s\n' "$reach_out"
+        echo "cannot establish the ring closure — refusing to grade a selection that might still contain it"
+        exit 1
+      fi
+      sel_flags=""; sel_members=""; n_sel=0
+      for p in $all; do
+        if printf '%s\n' "$reach" | grep -qxF -e "$p"; then continue; fi
+        sel_flags="$sel_flags -p $p"; sel_members="$sel_members $p"; n_sel=$((n_sel + 1))
+      done
+      # `grep -c` exits 1 on zero matches, which `set -e` would turn into a silent abort of the
+      # row; the counts must be READABLE, not fatal. `n_sel` is counted, never re-derived from
+      # `sel_members` — that is one space-joined LINE, so a line count would read 1 and the
+      # partition check below would refuse every run.
+      n_all=$(printf '%s\n' "$all" | grep -c . || true)
+      n_ex=$(printf '%s\n' "$reach" | grep -c . || true)
+      echo "workspace members:     $n_all"
+      echo "excluded, reach ring:  $n_ex ->$(printf '%s' "$reach" | sed 's/^/ /' | tr '\n' ' ')"
+      echo "graded for msvc:       $n_sel ->$sel_members"
+      # Non-vacuity, both directions: an empty selection grades nothing and would pass green
+      # forever, and a partition that does not add up means the loop above dropped a member
+      # into neither set — the shape that silently ungrades a crate whose arms are supposed to
+      # be covered. Both are refused rather than reported.
+      [ "$n_sel" -gt 0 ] || { echo "empty selection: nothing would be graded — refusing"; exit 1; }
+      [ $((n_sel + n_ex)) -eq "$n_all" ] || { echo "graded ($n_sel) + excluded ($n_ex) != members ($n_all) — refusing"; exit 1; }
+      # Canary for the DETECTION, not for ring itself: while `ring` IS in the graph the closure
+      # must still name a known reacher. Keyed on `ring_present`, NOT on `n_ex` — an empty
+      # closure with ring present means the matcher broke, and that is exactly the case in which
+      # this row would quietly grade `jack-sage`, the crate the decision says not to grade.
+      if [ "$ring_present" -eq 1 ]; then
+        printf '%s\n' "$reach" | grep -qxF -e 'jack-sage' || { echo "ring is in the msvc graph but the closure did not name jack-sage — the exclusion detection is broken, refusing"; exit 1; }
+      fi
+      cargo check $sel_flags --target x86_64-pc-windows-msvc
+
+# Export test-compile gate (#304). The publish export is NOT this tree: `ops/publish-export.sh`
+# archives HEAD and prunes `ops/publish-exclude.txt`. A test that `include_str!`s a pruned path
+# compiles here and fails only on the mirror — which is how the Windows CI stayed red from
+# 2026-11-02: `crates/jack-cli/src/worktree_tools.rs` embedded `ops/tool-voice-substitutions.json`
+# (pruned with `ops/`, because it names the vendor) and the jack-cli test binaries could not build.
+# This job builds the exported tree with the SAME tool the sync uses and compiles ITS tests, so the
+# class is caught pre-merge. It is deliberately NOT a `--self-test`-only gate: the export is built
+# and compiled here, in a throwaway dir, and the mirror is never touched.
+export-test-compile:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes:
+        - "crates/**/*"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "ops/publish-exclude.txt"
+        - "ops/publish-export.sh"
+        - ".gitlab-ci.yml"
+  script:
+    # Printed FIRST and bare, so the trace names the toolchain that graded the export.
+    - cargo --version
+    - exp="$(mktemp -d)"
+    - bash ops/publish-export.sh "$exp"
+    # Non-vacuity: the only meaningful thing to compile is the PUBLISHED tree. The voice
+    # declaration names the vendor and lives under the pruned `ops/`; if the export still carries
+    # either, this job is grading the wrong tree and must refuse rather than report a green.
+    - |
+      if [ -e "$exp/ops/tool-voice-substitutions.json" ]; then
+        echo "the export carries ops/tool-voice-substitutions.json — this job is not grading the published tree (#304)"
+        exit 1
+      fi
+      if [ -d "$exp/ops" ]; then
+        echo "the export carries ops/ — this job is not grading the published tree (#304)"
+        exit 1
+      fi
+      echo "export graded from source HEAD $(git rev-parse HEAD)"
+      echo "export files: $(find "$exp" -type f | wc -l)"
+    # `cd` into the export so BOTH the manifest and the relative test paths resolve against the
+    # published tree. The feature set mirrors the required `test` job, so the same cfg surface is
+    # compiled. `--no-run` compiles every test target (unit tests included) without executing.
+    - cd "$exp"
+    - cargo test --no-run --workspace --features jack-tui/tui
+
+# MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
+# default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
+# #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
+# the floor and BUILDS every feature set the declaration CLAIMS, PLAINLY (no
+# --ignore-rust-version) and with `--all-targets` so the TEST CODE is held to the floor too — so
+# the README's "covers all seven feature sets" is RE-PROVEN on every change, not a one-time hand
+# measurement (#124). The declared NUMBER is operator-reserved; this job enforces it. If a set
+# cannot hold the floor, pin the offending dep or narrow the claim — do not delete the set from
+# the job. It is COMPILE-ONLY by design (#309); the argument for that, and the stable job that
+# executes each of the seven suites instead, is stated at the `script:` below.
+msrv-floor:
+  stage: test
+  image: rust:1.86-bookworm
+  # #570: start at t=0 instead of behind the `test` STAGE BARRIER. Measured on 9946 (green, 59
+  # jobs, 57.7 min): thirteen lint jobs held this job until +14.2 min and it then ran 34.6 min, so
+  # its finish at +48.9 min was what the pipeline actually waited on — and NOTHING in this file
+  # declares `needs: [msrv-floor]`. It builds all seven feature sets and restores only
+  # `.cargo/registry/` on its own 1.86 toolchain, so it consumes no artifact and no upstream job.
+  # `needs: []` moves it to the front and changes nothing it proves; its `rules:` are untouched.
+  needs: []
+  # #309: restore ONLY the registry, not `target/`. There is a single cargo archive (default,
+  # `paths: [.cargo/registry/, target/]`) shared by ~18 cargo jobs whose compilers are mutually
+  # incompatible — this one runs rustc 1.86, while the sole writer (`test`, main push only) leaves a
+  # `target/` built by the 1.9x dev profile. A `target/` from a different rustc has a different
+  # metadata hash, so none of it can be reused: this job paid the multi-GB restore and threw the
+  # `target/` half away. `registry/` IS toolchain-agnostic and still gets restored. Same key, same
+  # read-only policy — this narrows what is downloaded and changes nothing this job proves.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
+  # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
+  # of the MANIFEST + dependency TREE, so it only needs re-proving when those move.
+  #
+  # #309-B: THREE arms, and the split between them is the whole of this change (see the two anchor
+  # definitions above for why the sets differ).
+  #   * `$CI_COMMIT_TAG` — a release, and THE MSRV guarantee: every tag pipeline builds and tests
+  #     all seven sets at 1.86 before `publish` ships it. Made an EXPLICIT rule here. It was
+  #     previously reached through the bare `changes:` arm, which GitLab happens to evaluate as
+  #     TRUE on a tag pipeline because a tag has no comparison base — verified on p8949/job183095,
+  #     msrv-floor ran and passed on tag v0.2.0. Relying on that accident means a GitLab behaviour
+  #     change could silently stop a release proving its own floor, so it is now stated outright.
+  #   * the DEFAULT BRANCH — keeps the WIDE `crates/**/*` set, i.e. exactly today's behaviour. This
+  #     is what makes narrowing the MR arm safe: a source-only floor break is still paid for on the
+  #     merged tree, at no additional cost relative to today (a docs-only main push still skips it).
+  #   * everything else (MR pipelines, `api`) — the NARROW declaration-only set. A crate's SOURCE
+  #     cannot move the floor; its Cargo.toml, the lockfile and the image can.
+  #
+  # #722(a) — WHY THE MR ARM IS STILL NARROW, MEASURED RATHER THAN ASSUMED.
+  # #722 asks for "msrv-floor, or a stable-toolchain jack-cli --tests job, when crates/** or Cargo.*
+  # change" on MR pipelines. That requirement is ALREADY MET, by a different job: `test` above runs
+  # `cargo test --workspace --features jack-tui/tui` on the default (`rust:1-bookworm`) toolchain on
+  # every MR that touches `crates/**/*` or `Cargo.*` — the exact trigger #722 names. Confirmed on the
+  # MR 1830 pipeline 12041: `test` (job 300972) SUCCEEDED in 377 s, and `feature-live-transport`
+  # (job 300975, 408 s) — which runs `cargo test -p jack-cli --features live-transport` — also ran on
+  # that same MR and SUCCEEDED. `feature-live-transport` is gated on `crates/jack-cli/**/*` with an
+  # explicit MR arm (#309/#596). So the stable-toolchain CLI test is NOT missing from MRs.
+  #
+  # The three citations that stood here first were WRONG and are corrected here, because the
+  # difference decides whether this half of #722 is done (measured from the job traces, 2026-11-30):
+  #   * "all TEN `*_628` payload-directory arms" — there are NINE. `grep -oE 'fn [a-z_0-9]*628' on
+  #     crates/jack-cli/tests/cli.rs` returns 9 fns, and job 300972's trace has 9 `... ok` rows.
+  #   * "the arms that main later failed" — misleading. Those two arms (a_bin_/a_docs_
+  #     payload_directory_is_refused_628) PASSED in job 301183 at 22:50:52 and failed in the SAME
+  #     job at 22:55:45, and they passed on the MR in BOTH the `test` and `feature-live-transport`
+  #     jobs. So main 12048 was NOT a coverage hole: the same job, on the same pass, proved it before
+  #     merge. It is order-dependence inside one binary (both panicked at cli.rs:883 on one shared
+  #     `unknown-kind` stderr line), which is a flake to chase on its own issue, not evidence for
+  #     widening this job.
+  #   * the runner-minute figures were recomputed over the last 20 pipelines: 1129.1 total, of which
+  #     `msrv-floor` is 94.3 (8.4%) and `publish-surface` 3.4 (0.3%).
+  #
+  # What an MR arm here would ADD is only the SECOND toolchain (1.86). That cost has just fallen a
+  # long way: the job is COMPILE-ONLY now (#309), so the ~1050 s figure it used to carry was
+  # overwhelmingly the suite EXECUTION this change removed (~21.6 min of a ~20.7 min job was test
+  # execution on job 247045; the seven feature builds were 2.13 min). What remains is a build of
+  # seven feature sets with `--all-targets`. Widening the MR arm to `crates/**/*` would still put
+  # that build on essentially every code MR, against a floor that a SOURCE edit cannot move — the
+  # floor is a property of the manifests and the dependency tree, and those are in `.msrv-inputs`,
+  # which the MR arm already matches.
+  #
+  # So the residual risk is unchanged in kind and narrower in cost: a SOURCE-level 1.86-only
+  # regression (a std API newer than the floor used in a `.rs` file) is not caught pre-merge. It IS
+  # caught on the merged tree by the default-branch arm, at today's width, and it is caught there
+  # at a fraction of what it used to cost because the arm no longer re-executes the suites.
+  #
+  # NOTE the `C msrv-floor` declaration that used to sit in
+  # `conformance/gates/ci-shape-parity/declared-gaps.txt` is GONE, because the asymmetry it
+  # described is gone: there is no longer a `merge_request_event` guard that proves less than main,
+  # so this job is now IDENTICAL on the MR and main shapes and rule C has nothing to declare. That
+  # is the gate's own preference — a declaration is for a real asymmetry, not a permanent fixture.
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes: *msrv-main-inputs
+    - changes: *msrv-inputs
+  script:
+    # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
+    # WHICH rustc ran, so a re-tagged/drifted image would be undetectable after the fact. MSRV
+    # evidence must be READABLE (#111; the "invisible assertion" class — a check that passes
+    # without recording what it checked is indistinguishable from one that never ran).
+    - rustc --version
+    - rustc --version | grep -q '1\.86' || { echo "msrv-floor image is not 1.86 — fix the image tag"; exit 1; }
+    # All SEVEN feature sets the declaration claims, built PLAINLY at the floor (#124), with EVERY
+    # TARGET COMPILED — test targets included. One command per set, not two.
+    #
+    # #309 (compile-only): what this job OWES is "the code COMPILES on rustc 1.86, per feature set".
+    # `--all-targets` is what makes that claim true for the TEST code as well as the product: it
+    # compiles every target the manifest declares, unit and integration tests included, so the
+    # floor hazard #125 — a TEST-ONLY dependency whose own `rust-version` exceeds 1.86, a
+    # `[dev-dependencies]` edge resolved only when the test target is built — still fails here.
+    #
+    # HONEST SCOPE OF THE WIDENING: for the seven sets this job names, `--all-targets` compiles
+    # exactly the targets `cargo build` + `cargo test --no-run` compiled between them (jack-cli:
+    # bin + tests; jack-sandbox, jack-tools: lib + bin + tests; jack-mcp: lib). None of the seven
+    # declares a bench or an example (checked with `cargo metadata`: the only example in the
+    # workspace is jack-dynmem's `open_store`, and jack-dynmem is not one of the seven). So the
+    # change is NOT "wider"; it is the SAME guard stated ONCE instead of in two lists that could
+    # drift apart, in half the commands — and it picks up a future bench/example for free where
+    # `cargo test --no-run` alone would not.
+    #
+    # Why `build --all-targets` and not `check --all-targets`: `check` stops before codegen and
+    # linking, so it would prove the tree TYPE-CHECKS rather than BUILDS. The declared promise
+    # (README, `rust-version`) is a toolchain a user can BUILD on, so the stronger verb is the
+    # honest one. Execution is a separate question, and it is answered below.
+    #
+    # EXECUTION IS DELIBERATELY NOT PART OF THIS JOB (#309). Running the suites at 1.86 re-proves
+    # behaviour the STABLE jobs already prove on the same tree, unless a test exercises a toolchain
+    # DIFFERENCE — and none does: no test in the tree carries a `cfg(version)`/`rustc_version` gate
+    # (grep is empty; the 1.86/1.87 mentions in `crates/**` are comments), so no test can assert a
+    # 1.86-vs-stable divergence. Which stable job runs each suite is recorded here, because
+    # "someone else runs it" is exactly the claim that decays silently:
+    #   * jack-cli default        — `test` (`cargo test --workspace --features jack-tui/tui`)
+    #   * jack-cli live-transport — `feature-live-transport` (full, sharded, `--verify`-checked)
+    #   * jack-cli tui            — `feature-tui`: `--test tui_pty` (145-gate floor) AND
+    #                               `--test interactive_startup`, added in this change for the reason
+    #                               given there — before it, those two gates had NO stable job
+    #   * jack-sandbox linux-sandbox — `feature-linux-sandbox` (build + `--nocapture` suite)
+    #   * jack-tools webfetch / grep-tool — `feature-webfetch` / `feature-grep-tool`
+    #   * jack-mcp remote-transport      — `feature-mcp-remote`
+    # The incident that motivated the execute arm does not survive re-reading. It was !1552 /
+    # `275e9712`, where `gate12_a_tool_calling_turn_renders_whole_under_the_pane` failed in this
+    # job (250143) while passing in `feature-tui` (250148) on the SAME sha — which was read as
+    # "only the MSRV sees it". Commit `c936fb74c` re-diagnosed it: the `expand` await at :2189
+    # succeeded and the failure was a later read of a footer captured as a bare rule, because the
+    # spinner owns the footer row until the turn ends (#358) — so grading one frame and asserting
+    # on another is a RACE, not a toolchain difference. Every msrv-floor execution failure on
+    # record is of that shape (p6657/100533 a node-start timeout that `test` passed on the same
+    # commit; p8299/155937 an `embed_tier_wiring` port race; 76722 a `fork`-window
+    # `ExecutableFileBusy`), so the execute arm was a flake source at ~21.6 min a run, not a signal
+    # source. Removed here with the `MSRV_TEST_MODE` split and the `lt ⊆ tui` scope guard that
+    # existed only to ration that execution (see `ops/msrv-floor-test-scope.py`, now uncalled).
+    - cargo build --all-targets -p jack-cli                             # default
+    - cargo build --all-targets -p jack-cli     --features live-transport
+    - cargo build --all-targets -p jack-cli     --features tui
+    - cargo build --all-targets -p jack-sandbox --features linux-sandbox
+    - cargo build --all-targets -p jack-tools   --features webfetch
+    - cargo build --all-targets -p jack-tools   --features grep-tool
+    - cargo build --all-targets -p jack-mcp     --features remote-transport   # the `mcp-remote` set
+    # Say what this run PROVED, in the trace. A job whose scope was narrowed must not leave the
+    # reader to infer the narrowing from an absent line (#111's "invisible assertion" class).
+    - |
+      echo "MSRV_FLOOR_MODE=compile-only — all seven sets, --all-targets, at rustc 1.86."
+      echo "PROVED here: every target of all seven sets (lib, bins, unit + integration tests,"
+      echo "            benches, examples) COMPILES and LINKS at the declared floor."
+      echo "NOT PROVED here, by design (#309): that the suites PASS at 1.86. That is behaviour,"
+      echo "            proved by the stable-toolchain jobs on the same tree; see the note above."
+    # #309 (compile-only): the execute arm and its `MSRV_TEST_MODE` split are GONE. Running the
+    # suites at 1.86 re-proved behaviour the stable jobs prove on the same tree (no test in this
+    # repo is toolchain-conditional — see the note above), and every execution failure on record
+    # was a race (same sha passing in another job), so the arm was a flake source at ~21.6 min a
+    # run. The floor itself is untouched: all seven sets COMPILE with `--all-targets` above,
+    # plainly, on every pipeline that creates this job.
+    #
+    # The guard this arm needed is gone with it: `ops/msrv-floor-test-scope.py` existed ONLY to
+    # ration the three `cargo test` passes (`lt ⊆ tui`, #570) and its committed name baseline
+    # `conformance/fixtures/ci/msrv-floor-test-names.json` existed only to check that rationing.
+    # Both are deleted in this change rather than left behind uncalled — an uncalled guard is the
+    # "gate nobody executes" shape this repo keeps clearing (#188/#330).
+    #
+    # Nothing that was EXECUTED only here is lost: the two tui-gated gates that had no stable job
+    # (`tests/interactive_startup.rs`) are added to `feature-tui`, which is where the rest of the
+    # tui surface's stable coverage already lives. Every other set was already executed by a named
+    # stable job, listed in the note above the builds.
+
+# MSRV TIGHTNESS (#117). msrv-floor proves the declared floor (1.86) builds PLAINLY; this proves
+# 1.86 is also the MINIMUM on the SAME notion: a plain build one below (1.85) must NOT satisfy the
+# promise. `--ignore-rust-version` is deliberately ABSENT — with that flag 1.85 BUILT both sets and
+# the job reported "declaration too high", the opposite of what a user gets. At the 1.86 declaration
+# a plain 1.85 build is refused; the refusal must NAME the toolchain requirement
+# ("requires rustc 1.86") rather than merely exit non-zero — otherwise any breakage satisfies it.
+# The promise is the CONJUNCTION of both sets building, so the floor is tight iff that conjunction
+# FAILS one below; if BOTH still build at 1.85, the finding is to LOWER rust-version (operator-
+# reserved) — never delete the job.
+msrv-tightness:
+  stage: test
+  image: rust:1.85-bookworm
+  # #570: same unconsumed barrier as `msrv-floor` (see the note there). Nothing needs this job
+  # either, and it restores registry-only on its own 1.85 toolchain. `needs: []` only moves its
+  # START; the tightness verdict and its `rules:` are unchanged.
+  needs: []
+  # #309: registry-only restore, for the same reason as `msrv-floor` — this job runs rustc 1.85, so
+  # the dev-profile `target/` in the shared archive is unusable here. See the note there.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
+  # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
+  # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
+  # gating, and it must move in step with `msrv-floor` or the pair reports on different trees.
+  # #309: a docs-only push no longer runs it on main.
+  # #309-B: mirrors `msrv-floor` exactly — TAG unconditional (a release proves its own floor AND
+  # that it is tight), default branch on the wide set, everything else on the narrow set. The two
+  # jobs are a conjunction: `msrv-floor` says 1.86 BUILDS, `msrv-tightness` says 1.85 REFUSES. If
+  # one ran and the other did not, the surviving half would not be interpretable.
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes: *msrv-main-inputs
+    - changes: *msrv-inputs
+  script:
+    - rustc --version
+    - rustc --version | grep -q '1\.85' || { echo "msrv-tightness image is not 1.85 — fix the tag"; exit 1; }
+    - |
+      built=0; total=0; broken=0
+      for feat in "" "--features live-transport"; do
+        total=$((total + 1))
+        if out="$(cargo build -p jack-cli $feat 2>&1)"; then
+          echo "jack-cli $feat BUILT PLAINLY on 1.85"; built=$((built + 1))
+        elif printf '%s' "$out" | grep -q 'requires rustc 1\.86'; then
+          echo "expected: jack-cli $feat does NOT build plainly on 1.85 (refused: requires rustc 1.86)"
+        else
+          echo "UNEXPECTED: jack-cli $feat failed on 1.85 for a reason OTHER than the rustc-1.86 requirement:"
+          printf '%s\n' "$out" | tail -6
+          broken=1
+        fi
+      done
+      [ "$broken" -eq 0 ] || { echo "FAIL: a set failed for the wrong reason — refusing to be satisfied by any breakage"; exit 1; }
+      if [ "$built" -eq "$total" ]; then
+        echo "UNEXPECTED: BOTH feature sets BUILT PLAINLY on 1.85 — the declared floor (1.86) is too high; LOWER rust-version instead of deleting this job"; exit 1
+      fi
+      echo "expected: the plain-build promise does not hold on 1.85 — 1.86 is the tight floor"
+
+# The built-in Squire roster, MEASURED (#431, J2 census note 26309). On `a63b5722` the census
+# graded Squire UNMEASURED: `crates/jack-cli/builtin/squire-tools.json` ships 32 browser-driving
+# descriptors guarded by the launch pin, but no job ever started that launch and nothing asserted
+# that a session OFFERS one of those tools or can CALL one. A committed manifest proves a file
+# exists; it proves nothing about reachability. This job is the missing observation, and it is
+# offline by construction so it can run on every change:
+#
+#   * the model endpoint is a loopback scripted-SSE server the test opens itself, so no gateway,
+#     no `JACK_BASE_URL` from the environment, and no egress (a runner with no network is fine);
+#   * the MCP server is `conformance/tools/squire_stub_server.py` — stdio JSON-RPC, no browser,
+#     no Node, no socket. `npx -y @sniffski/squire@1.31.2` is deliberately NOT executed: it needs
+#     Node and registry access, and a network-dependent gate would be flaky by construction.
+#
+# Two arms and two negative controls, in one test target: the shipped roster is advertised with
+# no child process, a call completes a round trip to the stub and its answer reaches the model,
+# and then an empty-roster stub and an `isError` stub each FAIL to produce what the arms assert.
+# Without those controls a green would mean "the strings are in a file", not "the tool is
+# reachable". `docs/gates/squire-stub-gate.md` §4 lists what this job does NOT claim.
+#
+# The named job stays BESIDE the union job (which picks the target up for free via its
+# `cargo test -p jack-cli -p ... --features tui` shard) so the measurement is attributable: a red
+# here names Squire rather than the whole suite. The binary is asserted present because the
+# arms drive the SHIPPED `jack` through `CARGO_BIN_EXE_jack` — a harness-only pass would be a
+# green that measured nothing, so it refuses instead (§6.4.1).
+squire-stub-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # `crates/jack-mcp/**/*` is included because this gate drives the shipped binary through the
+    # stdio MCP transport, which lives there: a change to that transport can break every arm here
+    # without touching `jack-cli`. Without the path, a dead-child regression in the transport — the
+    # #309 hang this row was narrowed to expose — would go ungraded by the only job that watches it.
+    - changes: ["crates/jack-graph/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
+  script:
+    - python3 --version
+    # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
+    # unrelated to the roster, so name it before the build rather than inside a test panic.
+    - python3 -c "import ast,sys; ast.parse(open('conformance/tools/squire_stub_server.py').read()); print('stub parses')"
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        cargo test -p jack-cli --features live-transport --test squire_stub_431 -- --nocapture
+      else
+        echo "squire-stub-gate LIMIT: no binary at target/debug/jack — the arms drive the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
+        exit 1
+      fi
+
+# #661 suspect 1: how much of each request a server-side prefix cache could reuse, turn to turn.
+# Separate from `msrv-floor` on purpose. Two reasons, both about the numbers being USABLE:
+#   1. `msrv-floor` is COMPILE-ONLY since #309 — it never executes this suite at all, so the table
+#      would not appear in its log for the older reason (libtest swallowing a passing test's
+#      stdout without `--nocapture`) but for the plainer one that there is no run to capture.
+#      A measurement nobody can read is not a measurement, and quoting it from an artifact we
+#      cannot see is how a number gets made up rather than observed.
+#   2. so a red here names the cache question instead of a three-pass suite.
+# It drives the SHIPPED binary through `CARGO_BIN_EXE_jack`, so the binary is asserted present: a
+# harness-only green would measure nothing, the same refusal `squire-stub-gate` makes and for the
+# same reason (§6.4.1).
+prefix-cache-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # `crates/**/*`, not a named few. Rule D of ci-shape-parity is the reason: `cargo build -p
+    # jack-cli` compiles jack-cli's whole direct-dependency set, so a `changes:` that names only
+    # some of them leaves the job unscheduled for an edit that changes what it builds — the !1543
+    # shape this gate exists to catch. Naming the trio I expected to matter was exactly that
+    # mistake, caught by CI on this MR rather than by me. `.gitlab-ci.yml` because this row is what
+    # turns the table on, and `Cargo.lock` because a dependency bump changes the binary too.
+    - changes: ["crates/**/*", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+  script:
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "prefix-cache-gate LIMIT: no binary at target/debug/jack — this test drives the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
+        exit 1
+      fi
+    - cargo test -p jack-cli --features live-transport --test prefix_cache_661 -- --nocapture
+
+# first-set gate (#127 items 1–3; #136). The RUNTIME half of #127: given only `JACK_BASE_URL`, does
+# the shipped binary actually target it? The static half — no direct vendor env read in non-test
+# src — is enforced by the `anthropic-trace` job (#130). CI runs `--self-test` FIRST (no binary; it
+# proves the probes FIRE on a pre-#127 stub and on an always-succeeding one — a gate only ever seen
+# to pass is a claim, §6.4.1), then builds jack-cli with `live-transport` and runs `--live` (dead-
+# port probes; no gateway). A missing binary is EXPLICIT (exit 1), never a silent self-test-only
+# PASS reported as coverage. Wiring this was the whole of #136: the gate existed and ran nowhere.
+first-set-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: ["crates/jack-graph/**/*", "crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-sage-testkit/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
+  script:
+    - bash ops/first-set-gate.sh --self-test
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/first-set-gate.sh --live
+      else
+        echo "first-set-gate LIMIT: no binary at target/debug/jack — the --live probes CANNOT run here; refusing to report a self-test-only PASS as coverage." >&2
+        exit 1
+      fi
+
+# Feature-gated remote MCP transports (#89): jack-mcp's SSE/HTTP transports are the only
+# consumers of reqwest, whose tree (url -> idna -> idna_adapter -> icu_* 2.3.x) needs rustc
+# >= 1.88. They are therefore off by default (feature `remote-transport`), which keeps the
+# DEFAULT 1.87 whole-workspace build green; this job builds+tests them on CI's 1.98 so the
+# gated transport tests still EXECUTE. Same self-guard (skips while undeclared).
+feature-mcp-remote:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-mcp/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
+        echo "remote-transport feature present — building + testing it"
+        cargo test -p jack-mcp --features remote-transport
+      else
+        echo "remote-transport feature not declared yet — skipping"
+      fi
+
+# Feature-gated sandbox (#44): the native Linux backend pulls landlock+seccompiler, kept
+# behind `linux-sandbox` so the default workspace build stays dep-light. This job builds +
+# tests that feature (and, once #45 lands, the adversarial escape suite) so the SECURITY
+# tests actually EXECUTE in CI, not just locally. Same self-guard as above — skips cleanly
+# while the crate does not declare the feature; never masks a failure. Deps build on the
+# default image, so `.cargo-job` suffices (no 1.98 needed).
+#
+# #709: a host that cannot confine SKIPS the cases with a witness instead of hard-failing them —
+# and the job still fails if a capable host proves nothing, so the skip can never become the
+# silent-green it was meant to replace. `bundle-sandbox-gate` below stays advisory for the older
+# host reason (x86 kernel under Docker-on-macOS); this job is on a real Linux runner and does not
+# take `allow_failure`.
+feature-linux-sandbox:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # #428: `Bash` is the sandbox's first consumer, so a change to the tool crate can break the
+    # confinement path (or the reverse) without touching `crates/jack-sandbox/**` at all. Both are
+    # listed, so neither side can drift while this job stays silently unrun.
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
+        echo "linux-sandbox feature present — building + testing it"
+        cargo build -p jack-sandbox --features linux-sandbox
+        # `-- --nocapture` so the escape suite's output — including the capability verdict,
+        # the `namespaces_supported()` probe, the skip witnesses and the not-attempted
+        # disclosure — is RECORDED in the CI log (cargo hides a *passing* test's stdout
+        # otherwise, which would leave the security proof's environment unrecorded and its
+        # gaps invisible).
+        LOG=$(mktemp)
+        if ! cargo test -p jack-sandbox --features linux-sandbox -- --nocapture >"$LOG" 2>&1; then
+          cat "$LOG"
+          echo "ERROR: the confinement suite failed (see the log above)"
+          exit 1
+        fi
+        cat "$LOG"
+        # #709 non-vacuity, the other half of the skip: an unprovable host must SAY so (the suite
+        # prints `CAPABILITY: unproven — <mechanism>`), and a capable host must have proven at
+        # least one class — otherwise a suite that skipped everything, or whose gate silently
+        # stopped running, would report green having proved nothing. The escape/failure verdicts
+        # are unaffected: a wrong result still exits non-zero above.
+        if grep -q 'CAPABILITY: capable' "$LOG"; then
+          proven=$(grep -c '^PROVEN: ' "$LOG" || true)
+          if [ "${proven:-0}" -eq 0 ]; then
+            echo "ERROR: this host is capable of confinement but no class was PROVEN —" \
+                 "the suite is green and vacuous"
+            exit 1
+          fi
+          echo "non-vacuity: capable host, $proven class(es) proven"
+        elif grep -q 'CAPABILITY: unproven' "$LOG"; then
+          echo "non-vacuity: host cannot confine — unproven, witness:"
+          grep -m1 'CAPABILITY: unproven' "$LOG"
+          echo "non-vacuity: classes disclosed, not denied: $(grep -c '^DISCLOSED: ' "$LOG" || true)"
+        else
+          echo "ERROR: neither capability verdict was printed — the gate did not run"
+          exit 1
+        fi
+      else
+        echo "linux-sandbox feature not declared yet — skipping"
+      fi
+    # #428: the tool-path half. `jack-tools` FORWARDS the feature to `jack-sandbox`, so this
+    # builds and RUNS `Bash` against the real backend — the permitted command, the write outside
+    # the roots, the socket with network off, and the refused model bypass. Same self-guard as
+    # above: it skips cleanly while the feature is undeclared rather than masking a failure, and
+    # this is the only place the confinement suite runs outside a lane (lanes cannot compile).
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
+        echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
+        cargo test -p jack-tools --features linux-sandbox -- --nocapture
+      else
+        echo "jack-tools does not forward linux-sandbox — skipping"
+      fi
+
+# Feature-gated tools (jack-tools): non-1.87-compatible deps kept behind features so the
+# default workspace build stays local-1.87-clean; these build+test the features on CI's 1.98.
+# Same self-guard (skips while undeclared). Block scalars — no `: ` YAML trap.
+feature-webfetch:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
+        echo "webfetch feature present — building + testing it"
+        cargo test -p jack-tools --features webfetch
+      else
+        echo "webfetch feature not declared yet — skipping"
+      fi
+
+feature-grep-tool:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
+        echo "grep-tool feature present — building + testing it"
+        cargo test -p jack-tools --features grep-tool
+      else
+        echo "grep-tool feature not declared yet — skipping"
+      fi
+
+# Feature-gated herdr pane bridge (jack-tui, #88/#594): the herdr module publishes this session's
+# `UiEvent`s as `herdr-agent-stream/1` frames, behind the off-by-default `herdr` feature.
+#
+# Why a job of its own rather than a feature added to `test`: `jack-tui/herdr` and `jack-tui/tui`
+# are independent sets over different code, and `test` already runs the whole workspace behind an
+# 147-arm floor whose count is asserted. Folding herdr into that command would move the floor's
+# meaning (a number that was measured for `tui` now silently covers two features) and would spend
+# `jack-herdr`'s compile on every MR — including the large majority that never touch the bridge.
+# A named job keeps the red attributable: a failure here names herdr rather than a 40-minute suite.
+#
+# #594 — before this job, nothing in CI passed `--features herdr` or `jack-tui/herdr`:
+# `test` passes `--features jack-tui/tui`, and `jack-cli` depends on `jack-tui` with no features at
+# all, so `crates/jack-tui/src/herdr.rs:117` compiled to ZERO tests under every CI configuration and
+# the job still exited 0 — the vacuous-pass class of #330/#578. `ops/gated-coverage-known-gaps.txt`
+# carried that as a DECLARED gap; this job closes it, and the declaration is removed in the same
+# change because the gate REDs a declaration that has stopped being true.
+feature-herdr:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it (a CI change that redefines
+    # a gate must be able to reach the gate it redefines). `crates/jack-herdr/**/*` is the bridge's
+    # own producer-server crate: a change there can break every arm here without touching jack-tui.
+    - changes: ["crates/jack-tui/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
+        echo "herdr feature present — building + testing the pane bridge"
+        # `pipefail` inside the block, not assumed: without it the pipeline status is `tee`'s and a
+        # RED suite would be laundered into a green job — the shape the #233/#330 guards exist to
+        # stop, and the reason this run is teed at all.
+        set -o pipefail
+        log=$(mktemp)
+        cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
+        # Non-vacuity guard (#594): a feature/cfg drift compiles the module to ZERO tests and the
+        # `cargo test` above would still exit 0. Count the herdr result lines and refuse a count
+        # below the floor — a run that executed nothing must not read as coverage.
+        ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
+        # Negative control: a 0-count must be REJECTED, proved here rather than asserted (a guard
+        # only ever seen to pass is a claim, not a gate — §6.4.1).
+        require_min_herdr() { # $1 = observed count, $2 = floor
+          if [ "$1" -lt "$2" ]; then
+            echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
+            return 1
+          fi
+        }
+        if require_min_herdr 0 1; then
+          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
+        fi
+        require_min_herdr "$ran" 1 || { rm -f "$log"; exit 1; }
+        echo "herdr: $ran test(s) ran, floor 1"
+        rm -f "$log"
+      else
+        echo "herdr feature not declared yet — skipping"
+      fi
+
+# The conformance gate (§13, required): replay the golden fixtures. Kept independent of
+# `.cargo-job` so its rule is not entangled with the Cargo.toml guard.
+# #309: this used to be `exists: ["conformance/**/*"]` — a PRESENCE check, so the job ran on
+# every pipeline, including docs-only pushes, and it carries the heaviest build in the file
+# (`cargo build --workspace --all-features`). Its real inputs are the workspace it builds and
+# the fixtures it replays; both are listed below. (The old comment warned that a bare
+# `conformance/` directory pattern does not match — that trap belonged to `exists:`, and a
+# `changes:` glob matches the same way, which is why the wildcard is explicit.)
+# #314: the generated self-map is also checked here (`--check` at the end of `script:`), because
+# this job already builds the shipped feature set and the dump is tree-dependent. Its inputs are
+# the `crates/` walk + root `Cargo.toml` (inside `crates/**/*` / `Cargo.toml`) and
+# `mcp-servers.lock`, which is why those two extra entries below are load-bearing.
+conformance:
+  # #635: amd64 pin, the same line every artifact consumer carries (.artifact-gate, kanban-e2e,
+  # install-smoke). This is what makes the artifact EXECUTABLE here: `build` runs on this fleet's
+  # arm64 hosts but cross-compiles the SHIPPED x86_64 musl binary (job 306132's trace:
+  # `target/x86_64-unknown-linux-musl/release/jack: ELF 64-bit LSB pie executable, x86-64 ...
+  # static-pie linked`). Unpinned, this job gets an arm64 container and that binary would need host
+  # binfmt; pinned amd64 it runs under the image's own emulation, which is the configuration
+  # kanban-e2e and install-smoke already prove on this fleet. The emulation cost is bounded because
+  # the artifact path performs NO compilation — only the fixture replay, which is ~9 s.
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
+  # #635: STAGE MOVED `conformance` -> `build`, and that is load-bearing, not cosmetic.
+  # `stages:` is `[lint, test, conformance, build]`, so `build` is the LAST stage. GitLab accepts a
+  # `needs:` edge only to an EARLIER or the SAME stage — a `conformance`-stage job naming `build`
+  # is rejected at pipeline creation ("'build' is not in any previous stage"), which is the #204
+  # wall: a config mistake that creates ZERO pipelines rather than a red one. Every other consumer
+  # of this artifact (.artifact-gate, kanban-e2e, install-smoke) sits in the `build` stage with
+  # `needs: [build]` for exactly this reason; this job now follows the same convention.
+  # `tui-parity` stays in the `conformance` stage: it consumes no artifact (see its own note).
+  stage: build
+  # #281 — fetch by CLONE, not the default ref-fetch. The runner's default `get_sources` names the
+  # branch in its refspec (`git fetch origin +refs/heads/<branch>:…`, depth 20 — job 243994's
+  # trace: "Fetching changes with git depth set to 20..." then "Checking out <sha> as detached
+  # HEAD (ref is refs/merge-requests/1498/head)"). When an MR merges with
+  # `force_remove_source_branch`, that ref dies at merge, and a push-pipeline job still sitting in
+  # `created` starts and fails IN THAT PHASE with
+  #
+  #     fatal: couldn't find remote ref refs/heads/<branch>
+  #
+  # before one line of any suite runs. Measured on !632 / p5932 @ f560a8a4: exactly this, on
+  # `openai-observe`, `conformance` and `tui-parity` — 3 rows with allow_failure FALSE, so a
+  # pipeline whose suite never executed reported as a red build.
+  #
+  # `clone` fetches ALL heads and names no single branch, then checks out `$CI_COMMIT_SHA` by
+  # VALUE. A commit sha is not deleted with its branch: once merged it is reachable from the
+  # default branch, so there is no ref left to be missing. `clone` rather than `empty` because
+  # `restore_cache` runs AFTER `get_sources` (job 243994's section order) and the cache key is
+  # `files: [Cargo.lock]` — under `empty` that file would not exist to hash, so every job would
+  # silently start cold.
+  #
+  # Cost, measured against this remote: `--depth 20` across all heads is 10.8 s and 31 MB, and
+  # contains both the merge (`4e8652a5`) and the deleted branch tip (`f560a8a4`). The premise is
+  # re-checked offline on every push by `ops/ci-sha-vs-ref-witness.sh --self-test` (`lint-gates`).
+  variables:
+    GIT_STRATEGY: clone
+  # #570: start at t=0 instead of behind the `test` stage barrier. Measured on 9946: this job sat
+  # `created` until +48.9 min — the entire test stage, whose long pole was `msrv-floor` — then ran
+  # 6.5 min. It consumed nothing from `test`, and no job declares `needs: [conformance]`.
+  # The `changes:` list below is untouched, so it runs on exactly the inputs it always did.
+  #
+  # #635: consume the `build` job's SHIPPED artifact instead of recompiling the whole workspace.
+  # `build` compiles `--release --workspace --all-features` (scripts/release.sh:320) and publishes
+  # `dist/jack-*.tar.gz`, whose root `jack` IS the shipped binary (release.sh:404). This job needs
+  # the same feature set and nothing else, so that binary is exactly what this suite grades — and
+  # grading the SHIPPED binary is strictly better evidence than a debug rebuild of the same tree.
+  #
+  # The #570 measurement above was taken when that 6.5 min was dominated by the local compile. The
+  # compile is what #635 removes on this arm: job 306125's trace shows the whole job at 26.6 s, of
+  # which `cargo build --workspace --all-features` was 17.74 s. So the wall-clock win here is
+  # modest (~18 s/job); the load-bearing gains are that the suite now grades the binary that SHIPS
+  # and that a `crates/**/*` MR no longer compiles the workspace a second time.
+  #
+  # `optional: true`, required by `ci-needs-coherence` once a job's `rules:` are its own (#204):
+  # this job's `changes:` list is WIDER than `*release-inputs` (a `conformance/**/*`-only edit
+  # creates this job and no `build`), so a hard `needs: [build]` would make that pipeline
+  # UNRUNNABLE. Absence of `build`, and an artifact binary that will not EXECUTE on this runner,
+  # are both handled in `script:` by falling back to a local build, so this gate always runs.
+  needs: [{job: build, optional: true}]
+  rules:
+    - changes:
+        - "conformance/**/*"
+        - "crates/**/*"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "mcp-servers.lock"
+        - "ops/self-map-regen.sh"
+        - ".gitlab-ci.yml"
+  script:
+    # Prove the runner's OWN logic discriminates, before the (slow) build. Pure python, sub-second,
+    # and it carries a load-bearing negative control — #251: a `cli-cases` manifest `setup` tree
+    # must make a probe case PASS, and the SAME case must FAIL when `setup` is absent (so the pass
+    # is proven to come from the tree, not the environment). Every conformance GATE runs
+    # `run.sh --self-test` in this file; without this line the runner's self-test is the one
+    # negative-controlled check that nothing executes — #194's "gate exists, ran nowhere".
+    - python3 conformance/runner.py --self-test
+    # #635: consume the SHIPPED binary when `build` produced one, else fall back to a local build.
+    #
+    # Both arms compile the SAME feature set: `build` runs `--release --workspace --all-features`
+    # (scripts/release.sh:320) and stages that binary as the tarball's root `jack` (release.sh:404);
+    # the arm below is the identical `--workspace --all-features`. So the suite grades the binary
+    # that SHIPS rather than a debug rebuild of the same tree — better evidence for the same
+    # assertions, and one fewer full workspace compile on an MR.
+    #
+    # The fallback is NOT decorative: `conformance` has a WIDER `changes:` list than
+    # `*release-inputs`, so a `conformance/**/*`-only MR creates this job and no `build`. There the
+    # artifact is absent, and silently skipping the gate would be the #194 "gate exists, ran nowhere"
+    # failure — so an absent artifact BUILDS, and the arm that ran is printed either way.
+    #
+    # The musl target is a static executable, so it runs unchanged inside this glibc rust image.
+    - |
+      set -eu
+      # ONE rule drives every branch below: a binary this runner cannot EXECUTE is not a verdict
+      # about the tree, so it is never allowed to become a red.
+      #
+      # Belt and braces, because `build` cross-compiles: this fleet is arm64-only (runners 6 and 7)
+      # and `build` still emits the x86_64 musl binary for the shipped bundle. The amd64 pin above
+      # is what normally makes it runnable, but a pin is a CONFIGURATION claim and this block is the
+      # BEHAVIOURAL one — so the candidate is EXECUTED, and only a probe that WORKS is used to
+      # grade. If the pin ever stops resolving to amd64 (or the runner's binfmt changes), this
+      # falls back to a binary built to run here instead of turning an arch mismatch into a red
+      # that says nothing about the tree.
+      build_local() {
+        echo "conformance: building locally — $1"
+        cargo build --workspace --all-features
+        export JACK_BIN="$CI_PROJECT_DIR/target/debug/jack"
+      }
+      ART=$(ls dist/jack-*-linux-x64.tar.gz 2>/dev/null | head -1 || true)
+      if [ -z "${ART:-}" ]; then
+        build_local "build was not created for this change set, so there is no dist/ artifact"
+      else
+        mkdir -p artifact
+        # A tarball that does not CARRY the binary is a defect in the artifact, not an arch
+        # mismatch, so this arm fails closed rather than quietly grading a different binary.
+        if ! tar -xzf "$ART" -C artifact ./jack; then
+          echo "conformance: $ART carries no ./jack — refusing to score a different binary" >&2
+          exit 1
+        fi
+        CAND="$CI_PROJECT_DIR/artifact/jack"
+        if [ -x "$CAND" ] && "$CAND" --version >/dev/null 2>&1; then
+          export JACK_BIN="$CAND"
+          echo "conformance: using the SHIPPED binary from $ART (#635): $("$JACK_BIN" --version 2>&1 | head -1)"
+        else
+          build_local "the artifact binary does not execute on this runner (arch mismatch), so it cannot grade here"
+        fi
+      fi
+      echo "conformance: JACK_BIN=$JACK_BIN"
+    # Every `script:` line shares one shell, so the exported JACK_BIN above carries over. The
+    # `:?` guard is deliberate and is the honest half of this change: if the export ever stopped
+    # carrying, `run.sh` would fall back to `target/debug/jack`, find nothing, and quietly run its
+    # own `cargo build` — recompiling exactly what this job exists to stop recompiling, while the
+    # trace still looked green. FAIL CLOSED instead: no binary from the selection step, no run.
+    # Absolute path by construction: the runner `cd`s into conformance/, so a relative JACK_BIN
+    # would resolve under conformance/ and miss the repo-root binary.
+    - |
+      set -eu
+      : "${JACK_BIN:?JACK_BIN did not carry over from the artifact-selection step}"
+      echo "conformance: grading $JACK_BIN"
+      bash conformance/run.sh
+    # #314: the committed self-map must equal what THIS feature set emits. The mode is an EXACT
+    # match in ops/self-map-regen.sh: an unknown option exits 2 as a usage error and never
+    # writes, so do not edit this flag casually. The artifact is committed in the tree, so this
+    # is a real gate read: the script regenerates from the tree and `cmp`s against the committed
+    # file, and a MISSING artifact REDs rather than passing vacuously.
+    #
+    # Same JACK_BIN as the suite above (one arm, one binary), and the same command the job always
+    # ran — only the binary's PROVENANCE changed. `self-map-regen.sh` refuses to compile (#412), so
+    # whichever arm ran above must have produced a binary; both do.
+    - bash ops/self-map-regen.sh --check
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `scripts/release.sh` builds it with all
