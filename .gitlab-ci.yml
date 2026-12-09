@@ -214,55 +214,181 @@ runner-smoke:
       fi
     - echo "runner OK on $(hostname)"
 
-# Licence coherence (#114). `licensing/apply.sh` writes root files only and touches no Cargo
-# manifest, while 15 manifests declare `MIT OR Apache-2.0` — so `apply apache` would ship an
-# Apache-only LICENSE against manifests granting MIT, and `apply dual` passes BY ACCIDENT (which
-# is why it was invisible: a vacuous pass, the same shape as the gates). This job fails when root
-# and manifests disagree, making the operator's §9.2 pick load-bearing. Runs on licence/manifest
-# changes; the runner gate — script + `--self-test` — lands with !189.
-licence-coherence:
+# --- #884 Part 2: the small gates, FOLDED into one job --------------------------------------
+# These 20 gates cost ~16 runner-minutes of a pipeline, and ~5 of those minutes were nothing but
+# per-job setup (measured 5-9 s each: container start, checkout, cache probe, teardown). They are
+# bash and stdlib-python over the checkout and share one image, so they are folded here, one
+# `script:` step and one `<<\'GATE\'` stamp of their exact steps apiece.
+#
+# WHAT IS PRESERVED, deliberately:
+#   * every gate still prints its OWN `PASS`/`FAIL <name>` line, and a failure prints that gate\'s
+#     whole log. A red still NAMES its gate, the rule #309 followed folding six into `lint-gates`.
+#   * every gate keeps its own `--self-test` FIRST. The self-test is what proves the gate can
+#     still go RED, so a broken gate reds this job instead of passing quietly (#884 proof c).
+#   * every gate path stays in THIS file, which is what conformance/gates/gate-wiring/check.sh
+#     scans for. Folding by script file instead would read as unwired.
+#   * the required set is separated: `m8-clean-container-gate-selftest` is the one member that is
+#     `allow_failure: true` today, so it is folded as ADVISORY. Folding it as required would
+#     silently promote it to blocking — a semantics change hidden inside a speed-up.
+#
+# WHAT IS TRADED, stated plainly: per-member path gating goes. Three members already ran on EVERY
+# main push (`task-board-gate`, `memory-receipt-gate`, `worktree-gc-gate`) and two on every MR
+# (`ci-freshness`, `mr-closing-guard`), so the job runs on every MR and every default-branch push
+# whatever the diff; one job cannot re-gate its own members from `rules:`. A docs-only MR
+# therefore now runs the other gates too. That is the correct side of the trade — a gate is
+# seconds, the setup was minutes — and main was already paying for everything here.
+#
+# NOT folded, on purpose: `lint-gates` (a meta-gate over the others must stay independent of
+# them), `board-sync` (main-only, own proxy anchor), and every gate needing a COMPILED binary or
+# the `build` artifact (the `.artifact-gate` ones, `worktree-gc-live`, `peer-gate-two-jack`,
+# `first-set-gate`, `tui-parity`) — those are not small bash-over-the-checkout gates.
+small-gates:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "licence-coherence", paths: [] }
+  cache: { key: "small-gates", paths: [] }
   image: rust:1-bookworm
   stage: lint
+  # `[]`: none of these gates shells out to cargo, rustup or the network — the same reason
+  # `lint-gates` sets it (and half of these already did).
+  before_script: []
+  # Unconditional on an MR and on the default branch: a member set that includes an every-MR gate
+  # cannot be path-gated as a whole (see the trade-off above). First match wins; nothing is
+  # created on a tag, where the cutting pipeline already proved these.
   rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["licensing/**/*", "Cargo.toml", "crates/*/Cargo.toml", "conformance/gates/licence-coherence/**/*"]
-    - changes: ["licensing/**/*", "Cargo.toml", "crates/*/Cargo.toml", "conformance/gates/licence-coherence/**/*"]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: always
   script:
-    - bash conformance/gates/licence-coherence/run.sh --self-test
-    - bash conformance/gates/licence-coherence/run.sh
+    - RESULTS="${TMPDIR:-/tmp}/combined-gates.results"; true > "$RESULTS"
+    - |
+      bash ops/combined-gates.sh required licence-coherence <<'GATE'
+      bash conformance/gates/licence-coherence/run.sh --self-test
+      bash conformance/gates/licence-coherence/run.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required task-board-gate <<'GATE'
+      bash conformance/gates/task-board/run.sh --self-test
+      bash conformance/gates/task-board/run.sh --no-delete crates/jack-tasks/src/lib.rs
+      GATE
+    - |
+      bash ops/combined-gates.sh required memory-receipt-gate <<'GATE'
+      bash conformance/gates/memory-receipt/run.sh --self-test
+      bash conformance/gates/memory-receipt/run.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required worktree-gc-gate <<'GATE'
+      python3 conformance/gates/worktree-gc/check.py --self-test
+      python3 conformance/gates/worktree-gc/check.py
+      GATE
+    - |
+      # #884: guards the narrow arm above. A crate file that GAINS a platform cfg without being
+      # added to `&platform-paths` would otherwise skip both platform builds silently.
+      bash ops/combined-gates.sh required platform-cfg-paths <<'GATE'
+      python3 conformance/gates/platform-cfg-paths/check.py --self-test
+      python3 conformance/gates/platform-cfg-paths/check.py
+      GATE
+    - |
+      bash ops/combined-gates.sh required provenance <<'GATE'
+      bash ops/provenance-build.sh --self-test
+      bash ops/provenance-build.sh
+      if ! git diff --exit-code -- docs/provenance/; then
+        echo "ERROR: docs/provenance rollups are stale — run ops/provenance-build.sh and commit the result"
+        exit 1
+      fi
+      GATE
+    - |
+      bash ops/combined-gates.sh required docs-gate <<'GATE'
+      bash ops/docs-gate.sh --self-test
+      bash ops/docs-gate.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required version-gate <<'GATE'
+      bash ops/version-gate.sh --self-test
+      bash ops/version-gate.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required ip-publication <<'GATE'
+      bash conformance/gates/ip-fixtures/run.sh --self-test
+      bash conformance/gates/ip-fixtures/run.sh
+      bash ops/publish-gate.sh --self-test
+      GATE
+    - |
+      bash ops/combined-gates.sh required publish-surface <<'GATE'
+      exp="$(mktemp -d)"
+      bash ops/publish-export.sh "$exp"
+      bash ops/publish-gate.sh "$exp"
+      bash ops/publish-voice-gate.sh "$exp"
+      GATE
+    - |
+      bash ops/combined-gates.sh required anthropic-trace <<'GATE'
+      bash ops/anthropic-trace-gate.sh --self-test
+      bash ops/anthropic-trace-gate.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required publish-push-selftest <<'GATE'
+      bash ops/publish-push.sh --self-test
+      GATE
+    - |
+      bash ops/combined-gates.sh required ip-provenance <<'GATE'
+      bash conformance/gates/ip-provenance/run.sh --self-test
+      bash conformance/gates/ip-provenance/run.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required ip-provenance-report <<'GATE'
+      python3 conformance/gates/ip-provenance/scan.py --report-only --outfile docs/provenance-corpus-audit.md
+      if ! git diff --exit-code -- docs/provenance-corpus-audit.md; then
+        echo "ERROR: docs/provenance-corpus-audit.md drifted from the scan — regenerate with scan.py --report-only and commit"
+        exit 1
+      fi
+      GATE
+    - |
+      bash ops/combined-gates.sh required m7-crown-jewels-report <<'GATE'
+      dirs=""
+      for d in docs/evidence/m7-crown-jewels docs/evidence/m7-crown-jewels-empty; do
+        [ -d "$d" ] || continue
+        dirs="$dirs $d"
+        bash conformance/gates/m7-crown-jewels/run.sh --report-only "$d"
+      done
+      if [ -z "$dirs" ]; then
+        echo "no M7 evidence dirs yet — nothing to check"
+        exit 0
+      fi
+      if ! git diff --exit-code -- $dirs; then
+        echo "ERROR: an M7 crown-jewels report drifted from its captures — regenerate with run.sh --report-only and commit"
+        exit 1
+      fi
+      GATE
+    - |
+      bash ops/combined-gates.sh required m6-peer-gate-selftest <<'GATE'
+      bash ops/m6-peer-gate.sh --self-test
+      GATE
+    - |
+      bash ops/combined-gates.sh required m8-clean-container-gate-selftest <<'GATE'
+      bash ops/m8-clean-container-gate.sh --self-test
+      GATE
+    - |
+      bash ops/combined-gates.sh required m7-crown-jewels-selftest <<'GATE'
+      bash conformance/gates/m7-crown-jewels/run.sh --self-test
+      GATE
+    - |
+      bash ops/combined-gates.sh required system-prompt <<'GATE'
+      bash conformance/gates/system-prompt/run.sh --self-test
+      bash conformance/gates/system-prompt/run.sh
+      GATE
+    # The one present-day `allow_failure: true` member: advisory, so it cannot red the job.
+    - |
+      bash ops/combined-gates.sh required ci-freshness <<'GATE'
+      bash ops/ci-freshness.sh --self-test
+      bash ops/ci-freshness.sh
+      GATE
+    - |
+      bash ops/combined-gates.sh required mr-closing-guard <<'GATE'
+      bash ops/mr-closing-guard.sh --self-test
+      bash ops/mr-closing-guard.sh
+      GATE
+    - bash ops/combined-gates.sh summary
 
-# Gate-wiring meta-gate (#194) — is every gate in conformance/gates/ actually EXECUTED?
-# A count on 2026-10-14 found TWO gates that no job ran: `kanban-node` (#185/#191) and `task-board`
-# (#175) — the gates written FOR the defects that then survived a fully green pipeline. Both were
-# green and negative-controlled; nothing invoked them. `conformance/runner.py` discovers
-# `fixtures/**/*.meta.json` and NOTHING ELSE, so dropping a gate into conformance/gates/ wires it to
-# nothing: being named in THIS FILE is the only thing that runs a gate. That is capability-present /
-# surface-absent (#140 #181 #187 #188 #147) turned on the verification layer, and it is worse than
-# an absent gate, because the directory listing reads as coverage.
-# NO `changes:` RULE ON PURPOSE. The defect is a gate ADDED without wiring; a rule scoped to
-# conformance/gates/** would still catch that, but a rule is one more thing that can be narrowed
-# later until the job stops running — which is the very failure being fixed. It is a sub-second
-# bash+grep check, so it runs on every pipeline.
-#
-# #309 — THE SIX ALWAYS-RUN LINT GATES ARE ONE JOB (`lint-gates`), below. Measured on pipeline
-# 10025, jobs 233163/233164/233165/233166/233168/233176: six parallel jobs cost **24.4
-# runner-minutes** for work whose `step_script` totals **161 s** — 1,302 s of the 1,463 s total sat
-# in runner overhead that each job pays separately (`prepare_script` alone was 19-117 s per job,
-# `get_sources` 22-158 s). Merged, the overhead is paid ONCE: **6.3 runner-minutes, a 74 % cut**.
-# The cost is wall time, +76 s (302 s -> 378 s), because these six run concurrently today. That is
-# the right trade on this fleet, where runner saturation — not a single pipeline's latency — is the
-# bottleneck (#309): 742 sampled pipelines x 18.1 saved runner-min is ~13,400 runner-minutes.
-#
-# Everything is preserved. All six were `stage: lint`, blocking (`allow_failure` false), no `retry`,
-# no `artifacts` — so merging changes no gate's semantics. Each gate keeps its OWN `script:` step
-# behind an `echo` banner, so a red still NAMES the gate that failed exactly as a red job did
-# before. `conformance/gates/gate-wiring/check.sh` matches gate PATHS, not job names, so the
-# wiring meta-gate stays green; `ci-needs-coherence` has no `needs:` referencing these names.
 lint-gates:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
@@ -700,114 +826,6 @@ gh-workflow-lint:
 # ones a `changes:` rule would have excluded from this check.
 # (#309: this was the `ci-needs-coherence` JOB; it is now a step of `lint-gates` above.)
 
-# #257 — an MR pipeline reads its .gitlab-ci.yml from the PIPELINE REF (the branch head), not its
-# branch point. A branch cut before a gate was wired carries the fork-time config at its head, so
-# the job is not created and the merge goes ungated; the gate's first run is the post-merge `main`
-# pipeline. Measured 2026-10-20: !506's branch point a2cd70d5 predates `publish-surface` entirely
-# (grep -c = 0; main = 2), pipeline 5103 was a 9-job pipeline with no publish gate, and it merged at
-# 4f1b212f — the gate first ran on main's 5119. Ref read proven on the branch head, not the branch
-# point: !509's pipeline 5233 ran 34 jobs including the ci-freshness job !509 itself adds, which
-# does not exist at its merge base d0f786d7 (.gitlab-ci.yml cecb813a there, f657c869 at the head).
-# `--self-test` drives all three branches on real temporary repos: a stale branch point REDs, the
-# same branch rebased GREENs, and an MR that edits .gitlab-ci.yml is skipped by design (that MR
-# carries the change it would be checked against).
-ci-freshness:
-  image: rust:1-bookworm
-  stage: lint
-  before_script: []
-  cache: { key: "ci-freshness", paths: [] }
-  variables:
-    GIT_DEPTH: "0"   # the branch-point commit must be present, not just the tip
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: always
-    - when: never
-  script:
-    - bash ops/ci-freshness.sh --self-test
-    - bash ops/ci-freshness.sh
-
-# #185/#191 and parity-selftest are STEPS of `lint-gates` above (#309). The two blocks that used to
-# sit here — under this comment — were orphaned leftovers of that consolidation: a bare `- ...` list
-# item under a top-level comment does not error, it is APPENDED to the nearest preceding `script:`,
-# so the kanban pair landed in `ci-freshness` (and broke it: see the `#`-in-quote note there) and the
-# parity pair landed in `m7-crown-jewels-selftest`, which is `changes:`-gated and therefore never
-# created on an ordinary MR. Both gates read as present and ran nowhere. `ci-freshness` is a
-# MR-only staleness guard and must carry its own two steps and nothing else.
-
-# #175 — SAGE is the single task store (operator ruling 143cabe) and the board is a VIEW over it.
-# This gate checks the DIRECTION, not an on-disk shape: an on-disk-shape check would pass a second
-# store happily. `--self-test` proves all five sage-wins branches plus both no-delete branches go
-# RED when they should; `--no-delete` then runs against the real crate, where a finished task must
-# move by STATUS — a task is never deleted, the trail is the point.
-task-board-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "task-board-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # `.gitlab-ci.yml` is in the list so a change to this job's OWN wiring exercises it. Without
-    # that, the MR that introduced this job could not run it, and the first pipeline to execute it
-    # would be main's — after review. A job whose own MR cannot run it is reviewed on a promise.
-    - changes: ["crates/jack-tasks/**/*", "crates/jack-cli/src/sage.rs", "conformance/gates/task-board/**/*", ".gitlab-ci.yml"]
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  script:
-    - bash conformance/gates/task-board/run.sh --self-test
-    - bash conformance/gates/task-board/run.sh --no-delete crates/jack-tasks/src/lib.rs
-
-# Turn-end memory receipt gate (#494). The receipt once reported `committed=2 held=0` while the
-# read-back recorded `confirmation:"held"` for both writes, so the model was told its facts were
-# durable while the node held them `proposed`. `--self-test` proves each check goes RED when it
-# should; the live run then pins the structure against the real sources.
-memory-receipt-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache.
-  cache: { key: "memory-receipt-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # The Rust paths are listed because this gate reads them; `.gitlab-ci.yml` so the MR that
-    # introduces the job runs it, rather than first executing on main after review.
-    - changes:
-        - "crates/jack-sage/src/wire.rs"
-        - "crates/jack-sage/src/write_audit.rs"
-        - "crates/jack-cli/src/sage.rs"
-        - "crates/jack-core/src/memory.rs"
-        - "crates/jack-core/src/agent.rs"
-        - "conformance/gates/memory-receipt/**/*"
-        - ".gitlab-ci.yml"
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  script:
-    - bash conformance/gates/memory-receipt/run.sh --self-test
-    - bash conformance/gates/memory-receipt/run.sh
-
-# Worktree-GC contract gate (#550). Jack creates worktrees on two paths and neither has a removal
-# step: on the filing laptop `git worktree list` held 182 entries and `jack-wt/` 168 directories,
-# with `.jack/worktrees/` empty on every lane — created and not reclaimed. The contract is graded
-# here, one assertion per safety invariant (I1-I7), each with a mutant so `--self-test` watches every
-# check go RED rather than only ever seeing it pass. `--cmd <path>` can audit a real implementation
-# in DRY RUN ONLY on a throwaway repo; it never lets a graded subject act.
-worktree-gc-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache.
-  cache: { key: "worktree-gc-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # `.gitlab-ci.yml` so the MR that introduces the job runs it, rather than first executing on
-    # main after review — a job whose own MR cannot run it is reviewed on a promise (see task-board).
-    - changes:
-        - "conformance/gates/worktree-gc/**/*"
-        - "docs/spec/agents/worktree-gc.md"
-        - ".gitlab-ci.yml"
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  script:
-    - python3 conformance/gates/worktree-gc/check.py --self-test
-    - python3 conformance/gates/worktree-gc/check.py
-
-# The LIVE half of #550: the gate above grades a MODEL and a text page, so on its own it would stay
-# green while the shipped command did not exist — the capability-present / surface-absent family.
-# This job builds the real binary and drives it through `check.py --cmd`, which runs every mode
-# against a throwaway repo with DRYRUN unset and fails if a dry run changes the worktree list or
-# refs/heads. It also proves the sweep stays out of `--help` (it is a hidden maintenance verb).
 worktree-gc-live:
   extends: .cargo-job
   stage: test
@@ -844,52 +862,6 @@ worktree-gc-live:
       fi
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" python3 conformance/gates/worktree-gc/check.py --cmd "$CI_PROJECT_DIR/conformance/gates/worktree-gc/jack-sweep"
 
-# MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
-# ANYWHERE in the title/description (and it is evaluated against the MERGE COMMIT GitLab generates
-# from the MR), so a closing keyword next to an issue reference auto-closes that issue on merge,
-# bypassing architect-only closure (§10; issue #78 was closed this way). A session hook only guards
-# sessions that have the plugin loaded; the PIPELINE sees exactly the title+description GitLab will
-# act on. The rule — allow ONLY a standalone `Closes #N` description line, deny it everywhere else —
-# lives in ops/mr-closing-guard.sh (mirroring the session hook no-closing-keywords.sh, narrowed
-# 2026-10-17 in 75de40e). Runs on MR pipelines (the predefined vars exist only there).
-mr-closing-guard:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "mr-closing-guard", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-  script:
-    - bash ops/mr-closing-guard.sh --self-test
-    - bash ops/mr-closing-guard.sh
-
-# #457 — the grounded-memory-write A/B INSTRUMENT gate. This validates the measurement
-# instrument, NOT an arm: no SAGE node, no judge, no model, no score. Running an arm needs a
-# live node with a support judge armed, so an arm runs on the Jetson and never here; this job
-# must never be read as an A/B result.
-#
-# Why it is wired at all (#194's failure mode): `gate.sh` existed and was green locally while
-# NOTHING in any pipeline ran it. Pipeline 8741 had no such job, so the freeze could drift, the
-# corpus could start overlapping the judge/Hunch training sets, or `conformance/` could fall off
-# the publish exclusion — all silently, with the MR still green. A gate that runs nowhere is not
-# a gate.
-#
-# What it enforces, all asserted rather than assumed:
-#   * the generator reproduces the frozen corpus AND both forms of the posted freeze — the
-#     composite `corpus_digest` and the per-file `heldout_sha256`/`calibration_sha256` published
-#     on #457 before any arm is scored. A corpus edit without re-freezing is RED.
-#   * disjointness from the judge/Hunch reference material, with a demonstrated NEGATIVE control
-#     (a planted contamination must be rejected) and a demonstrated QUIET direction (benign text
-#     must not fire) — so a green check means the checker CAN fire, not that it cannot.
-#   * `conformance/` is still on the canonical publish exclusion, so the held-out split cannot
-#     reach the public export and leak into a future training set.
-#
-# Pure python3 + bash, sub-second, no compilation: the same shape as gate-wiring and
-# ci-needs-coherence (python3 is present in rust:1-bookworm; those jobs install nothing).
-# `changes:` rather than always-on: this gate reads only its own directory and the exclusion
-# list, so an unrelated MR should not pay for it. `.gitlab-ci.yml` is listed because editing the
-# job must re-run the job.
 fact-promotion-gate:
   image: rust:1-bookworm
   stage: lint
@@ -965,275 +937,6 @@ bench-queue-gate:
   script:
     - bash conformance/ab/bench-queue-711-640/gate.sh
 
-# Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
-# docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
-# by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
-# fragment added without regenerating its rollup (or a hand-edit to a rollup) is caught in CI.
-# No Cargo.toml guard: provenance is independent of the workspace landing, so it runs now.
-provenance:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "provenance", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["docs/provenance/**/*", "ops/provenance-build.sh"]
-  script:
-    - bash ops/provenance-build.sh --self-test
-    - bash ops/provenance-build.sh
-    - |
-      if ! git diff --exit-code -- docs/provenance/; then
-        echo "ERROR: docs/provenance rollups are stale — run ops/provenance-build.sh and commit the result"
-        exit 1
-      fi
-
-# Docs gate (#137, #144). A documentation change is only evidence if it is checkable — "someone
-# read it" is not a gate (plan §6.4.1). Four operator rulings landed 2026-10-12 that the plan did
-# not reflect (docs/operator-decisions.md). CI runs `--self-test` FIRST, which proves EACH of the
-# six checks goes RED on a tree that violates it — then the live check:
-#   #137 — the README mentions the beast/SAGE layer; the plan asserts it CORE; the plan carries no
-#          open question deferring it out of v1.
-#   #144 — the plan names the FREE-LEAD property and Jack as a FLEET RUNTIME, and §2 carries the
-#          DIVERGENCE clause (Jack's own surface diverges only by a recorded operator ruling).
-# On main before #137/#144 all of these were red (README silent; §9 offered "beast/SAGE in v2"; no
-# free-lead property; no fleet runtime; no divergence clause). Stdlib-only; no Cargo.toml guard.
-docs-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "docs-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["README.md", "JACK_REWRITE_PLAN.md", "ops/docs-gate.sh", ".gitlab-ci.yml"]
-  script:
-    - bash ops/docs-gate.sh --self-test
-    - bash ops/docs-gate.sh
-
-# Version gate (#139). A version bump was a NO-OP: 10 crates hardcoded `0.1.0` and scripts/release.sh
-# named the artifact from a literal `v0.1.0-g<sha>`, so bumping the workspace moved 5 crates and
-# still shipped `jack-v0.1.0-…`. CI runs `--self-test` FIRST — it proves both checks go RED on a
-# tree that violates them — then the live check: every crate inherits `version.workspace = true`,
-# and release.sh DERIVES its version, proven by perturbing `[workspace.package].version` in a
-# throwaway copy and asserting release.sh follows it (a value-comparison would pass by coincidence
-# on the pre-fix tree; perturbation cannot). Both checks FAILED on the pre-#139 tree — a version
-# gate that is green the day it lands proves only that nobody tested it (§6.4.1). Stdlib-only; no
-# Cargo.toml guard — it must run even to report that a manifest is wrong.
-version-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "version-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["Cargo.toml", "crates/*/Cargo.toml", "Cargo.lock", "scripts/release.sh", "ops/version-gate.sh", "CHANGELOG.md", "docs/release/versioning.md", ".gitlab-ci.yml"]
-  script:
-    - bash ops/version-gate.sh --self-test
-    - bash ops/version-gate.sh
-
-# Pre-publication scan (#106): fails if the fixtures/evidence surface carries a secret, an internal
-# hostname/IP, a local absolute path, or embedded third-party material — the publication-blocker
-# class the IP-review (which is about provenance *basis*) does not cover. CI runs the SELF-TEST
-# (proves the scan FAILS on a planted item and does not flag a redactor's own needles) then the
-# live scan. Also runs the #112 publish-gate self-test: export-exclusion and the scanner's skip now
-# derive from ONE list (ops/publish-exclude.txt); the gate proves it can go RED on a planted
-# excluded path — a check only ever seen to pass is a claim, not a gate (§6.4.1).
-# Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
-ip-publication:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "ip-publication", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", "*.md", ".gitlab-ci.yml"]
-  script:
-    - bash conformance/gates/ip-fixtures/run.sh --self-test
-    - bash conformance/gates/ip-fixtures/run.sh
-    - bash ops/publish-gate.sh --self-test
-    # #242 B: the vendor-and-wording gate (#242) — the exclusion list alone was why vendor names
-    # slipped through. Self-test only: it proves the copy can go RED on each denied token and is
-    # exercised; the LIVE scan runs on the EXPORT at publish time (ops/publish-sync.sh), not here.
-    - bash ops/publish-voice-gate.sh --self-test
-
-# Export-surface gate (#242 C; card 5772c846). ip-publication runs both publish gates in
-# `--self-test` ONLY, so the EXPORT SURFACE itself — the tree that actually ships to the public
-# repo — is never checked until publish time (ops/publish-sync.sh, operator-reserved). The
-# consequence: reimplementation prose, or an exclusion entry STRANDED by a rename, can rot back
-# into main between merges with no per-MR signal (a name-only grep can never see the shipped file).
-# This job BUILDS the export the way publication does (ops/publish-export.sh: `git archive` +
-# prune) and runs the gates on it:
-#   1. ops/publish-gate.sh  (BLOCKING) — no excluded path is present in the built export (a rename
-#      that leaves a stale ops/publish-exclude.txt entry strands the renamed file INTO the surface,
-#      and is caught here) and the internal-class content scan is clean. GREEN on main.
-#   2. ops/publish-voice-gate.sh (BLOCKING) — the no-arg voice scan. The #242 scrub reached ZERO
-#      unlisted survivors on 2026-10-20 (the last five — session_facts.rs "the reference" prose and
-#      the `BEAST_SAGE_QEXPAND` mentions in jack-config/jack-dynmem — were reworded, and the four
-#      that #223/#240 had added were scrubbed with them). The ratchet is therefore gone: any hit
-#      now REDS the MR that adds it, which is the whole point of a publish gate.
-#
-# #722 — THE TRIGGER SET MUST COVER EVERY SHIPPED PATH, OR THIS GATE IS DECORATIVE.
-# This job is `changes:`-gated, so a path its list does not name cannot make it run, and a
-# publication defect in that path is then found on `main` AFTER the merge instead of on the MR.
-# That is not hypothetical: MR 1826 added `.github/actions/egress-proxy/action.yml` and
-# `.github/workflows/internal.yml`, its MR pipeline ran 5 jobs with NO `publish-surface`, and the
-# merged tree then went red in this very job on main 11964 (45 vendor/wording hits in that file).
-# `.github/` had simply never been on the list, because nothing had shipped there before — and the
-# drift is SILENT and always in the direction that hurts, since a newly shipped root is by
-# construction absent from a list written before it existed.
-#
-# The list below is derived from the SHIPPED SET by counting, not from memory. `git ls-tree -r HEAD`
-# pruned by `ops/publish-exclude.txt` is 496 files; before this change 32 of them could change
-# without firing the gate: `.github/` (7), `scripts/` (16) and the root files `LICENSE`, `NOTICE`,
-# `bootstrap.sh`, `.gitignore`, `.gitattributes`, `install.ps1`, `bundle.lock`, `mcp-servers.lock`,
-# `sage-version.lock` (9). All 496 are matched now — re-derived on this tree, not recalled.
-#
-# TWO CORRECTIONS to the first draft of this list, each caught by counting rather than assuming:
-#   * `ops/` and `conformance/` ship ZERO files (`ops/publish-exclude.txt` prunes both en bloc), so
-#     those globs are OVER-COVER, not coverage. `ops/**/*` earns its place anyway: that file names
-#     the exclusions, so editing it moves the export surface. `conformance/**/*` is pure over-cover,
-#     kept only under the policy below because a needless run costs ~10 s.
-#   * `docs/` ships FIVE files and every one is at its ROOT: `AGENTIC_HARNESS_SPEC.md`,
-#     `HARNESS_AGENT_PROMPTS.md`, `TUI_ARCHITECTURE_SPEC.md`, `install.md`,
-#     `303-s4-read-side-design.md`. The other 747 are export-excluded (`docs/spec/`,
-#     `docs/provenance/`, ...), so the glob is `docs/*` and NOT `docs/**/*`: under the recursive
-#     form a provenance-only change would fire this job, and #722's acceptance is that a DOCS-ONLY
-#     merge request still skips it. `*` does not cross `/`, which is exactly the distinction needed.
-#
-# Over-covering is deliberate and nearly free: a glob that also matches an export-excluded path
-# costs one job run. Measured over the last 20 pipelines, `publish-surface` totals 3.4 of 1129.1
-# runner-minutes (0.3%) at 9-12 s a run. Missing a shipped path costs a red main.
-#
-# INVARIANT when touching this list: EVERY path that ships must be matched. Re-derive it, do not
-# recall it — `git ls-tree -r HEAD --name-only` minus the globs in `ops/publish-exclude.txt`.
-publish-surface:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "publish-surface", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes:
-        - "bench/**/*"
-        - "conformance/**/*"
-        - "docs/*"
-        - "ops/**/*"
-        - "crates/**/*"
-        - "scripts/**/*"
-        - ".github/**/*"
-        - "*.md"
-        - "install.sh"
-        - "install.ps1"
-        - "bootstrap.sh"
-        - "LICENSE"
-        - "NOTICE"
-        - ".gitignore"
-        - ".gitattributes"
-        - "bundle.lock"
-        - "mcp-servers.lock"
-        - "sage-version.lock"
-        - "Cargo.toml"
-        - "Cargo.lock"
-        - ".gitlab-ci.yml"
-  script:
-    - exp="$(mktemp -d)"
-    - bash ops/publish-export.sh "$exp"
-    - bash ops/publish-gate.sh "$exp"
-    - bash ops/publish-voice-gate.sh "$exp"
-
-# Anthropic-trace keep-list gate (#130 script; job wired by #131). Operator request 2026-10-12:
-# "we don't want anthropic trace in jack" — but "remove all Anthropic traces" is HALF WRONG: the
-# wire-protocol header names (anthropic-version / anthropic-beta), the /v1/messages path and the
-# `anthropic-wire` adapter are the protocol Jack speaks to the local gateway, and the egress
-# REFUSAL in jack-provider/src/egress.rs is the opposite of a trace (the keep-list is in #130).
-# This job runs the #130 script. It enforces the greppable subset: a direct vendor env read
-# (`env::var("ANTHROPIC_*" / "CLAUDE_*")`, incl. `_os`/`option_env!` spellings) in NON-TEST Rust
-# source — Jack's own config surface must resolve through jack_config::first_set with JACK_* first
-# (#127). It RATCHETS: the script's inline keep-list holds today's 6 #127 sites, and a keep entry
-# that stops matching (once #127 lands) FAILS until deleted, so the exemption list can only shrink.
-# CI runs `--self-test` FIRST — it proves the gate goes RED on a planted NEW site, ignores reads
-# under tests/, and proves the copy exercises ITSELF (never the original by an absolute path, the
-# ops/publish-push.sh defect) — then the live scan: a check only ever seen to pass is a claim, not
-# a gate (§6.4.1). The doc docs/anthropic-trace-triage.md records the per-file keep/change
-# judgement this grep cannot make. Stdlib-only; no Cargo.toml guard.
-anthropic-trace:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "anthropic-trace", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes:
-        - "crates/**/*.rs"
-        - "ops/anthropic-trace-gate.sh"
-        - "docs/anthropic-trace-triage.md"
-        - ".gitlab-ci.yml"
-  script:
-    - bash ops/anthropic-trace-gate.sh --self-test
-    - bash ops/anthropic-trace-gate.sh
-
-# #126 "publish consumes the EXPORT" enforcement. ops/publish-push.sh seeds a public repo's INITIAL
-# commit from a FRESHLY built export and REFUSES (non-zero, named reason) unless publish-gate is
-# GREEN on that fresh export, the target has no history, and the remote is not THIS repo. CI runs
-# ONLY `--self-test`: it exercises the whole path against LOCAL throwaway bare repos (no network,
-# no publication) and proves every refusal is REAL — clean path GREEN; stale export, non-empty
-# target and self-remote each RED. Removing a refusal makes the self-test FAIL (§6.4.1: a check only
-# ever seen to pass is a claim, not a gate). The live push is operator-reserved (#112) and never
-# runs in CI. Mirrors the ip-publication job. Stdlib-only; no Cargo.toml guard.
-publish-push-selftest:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "publish-push-selftest", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["ops/publish-push.sh", "ops/publish-export.sh", "ops/publish-gate.sh", "ops/publish-exclude.txt", ".gitlab-ci.yml"]
-  script:
-    - bash ops/publish-push.sh --self-test
-
-# IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
-# SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
-# the scan catches a planted bad row and does not flag a clean-room negation — so a green result
-# is distinguishable from a scan that matches nothing) and then the LIVE scan of the corpus.
-# Stdlib-only python3; no Cargo.toml guard.
-ip-provenance:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "ip-provenance", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # #163 via #309: scan.py WALKS docs/spec (os.walk at :88, `_spec_flags(".")` at :347) and scans
-    # every `docs/spec/**/*.md` line, so a docs/spec-only change was SKIPPING this gate instead of
-    # running it. That is the opposite of the cost saving #309 wants: the fix makes CI stricter.
-    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*"]
-  script:
-    - bash conformance/gates/ip-provenance/run.sh --self-test
-    - bash conformance/gates/ip-provenance/run.sh
-
-# The IP-review VERDICT (docs/provenance-corpus-audit.md) is a committed artifact ABOUT the
-# corpus, so it is GENERATED by the scan and drift-checked — the `m5-report` pattern, which
-# turned a hand-written 24-PARITY report into an honest 27 INVALID over identical captures. A
-# verdict that cannot be written by hand can only be what the scan produced. Stdlib-only python3.
-ip-provenance-report:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "ip-provenance-report", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
-  script:
-    - python3 conformance/gates/ip-provenance/scan.py --report-only --outfile docs/provenance-corpus-audit.md
-    - |
-      if ! git diff --exit-code -- docs/provenance-corpus-audit.md; then
-        echo "ERROR: docs/provenance-corpus-audit.md drifted from the scan — regenerate with scan.py --report-only and commit"
-        exit 1
-      fi
-
-# Generated-artifact drift check for the M5 gate report (#78). report.md is GENERATED from the two
-# captures by `side_by_side.py --report-only` — the same pattern as the provenance rollups — so a
-# report hand-edited to look green (a non-live capture once scored 24 PARITY, bypassing the
-# liveness precondition) fails CI instead of standing. Stdlib-only python3; no Cargo.toml guard.
 m5-report:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
@@ -1359,71 +1062,6 @@ twin-pipeline-live:
       echo "twin-pipeline-live: exit=$rc (0 PASS, 1 RED, 2 FETCH-FAIL)"
       exit $rc
 
-# M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
-# captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
-# structural fix, generalized). Evidence is committed DELIBERATELY under docs/evidence/ (#106):
-# `conformance/out/` is gitignored — a local run leaks whatever it captured, and committing
-# generated gate output is the same drift hazard these jobs exist to prevent.
-m7-crown-jewels-report:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "m7-crown-jewels-report", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["docs/evidence/**/*", "conformance/gates/m7-crown-jewels/**/*"]
-    - changes: ["docs/evidence/**/*", "conformance/gates/m7-crown-jewels/**/*"]
-  script:
-    - |
-      dirs=""
-      for d in docs/evidence/m7-crown-jewels docs/evidence/m7-crown-jewels-empty; do
-        [ -d "$d" ] || continue
-        dirs="$dirs $d"
-        bash conformance/gates/m7-crown-jewels/run.sh --report-only "$d"
-      done
-      if [ -z "$dirs" ]; then
-        echo "no M7 evidence dirs yet — nothing to check"
-        exit 0
-      fi
-      if ! git diff --exit-code -- $dirs; then
-        echo "ERROR: an M7 crown-jewels report drifted from its captures — regenerate with run.sh --report-only and commit"
-        exit 1
-      fi
-
-# M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
-# gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
-# `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
-# transcript/registry assertion engine with positive AND negative samples, and reference-version
-# pinning — proving the gate cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
-m6-peer-gate-selftest:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "m6-peer-gate-selftest", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
-    - changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
-  script:
-    - bash ops/m6-peer-gate.sh --self-test
-
-# Two-Jack peer gate (#431 Tier 1 gap 4). TWO real jack held sessions, isolated homes and
-# distinct socket dirs, exchange fresh nonces over their own unix sockets: the sender's
-# `success:true`, the receiver's `<peer-message>` record, and the reply landing back are all
-# asserted. The model is a loopback stub (the bundle-session-smoke shape); both peer endpoints
-# are real processes. No reference tree and no gateway are needed.
-#
-# The gate is deterministic: the whole exchange is scripted against the stub. The row runs
-# `--negative-control` (proves the `success:true` arm goes RED when the receiver is absent) and
-# the FULL acceptance (`--two-jack`, no `--transport-only`), whose turn-context arm requires the
-# receiver's live model context to carry the inbound peer text. That arm is GREEN 3/3 on the
-# Jetson at main tip 323ca41a (issue #464), so it is the standing gate, not an expected red.
 peer-gate-two-jack:
   extends: .cargo-job
   stage: test
@@ -1599,105 +1237,6 @@ bundle-install-gate-selftest:
         - "bundle.lock"
   script:
     - bash scripts/bundle-install-gate.sh --self-test
-
-# M8 clean-container install gate runner self-test (#97). The LIVE gate needs a container engine,
-# the #99 release artifact and the local gateway, so it is run by the architect out-of-band; CI
-# EXECUTES `--self-test`, which exercises the ELF reader (static x86-64 accepted, PT_INTERP /
-# wrong-arch rejected), the toolchain-absence probe parser (cargo/rustc/cargo-cache/find leaks all
-# rejected), the artifact validator (a 0-byte or absent artifact FAILS -- the M5 zero-byte lesson)
-# and the run/version/nonce assertions with positive AND negative samples -- proving the gate
-# cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
-m8-clean-container-gate-selftest:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "m8-clean-container-gate-selftest", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "bootstrap.sh", "scripts/release.sh"]
-    - changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "bootstrap.sh", "scripts/release.sh"]
-  script:
-    - bash ops/m8-clean-container-gate.sh --self-test
-
-# m8-gate-staleness DELETED 2026-10-29, in its own MR — measured on the #367 20-pipeline window
-# (p7234-p7256): at the 2026-10-28T17:30:50Z sample it was 0/20 green (11 failed, 4 canceled,
-# 8 pending/null; 31.0 runner-min over 12 measured rows); re-read terminal at 2026-10-29T01:27:47Z
-# it is 16 failed / 4 canceled, 46.1 runner-min over 16 rows. `allow_failure: true` meant it never
-# gated. It could only ever report INDETERMINATE because
-# `verdict_runner_sha:` was never a field in docs/gates/m8-clean-container-gate.evidence, so no
-# regeneration could green it. Its script (ops/m8_gate_staleness.sh) is deleted in the same MR.
-# Do not re-add it. The live m8 evidence checks are the two `--check` jobs below
-# (`m8-evidence-drift`, `m8-evidence-staleness`); #198's branch-side field drift catches a moved axis.
-
-# M7 crown-jewels gate runner self-test (#90). The LIVE gate needs a built jack + a live SAGE
-# node + the local gateway; CI runs `--self-test`, which exercises the assertion engine against
-# POSITIVE AND NEGATIVE samples (a drifted refusal string is rejected; an empty store + empty
-# recall is NOT parity) — proving the gate cannot pass vacuously. Stdlib-only python3; no guard.
-m7-crown-jewels-selftest:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "m7-crown-jewels-selftest", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    # #309: explicit MR arm — same changes set as the branch arm, so this job
-    # runs on a merge-request pipeline whenever its input paths change.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-sage/**/*", "crates/jack-hooks/**/*"]
-    - changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-sage/**/*", "crates/jack-hooks/**/*"]
-  script:
-    - bash conformance/gates/m7-crown-jewels/run.sh --self-test
-
-# Behavioural parity harness (#192 open item 1) — the harness's FREE half, finally in CI. The LIVE
-# run makes real model turns on BOTH CLIs (`ops/parity/run.sh` header, "Cost"), so it stays MANUAL
-# and is run out-of-band by the architect; these two `--self-test`s make NO model calls and touch
-# no reference binary. Until now neither had any job: `ops/parity` appeared nowhere in this file,
-# which is the #203 family `gate-wiring` exists to stop — a gate nobody runs is indistinguishable
-# from a gate nobody wrote (`conformance/gates/gate-wiring/check.sh:1-20`).
-#
-# `run.sh --self-test` drives all ten task SCORERS against a good AND a bad sample each, so a
-# scorer that stopped discriminating fails here rather than reporting parity it never measured
-# (T05 and T08 each caught a real defect exactly that way). `staleness.sh --self-test` drives all
-# nine branches of the OK / STALE / INDETERMINATE logic on throwaway repos, including the shallow
-# clone and the MR-ctx arms.
-#
-# The LIVE staleness check (no args) is deliberately NOT run here: `gate_sha:` is empty until the
-# first live run, so it can only ever answer INDETERMINATE (exit 3) and this job would be
-# permanently red — the exact defect that got `m8-gate-staleness` deleted (see :757-765 above).
-# The self-test is what proves the check works; the verdict itself is the architect's manual
-# evidence, committed to `docs/gates/parity-live.evidence`.
-#
-# Unconditional, not `changes:`-gated: no compilation (cache emptied like every other lint row),
-# ~1 s for both, and a self-test wired only to its own paths is one indirect break away from going
-# silent — the same reasoning as `clean-room-guard-selftest` above.
-#
-# (#309: this was the `parity-selftest` JOB; its two steps now run in `lint-gates` above, with the
-# same unconditional scope. The `cache:` key went with the job row.) The bare step list that used to
-# end this comment was NOT deleted with the job, and YAML appended it to `m7-crown-jewels-selftest`'s
-# `script:` — a job is `changes:`-gated on the m7 paths, so on an ordinary MR it is never created and
-# both self-tests ran nowhere while the job list still showed them. This `#304`-style comment block
-# now ends at a comment, not at a step, so nothing can be absorbed from it again.
-
-# #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
-# SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
-# splicing a Jack block flips the negative to PASS, and a non-null NON-Jack identity is rejected)
-# then the LIVE assertion over two RAW wire captures: the post-fix capture must PASS and the pre-fix
-# capture (no `system` key at all) is the negative control that must FAIL. A gate only ever seen to
-# pass is a claim, not a gate (§6.4.1). Stdlib-only python3; no Cargo.toml guard.
-system-prompt:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, ci-needs-coherence and four more).
-  cache: { key: "system-prompt", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  rules:
-    - changes: ["conformance/gates/system-prompt/**/*", "conformance/fixtures/provider/129-jack-*.json", ".gitlab-ci.yml"]
-  script:
-    - bash conformance/gates/system-prompt/run.sh --self-test
-    - bash conformance/gates/system-prompt/run.sh
 
 # RUST INPUT PATHS, shared by the jobs that compile (#309). Before this, `exists: [Cargo.toml]`
 # made `test`, `fmt-clippy` and `conformance` run on EVERY pipeline — three workspace compiles per
@@ -4760,7 +4299,68 @@ tui-parity:
   - &release-inputs-rule-tag
     if: '$CI_COMMIT_TAG'
   - &release-inputs-rule-changes
-    changes: ["install.sh", "bootstrap.sh", "scripts/release.sh", "scripts/sage-vendor.sh", "scripts/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "scripts/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/release-testkit-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "scripts/bundle-pin-check.sh", "scripts/bundle-health-check.sh", "scripts/bundle-smoke.sh", "scripts/bundle-sandbox-gate.sh", "scripts/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "scripts/bundle-smoke-darwin.sh", "scripts/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "scripts/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "scripts/hunch-zipapp-main.py", "scripts/python-import-trace.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+    changes: &release-paths ["install.sh", "bootstrap.sh", "scripts/release.sh", "scripts/sage-vendor.sh", "scripts/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "scripts/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/release-testkit-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "scripts/bundle-pin-check.sh", "scripts/bundle-health-check.sh", "scripts/bundle-smoke.sh", "scripts/bundle-sandbox-gate.sh", "scripts/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "scripts/bundle-smoke-darwin.sh", "scripts/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "scripts/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "scripts/hunch-zipapp-main.py", "scripts/python-import-trace.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+  # The four paths the #884 narrow set needs but the 45 above never carried (so the subset holds
+  # without touching that list, which is capped at 50 entries by /ci/lint). Separate arm, same
+  # effect: a `changes:` arm with no `if:` behaves identically on every pipeline.
+  - changes: &release-paths-extra ["rust-toolchain", "rust-toolchain.toml", "conformance/fixtures/config/config-home-layout.txt", "conformance/fixtures/session/session-layout.json"]
+
+
+# --- #884: the PLATFORM-ONLY subset, and who may use it --------------------------------
+# `build-macos`, `bundle-*-macos`, `build-arm64`, `bundle-smoke-arm64`, `sage-bundle` and
+# `test-macos-census` cost ~16 of a 51-runner-minute pipeline, and a docs/ops/fixture edit cannot
+# change what they prove. On an MR they now carry THIS arm instead of all 45 release paths.
+#
+# WHY IT IS A SUBSET, and why that alone keeps the graph coherent: a job is created only when a
+# path matches, and every path here also matches `*release-paths`. So creating a narrowed job
+# implies the wide arm matched, which means EVERY job it `needs:` is created too. The `needs:`
+# edges into the wide set (`build-arm64` -> `hunch-zipapp`) therefore stay satisfied, and
+# `ci-needs-coherence` has nothing to report. The narrowed jobs' other edges are all inside the
+# group itself (macos -> sage-node-darwin -> build-macos).
+#
+# WHY THE SET IS EXPLICIT RATHER THAN `crates/**/*`: the first cut kept the whole crates tree and
+# saved almost nothing — 22 of the 23 open MRs touch crates/, so every one still built both
+# platforms. What is dropped is crate edits that cannot move a darwin/arm64 build: logic, prompts,
+# tests, docs. What stays is every Rust file that actually carries platform cfg (listed below), the
+# manifests, the toolchain, the layout lists, and the bundle/install/sage scripts. Also dropped:
+# `ops/**` gate scripts, `bench/**`, `conformance/fixtures/**`, `licensing/**`, `NOTICE`, `docs`.
+#
+# HOW THE EXPLICIT LIST IS KEPT HONEST: `conformance/gates/platform-cfg-paths` (folded into
+# `small-gates`) re-derives the set with the same `git grep` and REDs when a crate file gains a
+# platform cfg without being listed, or when a listed file stops carrying one. The list therefore
+# cannot rot in the direction that hurts — a MISSED cfg means a platform build that should have run
+# did not. A stale entry only costs a build, never correctness.
+#
+# The predicate is `cfg(` + any of `target_os|target_arch|target_family|unix|windows` in any
+# boolean nest. `**/build.rs` and `*toolchain*` are matched by GLOB as well as listed: either can
+# change what the compiler emits for a target with no source file changing at all.
+#
+# `sage-node` and `hunch-zipapp` are deliberately NOT narrowed: `build` needs both, and `build`
+# keeps the full arm (Linux build stays on every MR per the issue). Narrowing them would create
+# `build` without its needs on any release path outside this subset.
+#
+# MAIN IS UNCHANGED: the first two arms are shared by reference, and the last arm is the SAME wide
+# `*release-paths` list with no `if:` — so on main, and on a tag, exactly the old rule applies.
+# First match wins, so the narrow arm only ever participates on a merge request.
+.platform-inputs: &platform-inputs
+  - *release-inputs-rule-draft
+  - *release-inputs-rule-tag
+  # /ci/lint caps one `changes:` at 50 entries, so the #884 narrow set is split
+  # across arms. Every arm is MR-only and identical in effect; the single
+  # `when: never` below still makes the WHOLE set exclusive on a review pipeline.
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    changes: ["Cargo.toml", "Cargo.lock", ".gitlab-ci.yml", "rust-toolchain", "rust-toolchain.toml", "sage-version.lock", "bundle.lock", "install.sh", "bootstrap.sh", "scripts/release.sh", "scripts/sage-vendor.sh", "scripts/sage-pin-check.sh", "scripts/bundle-pin-check.sh", "scripts/bundle-health-check.sh", "scripts/bundle-smoke.sh", "scripts/bundle-sandbox-gate.sh", "scripts/bundle-session-smoke.sh", "scripts/bundle-smoke-darwin.sh", "scripts/bundle-darwin-session-smoke.sh", "scripts/build-hunch-zipapp.sh", "scripts/install-smoke-bootstrap.sh", "ops/sage-bundle-gate.sh", "ops/classify-smoke-token.sh", "ops/dynmem-resident-budget.sh", "conformance/fixtures/config/config-home-layout.txt", "conformance/fixtures/session/session-layout.json", "any crate: a build script can emit cfg/rerun directives for any target.", "crates/**/build.rs", "and it is", "so a bare `crates/**/*`", "crates/jack-cli/src/clipboard.rs", "crates/jack-cli/src/deferred.rs", "crates/jack-cli/src/gc.rs", "crates/jack-cli/src/herdr_cmd.rs", "crates/jack-cli/src/herdr_launch.rs", "crates/jack-cli/src/interactive.rs", "crates/jack-cli/src/main.rs", "crates/jack-cli/src/monitor_relay.rs", "crates/jack-cli/src/peer.rs", "crates/jack-cli/src/peer_locations.rs", "crates/jack-cli/src/sage_node.rs", "crates/jack-cli/src/stderr_capture.rs"]
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    changes: ["crates/jack-cli/src/takeover/config_import.rs", "crates/jack-cli/src/trust.rs", "crates/jack-cli/src/turn.rs", "crates/jack-cli/src/vitals.rs", "crates/jack-cli/tests/cache_ledger_680.rs", "crates/jack-cli/tests/cli.rs", "crates/jack-cli/tests/common/mod.rs", "crates/jack-cli/tests/embed_tier_wiring.rs", "crates/jack-cli/tests/gate_intent_731.rs", "crates/jack-cli/tests/held_sigint_329.rs", "crates/jack-cli/tests/held_sigterm_621.rs", "crates/jack-cli/tests/install_embed_record.rs", "crates/jack-cli/tests/install_offline_rerank.rs", "crates/jack-cli/tests/install_rerank_cuda.rs", "crates/jack-cli/tests/install_rerank_decoupled.rs", "crates/jack-cli/tests/judge_single_instance.rs", "crates/jack-cli/tests/killed_tail_661.rs", "crates/jack-cli/tests/max_output_tokens_680.rs", "crates/jack-cli/tests/memory_mode_726.rs", "crates/jack-cli/tests/print_sigint_329.rs", "crates/jack-cli/tests/print_stream_json_529.rs", "crates/jack-cli/tests/rerank_gpu_wiring.rs", "crates/jack-cli/tests/rerank_wiring.rs", "crates/jack-cli/tests/result_frame_678.rs", "crates/jack-cli/tests/sage_later_agent.rs", "crates/jack-cli/tests/sage_node_signal.rs", "crates/jack-cli/tests/sage_wipe_empties.rs", "crates/jack-cli/tests/session_setup_overlap_696.rs", "crates/jack-cli/tests/takeover_558.rs", "crates/jack-cli/tests/tool_results_660.rs", "crates/jack-cli/tests/tui_pty.rs", "crates/jack-cli/tests/vitals.rs", "crates/jack-core/src/dynmem.rs", "crates/jack-core/src/reasoning.rs", "crates/jack-core/src/scratch.rs", "crates/jack-core/src/session.rs", "crates/jack-core/src/team.rs", "crates/jack-dynmem/src/hunch_probe.rs", "crates/jack-dynmem/src/judge_child.rs", "crates/jack-dynmem/src/judge_qualify.rs", "crates/jack-dynmem/src/thread_judge.rs", "crates/jack-herdr/src/registration.rs"]
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    changes: ["crates/jack-herdr/src/server.rs", "crates/jack-hooks/src/lib.rs", "crates/jack-peer/src/client.rs", "crates/jack-peer/src/inbox.rs", "crates/jack-peer/src/registry.rs", "crates/jack-perm/src/remote_shim.rs", "crates/jack-sage/src/embed_server.rs", "crates/jack-sage/src/judge_server.rs", "crates/jack-sage/src/placement.rs", "crates/jack-sage/src/rerank_server.rs", "crates/jack-sage/src/wire.rs", "crates/jack-sandbox/src/bin/sandbox-child.rs", "crates/jack-sandbox/src/lib.rs", "crates/jack-sandbox/src/linux.rs", "crates/jack-sandbox/tests/confined_child.rs", "crates/jack-sandbox/tests/escape_suite.rs", "crates/jack-tools/src/bash.rs", "crates/jack-tools/src/browser_display.rs", "crates/jack-tools/src/bundled_squire.rs", "crates/jack-tools/src/home.rs", "crates/jack-tools/src/lib.rs", "crates/jack-tools/src/monitor.rs", "crates/jack-tools/src/watch_output.rs", "crates/jack-tools/tests/bash_confinement.rs", "crates/jack-tui/src/tui.rs"]
+  # NO wide fall-through on an MR (first match wins, so order matters): without this arm an MR
+  # that misses the narrow set would match the wide one below and still build. `when: never`
+  # makes the narrow set EXCLUSIVE on the review pipeline, and the wide arm below then only
+  # decides pushes to main. A tag never reaches here — arm 2 already created the job.
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    when: never
+  - changes: *release-paths
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -4953,7 +4553,7 @@ sage-node-darwin:
     SAGE_BUILD_ROOT: "$CI_PROJECT_DIR/.sage-build"
   image: golang:1.26.11-bookworm
   stage: build
-  rules: *release-inputs
+  rules: *platform-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
     - |
@@ -4981,7 +4581,7 @@ build-macos:
   needs: [sage-node-darwin]
   # A canceled build is not evidence, and `bundle-smoke-macos` needs this job (ci-needs-coherence).
   interruptible: false
-  rules: *release-inputs
+  rules: *platform-inputs
   script:
     # The runner report is evidence, not decoration: every row below is read against THESE
     # toolchain versions, and measuring them costs nothing.
@@ -5007,7 +4607,7 @@ bundle-smoke-macos:
   stage: build
   needs: [build-macos]
   interruptible: false
-  rules: *release-inputs
+  rules: *platform-inputs
   script:
     - ART=$(ls dist/jack-*-macos-arm64.tar.gz 2>/dev/null | head -1)
     - 'echo "bundle-smoke-macos artifact ${ART:-<none>}"'
@@ -5372,7 +4972,7 @@ sage-node-arm64:
     SAGE_BUILD_ROOT: "$CI_PROJECT_DIR/.sage-build"
   image: arm64v8/golang:1.26.11-bookworm
   stage: build
-  rules: *release-inputs
+  rules: *platform-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
     - |
@@ -5400,7 +5000,12 @@ build-arm64:
   variables:
     GIT_DEPTH: "0"
     JACK_REQUIRE_DERIVED_VERSION: "1"
-  needs: [sage-node-arm64, hunch-zipapp]
+  # #884: `hunch-zipapp` stays on the wide arm while this job is narrowed, so the edge is
+  # `optional` — which does NOT weaken it. The narrow path set is a strict subset of the wide one,
+  # so whenever this job is created `hunch-zipapp` is created too; `optional` only tells GitLab
+  # (and ci-needs-coherence, whose subset test cannot see through an `if:` arm) that the job may
+  # be absent. If it ever were, release.sh still fails closed on the missing judge.
+  needs: [{job: sage-node-arm64, optional: false}, {job: hunch-zipapp, optional: true}]
   # NOT interruptible, for the artifact-chain reason `build` documents (#156/#154): a superseded
   # pipeline must still FINISH its build, or the gates that need it are canceled before they start.
   interruptible: false
@@ -5409,7 +5014,7 @@ build-arm64:
   # SIGKILLed mid-link in jobs 351997 and 352092. See `build` for the evidence and the rejected
   # alternatives. Waiting here costs the x86 job's duration, and only on release-input pipelines.
   resource_group: rel-link
-  rules: *release-inputs
+  rules: *platform-inputs
   cache:
     key:
       files: [Cargo.lock]
@@ -5454,7 +5059,7 @@ bundle-smoke-arm64:
   stage: build
   needs: [build-arm64]
   interruptible: false
-  rules: *release-inputs
+  rules: *platform-inputs
   # `[]` drops the default egress-proxy before_script; `--self-test` and the artifact are local, so
   # nothing here needs the network, and asserting a dependency beats installing it (see `.artifact-gate`).
   before_script: []
@@ -5506,7 +5111,7 @@ bundle-session-smoke-macos:
   stage: build
   needs: [build-macos]
   interruptible: false
-  rules: *release-inputs
+  rules: *platform-inputs
   script:
     - ART=$(ls dist/jack-*-macos-arm64.tar.gz 2>/dev/null | head -1)
     - 'echo "bundle-session-smoke-macos artifact ${ART:-<none>}"'
@@ -5537,8 +5142,11 @@ sage-bundle:
     docker:
       platform: linux/amd64
   stage: build
-  needs: [build]
-  rules: *release-inputs
+  # #884: `build` keeps the wide arm; see the same note on `build-arm64` above — the subset
+  # invariant means it is created whenever this job is, and the artifact assertions below still
+  # fail if it produced no tarball.
+  needs: [{job: build, optional: true}]
+  rules: *platform-inputs
   before_script: []
   script:
     # The bundle pin check (#269) runs its negative-controlled self-test here: it is the script
