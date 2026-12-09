@@ -1382,17 +1382,45 @@ fmt-clippy:
 test:
   extends: .cargo-job
   stage: test
+  # #884: this is now the heaviest suite on the runner, and it inherited the 3600 m PROJECT
+  # default — a hang would hold one of four slots for an hour. Sized from the measured baseline
+  # (the four jobs' durations sum to 1711.9 s = 28.5 min) with margin: 45 m is ~1.6x the fold's
+  # expected ~19 min and above the sum, so a genuinely slow cold run still fits while a wedge is
+  # caught in minutes rather than an hour.
+  timeout: 45m
   # #884 — THE ONE JOB. `test`, `feature-tui`, `tui-parity` and `feature-live-transport` each
   # compiled the SAME crate graph on the SAME runner and differed only in which suite they then
-  # ran, which cost ~159 runner-minutes per crate-touching MR (36% of the fleet's nightly spend)
-  # to compile that graph four times over. They are one job now: a single union compile
-  # (`jack-cli/tui` implies `live-transport`) that every suite below reuses, run in sequence.
+  # ran. Measured on the API for the four jobs these replace: 18.1, 18.71, 19.03 and 19.17
+  # runner-minutes (pipelines 13601/13621/13624/13610), i.e. ~19 runner-min per crate-touching MR
+  # — 23.4% of pipeline 13624's whole 81.5 runner-min. They are one job now: a single union
+  # compile (`jack-cli/tui` implies `live-transport`) that every suite below reuses, in sequence.
+  #
+  # What that split actually buys, from the old jobs' own logs (compile vs test seconds per job):
+  #
+  #     test                  19.0s compile / 378.4s test / 417.3s total
+  #     feature-live-transport 1/2  26.4s / 218.2s / 295.4s
+  #     feature-live-transport 2/2  25.5s / 294.4s / 330.5s
+  #     feature-tui                 23.2s / 496.1s / 536.6s
+  #     tui-parity                  23.9s /   0.0s / 132.1s
+  #
+  # 1711.9 s total = 118.0 s compile + 1387.1 s test + 206.8 s setup (41.4 s/job). The fold pays
+  # the compile FIVE times over today, so four copies (91.6 s) go, plus four job setups (165.6 s):
+  # 257.0 s = 4.28 runner-min per MR, 15.0% of these five jobs' 28.5 runner-min. A full pipeline
+  # is ~81.5 runner-min, so this is ~5.3% of one — small, but it is runner-minutes on the queue.
+  #
+  # It is only worth that ONCE NOTHING RUNS TWICE. The test seconds (1387.1 s) are not duplicated
+  # today, so the folded job must not re-run them: without the slice gates below, the integrity
+  # run's `--test-cmd` re-ran the 145 pty gates (~9 min) and the job came out a NET LOSS. With
+  # them the 257.0 s above is a real saving and nothing is paid twice.
+  #
+  # THE MR CRITICAL PATH RISES and that is the trade: these five ran concurrently (stage wall =
+  # the longest, 560.7 s) and one job serialises them to ~19 min. One pipeline's wall time is not
+  # the constrained resource; the 4-slot queue is.
   #
   # Why one job and not a `target/` artifact handed between jobs: on this fleet the only runner is
-  # a 4-slot docker executor, so a cached artifact is still a multi-GB transfer per consumer and it
-  # buys the consumers parallelism they cannot use — an MR pipeline's critical path is already the
-  # longest single job, and the four suites were never the long pole together. Compiling once,
-  # in-process, is the cheapest thing that removes the duplication.
+  # a 4-slot docker executor, so a cached artifact is still a multi-GB transfer per consumer
+  # before it can run anything. Compiling once, in-process, is the cheapest way to remove the
+  # duplication and the only one that needs no target/ plumbing.
   #
   # NOTHING IS DROPPED. Every gate below is the original gate, unchanged in what it asserts, and
   # each still fails the job by name: the integrity gate and the 147-arm floor (from `test`), the
@@ -1541,234 +1569,159 @@ test:
     # configuration in which fewer than 147 arms legitimately run.
     - bash ops/tui-arm-floor.sh --self-test
     - bash ops/tui-arm-floor.sh target/test-trace.log 147
-  # --- the live-transport suite (#27), unchanged in what it asserts --------------------------------
+  # #884 — ONE RUN, ONE VERDICT. `cargo test --workspace --features jack-tui/tui,jack-cli/tui`
+  # above IS the run: under that union feature set it executes every target in the workspace
+  # exactly once — the pty and startup gates, the sharded transport targets, the provider and judge
+  # suites, and the `jack` bin's own unit tests. Verified on the Jetson against this branch, not
+  # assumed: that command reports `running 204 tests` for `tui_pty`. The old `test` job ran the
+  # same file at 0 tests, because it passed only `jack-tui/tui` — jack-CLI's own `tui` feature was
+  # absent, so the target compiled to nothing and these gates lived solely in `feature-tui`.
+  #
+  # So the blocks below RE-RUN NOTHING. Each one takes the slice of that single trace belonging to
+  # the target it floors, and gates the slice. The architect measured the pty half alone at ~496 s
+  # of `feature-tui`'s 537 s, so leaving the second run in place would have cancelled most of what
+  # this fold saves.
+  #
+  # A slice is bounded by libtest's own `Running <target>` markers and so can hold only the target
+  # asked for. Counts come from the run SUMMARY, never `--list` (#330): `--list` prints an
+  # `#[ignore]`d row exactly like a live one. Row anchors are avoided for the #586 reason above.
     - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
-        echo "live-transport feature present — building + testing it"
-        # The held-session acceptance (#96) drives the real `jack` binary against a local
-        # mock gateway — it needs the live transport compiled in, so it EXECUTES here.
-        #
-        # #309: `cargo test -p jack-cli` runs its ~83 integration binaries SERIALLY. Measured in
-        # job 306795 that is 365 s of the job's 410 s, with only ~6 s of compiling — the job is
-        # execution, not build. It was split across `parallel: 2` nodes by measured weight
-        # (ops/test-weights.json), each node running a disjoint half.
-        #
-        # #884: `parallel` is GONE, because a parallel job re-runs the ENTIRE body — the pty and
-        # parity suites would have run twice, doubling the very work the fold exists to remove.
-        # The sharder is kept anyway, at one node: it is what makes the target list and its
-        # `--verify`/`--self-test`/executed-target guards exist at all, and it costs nothing here.
-        #
-        # `--verify` refuses to proceed unless the two halves are EXACTLY the full suite: a target
-        # no node ran is a green that executed less — the #330/#566 vacuous-pass class — and it is
-        # checked here rather than asserted in this comment. `--self-test` first proves the guard
-        # fires on a dropped, duplicated, over-split or port-split layout, so the check is seen to
-        # reject as well as to pass.
-        # `CI_NODE_INDEX` is 1-BASED (1..N); the sharder's `--node` is 0-based. Convert once, here,
-        # rather than teaching the script GitLab's convention: as a 0-based reader it would reject
-        # node "2" as out of range and fail this job on every pipeline.
-        idx=$(( ${CI_NODE_INDEX:-1} - 1 ))
-        total=${CI_NODE_TOTAL:-1}
-        python3 ops/shard-test-targets.py --verify --total "$total"
-        python3 ops/shard-test-targets.py --self-test
-        # #884: the shard runs the union feature set, so `tui_pty` and `interactive_startup` —
-        # which used to compile to ZERO tests here under `--features live-transport` — are now live
-        # in it. Both have their own floored block below (145 gates and 2 gates), so they are taken
-        # OUT of the shard rather than run twice: one run, one verdict, and the floor guards stay
-        # the single owner of their counts. `--verify` above still checks the whole list, which is
-        # what proves no target is lost overall.
-        tests="$(python3 ops/shard-test-targets.py --node "$idx" --total "$total" \
-          | grep -vxF -e tui_pty -e interactive_startup)"
-        echo "shard $idx/$total: $(printf '%s\n' "$tests" | wc -l) integration targets"
-        set --
-        for t in $tests; do set -- "$@" --test "$t"; done
-        # Captured, not merely streamed: `--verify` proves the UNION is complete, but it cannot
-        # prove this node actually RAN what it asked for. A `--test` filter that silently matched
-        # nothing still exits 0, so "requested" has to be checked against "executed" — libtest
-        # prints one `Running tests/<name>.rs` line per binary it starts, which is that proof.
-        set +e
-        cargo test -p jack-cli --features tui "$@" > /tmp/shard.log 2>&1
-        rc=$?
-        set -e
-        cat /tmp/shard.log
-        [ "$rc" -eq 0 ] || exit "$rc"
-        missing=""
-        for t in $tests; do
-          grep -q "Running tests/$t\.rs" /tmp/shard.log || missing="$missing $t"
-        done
-        if [ -n "$missing" ]; then
-          echo "FAIL: this shard asked for targets that never RAN:$missing" >&2
-          exit 1
-        fi
-        echo "shard $idx/$total: all $(printf '%s\n' "$tests" | wc -l) assigned targets executed"
-
-        # NODE 0 ONLY, so these execute exactly once instead of once per shard. The `jack` bin's
-        # own unit tests (581 of them) are not a `--test` TARGET, so a `--test`-filtered run would
-        # silently drop all of them — the exact coverage loss this sharding must not cause. The
-        # provider and dynmem suites are cheap but would otherwise run twice and bind ports twice
-        # on the two nodes.
-        if [ "$idx" = "0" ]; then
-          # jack-provider's own live-transport suite: cheap, and its tests bind ports, so it runs on
-          # ONE node rather than both. The separate build keeps a COMPILE failure distinguishable
-          # from a test failure, exactly as it did before this job was sharded.
-          cargo build -p jack-provider --features live-transport
-          cargo test  -p jack-provider --features live-transport
-          # The bin's own unit tests, restored by an explicit target selection.
-          cargo test -p jack-cli --features tui --bins
-          # #566: the judge's HTTP arm must never wedge a turn. `crates/jack-dynmem/**/*` is in this
-          # job's `changes:` for exactly this reason — before it was added, dynmem's live-transport
-          # tests ran in NO job: the required `test` job builds the workspace without this feature, so
-          # a `#![cfg(feature = "live-transport")]` file compiled to zero tests and every pipeline
-          # reported it green (the vacuous-pass class #330 exists to stop). The loopback judge needs no
-          # model, no network and no `hunch.pyz`.
-          cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
-          # #566 regression: a judge whose request capture blocks must not wedge the caller. The
-          # case sets the process-global `JACK_JUDGE_CAPTURE` to a FIFO, so it runs serially.
-          cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
-          # #593: the sufficiency gate's judge call must return inside its own budget against a judge
-          # that ACCEPTS the connection and then never answers — the shape actually observed (1612 s
-          # of silence with nothing in flight), not the refused-port shape `judge_loopback` already
-          # covers. Its stall case asserts the socket was really accepted, so it cannot report green
-          # having measured a refusal, and it asserts elapsed against the call's own budget rather
-          # than against the watchdog.
-          cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
-
-          # #309 negative control: a REAL failing test must still turn this job red. Without this,
-          # "the shard is green" would be indistinguishable from "the shard stopped running things",
-          # which is the failure mode sharding actually risks. The probe is compiled and run through
-          # the same `cargo test --test` path, then removed (trap) — it is never committed. A compile
-          # error also exits nonzero, so the expected failure is only accepted once the probe's own
-          # result line is in the log: the check demands that the test RAN.
-          probe=crates/jack-cli/tests/zz_shard_failure_probe.rs
-          trap 'rm -f "$probe"' EXIT
-          printf '%s\n' \
-            '#[test]' \
-            'fn the_probe_must_fail() {' \
-            '    assert_eq!(1, 2, "canary: a failing test must fail the shard");' \
-            '}' > "$probe"
-          if cargo test -p jack-cli --features tui --test zz_shard_failure_probe \
-               > /tmp/probe.log 2>&1; then
-            echo "FAIL: a failing test did NOT fail the job — this shard would vouch for broken code" >&2
-            exit 1
-          fi
-          grep -q the_probe_must_fail /tmp/probe.log || {
-            echo "FAIL: the probe never RAN (compile error?) — that is not the failure being proven" >&2
-            cat /tmp/probe.log >&2
-            exit 1
-          }
-          echo "negative control OK: the failing probe ran and failed the job, as it must"
-        fi
-      else
-        echo "live-transport feature not declared yet — skipping"
+      TRACE=target/test-trace.log
+      section() { awk -v m="Running $1" 'index($0,m){p=1;next} /Running (tests|unittests|benches)\//{p=0} p' "$TRACE"; }
+      verdict_of() { section "$1" | grep -E '^test result:' | tail -1; }
+      passed_of() { verdict_of "$1" | sed -nE 's/.* ([0-9]+) passed.*/\1/p'; }
+      # A missing section and an empty one are DIFFERENT failures, and both are named: the first
+      # says the run never started the target (the run is no evidence for it), the second says it
+      # started and produced nothing (#330).
+      need_section() {
+        grep -q "Running $1" "$TRACE" \
+          || { echo "RED: no section for '$1' in $TRACE — the run never started that target" >&2; return 1; }
+        [ -n "$(section "$1")" ] \
+          || { echo "RED: empty section for '$1' — it ran and produced no output (#330)" >&2; return 1; }
+      }
+      require_min() { # $1 observed, $2 floor, $3 what
+        [ "${1:-0}" -ge "$2" ] && return 0
+        echo "RED: $3 ran only ${1:-0} gate(s), floor is $2 — it did not really execute" >&2
+        return 1
+      }
+      # #233: `tui_pty` opens `#![cfg(all(feature = "tui", unix))]`, so a feature drift compiles it
+      # to ZERO tests and the run still exits 0. The union feature set above carries the feature;
+      # the floor refuses a count that says it did not.
+      #
+      # #586 RATCHET: the floor is the count MEASURED AT THIS HEAD, not the 20 of an older one. At
+      # 20 a drift that dropped 120 of 145 gates still cleared it — the guard fired only on a total
+      # collapse, which the 0-gate control below covers, and stayed silent through exactly the
+      # partial loss it exists to catch.
+      #
+      # Measured 2026-11-17, origin/main 39ce5c99 (145 gates; re-derive it in one command):
+      #     grep -cE '^#\[test\]' crates/jack-cli/tests/tui_pty.rs   # 146 defined, 1 `#[ignore]`d
+      # The floor guards the summary's `N passed`, so it counts what libtest EXECUTED: 146 test fns
+      # minus the one `#[ignore]`d row is 145. (`process_is_gone` at tui_pty.rs:9965 is a helper.)
+      # Observed on this branch under the union feature set, Jetson: `203 passed; 1 ignored`. It
+      # is HIGHER than on main because the union also enables jack-cli's own `tui`, which main's
+      # `test` job never passed — so the 145 floor is now conservative rather than tight, and 145
+      # (not 203) is kept so a partial cfg change cannot red on a number main itself never ran.
+      #
+      # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT — the one visible diff this policy exists
+      # to force. Remove gates and this job goes RED on the next run; that red is the point. To land
+      # a legitimate removal, lower the number HERE, in the same MR that removes the gates, and say
+      # why in its description. Never lower it alone to un-red a run whose cause you have not
+      # explained. Adding gates needs no edit (the check is a `-ge`).
+      #
+      # Negative control FIRST (§6.4.1): a guard only ever seen to pass is a claim, not a gate.
+      if require_min 0 145 tui_pty; then
+        echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate count"; exit 1
       fi
-
-# The built-in Squire roster, MEASURED (#431, J2 census note 26309). On `a63b5722` the census
-# graded Squire UNMEASURED: `crates/jack-cli/builtin/squire-tools.json` ships 32 browser-driving
-# descriptors guarded by the launch pin, but no job ever started that launch and nothing asserted
-# that a session OFFERS one of those tools or can CALL one. A committed manifest proves a file
-# exists; it proves nothing about reachability. This job is the missing observation, and it is
-    - |
-      if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
-        echo "tui feature present — running the real-pty gates"
-        # jack-tui's own `tui::tests` are NOT re-run here: the integrity suite at the top of this
-        # job runs them under the identical `--features jack-tui/tui` behind its own 147-arm floor
-        # (#309 kept them out of this block for ~11 min of duplicate compile+run, and #884 kept
-        # that decision when it merged the jobs).
-        # #233: the real-pty gates. `--features tui` is REQUIRED — `tests/tui_pty.rs` opens with
-        # `#![cfg(feature = "tui")]`, so without the feature the target compiles to ZERO tests and
-        # passes vacuously (the "check exists by name, not by function" class this repo keeps
-        # clearing). This `cargo test` IS the gate: a deliberately broken gate fails it and reds
-        # the job — the issue's acceptance.
-        # #330: the run is TEED so the guards below can count what RAN. `pipefail` is set inside
-        # the block rather than assumed: without it the pipeline status is `tee`'s, and a RED suite
-        # would be laundered into a green job — the vacuous-pass shape these guards exist to stop.
-        set -o pipefail
-        log=$(mktemp)
-        cargo test -p jack-cli --features tui --test tui_pty 2>&1 | tee "$log"
-        # Non-vacuity guard (#233): a feature/cfg drift compiles the target to ZERO tests, and the
-        # `cargo test` above would still exit 0. Refuse a count below the floor — and PROVE the
-        # refusal fires, because a guard only ever seen to pass is a claim, not a gate (§6.4.1).
-        #
-        # #586 RATCHET: the floor is the count MEASURED AT THIS HEAD, not the 20 of an older one.
-        # At 20 a drift that dropped 120 of 144 gates still cleared it — the guard fired only on a
-        # total collapse, which the 0-gate negative control below already covers, and stayed silent
-        # through exactly the partial loss it exists to catch.
-        #
-        # Measured 2026-11-17, origin/main 39ce5c99 (145 gates; re-derive it in one command):
-        #     grep -cE '^#\[test\]' crates/jack-cli/tests/tui_pty.rs   # 146 defined, 1 `#[ignore]`d
-        # The floor guards the RUN SUMMARY's `N passed`, so it counts what libtest EXECUTED: the
-        # 146 test fns in that file minus the one `#[ignore]`d row is 145. (The cross-platform
-        # `process_is_gone` cfg pair at tui_pty.rs:9965 is a helper, not a test, so it does not
-        # enter the count.) The file opens `#![cfg(all(feature = "tui", unix))]`, so a feature
-        # drift removes every gate at once — the 0-gate control's job; the floor's is the partial.
-        #
-        # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT — the one visible diff this policy
-        # exists to force. Remove gates and this job goes RED on the next run; that red is the
-        # point. To land a legitimate removal, lower the number HERE, in the same MR that removes
-        # the gates, and say why in its description. Never lower it alone to un-red a run whose
-        # cause you have not explained: an unexplained drop is the regression the guard is for.
-        # Adding gates needs no edit (the check is a strict `-lt`).
-        require_min_gates() { # $1 = observed gate count, $2 = floor
-          if [ "$1" -lt "$2" ]; then
-            echo "tui_pty: only $1 gate(s) compiled, floor is $2 — the real-pty gates did not run (#233)"
-            return 1
-          fi
-        }
-        # negative control: a vacuous (0-test) count must be REJECTED ...
-        if require_min_gates 0 145; then
-          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate count"; exit 1
-        fi
-        echo "self-test ok: the guard rejects a vacuous 0-gate count"
-        # ... and the real runner count must be ACCEPTED.
-        #
-        # #330: the count comes from the RUN SUMMARY, never from `cargo test -- --list`. `--list`
-        # prints an `#[ignore]`d test exactly like a live one (`name: test`), so the old floor
-        # could not tell "71 ran + 4 skipped" from "75 ran": a drift that moved a live acceptance
-        # row to `#[ignore]` stayed green above the floor. The summary's `N passed` is what
-        # libtest actually executed.
-        # `|| true` so a no-match grep cannot abort the block before the explicit check names it
-        # (this runs under `set -e` from the runner, and a bare failed command substitution would
-        # report "exit 1" instead of the diagnosis below).
-        summary=$(grep -E '^test result:' "$log" | tail -1 || true)
-        if [ -z "$summary" ]; then
-          echo "SELFTEST/RED: no 'test result:' summary — the pty target ran NOTHING (#330)"; exit 1
-        fi
-        n=$(printf '%s\n' "$summary" | sed -nE 's/.* ([0-9]+) passed.*/\1/p')
-        n=${n:-0}
-        require_min_gates "$n" 145 || exit 1
-        echo "tui_pty: $n gates PASSED (run summary, not --list)"
-        # #330: a skipped gate is REPORTED as SKIPPED and cannot be added silently. The script owns
-        # a CONSTANT allowlist of the gates permitted to be `#[ignore]`d and requires each skip's
-        # reason to name a live tracker; `--self-test` first proves an added ignore, a tracker-less
-        # reason and a vacuous log all go RED (a guard never seen to fire is a claim).
-        bash ops/tui-pty-skip-report.sh --self-test
-        bash ops/tui-pty-skip-report.sh "$log"
-        rm -f "$log"
-        # #309: `tests/interactive_startup.rs` is the OTHER file-level `#![cfg(feature = "tui")]`
-        # target in jack-cli, and until this change NOTHING on the stable toolchain ran it: `test`
-        # passes `--features jack-tui/tui` (jack-tui's feature, not jack-cli's), and this job ran
-        # only `--test tui_pty`. Its two gates therefore executed ONLY in `msrv-floor`'s
-        # non-MR execute arm, which #309 removed — so they are wired HERE rather than dropped
-        # silently. Same shape of proof as the pty gates: `--features tui` is required (without it
-        # the target compiles to ZERO tests and passes vacuously), the run is teed, and a summary
-        # is REQUIRED so a cfg drift cannot read as green.
-        set -o pipefail
-        log2=$(mktemp)
-        cargo test -p jack-cli --features tui --test interactive_startup 2>&1 | tee "$log2"
-        s2=$(grep -E '^test result:' "$log2" | tail -1 || true)
-        if [ -z "$s2" ]; then
-          echo "SELFTEST/RED: no 'test result:' summary — interactive_startup ran NOTHING (#330)"
-          rm -f "$log2"; exit 1
-        fi
-        n2=$(printf '%s\n' "$s2" | sed -nE 's/.* ([0-9]+) passed.*/\1/p'); n2=${n2:-0}
-        if [ "$n2" -lt 2 ]; then
-          echo "interactive_startup: only $n2 gate(s) passed, expected 2 (#128/#309)"
-          rm -f "$log2"; exit 1
-        fi
-        echo "interactive_startup: $n2 gates PASSED (run summary, not --list)"
-        rm -f "$log2"
-      else
-        echo "tui feature not declared yet — skipping"
+      echo "self-test ok: the guard rejects a vacuous 0-gate count"
+      need_section tests/tui_pty.rs || exit 1
+      n=$(passed_of tests/tui_pty.rs)
+      require_min "$n" 145 tui_pty || exit 1
+      echo "tui_pty: $n gates PASSED (run summary, not --list)"
+      # #330: a skipped gate is REPORTED as SKIPPED and cannot be added silently. The script owns a
+      # CONSTANT allowlist of the gates permitted to be `#[ignore]`d and requires each skip's reason
+      # to name a live tracker; `--self-test` first proves an added ignore, a tracker-less reason
+      # and a vacuous log all go RED.
+      ptylog=$(mktemp)
+      section tests/tui_pty.rs > "$ptylog"
+      bash ops/tui-pty-skip-report.sh --self-test
+      bash ops/tui-pty-skip-report.sh "$ptylog"
+      rm -f "$ptylog"
+      # #309: `tests/interactive_startup.rs` is the OTHER file-level `#![cfg(feature = "tui")]`
+      # target in jack-cli, and its two gates were the pair nothing ran on a stable toolchain until
+      # #309 wired them here. Same shape of proof: presence required, count floored, drift named.
+      need_section tests/interactive_startup.rs || exit 1
+      n2=$(passed_of tests/interactive_startup.rs)
+      [ "${n2:-0}" -ge 2 ] \
+        || { echo "RED: interactive_startup ran ${n2:-0} gate(s), expected 2 (#128/#309)" >&2; exit 1; }
+      echo "interactive_startup: $n2 gates PASSED (run summary, not --list)"
+      # #566/#593: the judge's HTTP arms must never wedge a turn. Presence is the gate here — the
+      # run's exit status already reds the job on a failing one, and every one needs no model, no
+      # network and no `hunch.pyz`, so none may be skipped as "environmental".
+      for t in judge_loopback judge_blocking judge_gate_bounded judge_single_instance \
+               judge_deadline_696 judge_shim_interpreter; do
+        need_section "tests/$t.rs" || exit 1
+      done
+      echo "judge: all 6 judge targets ran"
+      # jack-provider's live-transport suite (its tests bind ports, so one instance). Before this
+      # job carried the feature itself, these ran in NO job: the plain `test` build compiles them to
+      # zero tests and every pipeline reported them green — the vacuous-pass class of #330.
+      need_section tests/provider_wire_turn.rs || exit 1
+      echo "jack-provider: live-transport wire target ran"
+      # The `jack` bin's own unit tests are NOT a `--test` target, so nothing above covers them;
+      # the run does, as `Running unittests src/main.rs`. They are the reason a `--test`-filtered
+      # run cannot replace the workspace run. Floored at the count measured at this head UNDER THIS
+      # FEATURE SET: 881. The old `test` job reported 588 for the same file because it passed only
+      # `jack-tui/tui` — the union adds jack-cli's own `tui`, so ~293 tui-gated unit tests compile
+      # in (the `worktree_tools` module among them). 588 would therefore pass while silently losing
+      # that third of the file, which is exactly the partial loss the floors exist to catch.
+      need_section "unittests src/main.rs" || exit 1
+      nb=$(passed_of "unittests src/main.rs")
+      require_min "$nb" 881 "the jack bin unit tests" || exit 1
+      echo "jack bin unit tests: $nb PASSED"
+      # #330/#566: EVERY sharded integration target must have APPEARED and passed. The sharder's
+      # `--verify` proves the union is complete for one node; only the trace proves it EXECUTED, and
+      # a `--test` filter that silently matched nothing would still exit 0.
+      python3 ops/shard-test-targets.py --verify --total 1
+      python3 ops/shard-test-targets.py --self-test
+      python3 ops/shard-test-targets.py --node 0 --total 1 > /tmp/sharded.txt
+      missing=""; red=""
+      for t in $(cat /tmp/sharded.txt); do
+        need_section "tests/$t.rs" || { missing="$missing $t"; continue; }
+        case "$(verdict_of "tests/$t.rs")" in
+          "test result: ok"*) ;;
+          *) red="$red $t" ;;
+        esac
+      done
+      if [ -n "$missing" ]; then
+        echo "FAIL: sharded targets that never RAN in the one run:$missing" >&2; exit 1
       fi
+      if [ -n "$red" ]; then
+        echo "FAIL: sharded targets whose summary was not ok:$red" >&2; exit 1
+      fi
+      echo "shard: all $(wc -l < /tmp/sharded.txt) assigned targets ran green"
+
+      # #309 negative control: a REAL failing test must still turn this job red, and must be seen
+      # to RUN before it is believed — a compile error also exits nonzero, which is a different
+      # failure. The probe is a scratch target (never committed) and is the only deliberate second
+      # run in this job, because no probe of a deliberately-broken test can live in the tree.
+      probe=crates/jack-cli/tests/zz_shard_failure_probe.rs
+      trap 'rm -f "$probe"' EXIT
+      printf '%s\n' \
+        '#[test]' \
+        'fn the_probe_must_fail() {' \
+        '    assert_eq!(1, 2, "canary: a failing test must fail this job");' \
+        '}' > "$probe"
+      if cargo test -p jack-cli --features tui --test zz_shard_failure_probe \
+           > /tmp/probe.log 2>&1; then
+        echo "FAIL: a failing test did NOT fail the job — it would vouch for broken code" >&2
+        exit 1
+      fi
+      grep -q the_probe_must_fail /tmp/probe.log || {
+        echo "FAIL: the probe never RAN (compile error?) — that is not the failure being proven" >&2
+        cat /tmp/probe.log >&2
+        exit 1
+      }
+      echo "negative control OK: the failing probe ran and failed the job, as it must"
 
 # Feature-gated herdr pane bridge (jack-tui, #88/#594): the herdr module publishes this session's
 # `UiEvent`s as `herdr-agent-stream/1` frames, behind the off-by-default `herdr` feature.
