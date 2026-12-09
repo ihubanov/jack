@@ -145,7 +145,7 @@ pub(crate) fn menu_rows_for(
             };
             let rows = rows_for(kind, config_home, cwd, plugin_dirs);
             // #796: the source becomes a heading of its own and the NAME column carries the short
-            // name, exactly as the text listing renders it. Printing `plugin:kai-project` on all
+            // name, exactly as the text listing renders it. Printing `plugin:<project>` on all
             // 22 rows of one plugin is what put three names on one wrapped line at 80 columns.
             let clashing = clashing_bare_names(&rows);
             // Group-contiguous order, so one source is never split by another and a heading is

@@ -1194,7 +1194,7 @@ mod tests {
         }
     }
 
-    /// #779: a heredoc body handed to a NON-shell is DATA. The KAI incident was exactly this —
+    /// #779: a heredoc body handed to a NON-shell is DATA. The observed incident was exactly this —
     /// a `python3 - <<'PY'` editing a skill whose Markdown quoted an `ssh <host>` example.
     #[test]
     fn heredoc_data_fed_to_an_interpreter_is_not_a_command() {
@@ -1202,19 +1202,19 @@ mod tests {
         assert_allowed(
             "python3 - <<'PY'\n\
              import pathlib\n\
-             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.kai.example 'sudo x'\")\n\
+             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.example 'sudo x'\")\n\
              PY",
         );
         // A runbook written by `cat >` is likewise data.
         assert_allowed(
             "cat > docs/runbook.md <<'MD'\n\
              To deploy:\n\
-             ssh build.kai.example 'make release'\n\
+             ssh build.example 'make release'\n\
              MD",
         );
         // `<<-` (tab-stripping) and an unquoted delimiter are still heredocs.
-        assert_allowed("node - <<-JS\n\techo('ssh db.kai.example');\n\tJS");
-        assert_allowed("ruby - <<RB\nputs 'ssh cache.kai.example'\nRB");
+        assert_allowed("node - <<-JS\n\techo('ssh db.example');\n\tJS");
+        assert_allowed("ruby - <<RB\nputs 'ssh cache.example'\nRB");
     }
 
     /// The other side: a heredoc the shell RUNS is a command, so its body is still judged.
@@ -1231,7 +1231,7 @@ mod tests {
         // The remote command on an `ssh` heredoc runs on the far side.
         assert_refused_with("ssh evil.example <<EOF\nuptime\nEOF", &["evil.example"]);
         // …while the allowlisted host there is still fine.
-        assert_allowed("bash <<EOF\nssh jetson-agx-orin true\nEOF");
+        assert_allowed("bash <<EOF\nssh build.example true\nEOF");
     }
 
     /// Data-vs-command is about POSITION: every execution position must keep being judged.
@@ -1249,10 +1249,10 @@ mod tests {
     #[test]
     fn ssh_inside_string_literal_data_is_not_a_command() {
         for command in [
-            "echo 'ssh uat.kai.example sudo x'",
-            "printf '%s\\n' 'ssh uat.kai.example'",
-            "git commit -m 'ssh uat.kai.example is the uat box'",
-            "echo \"run ssh uat.kai.example\" > run.sh",
+            "echo 'ssh uat.example sudo x'",
+            "printf '%s\\n' 'ssh uat.example'",
+            "git commit -m 'ssh uat.example is the uat box'",
+            "echo \"run ssh uat.example\" > run.sh",
         ] {
             assert_allowed(command);
         }

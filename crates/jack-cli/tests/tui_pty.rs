@@ -16507,7 +16507,7 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
 
 /// GATE 209 (#888) — the LITERAL multi-line brief: no bracketed wrapper, newlines as bytes.
 ///
-/// gate203 is literal but single-line, gate208 is multi-line but bracketed. A KAI session driven
+/// gate203 is literal but single-line, gate208 is multi-line but bracketed. A session driven
 /// by `herdr pane send-text` is BOTH: the brief's newlines reach the pty as plain bytes, so each
 /// one is read as an Enter rather than as literal text. The first line then submits on its own;
 /// every later line is typed into a fresh composer and submits INTO the turn the first line

@@ -278,7 +278,7 @@ pub fn run(
             Some(src) if project_dest != jack_home => {
                 import_tree(&src, &project_dest, Layer::Project, &ctx, &mut report)?;
                 // #882: the project's hooks WIRE, not only copy. Setting them up by hand is what
-                // this removes — the kai-online-dev case lost four guard hooks that way.
+                // this removes — that deployment's case lost four guard hooks that way.
                 carry_project_hooks(&src, &project_dest, dry_run, &mut report)?;
             }
             Some(_) => {}
@@ -615,7 +615,7 @@ fn report_hook_wiring(src_root: &Path, jack_home: &Path, report: &mut Report) {
 ///
 /// The user layer only REPORTS its wiring (§10: importing `settings.json` wholesale would import
 /// `permissions`, which is a security decision). For the PROJECT layer that is too little — the
-/// kai-online-dev case lost four `PreToolUse`/`PostToolUse` guard hooks, and the operator had to
+/// downsteam-project case lost four `PreToolUse`/`PostToolUse` guard hooks, and the operator had to
 /// retype them. So here the `hooks` block alone is merged in, and the rest of the file is left
 /// exactly as it was:
 ///
