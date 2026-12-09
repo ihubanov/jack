@@ -21409,8 +21409,8 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.inbox.record(
-                        "kai",
-                        "/tmp/kai.sock",
+                        "ops",
+                        "/tmp/ops.sock",
                         "do not merge MR 115\nwait for my sign-off",
                     );
                 }
@@ -21477,7 +21477,7 @@ mod tests {
             "the item text is there"
         );
         assert!(
-            after.contains("NEW — differs from the previous message from kai"),
+            after.contains("NEW — differs from the previous message from ops"),
             "the item is marked NEW, not left to be re-judged: {after}"
         );
         assert!(
@@ -31754,7 +31754,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
+        inbox.record("ops", "/tmp/ops.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages);
         assert!(
             messages[1]
