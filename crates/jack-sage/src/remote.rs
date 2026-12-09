@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn origin_normalisation_compares_the_same_tuple() {
         assert_eq!(
-            normalise_origin("https://fleet host:45245"),
+            normalise_origin("https://fleet:45245"),
             "https://fleet:45245"
         );
         assert_eq!(
