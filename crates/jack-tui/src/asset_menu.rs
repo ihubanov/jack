@@ -1,0 +1,974 @@
+//! The `/agents`, `/skills`, `/tools` and `/mcp` overlay menu (#847) — ONE full-screen surface.
+//!
+//! Before this, `/agents` and `/skills` welded a run-on block into the transcript (#796), `/tools`
+//! did not exist at all, and `/mcp` had no in-session surface: an MCP server that died or served a
+//! stale build (Squire after a new release) could only be restarted by leaving the session. Each is
+//! a *listing to skim and act on*, not a paragraph to keep, so it opens over the transcript and
+//! writes nothing into the conversation.
+//!
+//! ## The shape is the operator's, not a modern dialog
+//!
+//! The design constraint on #847 (2026-12-07) is explicit: this must read as a BitchX window or
+//! `/list` output, not a chat-app card. So there is no rounded border and no wasted row —
+//!
+//! * a titled frame with the `-!-` header idiom the rest of the TUI already speaks;
+//! * dense rows of plain, ALIGNED columns (the `|` rule, which is what an IRC client's list looks
+//!   like), each column sized to its own widest cell so the table stays a table at any width;
+//! * the animated `JACK` wordmark in the header, ticking only while the menu is up;
+//! * a status line at the bottom carrying the key hints, and a one-line count summary beside the
+//!   title.
+//!
+//! ## The tabs are data, the module is presentation
+//!
+//! A tab is a [`Tab`]; its rows are [`MenuRow`]s **passed in** (jack-cli resolves them from the same
+//! discovery the CLI runs, so the menu cannot invent an agent or withhold a skill). Each row
+//! carries a [`RowAction`] naming what Enter does, so the menu never offers an action the driver
+//! will not perform.
+//!
+//! The MCP tab is the one that acts: Reconnect re-spawns a server, Disable hides one for the
+//! session. Both hand the row back and the driver does the work — the same division as the
+//! `/model` picker (`crate::model_picker`).
+
+use crate::irc;
+
+/// The tabs, in the order the header prints them and the left/right keys cycle them.
+///
+/// `/agents`, `/skills`, `/tools` and `/mcp` each open their own tab directly, so the positional
+/// order here is presentation only — it is not an index a caller may rely on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tab {
+    /// Sub-agents this session can spawn.
+    Agents,
+    /// Skills it loads.
+    Skills,
+    /// Tools the model may call.
+    Tools,
+    /// MCP servers, with the reconnect/disable actions.
+    Mcp,
+}
+
+impl Tab {
+    /// Every tab in display order — the source of truth for the header, the key cycle, and the
+    /// slash command that opens it.
+    pub const ALL: [Tab; 4] = [Tab::Agents, Tab::Skills, Tab::Tools, Tab::Mcp];
+
+    /// The tab's own heading, lowercase (the listing voice already used by `assets::Kind`).
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Agents => "agents",
+            Tab::Skills => "skills",
+            Tab::Tools => "tools",
+            Tab::Mcp => "mcp",
+        }
+    }
+
+    /// The tab the slash command `word` opens, if it names one.
+    #[must_use]
+    pub fn from_command(word: &str) -> Option<Tab> {
+        Tab::ALL.into_iter().find(|tab| tab.title() == word)
+    }
+
+    /// The next tab, wrapping — right/Tab.
+    #[must_use]
+    pub fn next(self) -> Tab {
+        let i = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Tab::ALL[(i + 1) % Tab::ALL.len()]
+    }
+
+    /// The previous tab, wrapping — left/back-Tab.
+    #[must_use]
+    pub fn prev(self) -> Tab {
+        let i = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Tab::ALL[(i + Tab::ALL.len() - 1) % Tab::ALL.len()]
+    }
+
+    /// Whether this tab acts on a row (only MCP does).
+    #[must_use]
+    pub fn acts(self) -> bool {
+        self == Tab::Mcp
+    }
+
+    /// The column headings for this tab.
+    ///
+    /// The columns are the reason the tab is a table rather than a sentence: `What it's for` says
+    /// why a row should be picked, and `Source` says where it came from — the two facts a
+    /// run-on listing buried.
+    #[must_use]
+    pub fn columns(self) -> &'static [&'static str] {
+        match self {
+            Tab::Agents => &["Name", "Source", "What it's for", "Tools", "Model"],
+            Tab::Skills => &["Name", "Source", "Use it when…", "Shadowed by"],
+            Tab::Tools => &["Name", "From", "What it does", "Loaded"],
+            Tab::Mcp => &["Server", "Status", "Tools", "Version", "Last error"],
+        }
+    }
+
+    /// The index of this tab's source column, when it has one that a group heading can replace.
+    ///
+    /// Only the two listing tabs group; `tools` and `mcp` do not, so their source-ish column
+    /// (`From`, `Server`) stays in the grid.
+    #[must_use]
+    pub fn source_column(self) -> Option<usize> {
+        match self {
+            Tab::Agents | Tab::Skills => Some(1),
+            Tab::Tools | Tab::Mcp => None,
+        }
+    }
+
+    /// The index of this tab's descriptive column — the only one the width budget may squeeze.
+    ///
+    /// Shrinking the last column instead would squeeze `Model` (always empty on this listing) to
+    /// one cell and leave the description too wide, which is what pushed a long `What it's for`
+    /// past the pane on a narrow terminal.
+    #[must_use]
+    pub fn flexible_column(self) -> usize {
+        match self {
+            Tab::Agents | Tab::Skills | Tab::Tools => 2,
+            Tab::Mcp => 4,
+        }
+    }
+
+    /// The status-line hints for this tab. The MCP tab's extra chords are the reason it is a
+    /// separate string: every hint must be a key that does something on THIS tab.
+    #[must_use]
+    pub fn hints(self) -> &'static str {
+        if self.acts() {
+            "↑↓ select · Enter details · r reconnect · x disable · l log · / filter · ←→ tabs · Esc close"
+        } else {
+            "↑↓ select · Enter details · / filter · ←→ tabs · Esc close"
+        }
+    }
+}
+
+/// What Enter (or an acting key) does with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowAction {
+    /// Open the row's detail: full description, path, source.
+    Details,
+    /// Re-spawn this MCP server (new process, tools reloaded in place).
+    Reconnect,
+    /// Hide this server for the rest of the session.
+    Disable,
+    /// Show a disabled server again.
+    Enable,
+    /// Show this server's log tail.
+    Log,
+}
+
+/// One row of a tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuRow {
+    /// The tab's first column.
+    pub name: String,
+    /// The remaining columns, in the tab's `columns()` order after the first.
+    pub cells: Vec<String>,
+    /// The full text Enter shows — never truncated, unlike the row cells.
+    pub detail: String,
+    /// What Enter does here.
+    pub action: RowAction,
+    /// The source heading this row is listed under, when the tab groups by source (#796).
+    ///
+    /// A grouped table drops its `Source` column and prints this once above the group instead, so
+    /// 22 rows of one plugin do not each repeat `plugin:<project>` — which is also what lets the
+    /// NAME column carry the short name rather than the qualified one.
+    pub group: Option<String>,
+}
+
+impl MenuRow {
+    /// Build a row from its cells and detail (Enter's default action is `Details`).
+    #[must_use]
+    pub fn new(name: impl Into<String>, cells: Vec<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cells,
+            detail: detail.into(),
+            action: RowAction::Details,
+            group: None,
+        }
+    }
+
+    /// Set the row's action (builder, so a row reads as one expression at the call site).
+    #[must_use]
+    pub fn acting(mut self, action: RowAction) -> Self {
+        self.action = action;
+        self
+    }
+
+    /// List this row under `group` (builder). See [`MenuRow::group`].
+    #[must_use]
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Every cell of the row, name first — the order the table draws.
+    #[must_use]
+    fn all_cells(&self) -> Vec<&str> {
+        std::iter::once(self.name.as_str())
+            .chain(self.cells.iter().map(String::as_str))
+            .collect()
+    }
+}
+
+/// What the driver must do after a key on the open menu.
+///
+/// The menu holds rows but performs nothing: reconnecting is a process, disabling is a session
+/// fact, so each resolved key names the work and returns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuAction {
+    /// Close the menu; nothing else to do.
+    Close,
+    /// Switch to `tab` — the driver supplies that tab's fresh rows.
+    TabOpen(Tab),
+    /// Show `row`'s detail (already open inside the menu — informational).
+    Detail,
+    /// Act on the current row of the MCP tab.
+    Act {
+        /// What to do with it.
+        action: RowAction,
+        /// The server name the action targets.
+        server: String,
+    },
+}
+
+/// The menu's whole state: the open tab, its rows, the cursor and the filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetMenu {
+    tab: Tab,
+    rows: Vec<MenuRow>,
+    selected: usize,
+    filter: String,
+    /// The row whose detail panel is open (the grid index into the FILTERED rows).
+    detail: Option<usize>,
+}
+
+impl AssetMenu {
+    /// Open `menu` on `tab` with `rows`.
+    #[must_use]
+    pub fn new(tab: Tab, rows: Vec<MenuRow>) -> Self {
+        Self {
+            tab,
+            rows,
+            selected: 0,
+            filter: String::new(),
+            detail: None,
+        }
+    }
+
+    /// The open tab.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The cursor, as an index into the FILTERED rows.
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// The filter text (empty when unfiltered).
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Whether a row's detail is open.
+    #[must_use]
+    pub fn detail_open(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    /// The rows matching the filter, case-insensitively, in their original order.
+    ///
+    /// The filter matches any cell, so `/squire` finds a tool by its server and `/slow` finds one by
+    /// its description — not only by name.
+    #[must_use]
+    pub fn visible(&self) -> Vec<&MenuRow> {
+        if self.filter.is_empty() {
+            return self.rows.iter().collect();
+        }
+        let needle = self.filter.to_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| {
+                row.all_cells()
+                    .iter()
+                    .any(|cell| cell.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// The row under the cursor.
+    #[must_use]
+    pub fn current(&self) -> Option<&MenuRow> {
+        self.visible().get(self.selected).copied()
+    }
+
+    /// Switch tab, keeping each tab's own list. A tab switch drops the filter and the detail —
+    /// both are about the rows you were looking at, and carrying them across would show a filtered
+    /// tab with no visible cause.
+    pub fn set_tab(&mut self, tab: Tab, rows: Vec<MenuRow>) {
+        self.tab = tab;
+        self.rows = rows;
+        self.selected = 0;
+        self.filter.clear();
+        self.detail = None;
+    }
+
+    /// Move the cursor by `delta`, clamped to the visible rows.
+    pub fn move_cursor(&mut self, delta: i32) {
+        let n = self.visible().len();
+        if n == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as i32 + delta).clamp(0, n as i32 - 1) as usize;
+    }
+
+    /// Append to the filter and re-clamp the cursor onto whatever still matches.
+    ///
+    /// The case the clamp exists for: a filter that narrows the list under a cursor left past the
+    /// new end would make Enter act on nothing.
+    pub fn push_filter(&mut self, c: char) {
+        self.filter.push(c);
+        self.clamp_to_visible();
+    }
+
+    /// Drop the filter's last character (backspace).
+    pub fn pop_filter(&mut self) {
+        self.filter.pop();
+        self.clamp_to_visible();
+    }
+
+    /// Clear the filter.
+    pub fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.clamp_to_visible();
+    }
+
+    /// Keep the cursor inside the visible rows.
+    fn clamp_to_visible(&mut self) {
+        let n = self.visible().len();
+        self.selected = self.selected.min(n.saturating_sub(1));
+    }
+
+    /// Open the current row's detail.
+    pub fn open_detail(&mut self) {
+        if self.current().is_some() {
+            self.detail = Some(self.selected);
+        }
+    }
+
+    /// Close the detail, back to the table.
+    pub fn close_detail(&mut self) {
+        self.detail = None;
+    }
+
+    /// The summary line beside the title: `agents: 6 · skills: 5 · tools: 41 · mcp: 2`.
+    ///
+    /// Built from the per-tab counts the driver supplies, because this module holds only the open
+    /// tab's rows — a summary counted from `self` would report the other three tabs as zero.
+    ///
+    /// #739: the shape is `kind: n`, not `n kind`. The `kind:` token is what the text listing's own
+    /// census uses (`assets::summary_line`, `skills: 5 total (built-in 4 · user 1)`) and what a
+    /// reader — and the in-session gates — scan for, so the tabbed header keeps that shape rather
+    /// than inventing a second one.
+    #[must_use]
+    pub fn summary(counts: &[(Tab, usize)]) -> String {
+        counts
+            .iter()
+            .map(|(tab, n)| format!("{}: {n}", tab.title()))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ")
+    }
+
+    /// The frame's lines: header, tab bar, table (or detail), then the status line.
+    ///
+    /// `width` is the pane's; every cell is truncated to fit rather than wrapped, because a wrapped
+    /// row would break the column alignment that makes this a table.
+    #[must_use]
+    pub fn lines(&self, width: usize, counts: &[(Tab, usize)]) -> Vec<String> {
+        let mut out = vec![self.header(width, counts), self.tab_bar(), String::new()];
+        match self.detail {
+            Some(index) => out.extend(self.detail_lines(width, index)),
+            None => out.extend(self.table(width)),
+        }
+        out.push(String::new());
+        out.push(self.status_line(width));
+        out
+    }
+
+    /// The `-!-` header: the wordmark, the title and the count summary.
+    ///
+    /// The mark is drawn only where the pane can hold it beside the title; below that the title
+    /// stands alone rather than being pushed off the frame.
+    fn header(&self, width: usize, counts: &[(Tab, usize)]) -> String {
+        let title = format!("JACK \u{2014} {}", self.tab.title());
+        let fitted = irc::fit_wordmark(width);
+        let summary = AssetMenu::summary(counts);
+        match fitted {
+            Some(mark) => format!("-!- {mark}  {title}  {summary}"),
+            None => format!("-!- {title}  {summary}"),
+        }
+    }
+
+    /// The tab bar: every tab, the open one marked, the rest dim.
+    ///
+    /// Marked with brackets rather than colour alone, so the open tab is legible on a mono terminal
+    /// and in a snapshot.
+    fn tab_bar(&self) -> String {
+        Tab::ALL
+            .iter()
+            .map(|tab| {
+                if *tab == self.tab {
+                    format!(" [{}] ", tab.title())
+                } else {
+                    format!("  {}  ", tab.title())
+                }
+            })
+            .collect()
+    }
+
+    /// The table: a headings row, a rule, then the rows — under a source heading when the tab
+    /// groups (#796).
+    ///
+    /// The columns are sized to their own widest cell across headings AND rows, so the `|` rules
+    /// line up — an IRC list is a grid, and a grid whose rules wander is not one.
+    fn table(&self, width: usize) -> Vec<String> {
+        let visible = self.visible();
+        // A grouped tab prints its source as a heading once per group, so the `Source` column is
+        // dropped from the grid — otherwise all 22 rows of one plugin repeat `plugin:<project>`
+        // and push the name and the description off a narrow pane.
+        let grouped = visible.iter().any(|row| row.group.is_some());
+        let hidden = if grouped {
+            self.tab.source_column()
+        } else {
+            None
+        };
+        // A column with no cell anywhere (Agents' `Tools`/`Model`, an unfilled `Shadowed by`) is
+        // dropped too: its heading is a fact the listing does not have, it takes width from the
+        // description, and it leaves every row ending in a dangling ` | `. With no rows there is
+        // nothing to measure, so the tab's own column count is kept.
+        let kept: Vec<usize> = (0..self.tab.columns().len())
+            .filter(|i| Some(*i) != hidden)
+            .filter(|i| {
+                visible.is_empty()
+                    || *i == 0
+                    || visible
+                        .iter()
+                        .any(|row| !row.all_cells().get(*i).copied().unwrap_or("").is_empty())
+            })
+            .collect();
+        let headings: Vec<String> = kept
+            .iter()
+            .map(|i| self.tab.columns()[*i].to_string())
+            .collect();
+        // Widest cell per drawn column, over the heading and every visible row. A column is never
+        // narrower than its own heading, so the rule under it always fits.
+        let mut widths: Vec<usize> = headings.iter().map(|h| h.chars().count()).collect();
+        for row in &visible {
+            let cells = row.all_cells();
+            for (drawn, col) in kept.iter().enumerate() {
+                if let Some(w) = widths.get_mut(drawn) {
+                    *w = (*w).max(cells.get(*col).map_or(0, |c| c.chars().count()));
+                }
+            }
+        }
+        // The flexible column is named in SOURCE indices; translate it to the drawn one, and drop
+        // it if the group heading removed that column.
+        let flexible = kept
+            .iter()
+            .position(|col| *col == self.tab.flexible_column());
+        shrink_to_fit(&mut widths, width, flexible);
+
+        // The rule spans every column whole, but `join_cells` leaves the LAST cell unpadded (rows
+        // have no trailing space), so the headings row is padded to the rule's width here. Without
+        // this the rule outruns its own headings whenever the last drawn column is not the widest.
+        let rule = rule_line(&widths);
+        let mut headings_line = join_cells(&headings, &widths);
+        let pad = rule
+            .chars()
+            .count()
+            .saturating_sub(headings_line.chars().count());
+        headings_line.push_str(&" ".repeat(pad));
+        let mut out = vec![headings_line, rule];
+        if visible.is_empty() {
+            out.push(if self.filter.is_empty() {
+                format!("  nothing to list under {}", self.tab.title())
+            } else {
+                format!("  no {} match {:?}", self.tab.title(), self.filter)
+            });
+            return out;
+        }
+        let mut current: Option<&str> = None;
+        for (i, row) in visible.iter().enumerate() {
+            // The heading is a row of its own, above its members, and carries the count — the same
+            // `source (n):` census the text listing prints (assets::render), so a group reads the
+            // same on both surfaces.
+            if let Some(group) = row.group.as_deref() {
+                if current != Some(group) {
+                    if current.is_some() {
+                        out.push(String::new());
+                    }
+                    let n = visible
+                        .iter()
+                        .filter(|r| r.group.as_deref() == Some(group))
+                        .count();
+                    out.push(truncate(&format!("{group} ({n}):"), width));
+                    current = Some(group);
+                }
+            }
+            let cells = row.all_cells();
+            let drawn: Vec<String> = kept
+                .iter()
+                .enumerate()
+                .map(|(col, source)| {
+                    let budget = widths.get(col).copied().unwrap_or(0);
+                    truncate(cells.get(*source).copied().unwrap_or_default(), budget)
+                })
+                .collect();
+            let line = join_cells(&drawn, &widths);
+            // The cursor is the `>` in the left gutter, the IRC list idiom — no box around it.
+            out.push(if i == self.selected {
+                format!("> {line}")
+            } else {
+                format!("  {line}")
+            });
+        }
+        out
+    }
+
+    /// One row's detail: the name, every column by name, and the untruncated detail text.
+    fn detail_lines(&self, width: usize, index: usize) -> Vec<String> {
+        let Some(row) = self.visible().get(index).copied() else {
+            return vec!["  the row went away".to_string()];
+        };
+        let mut out = vec![format!(
+            "  {}",
+            truncate(&row.name, width.saturating_sub(3))
+        )];
+        for (heading, cell) in self.tab.columns().iter().skip(1).zip(row.cells.iter()) {
+            if cell.is_empty() {
+                continue;
+            }
+            out.push(format!("  {heading}: {cell}"));
+        }
+        out.push(String::new());
+        for line in row.detail.lines() {
+            out.push(format!("  {}", truncate(line, width.saturating_sub(3))));
+        }
+        out.push(String::new());
+        out.push("  Esc back".to_string());
+        out
+    }
+
+    /// The status line: the filter prompt when filtering, the key hints otherwise, and the
+    /// prevent-the-obvious cases.
+    fn status_line(&self, width: usize) -> String {
+        if self.visible().is_empty() {
+            return format!(
+                "  no match \u{b7} Backspace clears{}",
+                if self.filter.is_empty() {
+                    String::new()
+                } else {
+                    ", Esc closes".to_string()
+                }
+            );
+        }
+        let hints = self.tab.hints();
+        if self.filter.is_empty() {
+            hints.to_string()
+        } else {
+            truncate(&format!("filter: {} \u{2502} {hints}", self.filter), width)
+        }
+    }
+    /// Apply one keystroke, returning the [`MenuAction`] the driver must perform.
+    ///
+    /// `None` means the key only moved the cursor or typed into the filter. The grammar lives here
+    /// (not in the UI) so it is unit-tested without a terminal — the same split the session picker
+    /// makes for the same reason.
+    ///
+    /// Esc unwinds one layer at a time (detail → filter → close) so it is never a surprise: the
+    /// first Esc out of a detail returns you to the table, not to the transcript.
+    pub fn handle_key(&mut self, key: crate::Key) -> Option<MenuAction> {
+        use crate::KeyCode;
+        match key.code {
+            KeyCode::Esc => {
+                if self.detail.is_some() {
+                    self.close_detail();
+                    None
+                } else if !self.filter.is_empty() {
+                    self.clear_filter();
+                    None
+                } else {
+                    Some(MenuAction::Close)
+                }
+            }
+            KeyCode::Enter => {
+                if self.tab.acts() {
+                    let row = self.current()?;
+                    Some(MenuAction::Act {
+                        action: row.action,
+                        server: row.name.clone(),
+                    })
+                } else {
+                    self.open_detail();
+                    Some(MenuAction::Detail)
+                }
+            }
+            KeyCode::Up => {
+                self.move_cursor(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.move_cursor(1);
+                None
+            }
+            KeyCode::Left => Some(MenuAction::TabOpen(self.tab.prev())),
+            KeyCode::Right | KeyCode::Tab if !key.shift => {
+                Some(MenuAction::TabOpen(self.tab.next()))
+            }
+            KeyCode::Tab => Some(MenuAction::TabOpen(self.tab.prev())),
+            KeyCode::Backspace => {
+                self.pop_filter();
+                None
+            }
+            // `j`/`k` are the vi motions the session picker also honours; the MCP chords follow.
+            KeyCode::Char('j') if self.filter.is_empty() => {
+                self.move_cursor(1);
+                None
+            }
+            KeyCode::Char('k') if self.filter.is_empty() => {
+                self.move_cursor(-1);
+                None
+            }
+            KeyCode::Char(c) if self.tab.acts() => self.act_chord(c).or_else(|| {
+                self.push_filter(c);
+                None
+            }),
+            KeyCode::Char(c) => {
+                self.push_filter(c);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The MCP tab's single-letter chords. Only a row is in scope, so an empty tab falls through to
+    /// the filter rather than acting on nothing.
+    fn act_chord(&mut self, c: char) -> Option<MenuAction> {
+        let action = match c {
+            'r' => RowAction::Reconnect,
+            'x' => match self.current()?.action {
+                // `x` toggles: the row already says which way.
+                RowAction::Enable | RowAction::Disable => self.current()?.action,
+                _ => return None,
+            },
+            'l' => RowAction::Log,
+            _ => return None,
+        };
+        let server = self.current()?.name.clone();
+        Some(MenuAction::Act { action, server })
+    }
+}
+
+/// Truncate `text` to `width` cells with an ellipsis; a zero budget stays empty.
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let kept: String = text.chars().take(width - 1).collect();
+    format!("{kept}\u{2026}")
+}
+
+/// Shrink the column widths until the joined row fits `width` (minus the two-cell gutter).
+///
+/// `flexible` is the descriptive column — the only one that may be squeezed. The identifying
+/// columns keep their width even in a narrow pane, so a truncated cell is always the long prose
+/// rather than a name, and a row is never cut mid-name. When `flexible` runs out the remaining
+/// columns give way from the last, and a column never shrinks below one cell, so the rules stay
+/// visible.
+fn shrink_to_fit(widths: &mut [usize], width: usize, flexible: Option<usize>) {
+    let budget = width.saturating_sub(2);
+    // Rules and padding: ` | ` between columns.
+    let fixed = widths.len().saturating_sub(1) * 3;
+    let mut total: usize = widths.iter().sum::<usize>() + fixed;
+    if widths.is_empty() {
+        return;
+    }
+    // The last column on a tab whose description is already last would otherwise be shrunk by the
+    // fallback below before the prose is, so the flexible column is drained to its floor FIRST.
+    let order = flexible
+        .into_iter()
+        .chain((0..widths.len()).rev())
+        .collect::<Vec<_>>();
+    for index in order {
+        while total > budget && widths[index] > 1 {
+            widths[index] -= 1;
+            total -= 1;
+        }
+        if total <= budget {
+            return;
+        }
+    }
+}
+
+/// Join cells into one row, padding each to its column width (the last is not padded).
+fn join_cells(cells: &[String], widths: &[usize]) -> String {
+    let mut out = String::new();
+    for (i, cell) in cells.iter().enumerate() {
+        let width = widths.get(i).copied().unwrap_or(0);
+        if i > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str(cell);
+        if i + 1 < cells.len() {
+            let pad = width.saturating_sub(cell.chars().count());
+            out.push_str(&" ".repeat(pad));
+        }
+    }
+    out
+}
+
+/// The rule under the headings: `-` per column, `-+-` between them.
+fn rule_line(widths: &[usize]) -> String {
+    widths
+        .iter()
+        .map(|w| "-".repeat(*w))
+        .collect::<Vec<_>>()
+        .join("-+-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows() -> Vec<MenuRow> {
+        vec![
+            MenuRow::new(
+                "alpha",
+                vec!["project".into(), "runs the alpha worker".into()],
+                "alpha full description",
+            ),
+            MenuRow::new(
+                "beta",
+                vec!["plugin:squire".into(), "drives the beta browser".into()],
+                "beta full description",
+            ),
+        ]
+    }
+
+    fn menu() -> AssetMenu {
+        AssetMenu::new(Tab::Agents, rows())
+    }
+
+    #[test]
+    fn the_header_carries_the_notice_mark_the_title_and_the_summary() {
+        let m = menu();
+        let h = m.header(200, &[(Tab::Agents, 6), (Tab::Mcp, 2)]);
+        assert!(h.starts_with("-!- "), "the IRC notice mark: {h}");
+        assert!(h.contains("JACK"), "the mark rides the header: {h}");
+        assert!(h.contains("agents"), "{h}");
+        assert!(h.contains("agents: 6"), "the summary counts: {h}");
+    }
+
+    #[test]
+    fn a_narrow_pane_drops_the_mark_rather_than_the_title() {
+        let m = menu();
+        let h = m.header(10, &[(Tab::Agents, 2)]);
+        assert!(h.starts_with("-!- "), "{h}");
+        assert!(h.contains("agents"), "the title survives: {h}");
+        // The title itself says "JACK", so the mark is identified by its own `░` glyph rather than
+        // by the word — otherwise this passes whether the mark is there or not.
+        assert!(!h.contains('\u{2591}'), "the mark is what gives way: {h}");
+    }
+
+    #[test]
+    fn the_table_aligns_its_rules_under_the_headings() {
+        let m = menu();
+        let lines = m.table(200);
+        let headings = &lines[0];
+        let rule = &lines[1];
+        assert!(headings.starts_with("Name"), "{headings}");
+        assert!(headings.contains("What it's for"), "{headings}");
+        // The rule is the headings' shape: the same `-+-` joints at the same columns.
+        assert_eq!(rule.matches("-+-").count(), headings.matches(" | ").count());
+        assert_eq!(rule.chars().count(), headings.chars().count());
+    }
+
+    #[test]
+    fn every_row_of_a_tab_carries_its_full_column_count() {
+        for tab in Tab::ALL {
+            let m = AssetMenu::new(tab, Vec::new());
+            let headings = m.table(200);
+            assert_eq!(
+                headings[0].matches(" | ").count() + 1,
+                tab.columns().len(),
+                "{} headings match its columns",
+                tab.title()
+            );
+        }
+    }
+
+    #[test]
+    fn the_cursor_is_a_gutter_mark_not_a_box() {
+        let mut m = menu();
+        m.move_cursor(1);
+        let lines = m.table(200);
+        assert!(lines[2].starts_with("  "), "row 0 unselected: {}", lines[2]);
+        assert!(lines[3].starts_with("> "), "row 1 selected: {}", lines[3]);
+    }
+
+    #[test]
+    fn the_cursor_clamps_instead_of_wrapping_past_the_ends() {
+        let mut m = menu();
+        m.move_cursor(-5);
+        assert_eq!(m.selected(), 0);
+        m.move_cursor(99);
+        assert_eq!(m.selected(), 1, "clamped to the last row");
+    }
+
+    #[test]
+    fn a_filter_matches_any_cell_not_only_the_name() {
+        let m = AssetMenu {
+            filter: "squire".into(),
+            ..menu()
+        };
+        let visible = m.visible();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "beta", "matched on the Source cell");
+    }
+
+    #[test]
+    fn a_filter_that_excludes_the_cursor_re_clamps_it() {
+        let mut m = menu();
+        m.move_cursor(1);
+        // Only row 0 matches, so a cursor left on 1 would act on nothing.
+        for c in "alpha".chars() {
+            m.push_filter(c);
+        }
+        assert_eq!(m.visible().len(), 1);
+        assert_eq!(m.selected(), 0);
+        assert_eq!(m.current().map(|r| r.name.as_str()), Some("alpha"));
+    }
+
+    #[test]
+    fn backspace_widens_the_list_again() {
+        let mut m = menu();
+        for c in "zzz".chars() {
+            m.push_filter(c);
+        }
+        assert!(m.visible().is_empty());
+        for _ in 0..3 {
+            m.pop_filter();
+        }
+        assert_eq!(m.visible().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_result_says_so_and_still_names_the_way_out() {
+        let m = AssetMenu {
+            filter: "nope".into(),
+            ..menu()
+        };
+        let lines = m.table(80);
+        assert!(lines[2].contains("no agents match"), "{}", lines[2]);
+        let status = m.status_line(80);
+        assert!(status.contains("Backspace"), "{status}");
+    }
+
+    #[test]
+    fn a_tab_switch_clears_the_filter_and_the_detail() {
+        let mut m = menu();
+        m.push_filter('a');
+        m.open_detail();
+        m.set_tab(Tab::Mcp, Vec::new());
+        assert_eq!(m.tab(), Tab::Mcp);
+        assert!(m.filter().is_empty());
+        assert!(!m.detail_open());
+        assert_eq!(m.selected(), 0);
+    }
+
+    #[test]
+    fn the_detail_shows_the_untruncated_text_the_row_cut_off() {
+        let long = "word ".repeat(60);
+        let mut m = AssetMenu::new(
+            Tab::Agents,
+            vec![MenuRow::new(
+                "alpha",
+                vec!["s".into(), "short".into()],
+                long.clone(),
+            )],
+        );
+        m.open_detail();
+        // The detail is width-fitted, so it is given a pane wide enough to hold the whole 300-cell
+        // text: the point of the case is that the DETAIL does not cut what the ROW's column did.
+        let lines = m.detail_lines(400, 0);
+        assert!(lines.iter().any(|l| l.contains("short")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains(long.trim_end())),
+            "the detail carries the row's full text: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains('\u{2026}')),
+            "no ellipsis in detail"
+        );
+        assert!(lines.iter().any(|l| l.contains("Esc back")), "{lines:?}");
+    }
+
+    #[test]
+    fn only_the_mcp_tab_acts_and_its_hints_name_those_keys() {
+        assert!(Tab::Mcp.acts());
+        assert!(!Tab::Agents.acts());
+        let hints = Tab::Mcp.hints();
+        for key in ["r reconnect", "x disable", "l log"] {
+            assert!(hints.contains(key), "the MCP hints carry {key}: {hints}");
+        }
+        assert!(!Tab::Agents.hints().contains("reconnect"), "and only there");
+    }
+
+    #[test]
+    fn the_tabs_cycle_both_ways_and_wrap() {
+        assert_eq!(Tab::Agents.next(), Tab::Skills);
+        assert_eq!(Tab::Mcp.next(), Tab::Agents);
+        assert_eq!(Tab::Agents.prev(), Tab::Mcp);
+    }
+
+    #[test]
+    fn a_slash_command_names_its_tab() {
+        for tab in Tab::ALL {
+            assert_eq!(Tab::from_command(tab.title()), Some(tab));
+        }
+        assert_eq!(Tab::from_command("hooks"), None);
+    }
+
+    #[test]
+    fn the_frame_ends_with_the_status_line_and_fits_the_width() {
+        let m = menu();
+        let lines = m.lines(80, &[(Tab::Agents, 2)]);
+        let last = lines.last().unwrap();
+        assert!(last.contains("Esc close"), "the hints stay: {last}");
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 80,
+                "{} is {} cells",
+                line,
+                line.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn a_summary_renders_every_tab_it_is_given() {
+        let s = AssetMenu::summary(&[(Tab::Agents, 6), (Tab::Skills, 5), (Tab::Mcp, 2)]);
+        assert_eq!(s, "agents: 6 \u{b7} skills: 5 \u{b7} mcp: 2");
+    }
+}

@@ -1,0 +1,804 @@
+//! #733 — a running session re-attaches to its managed node after that node is restarted.
+//!
+//! The measured failure: a node was restarted while three lanes were live. Those lanes then logged
+//! `jack-sage-recall: empty via keyword_only` **146 times** and never recovered, while a lane
+//! started afterwards recalled `via hybrid` on its first call. Nothing re-read the sentinel after
+//! startup, so the wire kept dialing the dead address for the rest of the session.
+//!
+//! The claim is about a *session*, so the witness a unit test cannot give is exactly this: one
+//! `jack --print` process that attaches, loses its node, and — without being restarted — recalls
+//! through a node that came back on a **new port**. What is asserted is what the operator's
+//! terminal receives (`stderr`), plus the request log of each stub node, which is the only proof
+//! that a given recall went *through* a given node.
+//!
+//! ## The two arms
+//!
+//! 1. `a_restarted_node_is_re_attached_without_restarting_jack` — the recovery. Node A answers,
+//!    is killed, and node B is started on a different port with a refreshed sentinel. The next
+//!    recall must reach **B** and the `re-attached` line must appear. The memory content differs
+//!    per node (`AAA-733-OLD` / `BBB-733-NEW`), so the recalled text itself says which node served
+//!    it; a test that only counted connections would pass on a retry at the old address.
+//! 2. `a_foreign_node_answering_on_the_old_port_is_never_re_attached` — the #207 control, on the
+//!    NEW code path. A sentinel exists **and** its address answers, but the recorded pid is dead:
+//!    that is a foreign brain, and the re-probe must decline it. The assertion is the absence of
+//!    the `re-attached` line while the `LOST` line is present, i.e. the session noticed and did
+//!    not adopt.
+//!
+//! ## Why the rounds are gated
+//!
+//! The node is killed and restarted *between* two recalls, so the test — not a sleep — decides
+//! when each recall runs. The model gateway answers request `k` only after the test allows round
+//! `k`, and a round's OUTCOME is readable in the **next** request body (Jack sends the tool result
+//! back to the model). That is the only ordering that is a measurement rather than a race.
+
+#![cfg(feature = "live-transport")]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+mod common;
+
+use common::write_executable;
+
+/// Bounded window for the whole run. These are loopback stubs; only a genuinely stuck child or a
+/// never-answered gate reaches this, and either is a failure worth naming.
+const RUN_DEADLINE: Duration = Duration::from_secs(240);
+
+/// How many rounds the scripted model plays: three recalls, then the text turn that ends the run.
+const RECALL_ROUNDS: usize = 3;
+
+/// The content each node answers with. Distinct per node on purpose — the recalled text is what
+/// proves which node served the recall.
+const OLD_CONTENT: &str = "AAA-733-OLD: the node that was killed";
+const NEW_CONTENT: &str = "BBB-733-NEW: the node that came back";
+
+// ---- the stub node ---------------------------------------------------------------------------
+
+/// A `sage-gui` stand-in that serves the three routes the recall wire uses.
+///
+/// * binds `127.0.0.1:0` and writes the chosen `host:port` to the path in `argv[1]`, so the test
+///   learns the port without racing a pre-picked one;
+/// * answers `POST /v1/embed` with a 1536-dimension vector (the deployment's space);
+/// * answers `POST /v1/memory/hybrid` (and `/v1/memory/query`) with ONE memory whose `content` is
+///   `argv[3]` — the marker that says which node served the call;
+/// * answers `POST /v1/agent/register`, because a session enrolls on startup;
+/// * appends one `METHOD PATH` line per request to `argv[2]`, so the test can see what each node
+///   was actually asked.
+const STAND_IN_NODE: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading, time
+
+addr_path, record_path, content, bind, mode = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4],
+    sys.argv[5] if len(sys.argv) > 5 else "serve",
+)
+
+def log(line):
+    try:
+        with open(record_path, "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+def handle(c):
+    try:
+        c.settimeout(10)
+        req = b""
+        while b"\r\n\r\n" not in req:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            req += chunk
+        head = req.split(b"\r\n\r\n")[0]
+        lines = head.split(b"\r\n")
+        request_line = lines[0].decode("latin-1").split(" ") if lines else []
+        # A bare liveness probe (`addr_answers` opens a socket and drops it) carries no request
+        # line. It is not an HTTP request, so it is recorded under its own name: that line is the
+        # positive witness that the OWNERSHIP CHECK looked at this address, which is how a test
+        # tells "the probe refused it" from "the probe never ran".
+        if len(request_line) < 2 or not request_line[0]:
+            log("PROBE")
+            return
+        method, path = request_line[0], request_line[1]
+        log("%s %s" % (method, path))
+        # `refuse` mode: another agent's node on this address. It ANSWERS — `/v1/embed` works, so
+        # the ownership probe's dial succeeds and the port counts as live — but its memory lanes
+        # fail, so Jack's recall stays degraded and the re-probe must run and refuse it.
+        #
+        # A foreign node that SERVED recalls would heal the wire by accident: recall would never
+        # degrade, no re-probe would run, and #207 would not be exercised at all. The refusal is
+        # what makes the ownership check the decisive gate.
+        if mode == "refuse" and path in ("/v1/memory/hybrid", "/v1/memory/query"):
+            body = json.dumps({"error": "this memory is not jack's"}).encode()
+            head = ("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    "Content-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n")
+            c.sendall(head.encode() + body)
+            return
+        if path == "/v1/embed":
+            resp = {"embedding": [0.25] * 1536, "len": 1536}
+        elif path == "/v1/agent/register":
+            resp = {"tx_hash": "stub", "nonce": 1, "committed": True, "message": "ok"}
+        elif path in ("/v1/memory/hybrid", "/v1/memory/query"):
+            resp = {"results": [{
+                "memory_id": "stub-733",
+                "content": content,
+                "memory_type": "fact",
+                "status": "committed",
+                "confidence_score": 0.95,
+            }], "total_count": 1, "filtered": {}}
+        else:
+            resp = {"results": [], "total_count": 0, "filtered": {}}
+        body = json.dumps(resp).encode()
+        head = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)) + "\r\nConnection: close\r\n\r\n")
+        c.sendall(head.encode() + body)
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+host, _, port = bind.rpartition(":")
+s.bind((host, int(port)))
+s.listen(16)
+with open(addr_path + ".tmp", "w") as f:
+    f.write("%s:%d" % s.getsockname()[:2])
+os.replace(addr_path + ".tmp", addr_path)
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#;
+
+/// A stub node under a guard, so neither a failing assertion nor a panic leaves a listener behind
+/// (#716 measured 29 such leaks on the fleet host).
+struct StubNode {
+    child: Child,
+    pid: u64,
+    addr: String,
+    record: PathBuf,
+}
+
+impl Drop for StubNode {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl StubNode {
+    /// The `METHOD PATH` lines this node was asked, oldest first.
+    fn requests(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// How many recall-lane requests (`hybrid`/`query`) this node served.
+    fn recalls_served(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|l| l.contains("/v1/memory/hybrid") || l.contains("/v1/memory/query"))
+            .count()
+    }
+
+    /// How many times the OWNERSHIP check dialled this address (the bare liveness probe).
+    ///
+    /// This is the positive witness that `addr_answers` looked here. Without it, "never adopted"
+    /// is indistinguishable from "never examined", and the test would pass against a re-probe that
+    /// did not run at all.
+    fn probes(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|l| l.as_str() == "PROBE")
+            .count()
+    }
+}
+
+/// Spawn a stand-in node in `dir`, tagged so two nodes in one test never share a record file.
+///
+/// `bind` is passed through to the socket and is the whole point of the second arm: a restarted
+/// node takes a NEW port (`127.0.0.1:0`), while the foreign node must answer on the OLD one.
+fn start_node(dir: &Path, tag: &str, bind: &str, content: &str) -> StubNode {
+    start_node_mode(dir, tag, bind, content, "serve")
+}
+
+/// As [`start_node`], but choosing the stub's behaviour: `serve` answers recall, `refuse` fails the
+/// memory lanes while still answering `/v1/embed` and the bare liveness dial.
+fn start_node_mode(dir: &Path, tag: &str, bind: &str, content: &str, mode: &str) -> StubNode {
+    let bin = write_executable(&dir.join(format!("sage-gui-{tag}")), STAND_IN_NODE);
+    let addr_path = dir.join(format!("addr-{tag}"));
+    let record = dir.join(format!("record-{tag}"));
+    let _ = std::fs::remove_file(&addr_path);
+    let child = Command::new(&bin)
+        .arg(&addr_path)
+        .arg(&record)
+        .arg(content)
+        .arg(bind)
+        .arg(mode)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the stand-in node");
+    let pid = u64::from(child.id());
+    // Wait for the address file: the node writes it only after a successful `bind`, so this is the
+    // port being live rather than a fixed sleep.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let addr = loop {
+        if let Ok(raw) = std::fs::read_to_string(&addr_path) {
+            if !raw.trim().is_empty() {
+                break raw.trim().to_string();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in node {tag} never published its address"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    StubNode {
+        child,
+        pid,
+        addr,
+        record,
+    }
+}
+
+// ---- the sentinel ----------------------------------------------------------------------------
+
+/// Write Jack's node sentinel, which is what makes an address "provably Jack's own" (#207).
+///
+/// `pid` is the node process the sentinel claims; `starttime` is deliberately OMITTED, which
+/// [`jack_cli`'s `process_matches`] reads as "the recorded pid is the whole claim" (the documented
+/// older-sentinel shape). Spelling a starttime here would duplicate `/proc` parsing in a test and
+/// make the ownership rule the test's opinion rather than the product's.
+fn write_sentinel(home: &Path, pid: u64, addr: &str) {
+    let sage = home.join("sage");
+    std::fs::create_dir_all(&sage).expect("create the sage home");
+    let body = serde_json::json!({ "pid": pid, "addr": addr, "url": format!("http://{addr}") });
+    std::fs::write(sage.join("jack-node.json"), body.to_string()).expect("write the sentinel");
+}
+
+// ---- the model gateway -----------------------------------------------------------------------
+
+/// Read a whole HTTP/1.1 request, honouring `Content-Length`.
+fn read_full_request(sock: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    break;
+                };
+                let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
+                let need = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= sep + 4 + need {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn respond(sock: &mut TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = sock.write_all(response.as_bytes());
+    let _ = sock.flush();
+}
+
+fn text_sse(reply: &str) -> String {
+    let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// One assistant round that calls `sage_recall` and nothing else.
+fn recall_sse(n: usize) -> String {
+    let input =
+        serde_json::json!({ "query": format!("733 re-attach probe round {n}") }).to_string();
+    let input_json = serde_json::to_string(&input).expect("partial_json is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"call-733-{n}\",\"name\":\"sage_recall\",\"input\":{{}}}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// A gateway that answers model request `k` only once the test allows round `k`, and records every
+/// request body — request `k+1` carries round `k`'s tool result, which is how an outcome is read.
+struct Gateway {
+    base_url: String,
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    allowed: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Gateway {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the model gateway");
+        let addr = listener.local_addr().expect("gateway addr");
+        let requests: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let allowed = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let sink = Arc::clone(&requests);
+        let gate = Arc::clone(&allowed);
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut sock) = stream else { break };
+                let sink = Arc::clone(&sink);
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    let body = read_full_request(&mut sock);
+                    if body.is_empty() {
+                        return;
+                    }
+                    sink.lock().expect("requests mutex").push(body);
+                    // Hold this round until the test says the world is ready for it.
+                    let (lock, cv) = &*gate;
+                    let mut allowed = lock.lock().expect("gate mutex");
+                    while *allowed <= n {
+                        allowed = cv.wait(allowed).expect("gate wait");
+                    }
+                    drop(allowed);
+                    let scripted = if n < RECALL_ROUNDS {
+                        recall_sse(n)
+                    } else {
+                        text_sse("733-DONE")
+                    };
+                    respond(&mut sock, &scripted);
+                });
+            }
+        });
+        Gateway {
+            base_url: format!("http://{addr}"),
+            requests,
+            allowed,
+        }
+    }
+
+    /// Release round `n`. The wait is a separate step so it can watch the child.
+    fn release(&self, n: usize) {
+        let (lock, cv) = &*self.allowed;
+        *lock.lock().expect("gate mutex") = n + 1;
+        cv.notify_all();
+    }
+
+    fn seen(&self) -> usize {
+        self.requests.lock().expect("requests mutex").len()
+    }
+
+    /// The body of model request `n`, as text.
+    fn request(&self, n: usize) -> String {
+        String::from_utf8_lossy(&self.requests.lock().expect("requests mutex")[n]).into_owned()
+    }
+
+    /// The **newest** `sage_recall` result visible in model request `n`.
+    ///
+    /// Every request carries the whole conversation, so the body still contains EARLIER rounds'
+    /// results — round 0's memory stays in the transcript after the node is killed. Asserting on
+    /// the whole body would test the transcript's history, not what the node just answered.
+    ///
+    /// Results are appended chronologically, so the LAST rendered marker in the body is this
+    /// round's answer. The scan is textual on purpose: it needs no JSON parse of a body whose
+    /// shape is the client's business, and a miss reports the body instead of guessing.
+    fn last_recall_result(&self, n: usize) -> String {
+        const OK: &str = "[[SAGE:MEMORY]]";
+        const FAILED: &str = "sage_recall failed:";
+        let body = self.request(n);
+        let at = [body.rfind(OK), body.rfind(FAILED)]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or_else(|| {
+                panic!(
+                    "model request {n} carries no recall result; body starts:\n{}",
+                    body.chars().take(600).collect::<String>()
+                )
+            });
+        // A bounded window from the marker: enough for the rendered memory or the failure text,
+        // and short of the next message so a later round cannot leak into this round's answer.
+        let mut end = (at + 600).min(body.len());
+        while end < body.len() && !body.is_char_boundary(end) {
+            end += 1;
+        }
+        body[at..end].to_string()
+    }
+}
+
+// ---- the session -----------------------------------------------------------------------------
+
+fn scratch(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Never /tmp: the supervisor's scratch rule, and this home holds a mode-0700 identity root.
+    let dir = std::env::temp_dir().join(format!("jack733-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the scratch dir");
+    dir
+}
+
+/// What one run produced, once it has ended.
+struct Run {
+    stderr: String,
+}
+
+/// Drive the shipped binary through a session against `node_url`, with a gateway the test paces.
+///
+/// The workspace is **trusted first**, exactly as the other bin-level tests do: without that record
+/// the run refuses to start in a scratch directory and the child exits before its first model
+/// request, which reads as "the feature was silent" rather than as a harness that never began.
+fn spawn_session(home: &Path, node_url: &str, gateway: &Gateway, stderr_path: &Path) -> Child {
+    let trusted = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .current_dir(home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(trusted.success(), "recording workspace trust must succeed");
+
+    let stderr = std::fs::File::create(stderr_path).expect("open the stderr capture");
+    Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "733 re-attach probe",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--max-turns",
+            "20",
+            "--model",
+            "stub-733",
+        ])
+        .env("JACK_BASE_URL", &gateway.base_url)
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        // The scripted gateway has no judge, so the shipped gate default would fail closed.
+        .env("JACK_VERIFY_GATE", "0")
+        // The node under test IS the memory tier; nothing may start a second one. Jack must READ
+        // the sentinel this test writes, so the tier stays `managed` and its own node is never
+        // provisioned behind the stub's back.
+        .env("JACK_SAGE_URL", node_url)
+        // Remove every knob that would route the embed step somewhere other than the node's own
+        // `/v1/embed` — a dedicated embedder would keep working after the node died, which is the
+        // #733 report's own "the embedder is still alive" state and would mask the loss.
+        .env_remove("JACK_EMBED_URL")
+        .env_remove("JACK_EMBED_MODEL")
+        .env_remove("SAGE_API_URL")
+        .env_remove("JACK_MEMORY")
+        .env_remove("JACK_SAGE_ROLE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .current_dir(home)
+        .spawn()
+        .expect("spawn jack")
+}
+
+/// Wait until `done` holds, watching the child as well as the clock.
+///
+/// A child that DIES is the interesting case: the first harness draft waited only on the clock, so
+/// a session that refused to start (untrusted workspace) read as "never sent a request" after two
+/// minutes instead of "exited 3 s in with this line". Fail with the child's own words instead.
+fn wait_for(child: &mut Child, stderr_path: &Path, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + RUN_DEADLINE;
+    loop {
+        if done() {
+            return;
+        }
+        if let Some(status) = child.try_wait().expect("poll the session") {
+            let said = std::fs::read_to_string(stderr_path).unwrap_or_default();
+            panic!("the session exited ({status}) before {what}; stderr:\n{said}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session never {what}; stderr so far:\n{}",
+            std::fs::read_to_string(stderr_path).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Release round `n` and wait for its model request, watching the child.
+fn allow(gateway: &Gateway, child: &mut Child, stderr_path: &Path, n: usize) {
+    gateway.release(n);
+    let want = n + 1;
+    wait_for(
+        child,
+        stderr_path,
+        &format!("sent model request {want}"),
+        || gateway.seen() >= want,
+    );
+}
+
+/// End the run, then read back what it said. Bounded: a stuck child fails rather than hanging CI.
+fn finish(mut child: Child, stderr_path: &Path) -> Run {
+    let deadline = Instant::now() + RUN_DEADLINE;
+    let status = loop {
+        match child.try_wait().expect("poll the session") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let said = std::fs::read_to_string(stderr_path).unwrap_or_default();
+                panic!("the session did not end within the deadline; stderr:\n{said}");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+    assert!(
+        status.success(),
+        "the session exited with {status}; stderr:\n{stderr}"
+    );
+    Run { stderr }
+}
+
+/// Wait until the pid is gone, so "the node is dead" is a fact rather than a hope (#716).
+fn wait_gone(pid: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the stand-in node {pid} did not exit");
+}
+
+// ---- arm 1: the recovery ---------------------------------------------------------------------
+
+/// The #733 witness: attach → lose the node → a node comes back on a NEW port → re-attach.
+#[test]
+fn a_restarted_node_is_re_attached_without_restarting_jack() {
+    let dir = scratch("reattach");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).expect("create the config home");
+
+    // Node A: the node this session attaches to at startup.
+    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    let old_addr = node_a.addr.clone();
+    write_sentinel(&home, node_a.pid, &node_a.addr);
+    let old_url = format!("http://{}", node_a.addr);
+
+    let gateway = Gateway::start();
+    let stderr_path = dir.join("stderr.log");
+    let mut session = spawn_session(&home, &old_url, &gateway, &stderr_path);
+
+    // Round 0: the attached node serves the recall. The node's OWN request log is the proof — a
+    // session that never reached it would leave this empty and the later arms meaningless.
+    allow(&gateway, &mut session, &stderr_path, 0);
+    wait_for(
+        &mut session,
+        &stderr_path,
+        "asked the attached node to recall",
+        || node_a.recalls_served() > 0,
+    );
+    // The gateway records a body BEFORE it releases the round, so round 0's tool result is readable
+    // from request 1 without authorising round 1 — which would start the next recall while the node
+    // is still alive and race the kill below.
+    wait_for(&mut session, &stderr_path, "sent model request 1", || {
+        gateway.seen() >= 2
+    });
+    assert!(
+        gateway.last_recall_result(1).contains(OLD_CONTENT),
+        "the recall result must carry the node's memory; round 0's result was:\n{}",
+        gateway.last_recall_result(1)
+    );
+
+    // Kill the node, and wait for the pid to go before the next recall, so the fallback is
+    // measured against a genuinely absent node.
+    let old_pid = node_a.pid;
+    drop(node_a);
+    wait_gone(old_pid);
+
+    // Round 1: the recall cannot reach the node. This is the loss.
+    allow(&gateway, &mut session, &stderr_path, 1);
+    wait_for(&mut session, &stderr_path, "reported the lost node", || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .contains("memory node LOST")
+    });
+    // Same as round 0: request 2 carries round 1's tool result, and the gateway records a body
+    // before releasing it, so wait for it to arrive WITHOUT authorising round 2.
+    wait_for(&mut session, &stderr_path, "sent model request 2", || {
+        gateway.seen() >= 3
+    });
+    assert!(
+        !gateway.last_recall_result(2).contains(OLD_CONTENT),
+        "the recall after the kill must not replay the dead node's memory; round 1's result \
+         was:\n{}",
+        gateway.last_recall_result(2)
+    );
+
+    // Node B: the restart, on a NEW port, with the sentinel refreshed to name it.
+    let node_b = start_node(&dir, "b", "127.0.0.1:0", NEW_CONTENT);
+    assert_ne!(
+        node_b.addr, old_addr,
+        "the restarted node must come back on a different port, or the test proves nothing"
+    );
+    write_sentinel(&home, node_b.pid, &node_b.addr);
+
+    // The first failed probe armed the backoff (REATTACH_BASE = 1 s); wait it out so round 2's own
+    // recall is the one that re-probes, rather than the test probing for it.
+    std::thread::sleep(Duration::from_millis(1_300));
+
+    // Round 2: the recall finds the restarted node, retargets, and is retried against it.
+    allow(&gateway, &mut session, &stderr_path, 2);
+    wait_for(&mut session, &stderr_path, "re-attached", || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .contains("memory node re-attached")
+    });
+    wait_for(
+        &mut session,
+        &stderr_path,
+        "asked the restarted node to recall",
+        || node_b.recalls_served() > 0,
+    );
+
+    // Round 3: the text turn that ends the run.
+    allow(&gateway, &mut session, &stderr_path, 3);
+    let run = finish(session, &stderr_path);
+
+    // THE claim: the SAME process recalled through the node that came back, and its answer says so.
+    assert!(
+        gateway.last_recall_result(3).contains(NEW_CONTENT),
+        "the recall after the restart must return the NEW node's memory; round 2's result \
+         was:\n{}",
+        gateway.last_recall_result(3)
+    );
+    assert!(
+        !gateway.last_recall_result(3).contains(OLD_CONTENT),
+        "the dead node's memory must not survive the restart; round 2's result was:\n{}",
+        gateway.last_recall_result(3)
+    );
+    assert!(
+        run.stderr.contains("memory node re-attached at http://"),
+        "both transitions must be logged, and the re-attach must name the address it moved to; \
+         stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("memory node LOST"),
+        "the loss must be reported once, on its own line; stderr:\n{}",
+        run.stderr
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- arm 2: the #207 control -----------------------------------------------------------------
+
+/// A foreign node must not be adopted, however healthy it looks.
+///
+/// The sentinel here names a **dead** pid and a live address. `node_is_jacks` requires BOTH, so the
+/// re-probe must refuse it — this is the #207 rule applied to the new code path, and the reason the
+/// check is reused rather than replaced by "does the port answer".
+///
+/// The assertion is the absence of `re-attached` while `LOST` is present, i.e. the session noticed
+/// its node was gone and did **not** adopt the stranger answering on that address.
+#[test]
+fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
+    let dir = scratch("foreign");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).expect("create the config home");
+
+    // The node the session attaches to, then loses.
+    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    let old_addr = node_a.addr.clone();
+    write_sentinel(&home, node_a.pid, &node_a.addr);
+    let old_url = format!("http://{}", node_a.addr);
+
+    let gateway = Gateway::start();
+    let stderr_path = dir.join("stderr.log");
+    let mut session = spawn_session(&home, &old_url, &gateway, &stderr_path);
+
+    allow(&gateway, &mut session, &stderr_path, 0);
+    wait_for(
+        &mut session,
+        &stderr_path,
+        "asked the attached node to recall",
+        || node_a.recalls_served() > 0,
+    );
+
+    let old_pid = node_a.pid;
+    drop(node_a);
+    wait_gone(old_pid);
+
+    // A FOREIGN node answers on the OLD PORT — the address the sentinel names — while the
+    // sentinel's pid is dead. This is exactly the #207 shape the re-probe must refuse.
+    //
+    // It runs in `refuse` mode on purpose. A foreign node that SERVED recalls would heal the wire
+    // by accident: recall would never degrade, no re-probe would run, and the ownership check
+    // would never be consulted — the test would pass without exercising #207 at all. Refusing the
+    // memory lanes keeps Jack lost, so the re-probe runs and must turn the stranger down.
+    let foreign = start_node_mode(&dir, "foreign", &old_addr, "FOREIGN-733", "refuse");
+    write_sentinel(&home, old_pid, &foreign.addr);
+
+    allow(&gateway, &mut session, &stderr_path, 1);
+    wait_for(&mut session, &stderr_path, "reported the lost node", || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .contains("memory node LOST")
+    });
+
+    // Well past the first backoff step, so a probe that WOULD adopt has had its chance.
+    std::thread::sleep(Duration::from_millis(1_500));
+    allow(&gateway, &mut session, &stderr_path, 2);
+    std::thread::sleep(Duration::from_millis(1_500));
+
+    allow(&gateway, &mut session, &stderr_path, 3);
+    let run = finish(session, &stderr_path);
+
+    // The positive witness: the ownership check really did look at that address. Without this,
+    // "never adopted" would be indistinguishable from "never examined", and the test would pass
+    // against a re-probe that never ran.
+    assert!(
+        foreign.probes() > 0,
+        "the re-probe never examined the foreign address, so nothing was refused; its record is \
+         {:?}",
+        foreign.requests()
+    );
+    assert!(
+        !run.stderr.contains("memory node re-attached"),
+        "a node whose sentinel records a dead pid must never be adopted (#207); stderr:\n{}",
+        run.stderr
+    );
+    // The stranger's memory never entered the conversation: no model request carries its marker.
+    for n in 0..gateway.seen() {
+        assert!(
+            !gateway.request(n).contains("FOREIGN-733"),
+            "the foreign node's memory reached the model in request {n}, so it was read anyway; \
+             request was:\n{}",
+            gateway.request(n)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

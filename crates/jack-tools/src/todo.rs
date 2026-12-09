@@ -1,0 +1,968 @@
+//! The `TodoWrite` tool — maintain the session's structured task list (issue #42).
+//!
+//! ## Observed contract
+//!
+//! The model-facing shape (name `TodoWrite`, `description`, `input_schema`) is the captured
+//! `tools` entry: `docs/spec/tools/tool-set.md` §2 and `conformance/fixtures/tools/tools.json`
+//! (authoritative). The description is embedded verbatim from that fixture
+//! (`descriptions/TodoWrite.txt`), so the definition Jack advertises matches the pinned one.
+//!
+//! Schema: a single required `todos` array; each item is `{content, status, activeForm}` with
+//! `status ∈ {pending, in_progress, completed}` and `additionalProperties: false`. Each item may
+//! also carry an OPTIONAL `files` array (#609) naming the repo-relative paths it will write; it is
+//! additive — `required` is unchanged, so a caller sending only the captured three fields still
+//! validates.
+//!
+//! ## Behavior
+//!
+//! The list is session state, held in memory on the tool (behind a `Mutex`, since `Tool` is
+//! reached through `&self`). A call **replaces** the list wholesale — the model always sends the
+//! full updated list, matching the schema's "The updated todo list" description. A call that
+//! violates the pinned schema is returned as [`Outcome::Error`] (fed back to the model), not a
+//! Rust error.
+//!
+//! **Not reproduced yet:** the exact human-facing rendering / `toolUseResult` bytes the
+//! reference returns (jack-spec #46 is capturing the tool-result fixtures). Until then the tool
+//! returns a faithful summary and a structured payload; the *state transition* is the tested
+//! contract.
+
+use async_trait::async_trait;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState, SubtaskKind};
+
+use crate::{Outcome, Tool, ToolContext};
+
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json`.
+const DESCRIPTION: &str = include_str!("descriptions/TodoWrite.txt");
+
+/// One todo item, matching the pinned `TodoWrite.todos[]` item schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct TodoItem {
+    content: String,
+    status: String,
+    #[serde(rename = "activeForm")]
+    active_form: String,
+    /// #609: the files this item will write, already normalised by code.
+    ///
+    /// `None` is "the model did not say", which the width reads as serialise; `Some(empty)` is a
+    /// positive claim that the item writes nothing, which is independent of every peer. The
+    /// distinction is the whole basis of the dynamic width, so it is preserved here rather than
+    /// flattened.
+    files: Option<Vec<String>>,
+}
+
+/// The `TodoWrite` tool: session task list behind the [`Tool`] trait.
+///
+/// $journal — the write-through of MR 3
+///
+/// When a [`Journal`] is installed the tool also mirrors the list into the persisted graph, so a
+/// kill no longer costs the plan (RFC #609 §2). The mirror is deliberately **derived from the
+/// journal on every call** rather than tracked in memory: a replay says what has already been
+/// written, which makes a re-sent identical list append nothing, and makes a restart resuming the
+/// same journal behave exactly like a process that never died.
+///
+/// The advertised definition — name, description, `input_schema` — is untouched by any of this.
+/// The schema is pinned byte-for-byte by `conformance/fixtures/tools/tools.json`, and a durability
+/// concern must not leak into what the model sees.
+#[derive(Debug, Default)]
+pub struct TodoWrite {
+    items: Mutex<Vec<TodoItem>>,
+    /// Where the list is mirrored, or `None` for the in-memory tool every existing caller gets.
+    /// `None` keeps every pre-#610 path byte-identical (an embedder, a test, a session that never
+    /// resolved a journal).
+    journal: Option<Journal>,
+    /// #609: whether this surface may write at all.
+    ///
+    /// When set, CODE supplies the empty write set for every item and the model's `files` is never
+    /// consulted. That is the "the model judges, code counts" rule applied to a read-only surface:
+    /// an investigation item cannot talk itself into being a writer, because on this path the
+    /// writer claim is not the model's to make.
+    read_only: bool,
+}
+
+impl TodoWrite {
+    /// A new `TodoWrite` tool with an empty list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A `TodoWrite` that also mirrors its list into `journal` as it goes.
+    #[must_use]
+    pub fn with_journal(journal: Journal) -> Self {
+        Self {
+            journal: Some(journal),
+            ..Self::default()
+        }
+    }
+
+    /// #609: a `TodoWrite` on a surface that cannot write, so every item's write set is the empty
+    /// set supplied by code.
+    #[must_use]
+    pub fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Mirror `items` into the journal, appending only what the journal does not already say.
+    ///
+    /// A subtask's id is derived from its content (plus an occurrence suffix for duplicate
+    /// content), so the same list re-sent — which is what the schema's "The updated todo list"
+    /// asks for — adds no records. A `spawns` edge is written only when the journal already holds
+    /// a `goal`, because §2 forbids spawning off anything imagined and this tool does not know the
+    /// task prompt; without a goal the nodes are still recorded and MR 4 writes the edge when the
+    /// session establishes one.
+    fn write_through(&self, items: &[TodoItem]) -> Result<(), jack_graph::GraphError> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        // The journal is the source of truth for "already written", so replay it rather than
+        // trusting a counter that a kill would lose.
+        let graph = journal.replay()?;
+        let goal = graph
+            .nodes()
+            .find(|node| node.kind == NodeKind::Goal)
+            .map(|node| node.id.clone());
+        let ts = now_ms();
+
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        // The ids the current list owns, so the loop below can tell a live subtask from one the
+        // model has dropped from its plan.
+        let mut live_ids: Vec<String> = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let occurrence = seen.entry(item.content.as_str()).or_insert(0);
+            let id = todo_id(&item.content, *occurrence);
+            *occurrence += 1;
+            live_ids.push(id.clone());
+            let state = state_for(&item.status);
+
+            if graph.node(&id).is_none() {
+                // #609: the declared write set rides the node the FIRST time it is written,
+                // because `Graph::apply` refuses a duplicate id — "amend it later" is not a thing
+                // the journal supports, so the claim has to be on the creating record. An item
+                // that declared nothing omits the key entirely, which is what makes it serialise;
+                // a declared empty array is persisted as such, which is what makes a read-only
+                // item independent of every peer.
+                let mut fields = json!({
+                    "priority": index,
+                    "content": item.content,
+                    "active_form": item.active_form,
+                });
+                if let Some(files) = &item.files {
+                    fields["write_set"] = json!(files);
+                }
+                // #641: the work kind, derived by code from THIS item's own wording and its
+                // declared surface — never asked of the model, because #640 validates a
+                // directive's kind against it and a model-assigned kind would make that check
+                // circular. `assign` is pure and total, so the field is never left unset.
+                let declared = item.files.as_deref().unwrap_or(&[]);
+                fields["kind"] = json!(SubtaskKind::assign(&item.content, declared).as_str());
+                journal.append(&GraphEvent::Node {
+                    id: id.clone(),
+                    kind: NodeKind::Subtask,
+                    ts,
+                    fields,
+                })?;
+                if let Some(goal) = &goal {
+                    journal.append(&GraphEvent::Edge {
+                        from: goal.clone(),
+                        to: id.clone(),
+                        kind: EdgeKind::Spawns,
+                    })?;
+                }
+                // `open` is the implicit state of a fresh subtask, so only a non-open one needs
+                // saying; writing `open` would be a no-op record on every replay.
+                if state != NodeState::Open {
+                    journal.append(&GraphEvent::State {
+                        id: id.clone(),
+                        state,
+                        ts,
+                    })?;
+                }
+            } else if graph.state(&id).unwrap_or(NodeState::Open) != state {
+                journal.append(&GraphEvent::State { id, state, ts })?;
+            }
+        }
+
+        // A call sends the FULL list (the pinned schema says "The updated todo list"), so a
+        // subtask this call omits is a subtask the model has taken out of its plan. The journal is
+        // append-only and has no "removed" state, so the retirement is recorded as the one
+        // terminal state the frontier already excludes. Without this the item stays `open` and a
+        // kill + resume resurrects work the model had deliberately dropped — the one regression
+        // the in-memory list never had, because a wholesale replace simply forgot it.
+        //
+        // Known imprecision, deliberately not hidden: `done` also means "completed", so a dropped
+        // subtask renders as completed rather than as withdrawn. A distinct `retired` state is
+        // what would say it exactly; that changes the journalled wire vocabulary the design note
+        // §6 pins, so it needs a ruling rather than a unilateral edit.
+        for node in graph.nodes() {
+            // Only subtasks THIS tool wrote. A journal can be shared with another writer (the
+            // Stage 3 pool writes `Subtask` nodes too), and a full-list call says nothing about
+            // work it never knew about — retiring those would silently cancel another writer's
+            // task. `todo_id` is the only prefix this tool mints, so it is the only one it owns.
+            if node.kind != NodeKind::Subtask
+                || !node.id.starts_with("todo-")
+                || live_ids.iter().any(|id| id == &node.id)
+            {
+                continue;
+            }
+            if graph.state(&node.id).unwrap_or(NodeState::Open) != NodeState::Done {
+                journal.append(&GraphEvent::State {
+                    id: node.id.clone(),
+                    state: NodeState::Done,
+                    ts,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The current list — for tests and for callers that want to render it.
+    ///
+    /// #610 MR 5, the flip: with a [`Journal`] installed **the graph is the record**. This folds
+    /// the journal instead of reading the `items` cache, so the plan comes from disk and not from
+    /// one process's memory. A second tool instance on the same journal — what a restarted process
+    /// builds — therefore reports the same list; under MR 4's mirror that held only for a replay,
+    /// because memory was authoritative and the graph was a copy of it.
+    ///
+    /// Ordering is the `priority` field MR 3 recorded, so the plan returns in its own order.
+    ///
+    /// Without a journal there is no graph, so the in-memory list stays the record for that case
+    /// and every pre-#610 embedder and test keeps its exact behaviour. A journal that cannot be
+    /// folded also falls back to the cache: a resume over a torn journal must degrade to "what
+    /// this process knew", never to "you have no tasks".
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<Value> {
+        if let Some(journal) = &self.journal {
+            if let Ok(graph) = journal.replay() {
+                let mut rows: Vec<(u64, Value)> = graph
+                    .nodes()
+                    .filter(|node| node.kind == NodeKind::Subtask)
+                    .map(|node| {
+                        // A subtask written by something that omitted `priority` sorts last
+                        // rather than being dropped.
+                        let priority = node.fields["priority"].as_u64().unwrap_or(u64::MAX);
+                        let state = graph.state(&node.id).unwrap_or(NodeState::Open);
+                        let content = node.fields["content"].as_str().unwrap_or(&node.id);
+                        let active_form = node
+                            .fields
+                            .get("active_form")
+                            .and_then(Value::as_str)
+                            .unwrap_or(content);
+                        (
+                            priority,
+                            json!({
+                                "content": content,
+                                "status": status_for(state),
+                                "activeForm": active_form,
+                            }),
+                        )
+                    })
+                    .collect();
+                rows.sort_by_key(|(priority, _)| *priority);
+                return rows.into_iter().map(|(_, row)| row).collect();
+            }
+        }
+        self.items
+            .lock()
+            .expect("todo lock")
+            .iter()
+            .map(|t| {
+                json!({
+                    "content": t.content,
+                    "status": t.status,
+                    "activeForm": t.active_form,
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Tool for TodoWrite {
+    fn name(&self) -> &str {
+        "TodoWrite"
+    }
+
+    fn description(&self) -> &str {
+        DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["todos"],
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "description": "The updated todo list",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["content", "status", "activeForm"],
+                        "properties": {
+                            "content": { "type": "string", "minLength": 1 },
+                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                            "activeForm": { "type": "string", "minLength": 1 },
+                            // #609: OPTIONAL, and the only divergence from the captured item
+                            // schema. Additive by construction: `required` is unchanged and
+                            // `additionalProperties: false` still holds, so a caller that sends
+                            // only the captured three fields validates exactly as before. It is
+                            // declared here because the width needs every subtask to be able to
+                            // state what it will write — an unadvertised input the model cannot
+                            // validly send would leave the mechanism inert (the defect #1637
+                            // found).
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string", "minLength": 1 },
+                                "description": "Repo-relative paths this item will write. Omit if \
+                                                unknown (it will run alone); send an empty array to \
+                                                state that it writes nothing."
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(todos) = input.get("todos").and_then(Value::as_array) else {
+            return Outcome::error("TodoWrite: missing required `todos` array");
+        };
+
+        let mut parsed = Vec::with_capacity(todos.len());
+        for (i, item) in todos.iter().enumerate() {
+            let content = item.get("content").and_then(Value::as_str);
+            let status = item.get("status").and_then(Value::as_str);
+            let active_form = item.get("activeForm").and_then(Value::as_str);
+            let (Some(content), Some(status), Some(active_form)) = (content, status, active_form)
+            else {
+                return Outcome::error(format!(
+                    "TodoWrite: todos[{i}] must have `content`, `status`, `activeForm`"
+                ));
+            };
+            if !matches!(status, "pending" | "in_progress" | "completed") {
+                return Outcome::error(format!(
+                    "TodoWrite: todos[{i}].status must be one of pending|in_progress|completed"
+                ));
+            }
+            // #609: the declared write set. Absent means the model did not say, which the width
+            // reads as "serialise"; a present, empty array is the model's claim that the item
+            // writes nothing. A read-only surface never consults the model at all — code supplies
+            // the empty set — so an item cannot talk its way into being a writer.
+            let files = if self.read_only {
+                Some(Vec::new())
+            } else {
+                match item.get("files") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => {
+                        let Some(list) = raw.as_array() else {
+                            return Outcome::error(format!(
+                                "TodoWrite: todos[{i}].files must be an array of repo-relative paths"
+                            ));
+                        };
+                        match normalise_files(list, &ctx.workspace_root) {
+                            Ok(files) => Some(files),
+                            Err(err) => {
+                                return Outcome::error(format!(
+                                    "TodoWrite: todos[{i}].files: {err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            parsed.push(TodoItem {
+                content: content.to_string(),
+                status: status.to_string(),
+                active_form: active_form.to_string(),
+                files,
+            });
+        }
+
+        // A call replaces the plan wholesale (the model always sends the full list).
+        let rendered = render(&parsed);
+        // #610 MR 5: kept as the fallback `snapshot` uses when there is no journal, and when a
+        // journal cannot be folded. It is no longer the record — `write_through` below is.
+        *self.items.lock().expect("todo lock") = parsed.clone();
+
+        // $journal: mirror into the persisted graph. A write failure is reported as a tool error
+        // rather than swallowed — a durability claim that silently fails on a full disk is the
+        // same shape of green as a check that matches nothing. The in-memory list is kept either
+        // way, so the model's next call still sees its own state.
+        if let Err(err) = self.write_through(&parsed) {
+            return Outcome::error(format!("TodoWrite: could not persist the list: {err}"));
+        }
+
+        Outcome::ok_with_data(
+            rendered,
+            json!({ "todos": parsed.iter().map(|t| json!({
+                "content": t.content, "status": t.status, "activeForm": t.active_form,
+            })).collect::<Vec<_>>() }),
+        )
+    }
+}
+
+/// A stable subtask id for a todo item's content.
+///
+/// Derived from the content rather than a counter so the same list re-sent — which is what the
+/// schema's "The updated todo list" asks for — maps to the same ids and appends nothing. Two items
+/// with identical content stay distinct through the occurrence index, which is the only case where
+/// content alone is not a key.
+fn todo_id(content: &str, occurrence: usize) -> String {
+    // FNV-1a over the content: short, stable across processes, and dependency-free. It is an id,
+    // not a MAC — collisions only merge two rows the model wrote with identical content anyway,
+    // and the occurrence suffix separates even those.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("todo-{hash:016x}-{occurrence}")
+}
+
+/// #609: normalise the `files` a model declared for one todo item.
+///
+/// "The model judges, code counts" — so the model may name paths and this decides what the claim
+/// means. Three rules, all enforced here rather than in a prompt:
+///
+/// * **Repo-relative.** An absolute path, a `~`, or a `..` that climbs out is refused: the width
+///   compares these strings to decide what may run together, and two spellings of one file that do
+///   not compare equal is exactly the collision the guard exists to prevent.
+/// * **Inside the project.** A normalised path is joined onto the workspace root and refused if it
+///   leaves it, so the same string can never mean two different files in two sessions.
+/// * **No globs wider than a directory.** `src/*.rs` names no discoverable set, and a wildcard that
+///   could match anything serialises the plan for free; a trailing `/**` under a named directory is
+///   accepted because it does denote one subtree. Anything else containing a glob is refused.
+///
+/// Duplicates are collapsed so one file named twice cannot look like a wider claim than it is.
+fn normalise_files(
+    list: &[Value],
+    workspace_root: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let Some(path) = raw.as_str() else {
+            return Err("every entry must be a string path".to_string());
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("an entry is empty".to_string());
+        }
+        if std::path::Path::new(path).is_absolute() || path.starts_with('~') {
+            return Err(format!(
+                "`{path}` must be relative to the project root, not absolute"
+            ));
+        }
+        let normalised = std::path::Path::new(path)
+            .components()
+            .try_fold(
+                std::path::PathBuf::new(),
+                |acc, component| match component {
+                    std::path::Component::Normal(part) => Ok(acc.join(part)),
+                    _ => Err(()),
+                },
+            )
+            .map_err(|()| format!("`{path}` must not contain `..` or `.` components"))?;
+        // Joined onto the root and checked back: a path that normalises outside the project is
+        // refused even though every component was `Normal` (e.g. on a symlinked root).
+        let joined = workspace_root.join(&normalised);
+        if !joined.starts_with(workspace_root) {
+            return Err(format!("`{path}` escapes the project root"));
+        }
+        let key = normalised.to_string_lossy().to_string();
+        // A trailing `/**` (or `/*`) directly under a NAMED directory is a subtree claim and is
+        // accepted; anything else carrying a glob names no discoverable set, and accepting it would
+        // serialise the plan for free. Checked by suffix, not by slicing at the first wildcard:
+        // `crates/core/**` must be read as the directory `crates/core`.
+        let subtree = key
+            .strip_suffix("/**")
+            .or_else(|| key.strip_suffix("/*"))
+            .filter(|dir| !dir.is_empty() && !dir.contains(['*', '?', '[', ']', '{', '}']));
+        if subtree.is_none() && key.contains(['*', '?', '[', ']', '{', '}']) {
+            return Err(format!(
+                "`{path}` is a glob wider than a directory; name a directory and use `dir/**` \
+                 or name the files exactly"
+            ));
+        }
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// The graph state a pinned `TodoWrite` status maps onto.
+fn state_for(status: &str) -> NodeState {
+    match status {
+        "completed" => NodeState::Done,
+        "in_progress" => NodeState::Running,
+        _ => NodeState::Open,
+    }
+}
+
+/// The pinned `TodoWrite` status word for a graph state — the inverse of [`state_for`].
+///
+/// A list read back from the graph must speak the schema the model reads, not the graph's own
+/// vocabulary, so every state outside the two near-matches reports as `pending`.
+fn status_for(state: NodeState) -> &'static str {
+    match state {
+        NodeState::Done => "completed",
+        NodeState::Running => "in_progress",
+        _ => "pending",
+    }
+}
+
+/// Store-side millis; the journal's clock, never the worker's being trusted for expiry.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A plain-text checklist, one line per item, prefixed by a status marker.
+fn render(items: &[TodoItem]) -> String {
+    if items.is_empty() {
+        return "Todo list cleared.".to_string();
+    }
+    items
+        .iter()
+        .map(|t| {
+            let mark = match t.status.as_str() {
+                "completed" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            format!("{mark} {}", t.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Outcome, Tool, ToolContext};
+    use std::path::PathBuf;
+
+    /// A private directory for one test. Unique per process AND per call, so tests running in
+    /// parallel never share a journal.
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("jack-todo-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: PathBuf::from("/w"),
+            cwd: PathBuf::from("/w"),
+            call_id: "t1".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    #[test]
+    fn schema_pins_required_todos_and_item_shape() {
+        let s = TodoWrite::new().schema();
+        assert_eq!(s["required"][0], "todos");
+        assert_eq!(s["additionalProperties"], false);
+        let item = &s["properties"]["todos"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        let mut req: Vec<&str> = item["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        req.sort_unstable();
+        assert_eq!(req, ["activeForm", "content", "status"]);
+        let mut enums: Vec<&str> = item["properties"]["status"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        enums.sort_unstable();
+        assert_eq!(enums, ["completed", "in_progress", "pending"]);
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json; must not be a paraphrase.
+        assert!(TodoWrite::new().description().starts_with(
+            "Use this tool to create and manage a structured task list for your current coding session."
+        ));
+    }
+
+    /// $journal: the schema and description the model sees are UNCHANGED by durability. A
+    /// write-through that altered the advertised definition would break the pinned fixture.
+    #[test]
+    fn journal_wiring_does_not_change_the_advertised_definition() {
+        let plain = TodoWrite::new();
+        let wired = TodoWrite::with_journal(Journal::new(scratch("schema").join("g.jsonl")));
+        assert_eq!(plain.schema(), wired.schema());
+        assert_eq!(plain.description(), wired.description());
+    }
+
+    /// The core promise: a killed session loses nothing, because the list is on disk.
+    #[tokio::test]
+    async fn journal_persists_the_list_so_a_restart_can_read_it() {
+        let journal = Journal::new(scratch("persist").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Write tests", "status": "in_progress", "activeForm": "Writing tests" },
+                { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        // A FRESH replay from the file — exactly what a restart does.
+        let graph = journal.replay().expect("replay");
+        let contents: Vec<String> = graph
+            .nodes()
+            .filter(|n| n.kind == jack_graph::NodeKind::Subtask)
+            .map(|n| n.fields["content"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            contents.contains(&"Write tests".to_string()),
+            "{contents:?}"
+        );
+        assert!(contents.contains(&"Ship".to_string()), "{contents:?}");
+    }
+
+    /// The schema says a call sends the FULL list, so an unchanged list must not grow the journal:
+    /// otherwise every turn appends a duplicate record and the file becomes a log of noise.
+    #[tokio::test]
+    async fn resending_an_identical_list_appends_nothing() {
+        let journal = Journal::new(scratch("idempotent").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        let list = json!({ "todos": [
+            { "content": "Write tests", "status": "in_progress", "activeForm": "Writing tests" }
+        ]});
+
+        tool.call(list.clone(), &ctx()).await;
+        let after_first = std::fs::read_to_string(journal.path())
+            .expect("read")
+            .lines()
+            .count();
+
+        tool.call(list, &ctx()).await;
+        let after_second = std::fs::read_to_string(journal.path())
+            .expect("read")
+            .lines()
+            .count();
+        assert_eq!(
+            after_first, after_second,
+            "a re-sent list must add no records"
+        );
+    }
+
+    /// A status change is a STATE record, not a second node for the same item.
+    #[tokio::test]
+    async fn a_status_change_updates_the_state_without_duplicating_the_node() {
+        let journal = Journal::new(scratch("state").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+
+        tool.call(
+            json!({ "todos": [
+                { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+        tool.call(
+            json!({ "todos": [
+                { "content": "Ship", "status": "completed", "activeForm": "Shipping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let subtasks: Vec<_> = graph
+            .nodes()
+            .filter(|n| n.kind == jack_graph::NodeKind::Subtask)
+            .collect();
+        assert_eq!(subtasks.len(), 1, "one node per item, not one per call");
+        assert_eq!(
+            graph.state(&subtasks[0].id),
+            Some(jack_graph::NodeState::Done)
+        );
+    }
+
+    /// §2: a subtask may only be spawned off a real goal — never off nothing. With no goal in the
+    /// journal the nodes are still recorded, but no `spawns` edge is invented.
+    #[tokio::test]
+    async fn no_spawns_edge_is_written_without_a_goal() {
+        let journal = Journal::new(scratch("nogoal").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+        let graph = journal.replay().expect("replay");
+        assert!(
+            graph.edges().is_empty(),
+            "no goal in the journal, so no spawn edge is legal: {:?}",
+            graph.edges()
+        );
+    }
+
+    /// With a goal present the edge IS written, so the tree stays anchored.
+    #[tokio::test]
+    async fn a_spawns_edge_is_written_when_a_goal_exists() {
+        let journal = Journal::new(scratch("goal").join("g.jsonl"));
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "goal".into(),
+                kind: jack_graph::NodeKind::Goal,
+                ts: 1,
+                fields: json!({ "acceptance": "the list survives a kill" }),
+            })
+            .expect("goal");
+
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let edges = graph.edges();
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(edges[0].from, "goal");
+        assert_eq!(edges[0].kind, jack_graph::EdgeKind::Spawns);
+    }
+
+    /// #641: the model-facing creation path writes a kind on the creating record, derived from the
+    /// item's own wording and declared surface — never asked of the model.
+    ///
+    /// The three items are chosen so a rule, the declared-surface rule and the residual each fire:
+    /// if any arm of `assign` were skipped on this path, one of these asserts fails.
+    #[tokio::test]
+    async fn every_written_subtask_carries_a_code_assigned_kind() {
+        let journal = Journal::new(scratch("kinds").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Run the acceptance script", "status": "pending",
+                  "activeForm": "Running the acceptance script" },
+                { "content": "Tidy the module", "status": "pending",
+                  "activeForm": "Tidying the module", "files": ["src/lib.rs"] },
+                { "content": "Tidy it again", "status": "pending",
+                  "activeForm": "Tidying it again" },
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let mut kinds: Vec<String> = graph
+            .nodes()
+            .filter(|n| n.kind == jack_graph::NodeKind::Subtask)
+            .map(|n| {
+                n.fields["kind"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{} has no kind: {:?}", n.id, n.fields))
+                    .to_string()
+            })
+            .collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec!["check".to_string(), "edit".into(), "investigate".into()],
+            "criterion, declared surface and residual each assign their own kind"
+        );
+    }
+
+    /// An unwritable journal must surface as a tool error, not as a silent success — a durability
+    /// claim that fails quietly is the same shape of green as a check that matches nothing.
+    #[tokio::test]
+    async fn a_write_failure_is_reported_not_swallowed() {
+        let blocked = scratch("blocked");
+        // A DIRECTORY where the journal file must be: opening it for append fails for certain.
+        let journal = Journal::new(blocked.join("g.jsonl"));
+        std::fs::create_dir_all(journal.path()).expect("blocking dir");
+
+        let tool = TodoWrite::with_journal(journal);
+        let out = tool
+            .call(
+                json!({ "todos": [
+                    { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }), "got {out:?}");
+    }
+
+    /// The flip: the GRAPH is the record, so a second tool instance on the same journal reports
+    /// the same plan. Under MR 4's mirror this could not hold — memory was authoritative, so a
+    /// fresh instance started empty and only a restart's replay ever saw the list.
+    #[tokio::test]
+    async fn the_graph_is_the_record_so_a_second_instance_sees_the_plan() {
+        let journal = Journal::new(scratch("record").join("g.jsonl"));
+        let first = TodoWrite::with_journal(journal.clone());
+        first
+            .call(
+                json!({ "todos": [
+                    { "content": "Write tests", "status": "in_progress", "activeForm": "Writing tests" },
+                    { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+
+        // A DIFFERENT instance, as a restarted process builds. Nothing is shared in memory.
+        let second = TodoWrite::with_journal(journal.clone());
+        let rows = second.snapshot();
+        let contents: Vec<&str> = rows
+            .iter()
+            .map(|r| r["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            ["Write tests", "Ship"],
+            "the plan comes back in its recorded order: {rows:?}"
+        );
+        assert_eq!(rows[0]["status"], "in_progress");
+        assert_eq!(rows[1]["status"], "pending");
+    }
+
+    /// A dropped subtask must not be resurrected by a resume. The journal cannot delete a record,
+    /// so the retirement is a terminal state; without it the item stays `open` and a kill + resume
+    /// brings back work the model had removed.
+    #[tokio::test]
+    async fn a_dropped_item_is_retired_so_a_resume_does_not_resurrect_it() {
+        let journal = Journal::new(scratch("drop").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Keep", "status": "pending", "activeForm": "Keeping" },
+                { "content": "Drop", "status": "pending", "activeForm": "Dropping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+        // The full list again, now without "Drop".
+        tool.call(
+            json!({ "todos": [
+                { "content": "Keep", "status": "pending", "activeForm": "Keeping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let dropped = graph
+            .nodes()
+            .find(|n| n.kind == jack_graph::NodeKind::Subtask && n.fields["content"] == "Drop")
+            .expect("the dropped subtask stays in the append-only journal");
+        assert_eq!(
+            graph.state(&dropped.id),
+            Some(jack_graph::NodeState::Done),
+            "a dropped subtask must be terminal, or a resume revives it"
+        );
+        // The property that matters: it is no longer pending work. It still renders — the journal
+        // cannot remove a record — but never as something to do.
+        let rows = tool.snapshot();
+        let drop_row = rows
+            .iter()
+            .find(|r| r["content"] == "Drop")
+            .expect("still listed");
+        assert_eq!(
+            drop_row["status"], "completed",
+            "not resurrected as pending work"
+        );
+        let keep_row = rows.iter().find(|r| r["content"] == "Keep").expect("kept");
+        assert_eq!(keep_row["status"], "pending");
+    }
+
+    /// The default constructor keeps the tool purely in-memory: no journal, no file, no change.
+    #[tokio::test]
+    async fn without_a_journal_nothing_is_written() {
+        let tool = TodoWrite::new();
+        let out = tool
+            .call(
+                json!({ "todos": [
+                    { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }));
+        assert_eq!(tool.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn call_replaces_the_list_and_renders() {
+        let tool = TodoWrite::new();
+        let out = tool
+            .call(
+                json!({ "todos": [
+                    { "content": "Write tests", "status": "in_progress", "activeForm": "Writing tests" },
+                    { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(content.contains("[~] Write tests"));
+                assert!(content.contains("[ ] Ship"));
+                assert_eq!(data.unwrap()["todos"][0]["activeForm"], "Writing tests");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(tool.snapshot().len(), 2);
+
+        // A second call with an empty list clears it.
+        let out = tool.call(json!({ "todos": [] }), &ctx()).await;
+        assert!(matches!(out, Outcome::Ok { .. }));
+        assert!(tool.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_status_is_an_error() {
+        let tool = TodoWrite::new();
+        let out = tool
+            .call(
+                json!({ "todos": [ { "content": "x", "status": "done", "activeForm": "x-ing" } ]}),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn missing_todos_is_an_error() {
+        let out = TodoWrite::new().call(json!({}), &ctx()).await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+}

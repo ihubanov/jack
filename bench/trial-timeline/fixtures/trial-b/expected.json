@@ -1,0 +1,19 @@
+{
+  "turns": 2,
+  "tool_calls": 7,
+  "failed_tool_results": 6,
+  "classify": {
+    "same_command_again": 1,
+    "changed_command": 1,
+    "read_only_look": 2,
+    "other_tool": 1,
+    "end_of_turn": 1
+  },
+  "failure_streak_count": 1,
+  "longest_failure_streak": 6,
+  "retries": 0,
+  "seconds_on_model": 6.0,
+  "seconds_in_tools": 2.9,
+  "seconds_in_retries": 0.0,
+  "seconds_after_first_end_of_turn": 2.37
+}

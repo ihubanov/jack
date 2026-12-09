@@ -1,0 +1,636 @@
+//! The `Edit` tool (issue #41).
+//!
+//! Implements `docs/spec/tools/edit-write.md` §1–§2: an exact string replacement, gated by the
+//! read-before-edit precondition (the shared [`ReadLedger`](crate::ledger::ReadLedger)). The
+//! three error strings and the success string are **byte-exact** (spec §4).
+//!
+//! ## Not byte-pinned here
+//!
+//! `structuredPatch`'s exact `lines` for multi-hunk edits is un-established (spec §5); a
+//! single-hunk best-effort is emitted. `replace_all: true` shape and overlapping matches are
+//! open.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::file_history::SessionHistory;
+use crate::ledger::{self, CreatedPaths, ReadLedger};
+use crate::{Outcome, Tool, ToolContext};
+
+const NOT_READ: &str =
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
+
+/// Refused when the file moved underneath the model after it was read (#887).
+///
+/// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is
+/// Jack's own. It names the remedy (re-read) and says plainly why, because "your edit was applied
+/// to something else" is the fact the model needs and cannot infer from a bare refusal.
+pub(crate) const STALE: &str =
+    "<tool_use_error>File has changed on disk since it was read (an external edit or append). Read \
+     it again, then re-apply this change — the text you based it on is no longer what is there.\
+     </tool_use_error>";
+
+/// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
+///
+/// The refusal itself is byte-pinned, so the evidence cannot live in it. This names the path the
+/// call asked for, its canonical form, and every path the session HAS recorded — so the next report
+/// of this class says whether the key differs (a spelling or symlink mismatch), whether the ledger
+/// is empty (a reset, or a tracker on another handle), or whether some unrelated file was recorded.
+///
+/// `pub(crate)` because `Write` and `NotebookEdit` refuse with the same pinned string and must
+/// report it the same way.
+pub(crate) fn refuse_not_read(ledger: &ReadLedger, path: &std::path::Path) {
+    let canonical = path
+        .canonicalize()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("<uncanonicalisable: {e}>"));
+    let recorded = ledger::recorded(ledger);
+    // Bounded: a session may have read a whole tree, and one debug line is not a manifest.
+    const SHOWN: usize = 24;
+    let mut listing: Vec<String> = recorded
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.display().to_string())
+        .collect();
+    if recorded.len() > SHOWN {
+        listing.push(format!("… {} more", recorded.len() - SHOWN));
+    }
+    let line = format!(
+        "Edit/Write refused (not read this session): asked={} canonical={canonical} recorded={} [{}]",
+        path.display(),
+        recorded.len(),
+        listing.join(", ")
+    );
+    jack_provider::debug::log(&line);
+}
+
+/// Emit the `--debug` line for a stale-file refusal (#887).
+///
+/// Same reason as [`refuse_not_read`]: the refusal is byte-pinned to a shape, so the evidence of
+/// WHICH file and WHAT changed lives in the debug log. Size and mtime are printed for the read-time
+/// stamp and the current one, so a report of this class can say whether the gate fired on a real
+/// change or on a timestamp that moved for another reason (a checkout, a touch).
+///
+/// `pub(crate)` for the same reason as its neighbour: `Write` and `NotebookEdit` refuse identically.
+pub(crate) fn refuse_stale(path: &std::path::Path) {
+    let now = std::fs::metadata(path)
+        .map(|m| {
+            format!(
+                "len={} mtime={:?}",
+                m.len(),
+                m.modified().ok().map(|t| t
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0))
+            )
+        })
+        .unwrap_or_else(|e| format!("<unstat-able: {e}>"));
+    let line = format!(
+        "Edit/Write refused (changed on disk since Read): asked={} now={now}",
+        path.display()
+    );
+    jack_provider::debug::log(&line);
+}
+
+/// The `Edit` tool.
+///
+/// The description's line-prefix guidance is **built** from the same flag that decides whether
+/// `Read` numbers its output (#304), so the two tools' guidance cannot disagree.
+pub struct Edit {
+    ledger: ReadLedger,
+    /// #680: the session's created-path set — see `Write::with_created`.
+    created: CreatedPaths,
+    /// The session's file-edit history, if this tool set is wired to one. When present, the file's
+    /// pre-edit bytes are captured before the write so `/rewind` can restore it (#232).
+    history: Option<Arc<SessionHistory>>,
+    description: String,
+}
+
+impl Edit {
+    /// An `Edit` tool described for the captured environment.
+    ///
+    /// Session code builds the tool with [`Self::with_env`] so the description follows the
+    /// session's `Read` mode.
+    #[must_use]
+    pub fn new(ledger: ReadLedger) -> Self {
+        Self::with_env(ledger, &crate::description::DescriptionEnv::captured())
+    }
+
+    /// An `Edit` tool whose description is rendered for `env`.
+    #[must_use]
+    pub fn with_env(ledger: ReadLedger, env: &crate::description::DescriptionEnv) -> Self {
+        Self {
+            ledger,
+            created: crate::ledger::new_created(),
+            history: None,
+            description: crate::description::edit(env),
+        }
+    }
+
+    /// Share the session's created-path set (#680).
+    #[must_use]
+    pub fn with_created(mut self, created: CreatedPaths) -> Self {
+        self.created = created;
+        self
+    }
+
+    /// Attach the session file-edit history, so each edit snapshots the file's pre-edit bytes.
+    #[must_use]
+    pub fn with_history(mut self, history: Option<Arc<SessionHistory>>) -> Self {
+        self.history = history;
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for Edit {
+    fn name(&self) -> &str {
+        "Edit"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path", "old_string", "new_string"],
+            "properties": {
+                "file_path": { "type": "string", "description": "The absolute path to the file to modify" },
+                "old_string": { "type": "string", "description": "The text to replace" },
+                "new_string": { "type": "string", "description": "The text to replace it with (must be different from old_string)" },
+                "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences of old_string (default false)" }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `file_path`");
+        };
+        let Some(old_string) = input.get("old_string").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `old_string`");
+        };
+        let Some(new_string) = input.get("new_string").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `new_string`");
+        };
+        let replace_all = input
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // #673: `~` is the running user's home for every file tool, this one included.
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
+        if !ledger::has(&self.ledger, &path) {
+            refuse_not_read(&self.ledger, &path);
+            return Outcome::error(NOT_READ);
+        }
+        // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
+        // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
+        if let Some(refusal) = crate::generated::refusal_for(&path, &ctx.workspace_root) {
+            return Outcome::error(refusal);
+        }
+        // #504: Jack's own `--debug` evidence log is not something a session may rewrite. Refused
+        // with a reason; READING it stays allowed (`Read` never consults this guard).
+        if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
+            return Outcome::error(refusal);
+        }
+        // #887: a file that changed on disk after the read. An append OUTSIDE the licensed read
+        // window moves nothing inside it, so the `old_string` below would still match and the patch
+        // would land cleanly on content the model never saw. Deliberately last of the three refusal
+        // gates: `NOT_READ` (#41) and the `#460`/`#504` reasons are more specific, and a stale
+        // generated artifact must still be told to run its script rather than to re-read.
+        if !ledger::unchanged(&self.ledger, &path) {
+            refuse_stale(&path);
+            return Outcome::error(STALE);
+        }
+        let original = match std::fs::read_to_string(&path) {
+            Ok(original) => original,
+            Err(err) => return Outcome::error(format!("Edit: {file_path}: {err}")),
+        };
+
+        let count = original.matches(old_string).count();
+        if count == 0 {
+            return Outcome::error(format!(
+                "<tool_use_error>String to replace not found in file.\nString: {old_string}</tool_use_error>"
+            ));
+        }
+        if count > 1 && !replace_all {
+            return Outcome::error(format!(
+                "<tool_use_error>Found {count} matches of the string to replace, but replace_all is false. \
+                 To replace all occurrences, set replace_all to true. To replace only one occurrence, please \
+                 provide more context to uniquely identify the intended match.</tool_use_error>"
+            ));
+        }
+
+        let updated = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+        // #232: capture the pre-edit bytes for `/rewind` BEFORE the write. The file exists (it was
+        // just read), so the snapshot is `Some`; idempotent within the turn.
+        if let Some(history) = &self.history {
+            history.snapshot(&path, Some(original.as_bytes()));
+        }
+        if let Err(err) = std::fs::write(&path, &updated) {
+            return Outcome::error(format!("Edit: {file_path}: {err}"));
+        }
+        // #680: the session made this file, so reading it back is not a boundary crossing. The file
+        // already existed (it was read above), which is exactly why this record is about *writes*
+        // rather than about existence: the session's own edit is the claim.
+        crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
+        // #887: re-stamp, or this session's OWN write makes the next edit of the file look stale.
+        ledger::record(&self.ledger, &path);
+
+        // Best-effort single-hunk patch (exact multi-hunk `lines` are un-pinned, spec §5).
+        let line_no = original
+            .find(old_string)
+            .map(|idx| original[..idx].matches('\n').count() + 1)
+            .unwrap_or(1);
+        Outcome::Ok {
+            content: format!("The file {file_path} has been updated successfully."),
+            data: Some(json!({
+                "filePath": file_path,
+                "oldString": old_string,
+                "newString": new_string,
+                "originalFile": original,
+                "structuredPatch": [{
+                    "oldStart": line_no, "oldLines": 1, "newStart": line_no, "newLines": 1,
+                    "lines": [format!("-{old_string}"), format!("+{new_string}")]
+                }]
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::new_ledger;
+    use std::io::Write;
+
+    /// A scratch file this test owns, removed when the test ends — on the panic path too, so a
+    /// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
+    /// disk). `Deref`/`AsRef` keep the call sites reading as a plain path, exactly as the `PathBuf`
+    /// they used before did.
+    struct ScratchFile(PathBuf);
+
+    impl std::ops::Deref for ScratchFile {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for ScratchFile {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "edit-test".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    fn file(name: &str, contents: &str) -> ScratchFile {
+        let path = std::env::temp_dir().join(format!("jack-edit-{}-{name}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        ScratchFile(path)
+    }
+
+    #[tokio::test]
+    async fn edit_without_a_prior_read_is_refused() {
+        let path = file("unread", "present\n");
+        let edit = Edit::new(new_ledger());
+        let out = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        // The file is untouched.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "present\n");
+    }
+
+    #[tokio::test]
+    async fn exact_match_after_read_succeeds() {
+        let path = file("ok", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let edit = Edit::new(ledger);
+        let out = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "now-present" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert_eq!(
+                    content,
+                    format!("The file {} has been updated successfully.", path.display())
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "now-present\n");
+    }
+
+    /// #887: an append OUTSIDE the read window. The `old_string` still matches — the append moved
+    /// nothing inside the window — which is exactly why the pre-#887 Edit accepted it and patched
+    /// content the model never saw. The append is 5 lines, as in the issue's probe.
+    #[tokio::test]
+    async fn an_append_outside_the_read_window_is_refused() {
+        let path = file("stale-append", "present\nkeep\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        // The external change: appended at the END, so `present` (line 1) is untouched.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&*path)
+            .unwrap();
+        f.write_all(b"one\ntwo\nthree\nfour\nfive\n").unwrap();
+        drop(f);
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("expected the stale refusal, got {other:?}"),
+        }
+        // Refused means UNWRITTEN: the append is intact and the edit did not land.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "present\nkeep\none\ntwo\nthree\nfour\nfive\n"
+        );
+    }
+
+    /// The gate must not fire on a file nobody touched: an unchanged file still edits (#887 is a
+    /// refusal to add, not a refusal to work).
+    #[tokio::test]
+    async fn an_unchanged_file_still_edits() {
+        let path = file("stale-unchanged", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    }
+
+    /// The remedy the refusal names actually works: re-`Read` stamps the file again and the same
+    /// edit then applies. This is the half that keeps the gate from being a dead end.
+    #[tokio::test]
+    async fn a_reread_refreshes_the_stamp_and_the_edit_then_works() {
+        let path = file("stale-reread", "present\nkeep\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        std::fs::write(&path, "present\nkeep\nappended\n").unwrap();
+
+        // First attempt: stale.
+        let out = Edit::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Error { .. }),
+            "the stale gate must fire first"
+        );
+
+        // Re-read, exactly as the message says, then the SAME edit succeeds.
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "changed\nkeep\nappended\n"
+        );
+    }
+
+    /// The stamp and the staleness survive a **fold**, and this is the reason the ledger is
+    /// process-wide rather than a field on the tool: after a transcript fold the agent is rebuilt
+    /// and a NEW `Edit` instance is constructed, but the session — and therefore what it has read —
+    /// is continuous. A per-tool stamp would forget the read at exactly the moment the model's
+    /// context was compacted, and reinstate the bug.
+    #[tokio::test]
+    async fn the_stamp_survives_a_fold() {
+        let path = file("stale-fold", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        std::fs::write(&path, "present\nappended\n").unwrap();
+
+        // The fold: a brand-new tool over the SAME ledger, no state carried on the instance.
+        let folded = Edit::new(ledger.clone());
+        let out = folded
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("a folded tool must still refuse a stale file, got {other:?}"),
+        }
+    }
+
+    /// A deleted file is stale too: the bytes the model saw are gone, so an edit still has nothing
+    /// to land on. (The `old_string` lookup would refuse anyway; this pins the stamp's answer.)
+    #[test]
+    fn a_deleted_file_is_not_unchanged() {
+        let path = file("stale-deleted", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        assert!(
+            ledger::unchanged(&ledger, &path),
+            "freshly read is unchanged"
+        );
+        std::fs::remove_file(&*path).unwrap();
+        assert!(
+            !ledger::unchanged(&ledger, &path),
+            "a deleted file is stale"
+        );
+    }
+
+    /// Adding a line changes the size, and changing the size alone must be enough — the size half
+    /// is what catches a real append even where the timestamp cannot be trusted.
+    #[test]
+    fn the_stamp_catches_a_size_change_on_its_own() {
+        let path = file("stale-size", "present\n");
+        let ledger = new_ledger();
+        // Stamp it while it is one size, then grow it: mtime may or may not differ by the clock,
+        // but the length always does.
+        ledger::record(&ledger, &path);
+        let before = std::fs::read_to_string(&*path).unwrap();
+        std::fs::write(&*path, format!("{before}more\n")).unwrap();
+        assert!(!ledger::unchanged(&ledger, &path));
+    }
+
+    #[tokio::test]
+    async fn absent_old_string_fails_the_documented_way() {
+        let path = file("absent", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "zzz", "new_string": "y" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(
+                message,
+                "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
+            ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        // Nothing written.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "present\n");
+    }
+
+    #[tokio::test]
+    async fn non_unique_without_replace_all_fails() {
+        let path = file("dup", "x\nx\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "x", "new_string": "y" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("Found 2 matches"), "{message}");
+                assert!(message.contains("replace_all is false"), "{message}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_all_replaces_every_occurrence() {
+        let path = file("replaceall", "x\nx\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "x", "new_string": "y", "replace_all": true }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "y\ny\n");
+    }
+
+    /// #504: an `Edit` of the session's own debug sink is refused with a reason, and the log is
+    /// left exactly as it was. `JACK_CONFIG_DIR` is pointed at a scratch tree (see
+    /// [`crate::debug_sink::test_config_dir`]) so the target is a file this test owns and the
+    /// operator's real `~/.jack/debug` is never touched.
+    #[tokio::test]
+    async fn a_debug_sink_file_is_refused_and_left_untouched() {
+        let sink = crate::debug_sink::test_config_dir().join("debug");
+        std::fs::create_dir_all(&sink).unwrap();
+        // Guarded, so the file is removed on the panic path too. The sink DIRECTORY is shared by
+        // the three #504 tests in this crate and is deliberately left in place (see
+        // [`crate::debug_sink::test_config_dir`]): removing it here would race the other two.
+        let log = ScratchFile(sink.join(format!("jack-edit-{}.txt", std::process::id())));
+        std::fs::write(&log, "[DEBUG] the record of what this session did\n").unwrap();
+
+        let ledger = new_ledger();
+        ledger::record(&ledger, &log);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": log.to_str().unwrap(), "old_string": "record", "new_string": "redacted" }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("READING it is allowed"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "[DEBUG] the record of what this session did\n" // untouched
+        );
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Edit::new(new_ledger()).description().len(), 1_095);
+        assert!(Edit::new(new_ledger())
+            .description()
+            .starts_with("Performs exact string replacements in files."));
+    }
+
+    #[test]
+    fn description_is_rendered_from_the_session_environment() {
+        // #304: the line-prefix guidance follows the flag that decides whether `Read` numbers
+        // its output, so the two tools cannot disagree.
+        let raw = crate::description::DescriptionEnv {
+            line_prefix: false,
+            ..crate::description::DescriptionEnv::captured()
+        };
+        let rendered = Edit::with_env(new_ledger(), &raw);
+        assert!(rendered
+            .description()
+            .contains("without a line-number prefix"));
+        assert!(!rendered
+            .description()
+            .contains("AFTER the line number prefix"));
+        assert!(!rendered.description().contains("{{"));
+        assert!(Edit::new(new_ledger())
+            .description()
+            .contains("AFTER the line number prefix"));
+    }
+}

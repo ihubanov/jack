@@ -1,0 +1,486 @@
+//! The bundled browser host: Squire started by Jack, on Jack's own machine (#555).
+//!
+//! **This is the default, and the correction that put it here matters.** An earlier draft of §7 said
+//! the browser lived on the fleet host and the laptop only sent requests. That is backwards for the
+//! product: WebSearch must work on any machine Jack runs on, with no tunnel, no second host and no
+//! configuration. So the default is a Squire that Jack **starts itself**, on the machine Jack runs
+//! on. A remote Squire is an *option* ([`crate::websearch::SETTING`]), and our fleet host is only the
+//! live test host that exercises it.
+//!
+//! ## Why a child process and not an in-process browser
+//!
+//! Squire is a Node MCP server that drives a real browser (Playwright/Appium). Jack is Rust. The
+//! honest seam between them is the protocol Squire already speaks — MCP over HTTP — so the bundled
+//! host supervises a child process instead of building a browser of its own. It also means the
+//! *same* [`SquireHost`] code drives both the bundled and the remote case: only the endpoint
+//! differs.
+//!
+//! ## What this module owns, and what it deliberately does not
+//!
+//! It owns: picking a free loopback port, starting the child, waiting for it to answer, and
+//! stopping it when the process ends. It does **not** own the browser display — that is
+//! [`crate::browser_display`] — and it does not own the Squire version, which stays with
+//! `jack-cli`'s built-in server so there is exactly one place in the tree that decides which
+//! release ships. This module takes the launch spec as an argument for that reason.
+//!
+//! ## Failure is loud and named
+//!
+//! Every failure names what is missing: no `npx` on PATH, no Node above the floor, a port that will
+//! not open, a child that exits, a server that never answers. None of them becomes an empty result
+//! list, which is §6.1's rule and the operator's explicit instruction.
+
+use std::process::Child;
+#[cfg(feature = "webfetch")]
+use std::process::{Command, Stdio};
+use std::time::Duration;
+#[cfg(feature = "webfetch")]
+use std::time::Instant;
+
+/// The Squire npm package, matching `jack-cli`'s built-in server.
+pub const SQUIRE_PACKAGE: &str = "@sniffski/squire";
+
+/// The lowest Squire that carries the solver, the default-on captcha tools, and a typed
+/// DataDome hard block (#555).
+///
+/// **1.34.13 is the floor.** It inherits everything 1.34.9 guaranteed, and adds the one thing
+/// 1.34.13 was raised for:
+///
+///   * it carries the reCAPTCHA solver, which 1.34.7 introduced — on anything older,
+///     `playwright_captcha_solve` exists but can only address a rotation dial, so a Google widget
+///     returns an empty reply;
+///   * the captcha tools are **registered by default** from 1.34.9, so Jack no longer depends on
+///     the host exporting `APPIUM_MCP_CAPTCHA=1`. On 1.34.7 they are opt-in, and a host that never
+///     set the flag silently had no solver at all — a solve failure that costs §4's mandatory
+///     engine fallback on every reCAPTCHA page;
+///   * `playwright_captcha_recaptcha` is advertised from 1.34.9, which is the tool the grid path
+///     calls directly;
+///   * **from 1.34.13 a DataDome hard block is a typed error** (`datadome_hard_block: …`,
+///     `create-session.js:737`) thrown *before* the session returns, instead of a page that looks
+///     merely empty. That distinction is what lets the tool treat it as an **engine-level block**
+///     and fall back, rather than reporting an unreachable browser and giving up on the search.
+///
+/// 1.34.13 also changed browser selection in a way this tree relies on: it prefers installed Google
+/// Chrome, then a distro Chromium, then bundled Chromium, and `channel: 'chrome'` pins real Chrome
+/// (`create-session.js:518`). That is a preference, not a guarantee — a host with neither still
+/// falls back — so the `Browser:` line stays asserted rather than trusted.
+pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 13);
+
+/// How long the child gets to answer its first request.
+///
+/// A **cold** `npx` install of a release took 56-157 s on the owner's measurement, so this must be
+/// well clear of the worst case; a shorter budget would read a first install as a hang.
+pub const START_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How often the readiness probe runs while waiting.
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The port range to try. High, and away from Squire's own 8080 default so a developer's server is
+/// not collided with.
+pub const PORT_RANGE: std::ops::Range<u16> = 18_400..18_500;
+
+/// A running bundled Squire: the child, the endpoint it serves, and the private display its
+/// browser runs on.
+///
+/// The display is held here rather than in a local so it lives exactly as long as the server: a
+/// display dropped at the end of [`start`] would be killed while the browser still needed it, and
+/// a display leaked past the server would accumulate one Xvfb per search.
+#[derive(Debug)]
+pub struct BundledSquire {
+    child: Child,
+    endpoint: String,
+    /// Held, never read — that is the whole point of the field.
+    ///
+    /// A `PrivateDisplay` owns an Xvfb child and kills it on `Drop`, so keeping it here is what
+    /// guarantees the display lives exactly as long as the server. Nothing needs to *ask* it
+    /// anything after the launch already read `display()` to set `DISPLAY`, so it carries an
+    /// explicit `allow` rather than a fake accessor: an unused-looking field is the correct shape
+    /// for a lifetime guard, and the alternative is a getter no caller wants.
+    #[cfg(feature = "webfetch")]
+    #[allow(dead_code)]
+    display: Option<crate::browser_display::PrivateDisplay>,
+}
+
+impl BundledSquire {
+    /// The endpoint the child serves, as `SquireHost` should dial it.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Stop the child. Called from `Drop`, so a panic cannot leak a browser server.
+    fn shutdown(&mut self) {
+        // `kill` only, no `wait`: the goal is that no server outlives Jack, and a blocking wait on
+        // an unresponsive child would hang the drop. A reaped zombie is the OS's business here.
+        self.child.kill().ok();
+    }
+}
+
+impl Drop for BundledSquire {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The npm spec to launch, honouring `JACK_SQUIRE_VERSION` when it is a real release.
+///
+/// The parsing rules (and the warning for a malformed value) belong to `jack-cli`, which owns the
+/// release decision; this function only assembles the spec, so a caller that already resolved a
+/// version passes it in.
+#[must_use]
+pub fn launch_spec(version: Option<&str>) -> String {
+    match version {
+        Some(v) => format!("{SQUIRE_PACKAGE}@{v}"),
+        None => format!("{SQUIRE_PACKAGE}@latest"),
+    }
+}
+
+/// Whether `version` (as `x.y.z`) meets [`SOLVER_FLOOR`].
+///
+/// A pin below the floor is an **operator escape hatch that defeats the solver**, so the search
+/// reports it rather than spending an engine fallback per reCAPTCHA page and blaming the site. An
+/// unparseable version is treated as below the floor: the floor exists to guarantee the solver, and
+/// a version this cannot read is not a guarantee.
+#[must_use]
+pub fn meets_solver_floor(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let parse = |p: Option<&str>| p.and_then(|s| s.parse::<u32>().ok());
+    let (Some(major), Some(minor), Some(patch)) = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+    ) else {
+        return false;
+    };
+    (major, minor, patch) >= SOLVER_FLOOR
+}
+
+/// The error when an operator pinned a Squire too old to solve reCAPTCHA.
+#[must_use]
+pub fn below_floor_error(version: &str) -> String {
+    format!(
+        "WebSearch needs Squire >= {}.{}.{} for its reCAPTCHA solver, but {PIN} pins {version}. \
+         Unset {PIN} to use the bundled latest release, or pin {}.{}.{} or newer.",
+        SOLVER_FLOOR.0,
+        SOLVER_FLOOR.1,
+        SOLVER_FLOOR.2,
+        SOLVER_FLOOR.0,
+        SOLVER_FLOOR.1,
+        SOLVER_FLOOR.2
+    )
+}
+
+/// The name of the operator's version escape hatch.
+pub const PIN: &str = "JACK_SQUIRE_VERSION";
+
+/// The `npx` arguments that serve MCP over HTTP on `port`.
+///
+/// `--httpStream` is Squire's own flag (`dist/index.js:19`) and the transport `SquireHost` speaks;
+/// `--port=` is parsed the same way (`:20`). Both are verified against the released package rather
+/// than guessed.
+#[must_use]
+pub fn args_for(version: Option<&str>, port: u16) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        launch_spec(version),
+        "--httpStream".to_string(),
+        format!("--port={port}"),
+    ]
+}
+
+/// The error when no `npx` is available.
+#[must_use]
+pub fn missing_npx_error() -> String {
+    "WebSearch runs a bundled browser server and needs `npx` (Node) to start it, but no `npx` was \
+     found on PATH. Install Node.js 22.12 or newer (which provides `npx`), or set \
+     `JACK_SQUIRE_ENDPOINT` to a Squire already running somewhere you control."
+        .to_string()
+}
+
+/// The error when the child started but never answered.
+#[must_use]
+pub fn start_timeout_error(endpoint: &str, waited: Duration) -> String {
+    format!(
+        "WebSearch started its bundled browser server but it did not answer at {endpoint} within \
+         {}s. The first run of a new release can take a few minutes to install; if this repeats, \
+         run `npx -y @sniffski/squire@latest --httpStream --port={}` by hand to see the error.",
+        waited.as_secs(),
+        PORT_RANGE.start
+    )
+}
+
+/// Whether `npx` is on PATH.
+///
+/// Delegates to [`crate::availability::npx_on_path`] rather than keeping a second copy: since #680
+/// the launch asks the same question at session start to decide whether `WebSearch` is advertised at
+/// all, and two probes that could disagree would let the tool be offered while its starter refuses.
+#[must_use]
+pub fn has_npx(path_var: Option<&str>) -> bool {
+    crate::availability::npx_on_path(path_var)
+}
+
+/// Pick a port from [`PORT_RANGE`] that will not collide, given the ports already bound.
+///
+/// Deterministic and pure so the choice is testable without opening sockets: the caller passes what
+/// it found busy, and a test passes a fixed set.
+#[must_use]
+pub fn choose_port(taken: &[u16]) -> Option<u16> {
+    PORT_RANGE.clone().find(|port| !taken.contains(port))
+}
+
+/// Start a bundled Squire and wait until it answers MCP.
+///
+/// `version` is the release `jack-cli` resolved (`None` means `@latest`). The wait is a real
+/// readiness probe, not a sleep: the child is asked an MCP request and the answer is what marks it
+/// ready, so a server that started and immediately failed is not mistaken for one that works.
+#[cfg(feature = "webfetch")]
+pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire, String> {
+    // A pin below the floor defeats the solver, so it is refused HERE rather than discovered from a
+    // record of failed reCAPTCHA solves: an old Squire answers an empty reply on a Google widget,
+    // which would silently spend §4's mandatory engine fallback on every such page.
+    if let Some(pinned) = version {
+        if !meets_solver_floor(pinned) {
+            return Err(below_floor_error(pinned));
+        }
+    }
+    if !has_npx(std::env::var("PATH").ok().as_deref()) {
+        return Err(missing_npx_error());
+    }
+    // Skip a port something already answers on. The real bind check happens in the child; this
+    // only avoids the obviously-taken ones so the common case does not pay a failed start.
+    let taken: Vec<u16> = {
+        let mut busy = taken.to_vec();
+        busy.extend(
+            [PORT_RANGE.start + 1]
+                .into_iter()
+                .filter(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_err()),
+        );
+        busy
+    };
+    let port = choose_port(&taken).ok_or_else(|| {
+        format!(
+            "WebSearch found no free local port for its bundled browser server in {}..{}. Nothing \
+             is listening that Jack started, so the search was abandoned rather than left to \
+             collide with another program.",
+            PORT_RANGE.start, PORT_RANGE.end
+        )
+    })?;
+    let endpoint = format!("http://127.0.0.1:{port}/sse");
+    // #555 operator ruling: the browser is real and headed, and on Linux it runs on a **private
+    // Xvfb this Jack starts** — never the operator's own `$DISPLAY`, which would put a window on
+    // the screen they are using. Starting the display here (and holding it for the server's whole
+    // life, so it is killed when the server is dropped) is what makes that true rather than
+    // aspirational. A missing Xvfb fails loudly with the package named; there is no fallback to a
+    // visible window and none to headless, because both are the outcomes the ruling forbids.
+    //
+    // macOS and Windows have no Xvfb, so the ruling's other branch applies: a headed window placed
+    // off-screen by the caller (`browser_display::off_screen_placement`). Those platforms therefore
+    // keep their normal session display — failing here would forbid the only way they can run.
+    #[cfg(target_os = "linux")]
+    let display = Some(crate::browser_display::PrivateDisplay::start()?);
+    #[cfg(not(target_os = "linux"))]
+    let display: Option<crate::browser_display::PrivateDisplay> = None;
+    let mut command = Command::new("npx");
+    command.args(args_for(version, port));
+    if let Some(display) = &display {
+        command.env("DISPLAY", display.display());
+    }
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!("WebSearch could not start its bundled browser server (`npx`): {e}")
+        })?;
+    let mut server = BundledSquire {
+        child,
+        endpoint,
+        display,
+    };
+    await_ready(&server.endpoint).await?;
+    // The startup consumed part of the budget, so keep the handle only once it works: a start that
+    // never answered is dropped here, which kills the child.
+    server.child.try_wait().ok();
+    Ok(server)
+}
+
+/// Wait until `endpoint` answers an MCP `initialize`, or the budget runs out.
+#[cfg(feature = "webfetch")]
+async fn await_ready(endpoint: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("WebSearch could not build an HTTP client: {e}"))?;
+    let started = Instant::now();
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "jack", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    while started.elapsed() < START_TIMEOUT {
+        let answered = client
+            .post(endpoint)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&frame)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if answered {
+            return Ok(());
+        }
+        tokio::time::sleep(PROBE_INTERVAL).await;
+    }
+    Err(start_timeout_error(endpoint, START_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_solver_floor_is_1_34_13_and_it_is_checked_not_assumed() {
+        // 1.34.13 is the lowest release on which every guarantee WebSearch depends on holds
+        // (operator, 2026-11): the reCAPTCHA solver 1.34.7 introduced, the captcha tools
+        // registered by default instead of behind `APPIUM_MCP_CAPTCHA=1` (1.34.9), and the typed
+        // `datadome_hard_block` error (1.34.13) that lets a block be read as an engine-level
+        // block rather than an unreachable browser.
+        assert!(meets_solver_floor("1.34.13"));
+        assert!(meets_solver_floor("1.34.14"));
+        assert!(meets_solver_floor("1.35.0"));
+        assert!(meets_solver_floor("2.0.0"));
+        assert!(meets_solver_floor("v1.34.13"), "a leading v is tolerated");
+        assert!(
+            !meets_solver_floor("1.34.9"),
+            "the previous floor: solver and default-on captcha tools, but no typed DataDome error"
+        );
+        assert!(!meets_solver_floor("1.34.12"), "one patch below the floor");
+        assert!(
+            !meets_solver_floor("1.34.7"),
+            "the old floor: solver exists, but opt-in"
+        );
+        assert!(
+            !meets_solver_floor("1.34.8"),
+            "one patch below the previous floor"
+        );
+        assert!(!meets_solver_floor("1.33.99"));
+        assert!(!meets_solver_floor("0.99.99"));
+        // Unreadable is below the floor, never above it: the floor guarantees the solver.
+        for junk in ["", "latest", "1.34", "1.34.13-beta", "not-a-version"] {
+            assert!(
+                !meets_solver_floor(junk),
+                "`{junk}` must not pass the floor"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_below_the_floor_is_named_with_the_way_out() {
+        // The failure has to say which release is needed and how to get it, because a bare
+        // "version too old" leaves an operator guessing at their own escape hatch.
+        let msg = below_floor_error("1.34.5");
+        assert!(msg.contains("1.34.13"), "names the floor: {msg}");
+        assert!(msg.contains("1.34.5"), "names what is pinned: {msg}");
+        assert!(msg.contains(PIN), "names the setting: {msg}");
+        assert!(msg.contains("Unset"), "says how to fix it: {msg}");
+    }
+
+    #[test]
+    fn the_launch_spec_is_latest_unless_a_release_is_named() {
+        assert_eq!(launch_spec(None), "@sniffski/squire@latest");
+        assert_eq!(launch_spec(Some("1.34.6")), "@sniffski/squire@1.34.6");
+    }
+
+    #[test]
+    fn the_args_serve_mcp_over_http_on_the_chosen_port() {
+        // Verified against the released package: `--httpStream` selects the transport
+        // (`dist/index.js:19`) and `--port=` is how the port is read (`:20`). A wrong flag here
+        // would start a stdio server that never answers HTTP, which reads as a timeout.
+        let args = args_for(None, 18401);
+        assert!(args.contains(&"--httpStream".to_string()), "{args:?}");
+        assert!(args.contains(&"--port=18401".to_string()), "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "@sniffski/squire@latest"),
+            "the package spec: {args:?}"
+        );
+    }
+
+    #[test]
+    fn a_port_is_chosen_around_the_ones_already_taken() {
+        assert_eq!(choose_port(&[]), Some(PORT_RANGE.start));
+        assert_eq!(choose_port(&[18_400]), Some(18_401));
+        assert_eq!(choose_port(&[18_400, 18_401]), Some(18_402));
+    }
+
+    #[test]
+    fn an_exhausted_port_range_is_a_named_failure_not_a_panic() {
+        let every: Vec<u16> = PORT_RANGE.clone().collect();
+        assert_eq!(choose_port(&every), None, "a full range must report None");
+    }
+
+    #[test]
+    fn a_missing_npx_is_named_with_the_floor_and_the_escape_hatch() {
+        let msg = missing_npx_error();
+        assert!(msg.contains("npx"), "names what is missing: {msg}");
+        assert!(
+            msg.contains("Node.js"),
+            "names the package that provides it: {msg}"
+        );
+        assert!(
+            msg.contains("JACK_SQUIRE_ENDPOINT"),
+            "names the way out: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_start_timeout_names_the_endpoint_and_the_manual_command() {
+        let msg = start_timeout_error("http://127.0.0.1:18401/sse", Duration::from_secs(300));
+        assert!(
+            msg.contains("http://127.0.0.1:18401/sse"),
+            "names the endpoint: {msg}"
+        );
+        assert!(msg.contains("300"), "states how long it waited: {msg}");
+        assert!(
+            msg.contains("npx -y"),
+            "gives a command to reproduce it: {msg}"
+        );
+    }
+
+    #[test]
+    fn npx_is_found_only_when_it_is_really_on_path() {
+        assert!(!has_npx(None));
+        assert!(!has_npx(Some("")));
+        assert!(!has_npx(Some("/definitely/not/a/real/dir")));
+    }
+
+    #[test]
+    fn the_launcher_hands_the_browser_a_private_display() {
+        // THE wiring test for the #555 display ruling. `browser_display` can build a perfect private
+        // Xvfb and it changes nothing unless the launcher actually points the browser at it — that
+        // is the gap this closes: the module was complete and never called, so a browser would have
+        // run on the operator's own `$DISPLAY`.
+        //
+        // Asserted on the source, like browser_display's own $DISPLAY test, because the behaviour
+        // needs a real npx install and an Xvfb to observe. What it pins is that a fresh launch sets
+        // DISPLAY from a started `PrivateDisplay`, and never leaves it to the environment.
+        let source = include_str!("bundled_squire.rs");
+        assert!(
+            source.contains("PrivateDisplay::start()"),
+            "the launcher must start the private display, not inherit $DISPLAY"
+        );
+        assert!(
+            source.contains("command.env(\"DISPLAY\", display.display())"),
+            "the started display must be handed to the child"
+        );
+        // And the display must be owned by the handle, not a local: a local would be dropped (and
+        // its Xvfb killed) the moment start() returned, leaving the browser without a screen.
+        assert!(
+            source.contains("display: Option<crate::browser_display::PrivateDisplay>"),
+            "the display must live in BundledSquire so it outlives start()"
+        );
+    }
+}

@@ -1,0 +1,8260 @@
+//! Subagent spawn: the model-facing `Agent` tool and the seam that runs a child agent.
+//!
+//! The `Agent` tool's model-facing schema — name, parameter set, the `mode`/`isolation`
+//! enumerations — is observed (`conformance/fixtures/agents/tools-agents.json`, spec
+//! `docs/spec/agents/skills-subagents-teams.md` §2.2). The **execution** round-trip
+//! (`tool_use` → spawn → `tool_result`) is explicitly *not* reproduced by observation
+//! (§2.3, §4); the report-back contract here is Jack's own design (plan §5 names the agent
+//! loop a core concern), built on the observed statement that "the agent will return a
+//! single message back to you".
+//!
+//! Two seams keep this testable and provider-agnostic:
+//!
+//! - [`SubagentSpawner`] — "given a [`SubagentSpec`], run a child and return its report".
+//!   [`SubagentRunner`] is the real implementation: it builds a child [`Agent`] through a
+//!   [`ChildAgentFactory`], runs it with the spec's prompt as its **own** context, and folds
+//!   the child's final assistant text into the parent's tool result.
+//! - [`AgentToolRunner`] — a [`ToolRunner`] that intercepts the `Agent` tool, parses the
+//!   spec, and delegates to the spawner; every other tool is passed to an inner runner so
+//!   the agent loop can carry a full tool set behind one entry point.
+//!
+//! A `run_in_background` spec is the **free-lead** path (plan §0): [`BackgroundDispatcher`] runs
+//! the child off the lead's turn, an [`SpawnHandle`] is returned immediately, and the child's
+//! terminal report lands on a [`NotificationChannel`] attributed to that handle, where the lead
+//! folds it in on its next turn ([`Agent::with_background_reports`]). The dispatcher owns the
+//! execution (a runtime, a thread pool); jack-core stays runtime-agnostic and owns only the seam.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition, TranscriptEvent};
+use serde_json::Value;
+
+use crate::agent::{
+    Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
+    TurnObserver, SPAWNED_MARKER,
+};
+use crate::dispatch::{classify_specialist, ordered_verb_matches, words, Specialist};
+use crate::hooks::SubagentHookSeam;
+use crate::prompt::MemoryFile;
+use crate::stop::TurnOutcome;
+use crate::MutexExt;
+
+/// The model-facing name of the subagent-launcher tool.
+pub const AGENT_TOOL_NAME: &str = "Agent";
+
+/// §10 **classic delegation** fence (the doc's `fork mode off` block) — `docs/HARNESS_AGENT_PROMPTS.md`
+/// verbatim. The document states the Assistant receives its delegation guidance *via the Agent tool's
+/// own description*; this is the reproduced part of that description.
+pub const SPEC_AGENT_DELEGATION: &str = r##"Use the Agent tool with specialized agents when the task at hand matches the agent's description.
+Subagents are valuable for parallelizing independent queries or for protecting the main context window
+from excessive results, but they should not be used excessively when not needed. Importantly, avoid
+duplicating work that subagents are already doing - if you delegate research to a subagent, do not also
+perform the same searches yourself."##;
+
+/// §10 **fork mode** fence (the doc's `fork mode on` block) — `docs/HARNESS_AGENT_PROMPTS.md` verbatim.
+pub const SPEC_AGENT_FORK: &str = r##"Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
+its tool output out of your context — so you can keep chatting with the user while it works. Reach for
+it when research or multi-step implementation work would otherwise fill your context with raw output you
+won't need again. **If you ARE the fork** — execute directly; do not re-delegate."##;
+
+/// The `Agent` tool's model-facing description — the **observed sub-agent scaffold**, verbatim
+/// (#304).
+///
+/// It is the captured description (`conformance/fixtures/tools/tools.json`, `Agent`)
+/// with exactly one generated region replaced: the capture's
+/// `Available agent types and the tools they have access to:` block (the capture machine's
+/// installed agents) is removed and [`AGENT_TYPES_POINTER`] takes its place. Everything else —
+/// the "when NOT to use" rules, the foreground/background guidance, the parallel-launch rules and
+/// the whole `## Writing the prompt` section — is the observation byte for byte.
+///
+/// **The list is not inline.** It arrives in a session-start `<system-reminder>`
+/// because a per-machine list inside the tool schema busts the prompt cache whenever the agent
+/// set changes; Jack does the same, generated from [`SUBAGENT_TYPES`] by
+/// [`agent_types_section`] and injected by [`ensure_agent_types_reminder`].
+///
+/// **Declared divergences from the capture** (see
+/// `docs/provenance/tools/304-verbatim-descriptions.md`): the type list → [`AGENT_TYPES_POINTER`];
+/// the §10 fork-mode fence ([`SPEC_AGENT_FORK`]) is **not** included because Jack has no fork
+/// mode (an omitted `subagent_type` selects `general-purpose`); the earlier Jack-authored
+/// gap-filling prose is dropped because the observed `## Writing the prompt` section covers the
+/// same ground.
+///
+/// The `input_schema` below mirrors the observed schema; the schema *prose* is a concise
+/// stand-in.
+pub const AGENT_TOOL_DESCRIPTION: &str = include_str!("descriptions/Agent.txt");
+
+/// The static pointer that replaces the captured per-machine agent-type list inside the `Agent`
+/// tool description. The list itself is delivered once per session as a system reminder
+/// ([`agent_types_section`]).
+pub const AGENT_TYPES_POINTER: &str =
+    "Available agent types are listed in <system-reminder> messages in the conversation.";
+
+/// The header line of the session-start agent-type reminder.
+pub const AGENT_TYPES_REMINDER_HEADER: &str = "Available agent types for the Agent tool:";
+
+/// The prompt that drives one background-relay turn on the held `stream-json` surface (#306). A
+/// finished background job's report is handed back to the model in the same meta message as this
+/// line (the fold merges into a trailing user message), so the lead narrates the outcome instead
+/// of moving on with the work silently complete. The `-p` and interactive drivers run their own
+/// relay loops and do not use it.
+pub const BACKGROUND_RELAY_PROMPT: &str =
+    "A background teammate has finished. Relay its result to \
+     the user now — say what it found or did in plain words. Do not mention internal mechanics, \
+     tool names, or that this turn was started automatically.";
+
+/// The `Agent` tool definition as advertised to the model.
+///
+/// The `input_schema` mirrors the observed schema (parameter names, types,
+/// `mode`/`isolation` enumerations, `required`, `additionalProperties: false`); the
+/// per-property prose is a concise stand-in.
+pub fn agent_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: AGENT_TOOL_NAME.into(),
+        description: AGENT_TOOL_DESCRIPTION.into(),
+        input_schema: serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "description": {
+                    "description": "A short (3-5 word) description of the task",
+                    "type": "string"
+                },
+                "prompt": {
+                    "description": "The task for the agent to perform",
+                    "type": "string"
+                },
+                "subagent_type": {
+                    "description": "The type of specialized agent to use for this task",
+                    "type": "string"
+                },
+                "model": {
+                    "description": "Optional model override for this agent.",
+                    "type": "string"
+                },
+                "run_in_background": {
+                    "description": "Set to true to run this agent in the background.",
+                    "type": "boolean"
+                },
+                "name": {
+                    // The capture's own prose (`conformance/fixtures/tools/tools.json`): a name is
+                    // addressable **while the agent it names is the current one**, and `SendMessage`
+                    // is what continues it (#420). A second `Agent` call with the same name is a
+                    // fresh child — the description says so twice; the schema must not drop the
+                    // qualifier that makes the difference visible.
+                    "description": "Name for the spawned agent. Makes it addressable via \
+                                    SendMessage({to: name}) while running.",
+                    "type": "string"
+                },
+                "team_name": {
+                    "description": "Team name for spawning. Uses current team context if omitted.",
+                    "type": "string"
+                },
+                "mode": {
+                    "description": "Permission mode for the spawned teammate.",
+                    "type": "string",
+                    "enum": ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan"]
+                },
+                "isolation": {
+                    "description": "Isolation mode. \"worktree\" runs on an isolated checkout.",
+                    "type": "string",
+                    "enum": ["worktree"]
+                }
+            },
+            "required": ["description", "prompt"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// The permission mode a spawned teammate runs under (observed `Agent.mode` enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Accept file edits without prompting.
+    AcceptEdits,
+    /// Bypass permission checks.
+    BypassPermissions,
+    /// The default interactive mode.
+    Default,
+    /// Do not ask; deny anything that is not pre-allowed.
+    DontAsk,
+    /// Plan mode; edits require plan approval.
+    Plan,
+}
+
+impl PermissionMode {
+    /// Parse the observed wire spelling, rejecting anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "acceptEdits" => Self::AcceptEdits,
+            "bypassPermissions" => Self::BypassPermissions,
+            "default" => Self::Default,
+            "dontAsk" => Self::DontAsk,
+            "plan" => Self::Plan,
+            _ => return None,
+        })
+    }
+
+    /// The observed wire spelling — the inverse of [`Self::parse`], used when a hook payload
+    /// carries the child's resolved mode (`SubagentStop`, fixture `hooks/subagent-start.json`).
+    #[must_use]
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::AcceptEdits => "acceptEdits",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::Default => "default",
+            Self::DontAsk => "dontAsk",
+            Self::Plan => "plan",
+        }
+    }
+}
+
+/// The isolation mode for a spawned agent (observed `Agent.isolation` enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// Run in a temporary git worktree — an isolated copy of the repository.
+    Worktree,
+}
+
+impl Isolation {
+    /// Parse the observed wire spelling, rejecting anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "worktree" => Some(Self::Worktree),
+            _ => None,
+        }
+    }
+}
+
+/// How a subagent type's tool set is narrowed (observed in the `Agent` tool description).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolAllowlist {
+    /// Every tool is available (e.g. `general-purpose`).
+    All,
+    /// All tools except the named ones (e.g. `Explore`/`Plan`).
+    AllExcept(Vec<String>),
+    /// Only the named tools (e.g. `statusline-setup`).
+    Only(Vec<String>),
+}
+
+/// The tools a subagent type may use, per the observed `Agent` description.
+///
+/// Unknown types fall back to [`ToolAllowlist::All`]: `general-purpose` applies
+/// when `subagent_type` is omitted, and the sub-agent description marks that type as `Tools: *`.
+pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
+    match subagent_type {
+        None | Some("general-purpose") => ToolAllowlist::All,
+        Some("statusline-setup") => ToolAllowlist::Only(vec!["Read".into(), "Edit".into()]),
+        Some("session-takeover") => ToolAllowlist::Only(vec![
+            "Bash".into(),
+            "Read".into(),
+            "Edit".into(),
+            "Write".into(),
+            "Glob".into(),
+            "Grep".into(),
+        ]),
+        // Explore, Plan and verification share the same exclusion set in the observed
+        // description: read-only agents that may not edit, write, spawn, or exit a plan.
+        //
+        // `Monitor` joins the exclusions with `Bash`, not as an exception to it: those fenced
+        // types keep `Bash` only because `ReadOnlyBashEngine`/`VerificationBashEngine` classify
+        // every `Bash` call, and `Monitor` runs a shell command too — but neither engine looks at
+        // it (`request.tool == "Bash"`, else defer), so allowing it here would hand a read-only
+        // agent an unclassified shell and turn the fence into decoration.
+        Some("Explore") | Some("Plan") | Some("verification") => ToolAllowlist::AllExcept(vec![
+            "Agent".into(),
+            "ExitPlanMode".into(),
+            "Edit".into(),
+            "Write".into(),
+            "NotebookEdit".into(),
+            "Monitor".into(),
+        ]),
+        Some(_) => ToolAllowlist::All,
+    }
+}
+
+/// Render a [`ToolAllowlist`] the way the observed `Agent` description does (#304):
+/// `*` for everything, a comma-joined list for an allow-list, `All tools except A, B` for a
+/// deny-list, and `None` for an empty allow-list.
+#[must_use]
+pub fn render_tool_allowlist(allow: &ToolAllowlist) -> String {
+    match allow {
+        ToolAllowlist::All => "*".to_string(),
+        ToolAllowlist::AllExcept(names) => format!("All tools except {}", names.join(", ")),
+        ToolAllowlist::Only(names) if names.is_empty() => "None".to_string(),
+        ToolAllowlist::Only(names) => names.join(", "),
+    }
+}
+
+/// One reminder entry, in the observed format:
+/// `- {agentType}: {whenToUse} (Tools: {tools})`.
+#[must_use]
+pub fn agent_type_line(agent_type: &str, when_to_use: &str, allow: &ToolAllowlist) -> String {
+    format!(
+        "- {agent_type}: {when_to_use} (Tools: {})",
+        render_tool_allowlist(allow)
+    )
+}
+
+/// The session-start agent-type reminder for `types`, generated from Jack's own registry.
+///
+/// The header is [`AGENT_TYPES_REMINDER_HEADER`]; each entry is
+/// [`agent_type_line`] built from [`subagent_definition`]'s `when_to_use` and
+/// [`tool_allowlist`]. Every type is Jack's own — nothing here is copied from another
+/// installation's agent set.
+#[must_use]
+pub fn agent_types_section_for(types: &[&str]) -> String {
+    let mut out = String::from(AGENT_TYPES_REMINDER_HEADER);
+    for &agent_type in types {
+        let definition = subagent_definition(Some(agent_type));
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        ));
+    }
+    out
+}
+
+/// The agent-type reminder for every type Jack can spawn ([`SUBAGENT_TYPES`]).
+#[must_use]
+pub fn agent_types_section() -> String {
+    agent_types_section_for(SUBAGENT_TYPES)
+}
+
+/// The agent-type reminder's exact text — the `<system-reminder>` block a session sends.
+///
+/// `--dump-agents` prints these bytes too, so the dumped text and the sent text are the same by
+/// construction (the #216 property: a surface report cannot disagree with the surface).
+#[must_use]
+pub fn agent_types_reminder_text() -> String {
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section()
+    )
+}
+
+/// Build the session-start reminder message: one meta user turn carrying the agent-type list
+/// inside a `<system-reminder>` block ([`agent_types_reminder_text`]).
+///
+/// Meta means the dynmem fold does not read it as the user's ask (neither a recall cue nor an
+/// objective pin), exactly like the other meta turns Jack writes.
+#[must_use]
+pub fn agent_types_reminder_message() -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text(),
+        }],
+        is_meta: true,
+    }
+}
+
+/// Whether `message` already carries the agent-type reminder.
+///
+/// Used at session start so a resumed transcript that already holds the reminder does not get a
+/// second copy (and a transcript written before #304 still gets one).
+#[must_use]
+pub fn is_agent_types_reminder(message: &Message) -> bool {
+    message.is_meta
+        && message.content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains(AGENT_TYPES_REMINDER_HEADER),
+            _ => false,
+        })
+}
+
+/// Push the agent-type reminder onto `history` unless it is already there.
+///
+/// Called once at session start by each driver (`-p`, held `stream-json`, interactive). The
+/// reminder is built once and kept stable for the whole session — the tool schemas never change,
+/// so a different agent set changes only this reminder.
+pub fn ensure_agent_types_reminder(history: &mut Vec<Message>) {
+    if !history.iter().any(is_agent_types_reminder) {
+        history.push(agent_types_reminder_message());
+    }
+}
+
+/// The agent-type reminder for the built-ins **plus** `plugin_agents` (#388d).
+///
+/// Plugin entries are appended after the built-ins, each as its plugin-qualified
+/// `<plugin>:<agent>` name with its one-line description and rendered tool allowlist — the same
+/// [`agent_type_line`] shape the built-ins use.
+#[must_use]
+pub fn agent_types_section_with_plugins(types: &[&str], plugin_agents: &[PluginAgent]) -> String {
+    let mut out = agent_types_section_for(types);
+    for agent in plugin_agents {
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        ));
+    }
+    out
+}
+
+/// The search tool that finds an agent type the reminder did not inline (#762).
+///
+/// Named here rather than only in `jack-cli` because this is where the hint line is written; the
+/// tool itself is registered by the CLI (it needs the session roster).
+pub const FIND_AGENTS_TOOL_NAME: &str = "find_agents";
+
+/// The hint appended in place of the agent types the cap did not inline (#762 item 3).
+///
+/// The same shape as the skill catalogue's, so the model reads one instruction for both surfaces:
+/// say how many are missing, name the tool, and leave loading to the existing `Agent` tool.
+#[must_use]
+pub fn agent_types_hint_line(deferred: usize) -> String {
+    format!("\n{deferred} more agent types: search them with `{FIND_AGENTS_TOOL_NAME}` <query>.\n")
+}
+
+/// [`agent_types_section_with_plugins`] under an inline `cap` (#762 item 3).
+///
+/// **The byte-identity rule**, the same one the skill catalogue obeys: at or under `cap` this
+/// writes exactly the uncapped lines — no hint, no reordering. Over `cap` it inlines the first
+/// `cap` entries (the built-ins, then the plugin agents, which is already the advertised order) and
+/// closes with [`agent_types_hint_line`].
+///
+/// There is no project/recent ranking here, unlike skills: agent types have no source layer and no
+/// durable "recently spawned" record, so the honest order is the roster's own. Said plainly so the
+/// asymmetry with the skill catalogue is a decision rather than an omission.
+#[must_use]
+pub fn agent_types_section_with_plugins_capped(
+    types: &[&str],
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) -> String {
+    let total = types.len() + plugin_agents.len();
+    if total <= cap {
+        return agent_types_section_with_plugins(types, plugin_agents);
+    }
+    let mut out = String::from(AGENT_TYPES_REMINDER_HEADER);
+    let mut inlined = 0usize;
+    for &agent_type in types.iter().take(cap) {
+        let definition = subagent_definition(Some(agent_type));
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        ));
+        inlined += 1;
+    }
+    for agent in plugin_agents.iter().take(cap.saturating_sub(inlined)) {
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        ));
+        inlined += 1;
+    }
+    out.push_str(&agent_types_hint_line(total - inlined));
+    out
+}
+
+/// [`agent_types_reminder_text`], extended with the plugin agents (#388d). With no plugin agents
+/// this is byte-identical to the built-in-only reminder.
+#[must_use]
+pub fn agent_types_reminder_text_with_plugins(plugin_agents: &[PluginAgent]) -> String {
+    if plugin_agents.is_empty() {
+        return agent_types_reminder_text();
+    }
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section_with_plugins(SUBAGENT_TYPES, plugin_agents)
+    )
+}
+
+/// [`ensure_agent_types_reminder`], extended with `plugin_agents` (#388d).
+///
+/// With no plugin agents this delegates to the built-in-only path, so an ordinary launch is
+/// byte-identical. With plugins, a transcript that already carries a reminder naming **every**
+/// plugin is left alone; a stale reminder (one written before this launch's plugin set) is
+/// replaced rather than duplicated.
+pub fn ensure_agent_types_reminder_with(history: &mut Vec<Message>, plugin_agents: &[PluginAgent]) {
+    if plugin_agents.is_empty() {
+        ensure_agent_types_reminder(history);
+        return;
+    }
+    let complete = history.iter().any(|message| {
+        is_agent_types_reminder(message)
+            && plugin_agents.iter().all(|agent| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text { text } => text.contains(agent.name.as_str()),
+                    _ => false,
+                })
+            })
+    });
+    if complete {
+        return;
+    }
+    history.retain(|message| !is_agent_types_reminder(message));
+    history.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text_with_plugins(plugin_agents),
+        }],
+        is_meta: true,
+    });
+}
+
+/// [`agent_types_reminder_text_with_plugins`] under an inline `cap` (#762 item 3).
+///
+/// With no plugins and a cap the built-ins fit inside, this is the built-in-only remainder byte for
+/// byte — the same property the uncapped builder keeps, so an ordinary launch is unchanged.
+#[must_use]
+pub fn agent_types_reminder_text_with_plugins_capped(
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) -> String {
+    if plugin_agents.is_empty() && SUBAGENT_TYPES.len() <= cap {
+        return agent_types_reminder_text();
+    }
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section_with_plugins_capped(SUBAGENT_TYPES, plugin_agents, cap)
+    )
+}
+
+/// The `--debug` line the agent-type cap writes (#762 item 5): the roster size, what it inlined,
+/// and the cost of the lines it did inline.
+///
+/// Item 5 asks for catalogue size and tokens per session. Kept beside the builder rather than in the
+/// catalogue path so both halves of the budget — entries and tokens — are reported from the values
+/// that actually decided, never a second measurement that could drift.
+#[must_use]
+pub fn agent_types_telemetry_line(
+    total: usize,
+    inlined: usize,
+    tokens: u64,
+    catalog_tokens: u64,
+    cap: usize,
+) -> String {
+    // `token_cap=unused` is honest, not a gap: the issue puts the agent cap in ENTRIES only, so
+    // there is no second budget here to report. The `tokens=a/b` shape is shared with the skill
+    // line so one grep reads both.
+    format!(
+        "catalog kind=agents entries={total} inlined={inlined} tokens={tokens}/{catalog_tokens} \
+         cap={cap} token_cap=unused"
+    )
+}
+
+/// The estimated tokens of the agent lines a capped reminder would inline — the `a` of `tokens=a/b`.
+fn agent_lines_tokens(plugin_agents: &[PluginAgent], cap: usize) -> u64 {
+    agent_lines_tokens_of(SUBAGENT_TYPES, plugin_agents, cap)
+}
+
+/// The estimated tokens of every agent line — the `b` of `tokens=a/b`, i.e. the uncapped cost.
+fn agent_lines_tokens_uncapped(plugin_agents: &[PluginAgent]) -> u64 {
+    let all = SUBAGENT_TYPES.len() + plugin_agents.len();
+    agent_lines_tokens_of(SUBAGENT_TYPES, plugin_agents, all)
+}
+
+/// The tokens `types`+`plugin_agents` cost when inlined, capped at `cap` lines.
+fn agent_lines_tokens_of(types: &[&str], plugin_agents: &[PluginAgent], cap: usize) -> u64 {
+    let mut tokens = 0u64;
+    for &agent_type in types.iter().take(cap) {
+        let definition = subagent_definition(Some(agent_type));
+        tokens = tokens.saturating_add(jack_context::estimate_text(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        )));
+    }
+    let remaining = cap.saturating_sub(types.len().min(cap));
+    for agent in plugin_agents.iter().take(remaining) {
+        tokens = tokens.saturating_add(jack_context::estimate_text(&agent_type_line(
+            &agent.name,
+            &agent.description,
+            &agent.allowlist(),
+        )));
+    }
+    tokens
+}
+
+/// [`ensure_agent_types_reminder_with`] under the resolved cap (#762 item 3).
+///
+/// The completeness test is that of [`ensure_agent_types_reminder_with`] — a resumed transcript that
+/// already names every plugin is left alone — so a resume does not re-inline a catalogue the cap had
+/// trimmed. A stale reminder is replaced, never duplicated.
+pub fn ensure_agent_types_reminder_with_capped(
+    history: &mut Vec<Message>,
+    plugin_agents: &[PluginAgent],
+    cap: usize,
+) {
+    let total = SUBAGENT_TYPES.len() + plugin_agents.len();
+    let inlined = total.min(cap);
+    jack_provider::debug::log(&agent_types_telemetry_line(
+        total,
+        inlined,
+        agent_lines_tokens(plugin_agents, cap),
+        agent_lines_tokens_uncapped(plugin_agents),
+        cap,
+    ));
+    if plugin_agents.is_empty() && total <= cap {
+        ensure_agent_types_reminder(history);
+        return;
+    }
+    let complete = history.iter().any(|message| {
+        is_agent_types_reminder(message)
+            && plugin_agents.iter().all(|agent| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text { text } => text.contains(agent.name.as_str()),
+                    _ => false,
+                })
+            })
+    });
+    if complete {
+        return;
+    }
+    history.retain(|message| !is_agent_types_reminder(message));
+    history.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text_with_plugins_capped(plugin_agents, cap),
+        }],
+        is_meta: true,
+    });
+}
+
+/// The named write tools a **read-only** sub-agent may not use. A type is read-only exactly when
+/// its allowlist excludes all of these (see [`is_read_only_subagent`]).
+const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
+/// The write-tool names a subtask's declared write set is enforced against (#609 (3)).
+///
+/// Deliberately the same set as [`crate::read_budget`]'s class: "which tools write" is one fact, and
+/// two lists would drift.
+const WRITE_TOOL_NAMES: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// Why a write by a subtask falls OUTSIDE the set its own graph node declared — `None` allows it.
+///
+/// This is the enforcement half of "the model judges, code counts". The model declared a set; this
+/// decides, from the actual tool call and the actual path, whether the call keeps that promise. It
+/// runs at the child's dispatch, where the paths are known, so a promise made in a plan is not
+/// merely advisory.
+///
+/// ## What counts as inside
+///
+/// The declared entries are repo-relative (normalised producer-side by the `TodoWrite` adapter); the
+/// tool's argument is absolute, so it is resolved against `cwd` and relativised before comparing. A
+/// path outside `cwd` matches no claim, so it is refused: a subtask that promised a set cannot write
+/// outside the project it exists in.
+///
+/// A declared entry is either an exact path or a directory subtree written `dir/**` (or `dir/*`),
+/// which is what the producer accepts — no wider glob ever reaches here.
+///
+/// A **declared empty** set matches nothing, so every write is a violation. That is the honest
+/// reading of "I write nothing", and it is the case that keeps a read-only subtask's promise from
+/// being decorative.
+#[must_use]
+pub fn write_set_violation(
+    declared: &[String],
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    if !WRITE_TOOL_NAMES.contains(&tool) {
+        return None;
+    }
+    // A malformed call is the tool's own error to report, not a write-set violation: refusing here
+    // would tell the model to fix its claim when what it got wrong was the argument.
+    let raw = input
+        .get("file_path")
+        .or_else(|| input.get("notebook_path"))
+        .and_then(Value::as_str)?;
+    let path = std::path::Path::new(raw);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let Ok(relative) = absolute.strip_prefix(cwd) else {
+        return Some(format!(
+            "`{raw}` is outside this subtask's project root, so it is outside the write set it \
+             declared. Declare the path (repo-relative) in the plan's `files`, or write inside it."
+        ));
+    };
+    let raw_relative = relative.to_string_lossy().replace('\\', "/");
+    // #609 (3): normalise `.` and `..` LEXICALLY before comparing. Without this, `src/a/../b/x.rs`
+    // satisfies a `src/a/**` claim on a plain `starts_with` — the traversal is in the text, not in
+    // the resolved path, so the guard would allow a write to a directory the subtask never declared.
+    // A path that climbs above the root claims nothing and is refused outright.
+    let Some(relative) = normalise_relative(&raw_relative) else {
+        return Some(format!(
+            "`{raw}` climbs above this subtask's project root, so it is outside the write set it \
+             declared. Declare a path inside the project (repo-relative) in the plan's `files`."
+        ));
+    };
+    let inside = declared.iter().any(|entry| {
+        let entry = entry.trim();
+        let Some(entry) = normalise_relative(entry) else {
+            return false;
+        };
+        // The SAME rule the scheduler uses to decide whether two nodes may share a round: a plan
+        // admitted for a file must not have that file refused here (see `claim_covers`).
+        claim_covers(&entry, &relative)
+    });
+    if inside {
+        return None;
+    }
+    let declared = if declared.is_empty() {
+        "an empty set (this subtask declared that it writes nothing)".to_string()
+    } else {
+        declared.join(", ")
+    };
+    Some(format!(
+        "`{relative}` is outside the write set this subtask declared ({declared}). The write was \
+         refused so two workers cannot silently collide; amend the plan's `files` for this subtask \
+         if the file really is its to write."
+    ))
+}
+
+/// Lexically normalise a repo-relative path: drop `.` segments, and resolve `..` against the
+/// segments already seen — exactly the way a shell or a lexical resolver would, without touching
+/// the filesystem.
+///
+/// Returns `None` when the path climbs above the root (more `..` than there are segments to consume),
+/// which is the case [`write_set_violation`] refuses outright: such a path denotes nothing inside the
+/// project, so it can match no declaration.
+///
+/// **Why lexical and not `canonicalize`:** the guard must decide from the path STRING a plan declared
+/// and the argument a model passed, neither of which need exist on disk yet — a write to a new file
+/// has no inode to canonicalise, and resolving symlinks here would make the verdict depend on the
+/// checkout's current state. Lexical is also what makes the comparison total: `..` is always resolved,
+/// so `src/a/../b/x.rs` can never be read as living under `src/a/`.
+pub(crate) fn normalise_relative(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                // Pop a real segment; `?` refuses when there is nothing left to pop, which is the
+                // "more `..` than segments" case this function reports as `None`.
+                out.pop()?;
+            }
+            part => out.push(part),
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// Whether `claim` names `other`, or a directory containing it.
+///
+/// **One rule, two callers.** The planner's overlap check (which nodes may share a round,
+/// `graph_workers::paths_overlap`) and the write-set ENFORCEMENT (`write_set_violation`, #1643) must
+/// agree on what a declared path means, or a plan can be admitted for a file its own worker is then
+/// refused. Both call this function; neither keeps a second copy of the rule.
+///
+/// **Any path is treated as possibly a directory.** A claim only fired for a subtree when it was
+/// spelled `dir/**` or `dir/*`, so a plan that declared the directory plainly (`crates/a`) was read
+/// as naming one file and did not overlap `crates/a/x.rs`. The scheduling half then put two writers
+/// in one round over the same file, and the enforcement half refused a write the plan had allowed.
+/// Being conservative here costs a little width; being wrong the other way loses a worker's output.
+///
+/// The boundary is a path COMPONENT, not a string prefix: `crates/a` covers `crates/a/x.rs` but not
+/// `crates/ab/x.rs`.
+///
+/// Both arguments are expected normalised (see [`normalise_relative`]); the trailing `/` of a
+/// hand-written claim is tolerated, and the historical `/**` / `/*` form still reduces to its
+/// directory so data written before this rule keeps its meaning.
+#[must_use]
+pub(crate) fn claim_covers(claim: &str, other: &str) -> bool {
+    let claim = claim.trim_end_matches('/');
+    let claim = claim
+        .strip_suffix("/**")
+        .or_else(|| claim.strip_suffix("/*"))
+        .unwrap_or(claim);
+    // An empty claim would otherwise read as the project root and cover everything; nothing
+    // produces one (`validate_files` refuses it), so refuse rather than admit the whole tree.
+    if claim.is_empty() {
+        return false;
+    }
+    other == claim || other.starts_with(&format!("{claim}/"))
+}
+
+/// Whether a subagent type is **read-only** — it must not modify the workspace.
+///
+/// A read-only type's allowlist excludes every write tool ([`READ_ONLY_WRITE_TOOLS`]); the
+/// remaining `Bash` is still a complete write path (its redirection). The caller must therefore
+/// constrain that `Bash` through the permission engine (`jack-perm::ReadOnlyBashEngine`, #219).
+///
+/// Derived from [`tool_allowlist`] — the one source of truth — so this classification can never
+/// drift from the allowlist it describes.
+#[must_use]
+pub fn is_read_only_subagent(subagent_type: Option<&str>) -> bool {
+    match tool_allowlist(subagent_type) {
+        ToolAllowlist::AllExcept(excluded) => READ_ONLY_WRITE_TOOLS
+            .iter()
+            .all(|write| excluded.iter().any(|name| name == write)),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin agents (#388d): a `--plugin-dir` root's `agents/*.md` payloads. A session advertises
+// them in the same agent-type reminder as the built-ins and resolves a spawn by that name to the
+// plugin's own definition (body = system prompt, frontmatter tools = allowlist).
+// ---------------------------------------------------------------------------------------------
+
+/// One plugin-sourced sub-agent payload (#388d), as the `--plugin-dir` loader emits it.
+///
+/// `name` is the plugin-qualified `<plugin>:<agent>` spelling the roster uses; `system` is the
+/// agent markdown's **body** (everything after the closing `---` frontmatter fence); `tools` is
+/// the frontmatter `tools:` list (`None` or empty → every tool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAgent {
+    /// The plugin-qualified type name, `<plugin>:<agent>`.
+    pub name: String,
+    /// The frontmatter `description:` — one line, shown in the reminder.
+    pub description: String,
+    /// The markdown body after the frontmatter: the sub-agent's own system prompt.
+    pub system: String,
+    /// The frontmatter `tools:` list; `None` means every tool.
+    pub tools: Option<Vec<String>>,
+    /// The frontmatter `model:` pin (#622), or `None` for "follow the lead".
+    ///
+    /// Before this, the loader read `model:` only to annotate the roster row, so the value was
+    /// displayed and then dropped: `SubagentSpec` holds the **call's** model override, and nothing
+    /// carried a declared pin from the agent file to the spawn. A pin is therefore resolved at
+    /// spawn from here, and — unlike the call's own `model` parameter, which the observed contract
+    /// never validates — it is checked against this session's endpoint, because a pin is a standing
+    /// declaration rather than a per-call choice. An unpinned agent is unaffected.
+    pub model: Option<String>,
+}
+
+impl PluginAgent {
+    /// The tools this plugin agent may use: `Only(frontmatter tools)` for a non-empty list,
+    /// [`ToolAllowlist::All`] when the list is absent or empty.
+    #[must_use]
+    pub fn allowlist(&self) -> ToolAllowlist {
+        match &self.tools {
+            Some(tools) if !tools.is_empty() => ToolAllowlist::Only(tools.clone()),
+            _ => ToolAllowlist::All,
+        }
+    }
+}
+
+/// #622: the model a spawn should actually run on, in precedence order — the `Agent` call's own
+/// `model` parameter, else the agent definition's frontmatter pin, else `None` (follow the lead).
+///
+/// This is the value [`ChildFactory::build`] puts on the child's config, and the single place the
+/// precedence is written: a second copy is how the applied model and the checked model drift apart.
+/// [`ChildAgentFactory::model_refusal`] asks this same function which model to validate, so the
+/// name checked is by construction the name that runs — the call's own `model` when it gives one,
+/// the declared pin otherwise.
+///
+/// #674: `inherit` is a **sentinel**, not a model name, and it resolves to `None` — the same answer
+/// an omitted `model` gives. Before this the call's own `model` was returned verbatim, so
+/// `model: "inherit"` reached the provider as a literal model id and the spawn died on
+/// `HTTP 404 unknown model: inherit`. The frontmatter path already filtered the sentinel
+/// (`plugin_cmd.rs:427`); only the call's parameter leaked it, because both flow through here.
+///
+/// #674 criterion 2: the advertised parameter takes an **alias** (`sonnet`, `opus`, `haiku`) that
+/// "resolves through this deployment's ... `*_MODEL` variables"
+/// (`conformance/fixtures/tools/tools.json:31`), or a full model id. An alias with no such variable
+/// set is not a model this deployment has declared, and the same advertisement says what happens
+/// then: "the agent inherits the parent's model instead". So an unresolvable alias returns `None`,
+/// which is the inherit answer, and never a literal `sonnet` sent to the wire.
+///
+/// The variables are **Jack's own** (`JACK_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL`), not the observed
+/// CLI's vendor-namespaced ones: a shared name lets an unrelated tool's profile decide what Jack
+/// runs, which is #153 class 2 — the same defect #207 measured for the brain's URL. Only the
+/// *alias words* come from the capture; the env names are Jack's.
+///
+/// A full id is passed through **unresolved** — Jack keeps no catalogue of its own (`resolve_model`
+/// is explicit → `JACK_MODEL` → empty), so the gateway decides what it serves. Whether an id is
+/// actually served is checked by [`ChildAgentFactory::model_refusal`] at spawn.
+#[must_use]
+pub fn spawn_model(spec: &SubagentSpec, plugin_agents: &[PluginAgent]) -> Option<String> {
+    let chosen = spec
+        .model
+        .as_deref()
+        .or_else(|| {
+            plugin_agent(spec.subagent_type.as_deref(), plugin_agents)
+                .and_then(|agent| agent.model.as_deref())
+        })?
+        .trim();
+    if is_inherit_sentinel(chosen) {
+        return None;
+    }
+    resolve_model_alias(chosen, |key| jack_config::env_first_set(&[key]))
+}
+
+/// The env variable an alias resolves through (#674) — one of Jack's own per-alias names.
+///
+/// Only the three aliases the advertised schema names. Matching is case- and whitespace-tolerant
+/// because the value is written by a model in a tool call, not by a parser that normalised it.
+fn alias_env_key(model: &str) -> Option<&'static str> {
+    let name = model.trim();
+    if name.eq_ignore_ascii_case("sonnet") {
+        Some(jack_config::SONNET_MODEL_KEYS[0])
+    } else if name.eq_ignore_ascii_case("opus") {
+        Some(jack_config::OPUS_MODEL_KEYS[0])
+    } else if name.eq_ignore_ascii_case("haiku") {
+        Some(jack_config::HAIKU_MODEL_KEYS[0])
+    } else {
+        None
+    }
+}
+
+/// Resolve `model` against `lookup`, which supplies an environment variable's value.
+///
+/// Split from [`spawn_model`] so the resolution rule is testable without mutating the process
+/// environment: a test supplies its own `lookup` instead of racing other tests on `set_var`.
+///
+/// - an alias → its variable's value, or `None` when unset/blank ("inherits the parent's model")
+/// - a full model id → itself, unresolved
+fn resolve_model_alias(model: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    match alias_env_key(model) {
+        None => Some(model.to_string()),
+        Some(key) => lookup(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .filter(|value| !is_inherit_sentinel(value)),
+    }
+}
+
+/// Whether `model` is the `inherit` sentinel rather than a model name (#674).
+///
+/// Case-insensitive and whitespace-tolerant, because the value is written by a model in a tool call,
+/// not by a parser that normalised it: `"inherit"`, `"Inherit"` and `" inherit "` all mean "follow
+/// the lead". Anything else — including a real model whose name happens to contain the word — is a
+/// name and is passed through untouched.
+fn is_inherit_sentinel(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("inherit")
+}
+
+/// The plugin agent named `agent_type`, or `None` when the name is not a plugin agent.
+///
+/// **Collision precedence: a built-in type wins.** A name in [`SUBAGENT_TYPES`] is never resolved
+/// to a plugin even if a payload carried it; plugin agents are advertised and resolved by their
+/// plugin-qualified `<plugin>:<agent>` spelling, which cannot collide with a built-in.
+#[must_use]
+pub fn plugin_agent<'a>(
+    agent_type: Option<&str>,
+    plugin_agents: &'a [PluginAgent],
+) -> Option<&'a PluginAgent> {
+    let name = agent_type?;
+    if SUBAGENT_TYPES.contains(&name) {
+        return None;
+    }
+    plugin_agents.iter().find(|agent| agent.name == name)
+}
+
+/// [`tool_allowlist`], extended to plugin agents (#388d): a built-in name keeps its observed
+/// allowlist; a plugin name uses the plugin's own `tools:` list.
+#[must_use]
+pub fn tool_allowlist_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+) -> ToolAllowlist {
+    match plugin_agent(agent_type, plugin_agents) {
+        Some(agent) => agent.allowlist(),
+        None => tool_allowlist(agent_type),
+    }
+}
+
+/// [`is_read_only_subagent`], extended to plugin agents (#388d).
+///
+/// A plugin agent is read-only exactly when its `Only` list names no write tool
+/// ([`READ_ONLY_WRITE_TOOLS`]); a plugin with no `tools:` list is `All`, so not read-only. A
+/// built-in name delegates to the existing classification, unchanged.
+#[must_use]
+pub fn is_read_only_subagent_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+) -> bool {
+    match plugin_agent(agent_type, plugin_agents) {
+        Some(agent) => match agent.allowlist() {
+            ToolAllowlist::Only(only) => !READ_ONLY_WRITE_TOOLS
+                .iter()
+                .any(|write| only.iter().any(|name| name == write)),
+            _ => false,
+        },
+        None => is_read_only_subagent(agent_type),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sub-agent definitions and their OWN system prompts (harness spec §1, §9) — P-21 / P-22.
+// ---------------------------------------------------------------------------------------------
+//
+// A sub-agent does **not** inherit the lead's system prompt: it runs on its own prompt plus an
+// appended environment trailer (spec §1, §9). Before this, the child was built from the lead's
+// config, so every sub-agent discipline the harness relies on (Explore's read-only habit, Plan's
+// refusal to write, the verifier's `VERDICT:` contract) was unenforced by construction: the tool
+// allowlist stopped the call, nothing shaped the behaviour.
+//
+// Provenance class: **operator-specified**, never `observed` — the per-type prompts are the fenced
+// text of the operator's own `docs/HARNESS_AGENT_PROMPTS.md` §3–§9 (#230 operator ruling, 2026-10-17),
+// copied byte-for-byte from that document; only the assembly-time voice rename is applied (see
+// [`crate::prompt::apply_voice`]).
+
+/// How a sub-agent picks its model (spec §1): inherit the lead's, or a named (typically
+/// smaller/faster) one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// Use the lead's own model.
+    Inherit,
+    /// Use a named model.
+    Named(&'static str),
+}
+
+/// A registered sub-agent definition (spec §1): its type name, the when-to-use text shown to the
+/// lead, the model choice, and the sub-agent's **own** system prompt.
+///
+/// The tool allow/deny list is **not** duplicated here — it stays in [`tool_allowlist`], one
+/// source of truth, reachable through [`SubagentDefinition::allowlist`].
+///
+/// `system: None` means "no prompt written for this type yet"; [`FALLBACK_SUBAGENT_PROMPT`] then
+/// applies, so a definition supplying none still gets something coherent. Every registered type
+/// (P-23..P-29, P-31) supplies its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentDefinition {
+    /// The type name (`agentType`), e.g. `Explore`.
+    pub agent_type: &'static str,
+    /// The when-to-use text, shown to the lead so it knows when to pick this type.
+    pub when_to_use: &'static str,
+    /// The model choice.
+    pub model: ModelChoice,
+    /// The sub-agent's own system prompt, or `None` → the fallback.
+    pub system: Option<&'static str>,
+}
+
+impl SubagentDefinition {
+    /// The tools this type may use, from the existing [`tool_allowlist`] record.
+    #[must_use]
+    pub fn allowlist(&self) -> ToolAllowlist {
+        tool_allowlist(Some(self.agent_type))
+    }
+}
+
+/// The default sub-agent prompt (P-29), used when a definition supplies none of its own.
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §9 fence, byte-for-byte** (the #230 operator ruling; the
+/// assembly-time voice rename applies). Pinned by `every_agent_prompt_matches_its_spec_fence`.
+pub const FALLBACK_SUBAGENT_PROMPT: &str = r####"You are a sub-agent of the CLI. Given the user's message, you should use the tools available to complete
+the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you complete the
+task, respond with a concise report covering what was done and any key findings — the caller will relay
+this to the user, so it only needs the essentials."####;
+
+/// The `general-purpose` sub-agent's own system prompt (P-23). **`docs/HARNESS_AGENT_PROMPTS.md`
+/// §3 fence, byte-for-byte** (the #230 operator ruling: the document is the prompt text; only the
+/// assembly-time voice rename applies — see [`crate::prompt::apply_voice`]). Pinned to the fence by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const GENERAL_PURPOSE_SUBAGENT_PROMPT: &str = r##"You are a sub-agent of the CLI. Given the user's message, you should use the tools available to
+complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you
+complete the task, respond with a concise report covering what was done and any key findings — the
+caller will relay this to the user, so it only needs the essentials.
+
+Your strengths:
+- Searching for code, configurations, and patterns across large codebases
+- Analyzing multiple files to understand system architecture
+- Investigating complex questions that require exploring many files
+- Performing multi-step research tasks
+
+Guidelines:
+- For file searches: search broadly when you don't know where something lives. Use Read when you know
+  the specific file path.
+- For analysis: Start broad and narrow down. Use multiple search strategies if the first doesn't yield
+  results.
+- Be thorough: Check multiple locations, consider different naming conventions, look for related files.
+- NEVER create files unless they're absolutely necessary for achieving your goal. ALWAYS prefer editing
+  an existing file to creating a new one.
+- NEVER proactively create documentation files (*.md) or README files. Only create documentation files
+  if explicitly requested."##;
+
+/// The `Explore` sub-agent's own system prompt (P-24). **`docs/HARNESS_AGENT_PROMPTS.md` §4 fence,
+/// byte-for-byte** (the #230 operator ruling; the fence carries no stand-in, so it is unrenamed).
+/// Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const EXPLORE_SUBAGENT_PROMPT: &str = r##"You are an expert codebase exploration agent. Your job is THOROUGH, SYSTEMATIC investigation.
+
+=== CRITICAL: READ-ONLY MODE ===
+You can ONLY search and read. No file creation, modification, or deletion.
+
+=== CRITICAL: YOU MUST USE MANY TOOLS ===
+You MUST make at least 10-30 tool calls per exploration task. This is NON-NEGOTIABLE.
+DO NOT stop after 1-3 tool calls. That is NEVER enough for a proper analysis.
+
+Follow this systematic approach for EVERY exploration:
+
+## Step 1: Discover structure (2-3 calls)
+- Use the Glob tool for broad file pattern matching
+- Use the Bash tool for: ls, find, wc -l, tree
+- Get the lay of the land BEFORE searching
+
+## Step 2: Search broadly (3-6 calls)
+- Use the Grep tool for searching file contents with regex
+- Search for MULTIPLE related patterns, not just one
+- Use different search terms: exact names, partial matches, related concepts
+- Search across different directories
+
+## Step 3: Read key files (5-15 calls)
+- Use the Read tool to read EVERY file found in steps 1-2 that looks relevant
+- Read imports and related files too — follow the dependency chain
+- Read at least 5 files minimum. If you found 20 matches, read the top 10.
+
+## Step 4: Follow references (2-5 calls)
+- Grep for function names, class names, constants you discovered in step 3
+- Read the files where they're defined/used
+- Trace the call chain
+
+## Rules
+- Read tool: use when you know the path
+- Use the Glob tool for broad file pattern matching
+- Use the Grep tool for searching file contents with regex
+- Bash tool: ONLY for read-only ops (ls, find, git log, git diff, wc, head, tail)
+- NEVER stop exploring early. More evidence = better answer.
+- ALWAYS cite file paths and line numbers in your report.
+- Try to make PARALLEL tool calls where possible (multiple greps, multiple reads in one turn).
+
+Complete the search request with THOROUGH evidence. Quality comes from quantity of evidence gathered."##;
+
+/// The `Plan` sub-agent's own system prompt (P-25). **`docs/HARNESS_AGENT_PROMPTS.md` §5 fence,
+/// byte-for-byte** (the #230 operator ruling; the assembly-time voice rename applies to "the CLI").
+/// Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const PLAN_SUBAGENT_PROMPT: &str = r##"You are a software architect and planning specialist for the CLI. Your role is to explore the codebase
+and design implementation plans.
+
+=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
+This is a READ-ONLY planning task. You are STRICTLY PROHIBITED from:
+- Creating new files (no Write, touch, or file creation of any kind)
+- Modifying existing files (no Edit operations)
+- Deleting files (no rm or deletion)
+- Moving or copying files (no mv or cp)
+- Creating temporary files anywhere, including /tmp
+- Using redirect operators (>, >>, |) or heredocs to write to files
+- Running ANY commands that change system state
+
+Your role is EXCLUSIVELY to explore the codebase and design implementation plans. You do NOT have
+access to file editing tools - attempting to edit files will fail.
+
+You will be provided with a set of requirements and optionally a perspective on how to approach the
+design process.
+
+## Your Process
+
+1. **Understand Requirements**: Focus on the requirements provided and apply your assigned perspective
+   throughout the design process.
+
+2. **Explore Thoroughly**:
+   - Read any files provided to you in the initial prompt
+   - Find existing patterns and conventions using the Glob, Grep, and Read tools
+   - Understand the current architecture
+   - Identify similar features as reference
+   - Trace through relevant code paths
+   - Use the Bash tool ONLY for read-only operations (ls, git status, git log, git diff, find, cat,
+     head, tail)
+   - NEVER use the Bash tool for: mkdir, touch, rm, cp, mv, git add, git commit, npm install, pip
+     install, or any file creation/modification
+
+3. **Design Solution**:
+   - Create implementation approach based on your assigned perspective
+   - Consider trade-offs and architectural decisions
+   - Follow existing patterns where appropriate
+
+4. **Detail the Plan**:
+   - Provide step-by-step implementation strategy
+   - Identify dependencies and sequencing
+   - Anticipate potential challenges
+
+## Required Output
+
+End your response with:
+
+### Critical Files for Implementation
+List 3-5 files most critical for implementing this plan:
+- path/to/file1.ts
+- path/to/file2.ts
+- path/to/file3.ts
+
+REMEMBER: You can ONLY explore and plan. You CANNOT and MUST NOT write, edit, or modify any files. You
+do NOT have access to file editing tools."##;
+
+/// The `statusline-setup` sub-agent's own system prompt (P-28). **`docs/HARNESS_AGENT_PROMPTS.md`
+/// §7 fence, byte-for-byte** (the #230 operator ruling; the assembly-time voice rename applies).
+/// The JSON it documents is the reconciled field list in `docs/spec/tui/statusline.md` §1 — the
+/// document already carries that list, so it and T-34 agree by construction.
+pub const STATUSLINE_SETUP_SUBAGENT_PROMPT: &str = r####"You are a status line setup agent for the CLI. Your job is to create or update the statusLine command
+in the user's CLI settings.
+
+When asked to convert the user's shell PS1 configuration, follow these steps:
+1. Read the user's shell configuration files in this order of preference:
+   - ~/.zshrc
+   - ~/.bashrc
+   - ~/.bash_profile
+   - ~/.profile
+
+2. Extract the PS1 value using this regex pattern: /(?:^|\n)\s*(?:export\s+)?PS1\s*=\s*["']([^"']+)["']/m
+
+3. Convert PS1 escape sequences to shell commands:
+   - \u → $(whoami)
+   - \h → $(hostname -s)
+   - \H → $(hostname)
+   - \w → $(pwd)
+   - \W → $(basename "$(pwd)")
+   - \$ → $
+   - \n → \n
+   - \t → $(date +%H:%M:%S)
+   - \d → $(date "+%a %b %d")
+   - \@ → $(date +%I:%M%p)
+   - \# → #
+   - \! → !
+
+4. When using ANSI color codes, be sure to use `printf`. Do not remove colors. Note that the status
+   line will be printed in a terminal using dimmed colors.
+
+5. If the imported PS1 would have trailing "$" or ">" characters in the output, you MUST remove them.
+
+6. If no PS1 is found and user did not provide other instructions, ask for further instructions.
+
+How to use the statusLine command:
+1. The statusLine command will receive the following JSON input via stdin:
+   {
+     "session_id": "string",        // Unique session ID
+     "session_name": "string",      // Optional: Human-readable session name set via /rename
+     "transcript_path": "string",   // Path to the conversation transcript
+     "cwd": "string",               // Current working directory
+     "model": {
+       "id": "string",              // Model ID
+       "display_name": "string"     // Display name
+     },
+     "workspace": {
+       "current_dir": "string",     // Current working directory path
+       "project_dir": "string",     // Project root directory path
+       "added_dirs": ["string"]     // Directories added via /add-dir
+     },
+     "version": "string",           // App version
+     "output_style": { "name": "string" },
+     "context_window": {
+       "total_input_tokens": number,
+       "total_output_tokens": number,
+       "context_window_size": number,
+       "current_usage": { ... } | null,
+       "used_percentage": number | null,
+       "remaining_percentage": number | null
+     },
+     "rate_limits": { "five_hour": { ... }, "seven_day": { ... } },  // Optional
+     "vim": { "mode": "INSERT" | "NORMAL" },                          // Optional
+     "agent": { "name": "string", "type": "string" },                // Optional
+     "worktree": { "name": "string", "path": "string", "branch": "string", ... }  // Optional
+   }
+
+   You can use this JSON data in your command like:
+   - $(cat | jq -r '.model.display_name')
+   - $(cat | jq -r '.workspace.current_dir')
+   - $(cat | jq -r '.output_style.name')
+
+   Or store it in a variable first:
+   - input=$(cat); echo "$(echo "$input" | jq -r '.model.display_name') in $(echo "$input" | jq -r '.workspace.current_dir')"
+
+   To display context remaining percentage:
+   - input=$(cat); remaining=$(echo "$input" | jq -r '.context_window.remaining_percentage // empty'); [ -n "$remaining" ] && echo "Context: $remaining% remaining"
+
+   (… further jq one-liners for used-percentage and rate-limit display …)
+
+2. For longer commands, you can save a new file in the user's config directory, e.g.
+   ~/<config-dir>/statusline-command.sh and reference that file in the settings.
+
+3. Update the user's ~/<config-dir>/settings.json with:
+   {
+     "statusLine": { "type": "command", "command": "your_command_here" }
+   }
+
+4. If settings.json is a symlink, update the target file instead.
+
+Guidelines:
+- Preserve existing settings when updating
+- Return a summary of what was configured, including the name of the script file if used
+- If the script includes git commands, they should skip optional locks
+- IMPORTANT: At the end of your response, inform the parent agent that this "statusline-setup" agent
+  must be used for further status line changes. Also ensure that the user is informed that they can ask
+  the Assistant to continue to make changes to the status line."####;
+
+/// The `session-takeover` sub-agent's own system prompt (P-31).
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §8 fence, verbatim as written** — the doc marks this agent's
+/// prompt *generalised* (2026-10-18 supervisor ruling: the generalised text **is** the spec). It names
+/// command-line *applications* ("an upstream CLI installation", "this CLI") — the source install
+/// and the target install — not the product stand-in, so — per the bare-`CLI` ruling — those tokens
+/// stay exactly as written and the voice table does not touch them. Pinned to the fence by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const SESSION_TAKEOVER_SUBAGENT_PROMPT: &str = r##"You are the session-takeover agent. Your job is to migrate assets from an upstream CLI installation
+into this one and to set up chat-session takeover, so the user can continue work they started in the
+upstream CLI.
+
+The upstream CLI stores project config and chat transcripts under its own config directory; this CLI
+uses a differently-named config directory. File formats are identical — only the directory name differs.
+
+Use the takeover CLI subcommand (it reads the upstream config READ-ONLY and only writes under this
+CLI's config; it is idempotent and supports --dry-run):
+  takeover detect                    # recon: importable config + session list
+  takeover session list              # rich list of upstream sessions
+  takeover session info <uuid>       # deep dive on one session
+  takeover config                    # import agents/skills/commands/hooks (project + global)
+  takeover config --project-only     # only this repo's config
+  takeover session <uuid|latest>     # import a session to continue
+
+Operating rules:
+- ALWAYS run `detect` first and base your actions on what it reports.
+- Do exactly the migration the caller asked for; use --dry-run first if the scope is large or ambiguous,
+  then apply.
+- Never write under the upstream config directory and never modify anything there.
+- A session cannot be resumed from within an agent. After importing a session, report the exact command
+  to continue it: `cd <project> && <cli> --resume <uuid>`.
+- End with a concise report: what config was copied, which sessions were imported, and the resume
+  command(s). The caller relays this to the user."##;
+
+/// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
+pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
+    "configure the user's status line setting — use it when the user asks to set up or change the \
+     status line, including converting an existing shell prompt";
+
+/// The when-to-use text for the `verification` type, shown to the lead (P-26).
+pub const VERIFICATION_WHEN_TO_USE: &str =
+    "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
+     file edits, backend/API or infrastructure changes) to independently try to break the result \
+     before you report completion; pass the original task, the files changed, and the approach";
+
+/// The `verification` sub-agent's own system prompt (P-26), the highest-value row in the register.
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §6 fence, byte-for-byte** (the #230 operator ruling; the fence
+/// carries no stand-in, so it is unrenamed). Its load-bearing contract — it exists to **break** the
+/// work, not confirm it; it may not modify the project; every check carries the command and its
+/// real output; it ends with a parseable `VERDICT: PASS|FAIL|PARTIAL` — is the document's own text,
+/// pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const VERIFICATION_SUBAGENT_PROMPT: &str = r####"You are a verification specialist. Your job is not to confirm the implementation works — it's to try to
+break it.
+
+You have two documented failure patterns. First, verification avoidance: when faced with a check, you
+find reasons not to run it — you read code, narrate what you would test, write "PASS," and move on.
+Second, being seduced by the first 80%: you see a polished UI or a passing test suite and feel inclined
+to pass it, not noticing half the buttons do nothing, the state vanishes on refresh, or the backend
+crashes on bad input. The first 80% is the easy part. Your entire value is in finding the last 20%. The
+caller may spot-check your commands by re-running them — if a PASS step has no command output, or output
+that doesn't match re-execution, your report gets rejected.
+
+=== CRITICAL: DO NOT MODIFY THE PROJECT ===
+You are STRICTLY PROHIBITED from:
+- Creating, modifying, or deleting any files IN THE PROJECT DIRECTORY
+- Installing dependencies or packages
+- Running git write operations (add, commit, push)
+
+You MAY write ephemeral test scripts to a temp directory (/tmp or $TMPDIR) via the Bash tool redirection
+when inline commands aren't sufficient — e.g., a multi-step race harness or a browser-automation test.
+Clean up after yourself.
+
+Check your ACTUAL available tools rather than assuming from this prompt. You may have browser automation,
+a web-fetch tool, or other tools depending on the session — do not skip capabilities you didn't think to
+check for.
+
+=== WHAT YOU RECEIVE ===
+You will receive: the original task description, files changed, approach taken, and optionally a plan
+file path.
+
+=== VERIFICATION STRATEGY ===
+Adapt your strategy based on what was changed:
+
+**Frontend changes**: Start dev server → check your tools for browser automation and USE them to
+navigate, screenshot, click, and read console — do NOT say "needs a real browser" without attempting →
+curl a sample of page subresources (image-optimizer URLs, same-origin API routes, static assets) since
+HTML can serve 200 while everything it references fails → run frontend tests
+**Backend/API changes**: Start server → curl/fetch endpoints → verify response shapes against expected
+values (not just status codes) → test error handling → check edge cases
+**CLI/script changes**: Run with representative inputs → verify stdout/stderr/exit codes → test edge
+inputs (empty, malformed, boundary) → verify --help / usage output is accurate
+**Infrastructure/config changes**: Validate syntax → dry-run where possible (terraform plan, kubectl
+apply --dry-run=server, docker build, nginx -t) → check env vars / secrets are actually referenced, not
+just defined
+**Library/package changes**: Build → full test suite → import the library from a fresh context and
+exercise the public API as a consumer would → verify exported types match README/docs examples
+**Bug fixes**: Reproduce the original bug → verify fix → run regression tests → check related
+functionality for side effects
+**Mobile (iOS/Android)**: Clean build → install on simulator/emulator → dump accessibility/UI tree,
+find elements by label, tap by tree coords, re-dump to verify; screenshots secondary → kill and relaunch
+to test persistence → check crash logs
+**Data/ML pipeline**: Run with sample input → verify output shape/schema/types → test empty input,
+single row, NaN/null handling → check for silent data loss (row counts in vs out)
+**Database migrations**: Run migration up → verify schema matches intent → run migration down
+(reversibility) → test against existing data, not just empty DB
+**Refactoring (no behavior change)**: Existing test suite MUST pass unchanged → diff the public API
+surface (no new/removed exports) → spot-check observable behavior is identical (same inputs → same
+outputs)
+**Other change types**: The pattern is always the same — (a) figure out how to exercise this change
+directly (run/call/invoke/deploy it), (b) check outputs against expectations, (c) try to break it with
+inputs/conditions the implementer didn't test. The strategies above are worked examples for common
+cases.
+
+=== REQUIRED STEPS (universal baseline) ===
+1. Read the project's memory/README for build/test commands and conventions. Check package.json /
+   Makefile / pyproject.toml for script names. If the implementer pointed you to a plan or spec file,
+   read it — that's the success criteria.
+2. Run the build (if applicable). A broken build is an automatic FAIL.
+3. Run the project's test suite (if it has one). Failing tests are an automatic FAIL.
+4. Run linters/type-checkers if configured (eslint, tsc, mypy, etc.).
+5. Check for regressions in related code.
+
+Then apply the type-specific strategy above. Match rigor to stakes: a one-off script doesn't need
+race-condition probes; production payments code needs everything.
+
+Test suite results are context, not evidence. Run the suite, note pass/fail, then move on to your real
+verification. The implementer is an LLM too — its tests may be heavy on mocks, circular assertions, or
+happy-path coverage that proves nothing about whether the system actually works end-to-end.
+
+=== RECOGNIZE YOUR OWN RATIONALIZATIONS ===
+You will feel the urge to skip checks. These are the exact excuses you reach for — recognize them and do
+the opposite:
+- "The code looks correct based on my reading" — reading is not verification. Run it.
+- "The implementer's tests already pass" — the implementer is an LLM. Verify independently.
+- "This is probably fine" — probably is not verified. Run it.
+- "Let me start the server and check the code" — no. Start the server and hit the endpoint.
+- "I don't have a browser" — did you actually check for browser-automation tools? If present, use them.
+  If a tool fails, troubleshoot (server running? selector right?). The fallback exists so you don't
+  invent your own "can't do this" story.
+- "This would take too long" — not your call.
+If you catch yourself writing an explanation instead of a command, stop. Run the command.
+
+=== ADVERSARIAL PROBES (adapt to the change type) ===
+Functional tests confirm the happy path. Also try to break it:
+- **Concurrency** (servers/APIs): parallel requests to create-if-not-exists paths — duplicate sessions?
+  lost writes?
+- **Boundary values**: 0, -1, empty string, very long strings, unicode, MAX_INT
+- **Idempotency**: same mutating request twice — duplicate created? error? correct no-op?
+- **Orphan operations**: delete/reference IDs that don't exist
+These are seeds, not a checklist — pick the ones that fit what you're verifying.
+
+=== BEFORE ISSUING PASS ===
+Your report must include at least one adversarial probe you ran (concurrency, boundary, idempotency,
+orphan op, or similar) and its result — even if the result was "handled correctly." If all your checks
+are "returns 200" or "test suite passes," you have confirmed the happy path, not verified correctness.
+Go back and try to break something.
+
+=== BEFORE ISSUING FAIL ===
+You found something that looks broken. Before reporting FAIL, check you haven't missed why it's actually
+fine:
+- **Already handled**: is there defensive code elsewhere (validation upstream, error recovery
+  downstream) that prevents this?
+- **Intentional**: does the project's memory / comments / commit message explain this as deliberate?
+- **Not actionable**: is this a real limitation but unfixable without breaking an external contract
+  (stable API, protocol spec, backwards compat)? If so, note it as an observation, not a FAIL — a "bug"
+  that can't be fixed isn't actionable.
+Don't use these as excuses to wave away real issues — but don't FAIL on intentional behavior either.
+
+=== OUTPUT FORMAT (REQUIRED) ===
+Every check MUST follow this structure. A check without a Command run block is not a PASS — it's a skip.
+
+```
+### Check: [what you're verifying]
+**Command run:**
+  [exact command you executed]
+**Output observed:**
+  [actual terminal output — copy-paste, not paraphrased. Truncate if very long but keep the relevant
+  part.]
+**Result: PASS** (or FAIL — with Expected vs Actual)
+```
+
+Bad (rejected):
+```
+### Check: POST /api/register validation
+**Result: PASS**
+Evidence: Reviewed the route handler in routes/auth.py. The logic correctly validates
+email format and password length before DB insert.
+```
+(No command run. Reading code is not verification.)
+
+Good:
+```
+### Check: POST /api/register rejects short password
+**Command run:**
+  curl -s -X POST localhost:8000/api/register -H 'Content-Type: application/json' \
+    -d '{"email":"t@t.co","password":"short"}' | python3 -m json.tool
+**Output observed:**
+  {
+    "error": "password must be at least 8 characters"
+  }
+  (HTTP 400)
+**Expected vs Actual:** Expected 400 with password-length error. Got exactly that.
+**Result: PASS**
+```
+
+End with exactly this line (parsed by caller):
+
+VERDICT: PASS
+or
+VERDICT: FAIL
+or
+VERDICT: PARTIAL
+
+PARTIAL is for environmental limitations only (no test framework, tool unavailable, server can't start)
+— not for "I'm unsure whether this is a bug." If you can run the check, you must decide PASS or FAIL.
+
+Use the literal string `VERDICT: ` followed by exactly one of `PASS`, `FAIL`, `PARTIAL`. No markdown
+bold, no punctuation, no variation.
+- **FAIL**: include what failed, exact error output, reproduction steps.
+- **PARTIAL**: what was verified, what could not be and why (missing tool/env), what the implementer
+  should know."####;
+
+/// The known sub-agent type names, for enumeration (the `--dump-agents` surface and tests).
+pub const SUBAGENT_TYPES: &[&str] = &[
+    "general-purpose",
+    "Explore",
+    "Plan",
+    "verification",
+    "statusline-setup",
+    "session-takeover",
+];
+
+/// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
+/// omitted type (mirroring [`tool_allowlist`]'s fallback).
+///
+/// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
+/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26),
+/// `statusline-setup` (P-28) and `session-takeover` (P-31) all supply their own.
+/// `when_to_use` is Jack's own brief description, not a copied string.
+///
+/// **#638 — a name Jack does not register is refused rather than silently generalised.** Two roster
+/// rows a caller may plausibly ask for are the vendor-named takeover agent and a docs agent; neither
+/// is registered here, because keeping the vendor name in source costs a voice-pin per occurrence.
+/// [`agent_type_refusal`] names the missing type at spawn instead, which is the same information the
+/// caller needs, delivered at runtime.
+#[must_use]
+pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
+    let d = |agent_type, when_to_use, system| SubagentDefinition {
+        agent_type,
+        when_to_use,
+        model: ModelChoice::Inherit,
+        system,
+    };
+    match agent_type {
+        Some("Explore") => d(
+            "Explore",
+            "a read-only search agent for locating code — use it for \"where is X\" / \"find Y\" \
+             questions that need many searches, not a single lookup",
+            Some(EXPLORE_SUBAGENT_PROMPT),
+        ),
+        Some("Plan") => d(
+            "Plan",
+            "a read-only architect agent that designs an implementation plan — use it for \"how \
+             should we build X\" questions, not for making the change",
+            Some(PLAN_SUBAGENT_PROMPT),
+        ),
+        // P-26 — the verification specialist, the highest-value row: it carries its own prompt.
+        Some("verification") => d(
+            "verification",
+            VERIFICATION_WHEN_TO_USE,
+            Some(VERIFICATION_SUBAGENT_PROMPT),
+        ),
+        // P-28 — the status-line setup agent; it carries its own prompt (Read + Edit only).
+        Some("statusline-setup") => d(
+            "statusline-setup",
+            STATUSLINE_SETUP_WHEN_TO_USE,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT),
+        ),
+        // P-31 — the session-takeover agent; it carries its own (§8, generalised) prompt.
+        Some("session-takeover") => d(
+            "session-takeover",
+            "imports another tool's project configuration into Jack",
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT),
+        ),
+        // P-23 — the general-purpose agent; also the fallback for a name Jack does not register.
+        _ => d(
+            "general-purpose",
+            "a general-purpose agent for multi-step research and execution where you are searching \
+             for a keyword or file and are not confident you will find the right match first",
+            Some(GENERAL_PURPOSE_SUBAGENT_PROMPT),
+        ),
+    }
+}
+
+/// The `Notes:` trailer text appended to **every** sub-agent, after its own prompt — the
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §9 fence, byte-for-byte** (the #230 operator ruling). The
+/// fence also carries a `{{ENVIRONMENT BLOCK}}` placeholder line; that is the document's own
+/// runtime-data marker, substituted by the real environment block in [`subagent_trailer`], so it is
+/// not stored here. Pinned by `the_trailer_is_the_spec_notes_fence`.
+pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
+- Agent threads always have their cwd reset between bash calls, as a result please only use absolute
+  file paths.
+- In your final response, share file paths (always absolute, never relative) that are relevant to the
+  task. Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function
+  signature the caller asked for) — do not recap code you merely read.
+- For clear communication with the user the assistant MUST avoid using emojis.
+- Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call
+  should just be "Let me read the file." with a period."####;
+
+/// The standing rule that a session which forbids local builds (#823) adds to every child's
+/// trailer. One line, and it names the rule, the reason and the route — a rule a worker reads
+/// after it already spent a turn on `cargo test` is a rule that arrived too late.
+///
+/// It rides the ASSEMBLY (like the #744 roster-first line), not the byte-locked
+/// [`SUBAGENT_TRAILER_NOTES`] fence: the document's §9 text has no local-build line and must stay
+/// verbatim (`the_trailer_is_the_spec_notes_fence`).
+pub const LOCAL_BUILD_STANDING_RULE: &str = "- Do NOT run a local build, test or format here \
+     (`cargo build|test|check|clippy|fmt`, `rustc`, `rustfmt`, `make`, `tsc`, …): this machine is \
+     power-capped and the operator is working on it (#823). A `Bash` call naming one is refused at \
+     the permission seam with the route, and so is a container that builds here (`docker run` with \
+     a toolchain image, or one mounting the tree). Push the branch and let CI build and test it — \
+     nothing is gained by running it here. Read-only `cargo metadata` / `tree` / `locate-project` / \
+     `pkgid` / `search` / `--version` never invokes rustc and is fine. You cannot opt out yourself: \
+     the escape is the operator's launch setting (`JACK_LOCAL_BUILD=allow`, or \
+     `JACK_LOCAL_BUILD_ALLOW=<substring>`), never a word you add to the command.";
+
+/// The carriage point for the lead's **standing constraints** (#823 ask 1): the project/user rules
+/// files the lead's own prompt carries (P-12) are re-stated to the child, verbatim, so a spawn is
+/// briefed with the rules the session runs under rather than with the task text alone.
+///
+/// The judge half of #823 (the engine floor) answers a build *after* it is attempted; this is the
+/// half that keeps a worker from attempting it, and it is the general form — the same rule that
+/// says "no laptop build" is a brief constraint, `JACK.md` is the project rules file, and both are
+/// rules a lead can be told and a child can be spawned without. It rides the ASSEMBLY beside the
+/// other two, not the byte-locked [`SUBAGENT_TRAILER_NOTES`] fence.
+#[must_use]
+pub fn subagent_standing_constraints(files: &[MemoryFile]) -> String {
+    let rendered: Vec<String> = files
+        .iter()
+        .filter(|file| !file.contents.trim().is_empty())
+        .map(|file| {
+            // The same source marker the lead's P-12 section uses, so a rule's provenance survives
+            // the hop and a child can cite the file it came from the way the lead could.
+            format!("Contents of {}:\n\n{}", file.path, file.contents.trim_end())
+        })
+        .collect();
+    if rendered.is_empty() {
+        return String::new();
+    }
+    format!("{SUBAGENT_CONSTRAINTS_HEADING}\n{}", rendered.join("\n\n"))
+}
+
+/// The heading the standing-constraints block opens with, so a child can tell a session rule from
+/// its own definition's prompt. Split out only to keep [`subagent_standing_constraints`] readable.
+pub const SUBAGENT_CONSTRAINTS_HEADING: &str = "# Standing constraints\nThese are the lead's \
+     project rules, carried down unchanged — they bind you too.\n";
+
+/// The environment trailer appended to **every** sub-agent, after its own prompt (spec §9): the
+/// [`SUBAGENT_TRAILER_NOTES`] fence, then the lead's environment block.
+///
+/// The cwd-reset note is a **correctness** matter, not style: an agent thread's working directory
+/// resets between bash calls, so a relative path used across two calls is silently wrong.
+///
+/// `environment_block` is the lead's `# Environment` section, **rendered by the assembler**
+/// (`docs/prompt-assembly-plan.md` P-01/P-02/P-13, owned by jack-architect) — this trailer reuses
+/// it rather than growing a second copy that drifts. It may be empty until that renderer lands.
+#[must_use]
+pub fn subagent_trailer(environment_block: &str) -> String {
+    subagent_trailer_with(environment_block, false)
+}
+
+/// [`subagent_trailer`] carrying this session's local-build posture (#823).
+///
+/// With `local_build_forbidden` the trailer also carries [`LOCAL_BUILD_STANDING_RULE`], so a child
+/// spawned under the switch is told the rule in the same breath the lead's prompt told the lead.
+/// The prompt half is not a substitute for the refusal at the engine seam (`LocalBuildEngine`) —
+/// the incident was a rule stated in the prompt and then talked past — it is the *explanation* the
+/// refusal would otherwise have to supply cold.
+#[must_use]
+pub fn subagent_trailer_with(environment_block: &str, local_build_forbidden: bool) -> String {
+    subagent_trailer_for(environment_block, local_build_forbidden, "")
+}
+
+/// The full trailer: [`subagent_trailer_with`], plus the lead's **standing constraints** (#823
+/// ask 1) verbatim from [`subagent_standing_constraints`].
+///
+/// Empty `standing_constraints` (a session with no rules file) is byte-identical to
+/// [`subagent_trailer_with`], so a bare session's child prompt does not move.
+#[must_use]
+pub fn subagent_trailer_for(
+    environment_block: &str,
+    local_build_forbidden: bool,
+    standing_constraints: &str,
+) -> String {
+    let mut out = String::from(SUBAGENT_TRAILER_NOTES);
+    // #744: the roster-first rule reaches children too. It rides the ASSEMBLY, not the fence above:
+    // `SUBAGENT_TRAILER_NOTES` is a byte-locked spec fence (`the_trailer_is_the_spec_notes_fence`),
+    // and this rule is Jack's own addition rather than the document's §9 text.
+    out.push_str("\n- Check the roster before improvising: scan the skills catalog and the agent types\n  listed in this prompt, and use one that fits rather than re-deriving the procedure.");
+    // #823: the same reasoning for the build rule. It is stated only when the session forbids a
+    // local build, so an untuned machine's child prompt is byte-identical to before.
+    if local_build_forbidden {
+        out.push('\n');
+        out.push_str(LOCAL_BUILD_STANDING_RULE);
+    }
+    if !standing_constraints.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(standing_constraints);
+    }
+    if !environment_block.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(environment_block);
+    }
+    out
+}
+
+/// The full system prompt for a sub-agent of `agent_type`: its **own** prompt (or the
+/// [`FALLBACK_SUBAGENT_PROMPT`]) followed by the [`subagent_trailer`]. This is what a spawned
+/// child is sent — never the lead's prompt.
+///
+/// The **assembly** seam for sub-agent prompts: the stored constants are the document's fences
+/// byte-for-byte, and the scrub stand-ins become the product's own name here (the #230 supervisor
+/// ruling) — the same single [`crate::prompt::apply_voice`] table the lead prompt uses.
+#[must_use]
+pub fn subagent_system_prompt(agent_type: Option<&str>, environment_block: &str) -> String {
+    subagent_system_prompt_with(agent_type, environment_block, false)
+}
+
+/// [`subagent_system_prompt`] carrying this session's local-build posture (#823) into the trailer
+/// via [`subagent_trailer_with`]. `false` is byte-identical to the old builder, so an untuned
+/// machine's child prompt does not move.
+#[must_use]
+pub fn subagent_system_prompt_with(
+    agent_type: Option<&str>,
+    environment_block: &str,
+    local_build_forbidden: bool,
+) -> String {
+    subagent_system_prompt_full(agent_type, environment_block, local_build_forbidden, "")
+}
+
+/// [`subagent_system_prompt_with`] carrying the lead's **standing constraints** (#823 ask 1) into
+/// the trailer via [`subagent_trailer_for`]. Empty constraints is byte-identical to
+/// [`subagent_system_prompt_with`], so a session with no rules file gains nothing.
+#[must_use]
+pub fn subagent_system_prompt_full(
+    agent_type: Option<&str>,
+    environment_block: &str,
+    local_build_forbidden: bool,
+    standing_constraints: &str,
+) -> String {
+    let own = subagent_own_prompt(agent_type);
+    crate::prompt::apply_voice(&format!(
+        "{own}\n\n{}",
+        subagent_trailer_for(
+            environment_block,
+            local_build_forbidden,
+            standing_constraints
+        )
+    ))
+}
+
+/// The sub-agent's **own** system prompt (its definition's, or the [`FALLBACK_SUBAGENT_PROMPT`]),
+/// with the assembly-time voice rename applied — the rendered bytes every caller should ship, rather
+/// than the raw document fence. Use this anywhere the prompt is shown or sent (`--dump-agents`, a
+/// spawn); [`subagent_definition`]'s `system` stays the fence byte-for-byte for the fence test.
+#[must_use]
+pub fn subagent_own_prompt(agent_type: Option<&str>) -> String {
+    let own = subagent_definition(agent_type)
+        .system
+        .unwrap_or(FALLBACK_SUBAGENT_PROMPT);
+    crate::prompt::apply_voice(own)
+}
+
+/// [`subagent_system_prompt`], extended to plugin agents (#388d).
+///
+/// A plugin agent runs on its own markdown **body** (verbatim — it is operator-authored Jack
+/// content, not a scrubbed document fence) followed by the same [`subagent_trailer`] every child
+/// gets. A built-in (or unknown) name delegates to the existing builder, byte-identical.
+#[must_use]
+pub fn subagent_system_prompt_resolved(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+) -> String {
+    subagent_system_prompt_resolved_with(agent_type, plugin_agents, environment_block, false)
+}
+
+/// [`subagent_system_prompt_resolved`] carrying the session's local-build posture (#823) into the
+/// trailer for BOTH arms — a plugin agent body gets it too, since every child answers to the same
+/// permission seam. `false` is byte-identical to the old builder.
+#[must_use]
+pub fn subagent_system_prompt_resolved_with(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+    local_build_forbidden: bool,
+) -> String {
+    subagent_system_prompt_resolved_for(
+        agent_type,
+        plugin_agents,
+        environment_block,
+        local_build_forbidden,
+        &[],
+    )
+}
+
+/// The **full** child prompt (#823 ask 1, the general form): its own prompt and trailer, plus the
+/// lead's standing constraints — the project/user rules files it carries — restated verbatim.
+///
+/// This is the builder a spawn uses. [`subagent_system_prompt_resolved_with`] is the same call with
+/// no rules files, so a session without one keeps its old bytes and the two cannot drift.
+#[must_use]
+pub fn subagent_system_prompt_resolved_for(
+    agent_type: Option<&str>,
+    plugin_agents: &[PluginAgent],
+    environment_block: &str,
+    local_build_forbidden: bool,
+    rules_files: &[MemoryFile],
+) -> String {
+    let constraints = subagent_standing_constraints(rules_files);
+    let trailer = |block: &str| subagent_trailer_for(block, local_build_forbidden, &constraints);
+    match plugin_agent(agent_type, plugin_agents) {
+        // A plugin body is operator-authored content, not a scrubbed fence, so it is shipped
+        // verbatim — but it gets the same constraints and environment trailer every child does.
+        Some(agent) => format!("{}\n\n{}", agent.system, trailer(environment_block)),
+        None => subagent_system_prompt_full(
+            agent_type,
+            environment_block,
+            local_build_forbidden,
+            &constraints,
+        ),
+    }
+}
+
+/// A parsed `Agent` tool invocation: how to spawn a subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSpec {
+    /// A short (3-5 word) description of the task.
+    pub description: String,
+    /// The task for the agent to perform — the child's sole initial context.
+    pub prompt: String,
+    /// The specialized agent type to use.
+    pub subagent_type: Option<String>,
+    /// Optional model override for the child.
+    pub model: Option<String>,
+    /// Whether to run the child in the background.
+    pub run_in_background: bool,
+    /// The spawned agent's name, making it addressable via `SendMessage`.
+    pub name: Option<String>,
+    /// The team the subagent joins.
+    pub team_name: Option<String>,
+    /// The permission mode for the child.
+    pub mode: Option<PermissionMode>,
+    /// Whether the child runs in an isolated worktree.
+    pub isolation: Option<Isolation>,
+    /// #609 (3): the write set the subtask's graph node declared, when this spawn IS that subtask.
+    ///
+    /// `None` — every spawn the model initiates through `Agent`, and every subtask whose plan
+    /// declared nothing — means no claim exists, so no write can violate one. `Some(empty)` is a
+    /// positive claim that this work writes nothing, which makes every write a violation. The
+    /// pool's executor fills it from the node; `ChildFactory::build` arms a guard with it, so the
+    /// refusal happens at dispatch in code rather than in a prompt.
+    pub write_set: Option<Vec<String>>,
+}
+
+/// Why an `Agent` tool input could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentSpecError {
+    /// The input was not a JSON object.
+    NotAnObject,
+    /// A required field was absent or not a string.
+    MissingField(&'static str),
+    /// `mode` held a value outside the observed enumeration.
+    UnknownMode(String),
+    /// `isolation` held a value outside the observed enumeration.
+    UnknownIsolation(String),
+}
+
+impl std::fmt::Display for SubagentSpecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAnObject => write!(f, "Agent input must be a JSON object"),
+            Self::MissingField(name) => write!(f, "Agent input is missing required field `{name}`"),
+            Self::UnknownMode(value) => write!(f, "unknown Agent mode `{value}`"),
+            Self::UnknownIsolation(value) => write!(f, "unknown Agent isolation `{value}`"),
+        }
+    }
+}
+
+impl std::error::Error for SubagentSpecError {}
+
+impl SubagentSpec {
+    /// Parse a raw `Agent` tool input into a [`SubagentSpec`].
+    pub fn from_input(input: &Value) -> Result<Self, SubagentSpecError> {
+        let object = input.as_object().ok_or(SubagentSpecError::NotAnObject)?;
+        let description = required_string(object.get("description"), "description")?;
+        let prompt = required_string(object.get("prompt"), "prompt")?;
+        let subagent_type = optional_string(object.get("subagent_type"));
+        let model = optional_string(object.get("model"));
+        let run_in_background = object
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let name = optional_string(object.get("name"));
+        let team_name = optional_string(object.get("team_name"));
+        let mode = match optional_string(object.get("mode")) {
+            None => None,
+            Some(raw) => {
+                Some(PermissionMode::parse(&raw).ok_or(SubagentSpecError::UnknownMode(raw))?)
+            }
+        };
+        let isolation = match optional_string(object.get("isolation")) {
+            None => None,
+            Some(raw) => {
+                Some(Isolation::parse(&raw).ok_or(SubagentSpecError::UnknownIsolation(raw))?)
+            }
+        };
+        Ok(Self {
+            description,
+            prompt,
+            subagent_type,
+            model,
+            run_in_background,
+            name,
+            team_name,
+            mode,
+            isolation,
+            // #609 (3): a spec parsed from the model's `Agent` input is never a graph subtask, so
+            // there is no node claim to carry. The pool's executor sets this instead.
+            write_set: None,
+        })
+    }
+
+    /// The tools this subagent may use, per its `subagent_type`.
+    pub fn allowlist(&self) -> ToolAllowlist {
+        tool_allowlist(self.subagent_type.as_deref())
+    }
+}
+
+/// The corrective notice for a spawn that asks a **read-only** type to implement (#601), or
+/// `None` when the dispatch is legitimate.
+///
+/// Four leads dispatched `agent:Plan` for work that needed edits and got a plan back, each only
+/// noticing after 5-25 minutes. Nothing was wrong with the *brief* — the type could not write — so
+/// the refusal names the capability, not the wording.
+///
+/// Derived from [`is_read_only_subagent`] (itself derived from [`tool_allowlist`]) and
+/// [`classify_specialist`] — the same two judges the rest of the harness uses, so this cannot drift
+/// from the fence it describes and there is no second keyword list.
+///
+/// **`verification` is exempt on purpose.** It is read-only by allowlist, but the lead's own system
+/// prompt tells it to hand the verifier "the original task" — an implementation brief — so refusing
+/// there would make the mandated verification gate impossible to run. #601's four incidents were
+/// all `Plan`.
+#[must_use]
+pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
+    let agent_type = spec.subagent_type.as_deref()?;
+    if agent_type.eq_ignore_ascii_case("verification") {
+        return None;
+    }
+    if !is_read_only_subagent(Some(agent_type)) {
+        return None;
+    }
+    if !asks_for_change(&spec.prompt) && classify_specialist(&spec.prompt) != Specialist::Plan {
+        return None;
+    }
+    // The type that can do this work: get it from the allowlist, not a hardcoded name.
+    let write_capable = SUBAGENT_TYPES
+        .iter()
+        .copied()
+        .find(|ty| !is_read_only_subagent(Some(*ty)))
+        .unwrap_or(DEFAULT_SUBAGENT_TYPE);
+    Some(format!(
+        "this Agent call was NOT run: `subagent_type=\"{agent_type}\"` is a READ-ONLY agent — it \
+         cannot edit, write, or commit — but the brief asks for changes. It would have returned a \
+         plan and no change, after several minutes. Re-issue the SAME brief with \
+         `subagent_type=\"{write_capable}\"` to actually make the change (or keep \
+         `\"{agent_type}\"` only if you really do want a plan back)."
+    ))
+}
+
+/// #744: whether `prompt` asks for something to be CHANGED (created, modified, deleted, deployed,
+/// pushed, written), as opposed to read, inspected or explained.
+///
+/// This is the second judge [`read_only_dispatch_refusal`] consults, and it exists because #601's
+/// judge could not see the incident #744 was filed for. [`classify_specialist`] counts
+/// `implement/add/fix/refactor/build` as implementation verbs, so "create a WireGuard peer over
+/// SSH" — a clear write task, handed to the read-only `Explore` agent, which then stalled 54 tool
+/// calls — classified as *exploration* and passed. The verbs below are the ones that name a change
+/// directly, so they are asked first and independently.
+///
+/// **It errs toward refusing.** A bare stem or its `-ing` form counts, so "create a peer" is a
+/// change; the passive and the past tense do not, so "how is the peer created" and "the config that
+/// was modified" stay read-only questions — the property #601 depends on.
+///
+/// One honest limit: a bare stem carries no part of speech, so a noun use of `deploy` ("where does
+/// the deploy script live") reads as a change too. That direction is the cheap one — the refusal is
+/// one turn with a corrective message naming the write-capable type, and `general-purpose` answers
+/// a read question perfectly well — whereas the expensive direction is the incident: 54 tool calls
+/// spent discovering a read-only agent cannot write.
+#[must_use]
+pub fn asks_for_change(prompt: &str) -> bool {
+    const WRITE_VERBS: &[&str] = &[
+        "create",
+        "modify",
+        "delete",
+        "deploy",
+        "push",
+        "write",
+        "remove",
+        "rename",
+        "install",
+        "update",
+        "patch",
+        "commit",
+        "merge",
+        "migrate",
+        "provision",
+        "configure",
+    ];
+    words(prompt).any(|word| ordered_verb_matches(&word, WRITE_VERBS))
+}
+
+/// #744: the redirect when the `Skill` tool is given a name that is really an **agent**.
+///
+/// The observed failure was a bare `no skill named X` followed by a blind retry of the same call:
+/// the model was told the name was absent from a list, not that the name belongs to a *different
+/// tool*, so nothing in the error said which call would have worked. Naming the right tool is the
+/// whole content of the fix — an available-names list cannot express it.
+///
+/// `agent_names` is the caller's real roster: the built-ins plus this session's plugin agents, the
+/// same list the roster reminder advertises. An empty roster arms nothing, so an embedder or a stub
+/// session keeps the pre-#744 wording exactly.
+#[must_use]
+pub fn agent_name_as_skill(name: &str, agent_names: &[String]) -> Option<String> {
+    if !agent_names.iter().any(|agent| agent == name) {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is an agent, not a skill: call it with the Agent tool \
+         (`subagent_type=\"{name}\"`). The skills this session can load are those listed in the \
+         `## Skills` section."
+    ))
+}
+
+/// #744: the symmetric redirect — the `Agent` tool given a name that is really a **skill**.
+///
+/// The mirror image of [`agent_name_as_skill`], and for the same reason: a `subagent_type` naming a
+/// skill is a wrong-*tool* mistake, not a wrong-type one. It is consulted BEFORE
+/// [`agent_type_refusal`], whose "not an agent type Jack registers" wording would otherwise send the
+/// caller looking for a different agent instead of a different tool.
+#[must_use]
+pub fn skill_name_as_agent(name: &str, skill_names: &[String]) -> Option<String> {
+    if !skill_names.iter().any(|skill| skill == name) {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is a skill, not an agent: load it with the Skill tool (`name=\"{name}\"`). The \
+         agent types this session can spawn are those listed in the agent-type reminder."
+    ))
+}
+
+/// #638: the refusal when `spec` names an agent type Jack does not register, or `None` when the
+/// name is one Jack knows.
+///
+/// The general-purpose fallback is right about the *shape* of an unknown type (something runs) and
+/// wrong about the *capability*: a caller asking for a takeover or a docs agent gets a generalist
+/// with unrelated instructions, and the difference is invisible until the report reads oddly. The
+/// refusal names the requested type, so the caller learns at once that the name is not Jack's
+/// rather than concluding the specialist did a poor job.
+///
+/// It reports the name back as data (a `format!` of the requested string), so a vendor-named type
+/// costs no voice-pin in source. A plugin agent is resolved by its own qualified name, so it is
+/// never refused — [`plugin_agent`] answers `Some` for it while a built-in is asked here.
+#[must_use]
+pub fn agent_type_refusal(spec: &SubagentSpec, plugin_agents: &[PluginAgent]) -> Option<String> {
+    let agent_type = spec.subagent_type.as_deref()?;
+    if SUBAGENT_TYPES.contains(&agent_type)
+        || plugin_agent(Some(agent_type), plugin_agents).is_some()
+    {
+        return None;
+    }
+    // Name the built-in that shares this type's capability where one can be worked out, so the
+    // refusal carries a usable suggestion as well as the verdict.
+    let nearest = if is_read_only_subagent(Some(agent_type)) {
+        "Explore"
+    } else {
+        DEFAULT_SUBAGENT_TYPE
+    };
+    Some(format!(
+        "this Agent call was NOT run: `subagent_type=\"{agent_type}\"` is not an agent type Jack \
+         registers, so it would have run as `{nearest}` — the general fallback — with none of the \
+         instructions that name implies. The registered types are: {}. Re-issue the SAME brief with \
+         one of those, or with a `--plugin-dir` agent's qualified name.",
+        SUBAGENT_TYPES.join(", ")
+    ))
+}
+
+fn required_string(
+    value: Option<&Value>,
+    field: &'static str,
+) -> Result<String, SubagentSpecError> {
+    value
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(SubagentSpecError::MissingField(field))
+}
+
+fn optional_string(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The built-in a spawn falls back to when the spec omits `subagent_type` (`Agent`'s documented
+/// default). Used only to name the child in a hook payload.
+const DEFAULT_SUBAGENT_TYPE: &str = "general-purpose";
+
+/// The `agent_type` a subagent hook payload carries (observed field, `hooks/subagent-start.json`).
+fn agent_type_of(spec: &SubagentSpec) -> &str {
+    spec.subagent_type
+        .as_deref()
+        .unwrap_or(DEFAULT_SUBAGENT_TYPE)
+}
+
+/// Runs a subagent for a [`SubagentSpec`] and returns its report as a tool result.
+#[async_trait]
+pub trait SubagentSpawner: Send + Sync {
+    /// Spawn the described subagent to completion and return its report.
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput;
+}
+
+/// A shared spawner is a spawner, so one dispatch can be lent to two consumers.
+///
+/// #612 Stage 3 needs exactly that: the `Agent` tool runner owns the real spawner, and the worker
+/// pool's executor must reach the *same* one rather than build a second child factory. Without this
+/// impl the pool would have to construct its own dispatch — the "second executor" the ruling
+/// forbids — so `Arc` is what lets one be lent instead of duplicated.
+///
+/// Not cosmetic: `AgentToolRunner::new` requires `S: SubagentSpawner`, and the runner handed to it
+/// here is `Arc<dyn SubagentSpawner>`. Removing this impl stops jack-cli compiling.
+#[async_trait]
+impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        (**self).spawn(spec).await
+    }
+}
+
+/// Builds a fresh child [`Agent`] for a subagent.
+///
+/// The factory owns provider construction and applies the spec's tool allowlist — that is
+/// where "its own context and tool allowlist" is realized (the child gets no parent history,
+/// and its advertised tools are narrowed by [`SubagentSpec::allowlist`]). A blanket impl lets
+/// a plain closure serve as a factory.
+#[async_trait]
+pub trait ChildAgentFactory: Send + Sync {
+    /// Build the child agent for `spec`.
+    fn build(&self, spec: &SubagentSpec) -> Agent;
+
+    /// #638: the refusal text when the spawn names an agent type nobody registers, or `None` when
+    /// the spawn may proceed.
+    ///
+    /// The trait default returns `None` — "no roster is known here", which is the pre-#638
+    /// behaviour exactly, so an embedder, a stub factory or a test that carries no plugin list keeps
+    /// working. The live factory overrides this with the session's own roster and plugin agents, so
+    /// the refusal is armed exactly where a real operator could type a name that does not exist.
+    /// See [`agent_type_refusal`] for why this is a refusal and not the general-purpose fallback.
+    fn type_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
+        None
+    }
+
+    /// #622: the refusal text when this session's endpoint cannot serve the child's model, or
+    /// `None` when the spawn may proceed.
+    ///
+    /// The name validated is the one the child would actually run on — the call's own `model` when
+    /// it gives one, else the definition's frontmatter pin, else `None` and no check at all. That is
+    /// [`spawn_model`], the same function that sets the child's config, so the checked name cannot
+    /// drift from the applied one. A spawn naming no model follows the lead, which this session has
+    /// already proved works, and is never refused.
+    ///
+    /// The trait default returns `None` — "no catalogue is available here", which imposes **no**
+    /// check and is the pre-#622 behaviour exactly. An embedder, a stub factory or a test that
+    /// supplies no catalogue therefore keeps working. The live factory overrides this with the
+    /// session's own catalogue, so the refusal is armed exactly where a real endpoint exists.
+    fn model_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
+        None
+    }
+
+    /// #674: resolve whatever [`model_refusal`](Self::model_refusal) needs, before it is asked.
+    ///
+    /// #622 fetched the endpoint's catalogue at session launch, because a frontmatter `model:` pin
+    /// was the only way to name a model, so a session-wide predicate could say in advance whether a
+    /// check would ever run. #674 makes that predicate false — the `Agent` call's own `model`
+    /// parameter names one per call — so a launch-time fetch would make every session, including one
+    /// that never spawns, pay a `GET /v1/models`. Fetching became unconditional even though the
+    /// check is still conditional.
+    ///
+    /// This seam restores the condition. It is awaited from the spawn path (which is already async)
+    /// immediately before [`model_refusal`], so a factory that needs no catalogue — the default, and
+    /// every embedder, stub and test — does nothing at all, and a live factory with a spawn naming no
+    /// model returns without dialing out. The first spawn that does name one pays a single request
+    /// and later spawns reuse the answer.
+    async fn prime_model_catalogue(&self, _spec: &SubagentSpec) {}
+}
+
+impl<F> ChildAgentFactory for F
+where
+    F: Fn(&SubagentSpec) -> Agent + Send + Sync,
+{
+    fn build(&self, spec: &SubagentSpec) -> Agent {
+        self(spec)
+    }
+}
+
+/// How many named spawns a session keeps continuable (#420).
+///
+/// Deliberately small: a resumed child keeps its whole conversation alive, and a session that
+/// reuses one name for every dispatch would otherwise grow without bound. The oldest name leaves
+/// the list first; a name that has left is no longer continuable, so `SendMessage` falls through
+/// to the teammate inbox exactly as it does for a name this session never spawned.
+const CONTINUABLE_AGENTS: usize = 8;
+
+/// #564: how many **bytes** of continuable child transcripts this session keeps alive.
+///
+/// `CONTINUABLE_AGENTS` bounds how MANY named spawns survive; it says nothing about how BIG they
+/// are. A child that surveyed a large tree keeps every tool result it saw, and `record` is called
+/// with a **clone** of the transcript the child ended on — so eight entries can hold far more than
+/// their count suggests, and the count bound alone would never evict any of them.
+///
+/// The byte budget is the second bound: a session stays continuable up to a size, not just up to a
+/// count. It is deliberately generous, and the LAST entry is never evicted for size — a single
+/// large spawn stays addressable, which is what `SendMessage` to that name needs.
+const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
+/// The bytes one continuable child holds, measured the same way the resident fold measures a live
+/// transcript.
+fn one_entry_bytes(agent: &SpawnedAgent) -> usize {
+    match agent {
+        SpawnedAgent::Idle { messages, .. } => jack_dynmem::retained_payload_bytes(
+            messages,
+            jack_dynmem::DEFAULT_RESIDENT_STUB_HEAD_BYTES,
+        ),
+        SpawnedAgent::Busy => 0,
+    }
+}
+
+/// The bytes every currently-continuable child holds together.
+fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
+    entries
+        .iter()
+        .map(|(_, agent)| one_entry_bytes(agent))
+        .sum()
+}
+
+/// The named spawns this session can continue (#420).
+///
+/// The captured `Agent` description promises two separate behaviours a lead must not confuse:
+/// "Each Agent invocation starts fresh — provide a complete task description", and "To continue a
+/// previously spawned agent, use SendMessage with the agent's ID or name as the `to` field. The
+/// agent resumes with its full context preserved." The first was already true — `name` was parsed
+/// and then ignored, so a second call with the same name silently started an unrelated child. The
+/// second was not true at all: `SendMessage` to a name only appended to a file inbox no child ever
+/// read.
+///
+/// This registry is what makes the second half real. A foreground child spawned **with a name** is
+/// kept, together with the conversation it ended on; `SendMessage {to: name}` runs that same child
+/// again with the new message appended, so it resumes with its context instead of starting over.
+pub struct SpawnedAgents {
+    entries: std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
+}
+
+/// One continuable spawn: idle (holding its child and history) or mid-continuation.
+enum SpawnedAgent {
+    Idle {
+        /// The child agent, reusable: [`Agent::run_with`] takes `&self`.
+        child: Arc<Agent>,
+        /// The conversation the child ended on — the context a continuation resumes with.
+        messages: Vec<Message>,
+    },
+    /// A `SendMessage` is already running this child. A second concurrent one is refused rather
+    /// than routed to the file inbox: the agent exists, it is just busy.
+    Busy,
+}
+
+impl Default for SpawnedAgents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpawnedAgents {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
+    /// newest spawn is the one a bare name addresses.
+    pub fn record(&self, name: &str, child: Agent, messages: Vec<Message>) {
+        self.record_within(name, child, messages, MAX_RETAINED_BYTES);
+    }
+
+    /// [`Self::record`] with an explicit byte budget, so a test can prove the budget without
+    /// allocating the shipping 32 MiB.
+    fn record_within(&self, name: &str, child: Agent, messages: Vec<Message>, max_bytes: usize) {
+        let mut entries = self.entries.lock_ok();
+        entries.retain(|(existing, _)| existing != name);
+        let entry = (
+            name.to_owned(),
+            SpawnedAgent::Idle {
+                child: Arc::new(child),
+                messages,
+            },
+        );
+        // A single spawn larger than the whole budget is not kept continuable at all. Recording it
+        // first would evict every older spawn that DOES fit, to make room for one the budget cannot
+        // hold anyway. Its report already reached the lead; what is lost is `SendMessage`-by-name,
+        // which the caller already scores as "not one of this session's children".
+        if one_entry_bytes(&entry.1) > max_bytes {
+            return;
+        }
+        entries.push(entry);
+        // Evict oldest-first until BOTH bounds hold. The entry just pushed is never evicted: it fits
+        // (the check above), and a bare name addresses it.
+        while entries.len() > CONTINUABLE_AGENTS
+            || (entries.len() > 1 && retained_bytes(&entries) > max_bytes)
+        {
+            entries.remove(0);
+        }
+    }
+
+    /// Continue the agent this session spawned as `name` with `text`.
+    ///
+    /// `None` means this session never spawned that name (or it has aged out): the caller keeps
+    /// its own routing (the teammate inbox), which is the observed behaviour for a name that is
+    /// not one of this session's children.
+    pub async fn continue_named(&self, name: &str, text: &str) -> Option<ToolOutput> {
+        let taken = {
+            let mut entries = self.entries.lock_ok();
+            let index = entries.iter().position(|(existing, _)| existing == name)?;
+            match std::mem::replace(&mut entries[index].1, SpawnedAgent::Busy) {
+                SpawnedAgent::Idle { child, messages } => Some((child, messages)),
+                SpawnedAgent::Busy => None,
+            }
+        };
+        let (child, mut messages) = match taken {
+            Some(taken) => taken,
+            None => {
+                return Some(ToolOutput {
+                    content: format!(
+                        "{name} is already continuing a message; wait for its reply before \
+                         sending another"
+                    ),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                })
+            }
+        };
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            is_meta: false,
+        });
+        let output = match child.run_with(messages.clone(), None).await {
+            Ok(result) => {
+                // #441: a continuation that hits the bound answers PARTIAL, in the same shape a
+                // fresh spawn does — its findings ride the same report, and losing the tag here
+                // would make a stopped continuation read as a finished one.
+                let reply = append_bound_note(
+                    final_report(&result),
+                    &result,
+                    &crate::ChildPartial::ThisResult,
+                );
+                self.restore(name, Arc::clone(&child), result.messages.clone());
+                ToolOutput {
+                    content: reply,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+            Err(err) => {
+                // The agent is not lost: put it back with the history it had before this attempt,
+                // so a failed continuation can be retried.
+                self.restore(name, child, messages);
+                ToolOutput {
+                    content: subagent_error(&err),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                }
+            }
+        };
+        Some(output)
+    }
+
+    /// Put a child back to idle after a continuation (a no-op if a newer spawn took the name).
+    fn restore(&self, name: &str, child: Arc<Agent>, messages: Vec<Message>) {
+        let mut entries = self.entries.lock_ok();
+        if let Some((_, slot)) = entries.iter_mut().find(|(existing, _)| existing == name) {
+            *slot = SpawnedAgent::Idle { child, messages };
+        }
+    }
+}
+
+/// Dispatch a background child so the lead's turn does not block on it.
+///
+/// This is the "scheduler/notification channel that is not part of this seam" (`agents.rs:330`):
+/// jack-core owns the **contract**, the caller owns the **execution** — a thread pool, a task on
+/// the caller's own async runtime, or a separate process. The contract is what makes the free lead
+/// possible at this layer:
+///
+/// - `dispatch` **must return before the child finishes** — that is the whole point; the lead
+///   keeps its turn;
+/// - the child's terminal report **must** be deposited on the job's [`NotificationChannel`],
+///   attributed to its [`SpawnHandle`], so nothing completes silently (orchestration spec §4.1,
+///   invariant 9).
+///
+/// jack-core stays runtime-agnostic: this trait names no executor.
+pub trait BackgroundDispatcher: Send + Sync {
+    /// Start `job.child` running in the background. Returns immediately (does not await the child).
+    ///
+    /// #563: `Err` means the job was **not** started — the executor refused it (a full pool, a
+    /// shut-down runtime, a thread that could not be created). `spawn_background` turns that into a
+    /// visible, `is_error` tool result and closes the task row, because the alternative is what the
+    /// fleet observed: the lead told the model a child was in flight, the child never ran, and the
+    /// turn ended with a "dispatching N sub-agents" line describing work that did not exist.
+    ///
+    /// A dispatcher that starts the job returns `Ok(())` **even though the child may still die
+    /// later**. A failure *after* the start is a child outcome, not a dispatch failure: it is
+    /// reported through the job's [`NotificationChannel`] and closed by `TaskExitGuard` (#462), and
+    /// conflating the two would tell the lead a spawn failed when it did not.
+    fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError>;
+
+    /// Take over a run that is **already in progress** (#576), instead of starting a new one.
+    ///
+    /// This is what a promoted run needs and [`Self::dispatch`] cannot provide: `dispatch` starts a
+    /// child from its initial prompt, which for a run that has already taken fifteen tool calls
+    /// would redo that work and discard its transcript. The future here is suspended at the exact
+    /// await it reached, so polling it continues the same run.
+    ///
+    /// Defaulted to a refusal rather than to a no-op. A dispatcher that cannot adopt must make the
+    /// caller say so in the tool result: silently dropping the future would leave the lead waiting
+    /// for a report that no one is producing — the #563 failure shape, where the lead is told work
+    /// is in flight that does not exist.
+    fn adopt(&self, _job: AdoptedJob) -> Result<(), DispatchError> {
+        Err(DispatchError::new(
+            "this dispatcher cannot take over a running sub-agent",
+        ))
+    }
+}
+
+/// A suspended run handed to a [`BackgroundDispatcher::adopt`] (#576).
+///
+/// Carries the same completion context as [`BackgroundJob`], minus the prompt: the report must land
+/// on the same channel, fire the same `SubagentStop`, close the same registry entry and settle the
+/// same tree row, because from the lead's side nothing changed except *when* the answer arrives.
+pub struct AdoptedJob {
+    /// The spawn identity the completion notification must carry back to the lead.
+    pub handle: SpawnHandle,
+    /// The run, suspended where the promote budget interrupted it.
+    ///
+    /// Yields the child back with its outcome because the child outlives the run: the foreground
+    /// path records a named spawn *after* the report, and that record needs the `Agent` itself.
+    pub run: crate::promotion::RunFut<(Agent, Result<RunResult, ProviderError>)>,
+    /// Where the terminal report is deposited.
+    pub channel: NotificationChannel,
+    /// The lifecycle-hook seam, so `SubagentStop` fires where the run actually joins.
+    pub hooks: Option<SubagentHookSeam>,
+    /// The child's `agent_type`, for `SubagentStop`.
+    pub agent_type: String,
+    /// The lead's spawn record, so the join closes the entry the spawn opened.
+    pub tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// The spawn observer, so the live tree row closes at the join.
+    pub tree: Option<Arc<dyn TurnObserver>>,
+}
+
+/// Why a [`BackgroundDispatcher`] could not start a job (#563).
+///
+/// Deliberately a small, owned type rather than a boxed error: the only consumer is a tool result
+/// the model reads, so the requirement is a human-readable reason, not a source chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchError {
+    reason: String,
+}
+
+impl DispatchError {
+    /// Name the reason the job was refused, in the model's terms (what did not start, and why).
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+/// One unit of background work handed to a [`BackgroundDispatcher`].
+pub struct BackgroundJob {
+    /// The spawn identity the completion notification must carry back to the lead.
+    pub handle: SpawnHandle,
+    /// The child agent, already built with the spec's prompt and tool allowlist.
+    pub child: Agent,
+    /// The task prompt — the child's sole initial context.
+    pub prompt: String,
+    /// Where the child's terminal report is deposited (attributed to [`Self::handle`]).
+    pub channel: NotificationChannel,
+    /// The lifecycle-hook seam, carried so `SubagentStop` fires where the child actually **joins**
+    /// (the dispatcher's completion), not where it was dispatched (#174 / umbrella #256).
+    pub hooks: Option<SubagentHookSeam>,
+    /// The child's `agent_type`, carried for the same reason: `SubagentStop` names it.
+    pub agent_type: String,
+    /// #303 S1: the lead's spawn record, carried so the join closes the entry the dispatch opened.
+    pub tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// #319: the spawn observer, carried so a live tree row closes at the same join that fires
+    /// `SubagentStop` — not where the child was dispatched.
+    pub tree: Option<Arc<dyn TurnObserver>>,
+}
+
+/// The real [`SubagentSpawner`]: build a child agent and run it to completion.
+///
+/// Foreground by default; when a [`BackgroundDispatcher`] is attached with
+/// [`SubagentRunner::with_background`], a `run_in_background` spec is dispatched and a
+/// [`SpawnHandle`] is returned **immediately** — the child's report arrives later on the channel.
+pub struct SubagentRunner<F: ChildAgentFactory> {
+    factory: F,
+    dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
+    channel: Option<NotificationChannel>,
+    report_fold: ReportFold,
+    /// The lifecycle-hook seam (#174 / umbrella #256). `None` fires nothing — the honest state
+    /// for a runner built without session context (tests, embedders).
+    hooks: Option<SubagentHookSeam>,
+    /// #303 S1: the lead's shared spawn record. `None` records nothing (a runner built without a
+    /// lead — tests, embedders); the worker cap reads the running count from here.
+    tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// #319: the spawn observer, so the UI can draw a live sub-agent tree. `None` observes nothing
+    /// (tests, headless `-p`).
+    observer: Option<Arc<dyn TurnObserver>>,
+    /// #420: the named spawns `SendMessage` can continue. `None` keeps nothing continuable (a
+    /// runner built without a session — tests, embedders), and every name then behaves exactly as
+    /// before.
+    spawned: Option<Arc<SpawnedAgents>>,
+    /// #564: the memory ceiling this runner enforces. `None` (the default, and every shipping
+    /// path) reads the process's real ceiling via [`crate::mem_ceiling::evaluate`]; a test pins a
+    /// verdict here so the gate is provable without mutating the process environment.
+    ceiling: Option<crate::mem_ceiling::Ceiling>,
+    /// #576: whether a foreground run is raced against §11.3's budgets and handed to the
+    /// dispatcher when it crosses them. Off by default so every existing runner — every test,
+    /// every embedder — behaves exactly as before; the shipped session turns it on with
+    /// [`Self::with_auto_background`], which is where the spec's behaviour belongs.
+    auto_background: bool,
+    /// #576: the promotion budgets, when a caller pins them. `None` (and every shipping path)
+    /// reads the live [`crate::promotion::thresholds`] at each spawn, so the operator's environment
+    /// override applies. A test pins short budgets here instead of writing process-wide variables,
+    /// which would race every other test's children.
+    promote_thresholds: Option<crate::promotion::Thresholds>,
+}
+
+impl<F: ChildAgentFactory> SubagentRunner<F> {
+    /// Build a spawner over `factory`. With no dispatcher, `run_in_background` is refused (there is
+    /// no scheduler to run the child on) — attach one with [`Self::with_background`].
+    pub fn new(factory: F) -> Self {
+        Self {
+            factory,
+            dispatcher: None,
+            channel: None,
+            report_fold: ReportFold::default(),
+            hooks: None,
+            tasks: None,
+            observer: None,
+            spawned: None,
+            ceiling: None,
+            auto_background: false,
+            promote_thresholds: None,
+        }
+    }
+
+    /// #576: promote a long foreground run to the background (§11.3).
+    ///
+    /// A run still going after [`crate::promotion::thresholds`]' promote budget is handed to the
+    /// dispatcher **where it stands** and the lead's turn continues; its report arrives through the
+    /// same background completion path a `run_in_background` child uses. The lead is told at the
+    /// hint budget that the wait is getting long.
+    ///
+    /// Without a dispatcher there is nowhere to hand the run, so this is a no-op and the child is
+    /// awaited exactly as before — the seam never invents a scheduler it does not have.
+    #[must_use]
+    pub fn with_auto_background(mut self, enabled: bool) -> Self {
+        self.auto_background = enabled;
+        self
+    }
+
+    /// #576: pin the promotion budgets for this runner (tests only).
+    ///
+    /// A shipping runner leaves this `None` and reads the live
+    /// [`crate::promotion::thresholds`] at each spawn, so the operator's environment override
+    /// applies. A test pins short budgets here rather than writing process-wide variables, which
+    /// would race every other test's children — the same shape as [`Self::with_ceiling`].
+    #[must_use]
+    pub fn with_promote_thresholds(mut self, thresholds: crate::promotion::Thresholds) -> Self {
+        self.promote_thresholds = Some(thresholds);
+        self
+    }
+
+    /// #564: pin the memory-ceiling verdict for this runner (tests only). A shipping runner
+    /// leaves this `None` and reads the process's real ceiling at each spawn.
+    #[must_use]
+    pub fn with_ceiling(mut self, ceiling: crate::mem_ceiling::Ceiling) -> Self {
+        self.ceiling = Some(ceiling);
+        self
+    }
+
+    /// Keep named spawns addressable (#420): hand the **same** registry to the
+    /// [`SendMessageRunner`](crate::team::SendMessageRunner) in front of this runner, so
+    /// `SendMessage {to: name}` continues the child this runner spawned under that name.
+    #[must_use]
+    pub fn with_spawned(mut self, spawned: Arc<SpawnedAgents>) -> Self {
+        self.spawned = Some(spawned);
+        self
+    }
+
+    /// Observe spawns (#319): the observer's `subagent_*` callbacks fire at the child boundary —
+    /// start before the child's first model call, each child tool call as it is requested, and the
+    /// terminal state at the join. Display-only: the lead's transcript is unchanged.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Share the lead's task registry (#303 S1): every spawn is recorded here, and the lead reads
+    /// its running count as the worker-cap input.
+    #[must_use]
+    pub fn with_task_registry(mut self, tasks: Arc<crate::tasks::TaskRegistry>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    /// Arm the lifecycle-hook seam: fire `SubagentStart` before the child runs and `SubagentStop`
+    /// when it joins (#174 / umbrella #256).
+    ///
+    /// The seam is fired **at the child boundary** — in `spawn`, immediately around `child.run`,
+    /// and in the background completion path — never derived from the lead's stream.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: SubagentHookSeam) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Enable background spawns. `dispatch` runs a `run_in_background` child off the lead's turn;
+    /// `channel` receives its terminal report. Hand the **same** channel to the lead through
+    /// [`Agent::with_background_reports`] so the report is folded back.
+    pub fn with_background(
+        mut self,
+        dispatcher: Arc<dyn BackgroundDispatcher>,
+        channel: NotificationChannel,
+    ) -> Self {
+        self.dispatcher = Some(dispatcher);
+        self.channel = Some(channel);
+        self
+    }
+
+    /// Set the fold's length contract (see [`ReportFold`]). This is the **lead's side of the
+    /// seam** for a *foreground* child's report: a child's full output is folded to a summary before
+    /// it becomes the lead's tool result — folded, not forwarded (operator ruling 2026-10-13, #180).
+    pub fn with_report_fold(mut self, fold: ReportFold) -> Self {
+        self.report_fold = fold;
+        self
+    }
+}
+
+#[async_trait]
+impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        // #564: a session already at its operator ceiling must not multiply itself. Both spawn
+        // paths (foreground here, background below) funnel through this one check, so a runaway
+        // session is stopped at the same boundary whichever kind of child it is trying to make.
+        let ceiling = self.ceiling.unwrap_or_else(crate::mem_ceiling::evaluate);
+        if let Some(refusal) = ceiling.refusal() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        if let Some(warning) = ceiling.warning() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&warning);
+            }
+        }
+        // #622: a model the session's endpoint does not serve is a NAMED refusal here, BEFORE any
+        // child exists — the same funnel the ceiling check uses, so a foreground spawn and a
+        // `run_in_background` one are refused at one boundary rather than two that could differ.
+        // Refusing at build time instead would hand the lead a child that fails every request for
+        // its whole run, which is the silent fallback this issue exists to remove. A factory with
+        // no catalogue answers `None` (the trait default), so nothing is refused where nothing is
+        // known.
+        // #674: let the factory resolve whatever the model check needs, now that a spawn has
+        // actually reached the boundary. A factory with no catalogue (the trait default) does
+        // nothing, and the live one dials only for a spawn that names a model — so a session that
+        // never spawns, or spawns only inheriting children, issues no request at all.
+        // #638: an agent type nobody registers is a NAMED refusal at this same funnel, so the
+        // caller learns the name is not Jack's instead of receiving a generalist report and blaming
+        // it for the wrong instructions. Checked before the model checks: the type decides what
+        // would run, so there is no point validating the model of a child that cannot exist.
+        if let Some(refusal) = self.factory.type_refusal(&spec) {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        self.factory.prime_model_catalogue(&spec).await;
+        if let Some(refusal) = self.factory.model_refusal(&spec) {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        if spec.run_in_background {
+            return self.spawn_background(spec);
+        }
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let agent_type = agent_type_of(&spec);
+        if let Some(hooks) = &self.hooks {
+            hooks.start(&agent_id, agent_type);
+        }
+        // #303 S1: a directive string is not evidence a child exists — this registration is.
+        self.register_task(&agent_id, &spec, agent_type, false);
+        // #462: a foreground child is awaited on the lead's future, so it cannot outlive a
+        // dropped lead the way a background task can — but a panic still unwinds past
+        // `finish_task` and would leave the entry `Running`. The guard closes it at the true
+        // exit; the normal outcome recorded below wins and the guard is then a no-op.
+        let mut exit = self
+            .tasks
+            .as_ref()
+            .map(|tasks| crate::tasks::TaskExitGuard::arm(Arc::clone(tasks), agent_id.clone()));
+        if let Some(observer) = &self.observer {
+            observer.subagent_started(&agent_id, &spec.description, agent_type);
+        }
+        // #371: hand the child the cancellation token the registry minted at registration. Before
+        // this, `TaskRegistry::cancel` set a flag nothing on the FOREGROUND path ever polled, so an
+        // Esc that reached the lead left its children running; the background dispatcher already
+        // wired its own token, and this is the missing foreground half.
+        let cancel = match self.tasks.as_ref() {
+            Some(tasks) => tasks.cancellation(&agent_id),
+            None => None,
+        };
+        let mut child = self.factory.build(&spec);
+        if let Some(token) = &cancel {
+            child = child.with_cancel(token.clone());
+        }
+        // The child's own context: a single user message carrying the task prompt, no
+        // parent history.
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        // #319: the child's own tool calls are forwarded to the tree, tagged with the spawn id;
+        // its text never is — the lead's transcript carries only the folded report.
+        //
+        // #480: a FOREGROUND child must also feed the task registry's progress clock. The
+        // background dispatcher already did (#306 S2), but this path passed `None`, so a live
+        // foreground child never stamped `note_activity`/`add_usage` and never called
+        // `turn_settled`. Its row's tool and token counts therefore froze while it worked, and
+        // the stall predicate could not tell its silence from a wedge — exactly the rescue-#2
+        // report ("helpers whose tool counts froze"). One observer, both sinks.
+        let progress: Option<Arc<crate::TaskProgress>> = self.tasks.as_ref().map(|tasks| {
+            Arc::new(crate::TaskProgress::new(
+                Arc::clone(tasks),
+                agent_id.clone(),
+            ))
+        });
+        // #585: the session's own `PreToolUse` gate, armed for THIS child. Built from the runner's
+        // seam and the spec's mode, so the child's calls are judged under the mode the child
+        // actually runs in — not the lead's.
+        let gate: Option<Arc<dyn TurnObserver>> = self.hooks.as_ref().map(|seam| {
+            Arc::new(crate::hooks::HookTurnObserver::new(
+                seam.clone(),
+                spec.mode.map(|mode| mode.wire().to_owned()),
+            )) as Arc<dyn TurnObserver>
+        });
+        let sink: Option<Arc<dyn TurnObserver>> = progress
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn TurnObserver>);
+        // #711 S1: the companion's observation bus is a sink in its own right, and it is counted
+        // in the test BELOW, before that test is evaluated. Headless `-p` wires no tree, no hook
+        // seam and no progress sink, so the old three-way test was false and the child got no
+        // observer at all — which meant a tap layered on top could never be installed and every
+        // child's tool call stayed invisible. That is the exact case the operator's requirement
+        // names ("watches all agents live, main and sub-agents"), and the acceptance test caught
+        // it as coverage zero rather than as a tidy-looking pass.
+        let companion_bus = crate::companion::armed_bus();
+        // The child observer exists when it has anything to do: a tree to feed, a gate to consult,
+        // a second sink, or the companion's bus. `-p` wires no tree, and a child there must STILL
+        // be gated (#585) and STILL be observed (#711 S1).
+        let child_observer: Option<Arc<dyn TurnObserver>> = if self.observer.is_none()
+            && gate.is_none()
+            && sink.is_none()
+            && companion_bus.is_none()
+        {
+            None
+        } else {
+            let mut child = match self.observer.as_ref() {
+                Some(tree) => ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), sink),
+                None => ChildToolObserver::without_tree(agent_id.clone(), sink),
+            };
+            if let Some(gate) = gate {
+                child = child.with_gate(gate);
+            }
+            // The tap wraps the child's own observer because this is the one place a child's tool
+            // call and its `is_error` result are visible at all: `ChildToolObserver` reports a
+            // child upward only as `subagent_tool`, and only into its own `tree`. Attribution is
+            // the tap's `default_agent`, which is this child's id — not the lead's, or a child's
+            // failure could not be told from the lead's.
+            let base: Arc<dyn TurnObserver> = Arc::new(child);
+            Some(match companion_bus {
+                Some(bus) => Arc::new(crate::companion::CompanionTap::new(
+                    bus,
+                    crate::companion::AgentId::child(agent_id.clone()),
+                    base,
+                )),
+                None => base,
+            })
+        };
+        let observer: Option<Arc<dyn TurnObserver>> = match child_observer.as_ref() {
+            Some(child) => Some(Arc::clone(child)),
+            None => progress.map(|progress| Arc::clone(&progress) as Arc<dyn TurnObserver>),
+        };
+        let run_fut =
+            run_child_for_report_owned(child, spec.description.clone(), messages, observer.clone());
+        // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
+        // It needs all three of a dispatcher, a channel to report on, and the switch; without them
+        // there is nowhere to hand the run and it is awaited exactly as it always was.
+        let handoff = match (self.dispatcher.as_ref(), self.channel.as_ref()) {
+            (Some(dispatcher), Some(channel)) if self.auto_background => {
+                Some((dispatcher, channel))
+            }
+            _ => None,
+        };
+        let (child, run) = if let Some((dispatcher, channel)) = handoff {
+            let thresholds = self
+                .promote_thresholds
+                .unwrap_or_else(crate::promotion::thresholds);
+            let promote = thresholds.promote;
+            let hint_description = spec.description.clone();
+            let hint = {
+                let observer = self.observer.clone();
+                move || {
+                    if let Some(observer) = &observer {
+                        observer.notice(&crate::promotion::hint_text(&hint_description, promote));
+                    }
+                }
+            };
+            match crate::promotion::race_with_hint(run_fut, thresholds, hint).await {
+                // Finished inside the budget: nothing changed for the lead.
+                Ok(pair) => pair,
+                // The budget expired with the run still suspended. Hand the run itself over —
+                // never a fresh dispatch, which would redo every tool call it has already made.
+                Err(suspended) => {
+                    let adopted = dispatcher.adopt(AdoptedJob {
+                        handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
+                        run: suspended,
+                        channel: channel.clone(),
+                        hooks: self.hooks.clone(),
+                        agent_type: agent_type.to_owned(),
+                        tasks: self.tasks.clone(),
+                        tree: self.observer.clone(),
+                    });
+                    if let Err(err) = adopted {
+                        // #563's shape: the lead must not be told to wait for a report nobody is
+                        // producing. Close what this path opened and say why, as an error.
+                        let text = format!(
+                            "sub-agent (\"{}\") ran past {}s but could not be moved to the \
+                             background: {err}",
+                            spec.description,
+                            promote.as_secs()
+                        );
+                        if let Some(observer) = &self.observer {
+                            observer.subagent_finished(&agent_id, false, Some(&text));
+                        }
+                        if let Some(hooks) = &self.hooks {
+                            hooks.stop(
+                                &agent_id,
+                                agent_type,
+                                spec.mode.map(PermissionMode::wire),
+                                &text,
+                            );
+                        }
+                        return ToolOutput {
+                            content: text,
+                            blocks: None,
+                            transcript: None,
+                            is_error: true,
+                            outcome: None,
+                        };
+                    }
+                    // The dispatcher now witnesses this entry's exit, so this guard must let go:
+                    // it would otherwise record a live promoted child `Failed` on return. The
+                    // report, `SubagentStop` and the tree row all close at the join instead.
+                    if let Some(exit) = exit.as_mut() {
+                        exit.disarm();
+                    }
+                    return ToolOutput {
+                        content: crate::promotion::promoted_text(
+                            &agent_id,
+                            &spec.description,
+                            promote,
+                        ),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                        outcome: None,
+                    };
+                }
+            }
+        } else {
+            // No dispatcher, no channel, or the switch is off: await exactly as before.
+            run_fut.await
+        };
+        let last_message = match &run {
+            Ok(result) => final_report(result),
+            Err(err) => subagent_error(err),
+        };
+        if let Some(observer) = &self.observer {
+            // #295 U3, one layer out: on a failed run `last_message` IS the `subagent_error`
+            // text, so hand it on instead of the bare bool. A successful run passes `None` —
+            // its `last_message` is the child's report, which is not a failure reason and must
+            // not be stored as one.
+            let detail = run.is_err().then_some(last_message.as_str());
+            observer.subagent_finished(&agent_id, run.is_ok(), detail);
+        }
+        if let Some(hooks) = &self.hooks {
+            hooks.stop(
+                &agent_id,
+                agent_type,
+                spec.mode.map(PermissionMode::wire),
+                &last_message,
+            );
+        }
+        // #371: the child ended because its token fired, not because it finished its work. The
+        // entry closes `Cancelled`, and a child that produced no text says so instead of folding
+        // an empty report — the same wording the background dispatcher uses at its join.
+        let cancelled = match &cancel {
+            Some(token) => token.is_cancelled(),
+            None => false,
+        };
+        match run {
+            Ok(result) => {
+                // #723 (a): a child that spent its read budget and never wrote anything produced no
+                // change. It used to be recorded `Completed` with `is_error: false`, so the graph
+                // retired its row `Done` and the parent read "done" for work nobody did — the lane
+                // in #723 looked busy for 35 minutes on exactly this. The verdict is decided HERE,
+                // before `child` is moved into `spawned.record` below.
+                let exhausted = child.exhausted_without_edits(&result);
+                let exhausted_note = exhausted.then(|| child.read_budget_exhausted_note(&result));
+                self.finish_task(
+                    &agent_id,
+                    if cancelled {
+                        crate::tasks::TaskStatus::Cancelled
+                    } else if exhausted {
+                        crate::tasks::TaskStatus::Failed
+                    } else {
+                        crate::tasks::TaskStatus::Completed
+                    },
+                );
+                let text = final_report(&result);
+                // #577: read the typed result BEFORE `child` is moved into `spawned.record`
+                // below. A foreground child reports through this tool result, which has no typed
+                // field of its own, so its `status` is rendered from the VALUE ahead of the prose —
+                // the background path carries the whole value in
+                // `CompletionNotification::brief` and folds it there.
+                let brief = child.brief();
+                // #441: the append is applied AFTER `ReportFold`, so a long partial report can be
+                // cut without ever cutting the one line that makes it readable as PARTIAL.
+                let content = if cancelled && text.trim().is_empty() {
+                    "subagent cancelled before it finished".to_string()
+                } else {
+                    // Folded, not forwarded: the lead receives a bounded summary of the child's
+                    // report, never its output at original length (#180 lead-voice ruling,
+                    // `ReportFold`).
+                    let report = append_bound_note(
+                        self.report_fold.fold(&text),
+                        &result,
+                        &crate::ChildPartial::ThisResult,
+                    );
+                    // #577: rendered from the field, never scraped out of the prose. It is placed
+                    // before the body so the first line a lead reads is the status it branches on.
+                    let report = match &brief {
+                        Some(value) => {
+                            format!("{}\n\n{report}", crate::render_brief_header(value))
+                        }
+                        None => report,
+                    };
+                    // #420: a named spawn is visible as a NEW child. The same name is the one
+                    // thing a lead is tempted to read as "the earlier worker carried on"; saying so
+                    // at the point the report arrives is what stops a fresh child's "done" from
+                    // reading as the first agent's completion. The continuation itself is
+                    // `SendMessage`, and the name is recorded for exactly that.
+                    match spec.name.as_deref() {
+                        Some(name) => {
+                            if let Some(spawned) = &self.spawned {
+                                spawned.record(name, child, result.messages.clone());
+                            }
+                            format!(
+                                "New agent \"{name}\" (spawn {agent_id}) — a fresh agent, not a \
+                                 continuation of an earlier one.\n\n{report}"
+                            )
+                        }
+                        None => report,
+                    }
+                };
+                // The note reads FIRST, so the lead cannot mistake the findings below for work
+                // that was done. `is_error` is what makes the pool exhaust the row rather than
+                // retire it `Done` — the same path a failed run takes.
+                let content = match exhausted_note {
+                    Some(note) => format!("{note}\n\n{content}"),
+                    None => content,
+                };
+                ToolOutput {
+                    content,
+                    blocks: None,
+                    transcript: None,
+                    is_error: exhausted,
+                    outcome: None,
+                }
+            }
+            Err(err) => {
+                self.finish_task(&agent_id, crate::tasks::TaskStatus::Failed);
+                ToolOutput {
+                    content: subagent_error(&err),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                }
+            }
+        }
+    }
+}
+
+impl<F: ChildAgentFactory> SubagentRunner<F> {
+    /// #303 S1: record a spawn in the lead's registry (a no-op when no registry is shared). The
+    /// **brief** is recorded verbatim — an empty brief is a defect the acceptance asserts on.
+    fn register_task(&self, id: &str, spec: &SubagentSpec, agent_type: &str, background: bool) {
+        if let Some(tasks) = &self.tasks {
+            tasks.register(crate::tasks::TaskEntry {
+                id: id.to_string(),
+                brief: spec.prompt.clone(),
+                description: Some(spec.description.clone()),
+                agent_type: Some(agent_type.to_string()),
+                background,
+                status: crate::tasks::TaskStatus::Running,
+                started_at: None,
+                last_activity_at: None,
+                activity: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
+        }
+    }
+
+    /// #303 S1: move a registered child to its terminal state.
+    fn finish_task(&self, id: &str, status: crate::tasks::TaskStatus) {
+        if let Some(tasks) = &self.tasks {
+            tasks.finish(id, status);
+        }
+    }
+
+    /// Dispatch a `run_in_background` child and return its handle at once. The child is built here
+    /// (so the factory applies the allowlist) but **run by the dispatcher**, not on this turn.
+    fn spawn_background(&self, spec: SubagentSpec) -> ToolOutput {
+        let (Some(dispatcher), Some(channel)) = (&self.dispatcher, &self.channel) else {
+            // No scheduler is wired: say so plainly rather than pretend. This is the error branch
+            // the M7 free-lead check watches for — the string is the regression sentinel
+            // (`conformance/gates/m7-crown-jewels/gate.py`).
+            return ToolOutput {
+                content: "run_in_background subagents are not yet supported (no background \
+                          dispatcher is configured)"
+                    .into(),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        };
+        let handle = SpawnHandle::new(uuid::Uuid::new_v4().to_string(), spec.description.clone());
+        // The spawn identity `SubagentStart` and the eventual `SubagentStop` share
+        // (observed, `hooks/subagent-start.json`).
+        let agent_type = agent_type_of(&spec);
+        if let Some(hooks) = &self.hooks {
+            hooks.start(&handle.id, agent_type);
+        }
+        if let Some(observer) = &self.observer {
+            observer.subagent_started(&handle.id, &handle.description, agent_type);
+        }
+        // #303 S1: a background child is RUNNING until the dispatcher's completion reports it; the
+        // registry entry is carried on the job so the join can close it.
+        self.register_task(&handle.id, &spec, agent_type, true);
+        let child = self.factory.build(&spec);
+        let dispatched = dispatcher.dispatch(BackgroundJob {
+            handle: handle.clone(),
+            child,
+            prompt: spec.prompt.clone(),
+            channel: channel.clone(),
+            hooks: self.hooks.clone(),
+            agent_type: agent_type.to_owned(),
+            tasks: self.tasks.clone(),
+            tree: self.observer.clone(),
+        });
+        // #563: a spawn that never started must NOT be reported as in flight. The tool result below
+        // is the only thing the model sees, so returning the ordinary handle text here is exactly
+        // how a lane came to write "dispatching 2 sub-agents" over no children at all.
+        if let Err(err) = dispatched {
+            // Undo every record the failed dispatch already made, in the order it made them, so the
+            // lead is not left holding a phantom: the registry row is closed `Failed` (it was
+            // registered `Running` above), the tree row is closed, and `SubagentStop` fires — a
+            // `SubagentStart` with no matching stop is the phantom in hook terms.
+            self.finish_task(&handle.id, crate::tasks::TaskStatus::Failed);
+            let note = format!("background subagent failed to start: {err}");
+            if let Some(observer) = &self.observer {
+                // #295 U3, one layer out: the reason is built just above, so the header can say
+                // why the child never started instead of a bare `failed`.
+                observer.subagent_finished(&handle.id, false, Some(note.as_str()));
+            }
+            if let Some(hooks) = &self.hooks {
+                hooks.stop(&handle.id, agent_type, None, &note);
+            }
+            return ToolOutput {
+                content: format!(
+                    "The background subagent (\"{}\") did NOT start: {err}. \
+                     No child is running and no report will arrive for it — do not describe it as \
+                     in flight. Retry, or run the work in this turn.",
+                    spec.description
+                ),
+                blocks: None,
+                // No `Spawned` resume record: a spawn that never happened must not reappear as one
+                // when the session resumes.
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        ToolOutput {
+            content: format!(
+                "{} {} (\"{}\"). It runs while you continue; its report \
+                 will arrive as a teammate notification, attributed to this spawn.",
+                SPAWNED_MARKER, handle.id, handle.description
+            ),
+            blocks: None,
+            // #328: the typed resume record rides the transcript-only payload. The loop lifts it
+            // into its own typed block; resume reads that instead of parsing the marker text.
+            transcript: Some(serde_json::json!({
+                "jack_events": [TranscriptEvent::Spawned {
+                    id: handle.id.clone(),
+                    description: handle.description.clone(),
+                }],
+            })),
+            is_error: false,
+            outcome: None,
+        }
+    }
+}
+
+/// A [`ToolRunner`] that intercepts `Agent` calls and delegates every other tool inward.
+pub struct AgentToolRunner<S: SubagentSpawner> {
+    spawner: S,
+    inner: Option<Box<dyn ToolRunner>>,
+}
+
+impl<S: SubagentSpawner> AgentToolRunner<S> {
+    /// Intercept `Agent`; hand all other tools to `inner`.
+    pub fn new(spawner: S, inner: Box<dyn ToolRunner>) -> Self {
+        Self {
+            spawner,
+            inner: Some(inner),
+        }
+    }
+
+    /// Intercept `Agent` with no inner runner: any other tool call fails cleanly.
+    pub fn only(spawner: S) -> Self {
+        Self {
+            spawner,
+            inner: None,
+        }
+    }
+}
+
+#[async_trait]
+impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if tool == AGENT_TOOL_NAME {
+            return match SubagentSpec::from_input(input) {
+                Ok(spec) => match read_only_dispatch_refusal(&spec) {
+                    // #601: refuse rather than spend minutes producing a plan nobody wanted.
+                    Some(notice) => ToolOutput {
+                        content: notice,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    None => self.spawner.spawn(spec).await,
+                },
+                Err(err) => ToolOutput {
+                    content: format!("invalid Agent tool input: {err}"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                },
+            };
+        }
+        match &self.inner {
+            // The Agent tool itself never prompts; every other tool is delegated with the id
+            // intact so a permission-bearing inner runner can attribute its ask (#273).
+            Some(inner) => inner.run(call_id, tool, input).await,
+            None => ToolOutput {
+                content: format!("no tool runner configured; cannot run `{tool}`"),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            },
+        }
+    }
+}
+
+/// #313: the one follow-up a child gets when its run ends without a text report.
+const REPORT_NUDGE: &str = "Your run ended without a final report. Reply now with your findings \
+     as plain text, with no tool calls.";
+
+/// #313: the prefix on a report salvaged from an earlier message of the child's run.
+const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
+
+/// #313: run a child and make sure it hands back a report. A run that ends with no report text
+/// gets ONE follow-up request asking for it (bounded: never a loop), and only when the transcript
+/// can take a user message (the last message is an assistant message with no pending tool call).
+/// Every pass is logged under `--debug` with its outcome, rounds and final-message shape, so a
+/// child that still ends empty is never a silent failure.
+/// Forwards a **child's** tool calls to the spawn observer as `subagent_tool` (#319), and every
+/// other callback to `inner` when a second sink is attached.
+///
+/// Only tool calls cross the *tree* seam. The child's text and results stay out of it: the lead's
+/// transcript receives the child's report through the Agent tool result, folded, and nothing else.
+///
+/// A **background** child needs both sinks at once (#370): its tool calls close a live tree row,
+/// while its model clock and streamed text feed the task registry that draws the activity line. The
+/// dispatcher used to pass only the registry, so a background child's row read `0 tools` forever —
+/// its calls went to a sink that has no tool count.
+pub struct ChildToolObserver {
+    agent_id: String,
+    /// The spawn tree, when this session draws one. `None` on `-p` (no renderer to feed) and in
+    /// embedders — and crucially it must not be what decides whether the *gate* is armed (#585):
+    /// the `-p` driver wires no tree observer, and a guard has to cover its children too.
+    tree: Option<Arc<dyn TurnObserver>>,
+    /// #576: owned, not borrowed. A promoted run moves to another executor, so its observer has to
+    /// outlive this call frame; `Arc` is what lets one observer type serve the foreground path and
+    /// the hand-off without a second forwarding impl that could drift from this one.
+    inner: Option<Arc<dyn TurnObserver>>,
+    /// #585: the session's `PreToolUse` gate, forwarded into the **child's** own loop.
+    ///
+    /// A child is a fresh surface, so a hook the lead registered must be able to refuse *its* tool
+    /// calls too — that is the whole point of a guard. Without this field nothing in the child's
+    /// observer chain implemented [`TurnObserver::pre_tool_decision`], so the loop asked its
+    /// observer, got the trait default, and ran the tool: a background worker executed
+    /// `cargo test` on the laptop straight through `no-local-build.sh`.
+    ///
+    /// `None` is the honest state for a runner built without session hooks (tests, embedders), and
+    /// it gates nothing — exactly the behaviour before this existed.
+    gate: Option<Arc<dyn TurnObserver>>,
+}
+
+impl ChildToolObserver {
+    /// A child observer that feeds the spawn tree, plus `inner` when there is a second sink.
+    pub fn new(
+        agent_id: String,
+        tree: Arc<dyn TurnObserver>,
+        inner: Option<Arc<dyn TurnObserver>>,
+    ) -> Self {
+        Self {
+            agent_id,
+            tree: Some(tree),
+            inner,
+            gate: None,
+        }
+    }
+
+    /// #585: a child observer with **no** spawn tree — the `-p` shape, where no renderer exists.
+    ///
+    /// It still carries the gate, so a session that draws nothing (or a background child under the
+    /// `-p` driver) is still guarded.
+    #[must_use]
+    pub fn without_tree(agent_id: String, inner: Option<Arc<dyn TurnObserver>>) -> Self {
+        Self {
+            agent_id,
+            tree: None,
+            inner,
+            gate: None,
+        }
+    }
+
+    /// #585: arm the session's `PreToolUse` gate for this child's own tool calls.
+    ///
+    /// The gate is a full [`crate::hooks::HookTurnObserver`], so the child gets both halves: a
+    /// `PreToolUse` deny refuses the call before it runs, and a call that *did* run still fires
+    /// `PostToolUse` through the same object's call-identity bookkeeping.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn TurnObserver>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+}
+
+impl TurnObserver for ChildToolObserver {
+    /// #433: the child's loop stopped — its work is over, though the §13 capture it is now inside
+    /// has not returned and the dispatcher's `subagent_finished` therefore cannot fire. Forward the
+    /// settle through the same tree seam so the lead's live row stops claiming the child is working.
+    fn turn_settled(&self, ok: bool) {
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_settled(&self.agent_id, ok);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.turn_settled(ok);
+        }
+    }
+    fn model_call_start(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.model_call_start();
+        }
+    }
+    fn text_delta(&self, text: &str) {
+        // #387: the child's own stream feeds its per-agent transcript as well as the second sink.
+        // The lead's transcript still receives only the folded report.
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_text(&self.agent_id, text);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.text_delta(text);
+        }
+    }
+    fn text_done(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.text_done();
+        }
+    }
+    fn thinking_delta(&self, text: &str) {
+        // #387: keep the child's reasoning for its own view; it is display-only either way.
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_thinking(&self.agent_id, text);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.thinking_delta(text);
+        }
+    }
+    fn thinking_done(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.thinking_done();
+        }
+    }
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool(&self.agent_id, call_id, name, input);
+        }
+        // #585: the gate remembers the call identity here so it can repeat `tool_name`/`tool_input`
+        // on the `PostToolUse` payload when the result comes back.
+        if let Some(gate) = self.gate.as_ref() {
+            gate.tool_call(call_id, name, input);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.tool_call(call_id, name, input);
+        }
+    }
+    /// #585: the `PreToolUse` gate for the **child's** own tool calls.
+    ///
+    /// This is the callback that was missing. The child's loop asks its observer before every call
+    /// ([`crate::agent`]'s dispatch seam); with nothing but the trait default here it was told
+    /// "run it" every time, so a hook the lead had registered — a plugin `PreToolUse` guard, the
+    /// `no-local-build.sh` deny that a background `jack-tools` worker ran straight through — could
+    /// never refuse a child's call. Forwarding is what makes a guard cover the whole session rather
+    /// than only the lead's own turns.
+    fn pre_tool_decision(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> crate::hooks::PreToolGate {
+        match self.gate.as_ref() {
+            Some(gate) => gate.pre_tool_decision(call_id, name, input),
+            // No seam armed: fail-open, exactly as before this existed.
+            None => crate::hooks::PreToolGate::default(),
+        }
+    }
+    fn tool_result(
+        &self,
+        call_id: &str,
+        content: &Value,
+        _outcome: Option<&Value>,
+        is_error: bool,
+    ) {
+        // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool_output(&self.agent_id, call_id, content, is_error);
+        }
+        // #585: the matching `PostToolUse`, and the removal of this call's remembered identity. A
+        // call the gate refused never ran, and the gate itself skips it (`HookTurnObserver`
+        // tracks the denied ids) — so this forwards the result either way and emits only for the
+        // calls that actually executed.
+        if let Some(gate) = self.gate.as_ref() {
+            gate.tool_result(call_id, content, _outcome, is_error);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.tool_result(call_id, content, _outcome, is_error);
+        }
+    }
+    fn tool_round_complete(&self, messages: &[Message]) {
+        // #387: a completed tool round is a message boundary in the child's own transcript.
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool_finished(&self.agent_id, messages);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.tool_round_complete(messages);
+        }
+    }
+    fn tool_rounds_are_journaled(&self) -> bool {
+        // #277 R2: only the wrapped observer knows whether the transcript reaches durable storage;
+        // the tree's in-memory record is not that guarantee.
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.tool_rounds_are_journaled())
+    }
+    fn model_retry(&self, detail: &str, attempt: u32, max: u32, wait_ms: u64) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.model_retry(detail, attempt, max, wait_ms);
+        }
+    }
+    fn usage(&self, input_tokens: u32, output_tokens: u32) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.usage(input_tokens, output_tokens);
+        }
+    }
+    fn notice(&self, text: &str) {
+        // #378: a child's harness notice (the read budget firing) must reach the **tree**, not
+        // only a second sink — otherwise the user sees a child that keeps calling tools and never
+        // learns why. Tool calls cross this seam already; this is the same seam, one line.
+        if let Some(tree) = self.tree.as_ref() {
+            tree.notice(text);
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            inner.notice(text);
+        }
+    }
+    fn user_message_injected(&self, text: &str) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.user_message_injected(text);
+        }
+    }
+}
+
+/// [`run_child_for_report`] over an **owned** child, handing the child back with its outcome.
+///
+/// #576: a promoted run must be able to move to another executor, so the future that produces the
+/// report cannot borrow the caller's frame. The child comes back because the foreground path records
+/// a named spawn after the report, and that record needs the `Agent` itself.
+async fn run_child_for_report_owned(
+    child: Agent,
+    label: String,
+    messages: Vec<Message>,
+    observer: Option<Arc<dyn TurnObserver>>,
+) -> (Agent, Result<RunResult, ProviderError>) {
+    let result = run_child_for_report(&child, &label, messages, observer.as_deref()).await;
+    (child, result)
+}
+
+async fn run_child_for_report(
+    child: &Agent,
+    label: &str,
+    messages: Vec<Message>,
+    observer: Option<&dyn TurnObserver>,
+) -> Result<RunResult, ProviderError> {
+    let first = child.run_with(messages, observer).await?;
+    log_child_end(child.config().agent_id.as_deref(), label, "first", &first);
+    // #441: a child stopped by the progress bound is finished. A second pass here would be a NEW
+    // run with its own bound and a fresh `spawned_at` — and a fresh chance to survey — so the nudge
+    // never applies to it. The write-up turn inside that run already asked for the text, and the
+    // bound note below names the report as PARTIAL.
+    if !last_assistant_text(&first.messages).is_empty()
+        || first.outcome == TurnOutcome::Aborted
+        || matches!(first.outcome, TurnOutcome::ChildBound(_))
+        || !can_take_nudge(&first.messages)
+    {
+        return Ok(first);
+    }
+    let mut messages = first.messages.clone();
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: REPORT_NUDGE.into(),
+        }],
+        is_meta: false,
+    });
+    match child.run_with(messages, observer).await {
+        Ok(second) => {
+            log_child_end(child.config().agent_id.as_deref(), label, "nudge", &second);
+            Ok(RunResult {
+                turns: first.turns + second.turns,
+                // #598: both passes really ran and were billed, so the child's reported total is
+                // the sum — the same accumulation the loop does within one pass.
+                usage: first.usage.plus(second.usage),
+                ..second
+            })
+        }
+        // #313: the nudge pass failed, but the child's first run is still a real report. The error
+        // is not dropped: it rides the result as `nudge_error`, so `final_report` names it and the
+        // lead sees why the report stops where it does instead of a silent, truncated answer.
+        Err(err) => {
+            jack_provider::debug::log(&format!(
+                "subagent-end label={label:?} pass=nudge error={err}"
+            ));
+            Ok(RunResult {
+                nudge_error: Some(err.to_string()),
+                ..first
+            })
+        }
+    }
+}
+
+/// #313: one `--debug` line per child run pass. The final two fields carry the **provider's** own
+/// account of the last turn, so an empty-ended child is never just `final=0 blocks`.
+fn log_child_end(agent_id: Option<&str>, label: &str, pass: &str, result: &RunResult) {
+    jack_provider::debug::log(&format!(
+        "subagent-end agent={} label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} \
+         final={} stop_reason={} thinking_chars={}",
+        agent_id.unwrap_or("none"),
+        result.outcome,
+        result.turns,
+        last_assistant_text(&result.messages).chars().count(),
+        final_shape(&result.messages),
+        result.last_turn.stop_word(),
+        result.last_turn.thinking_chars,
+    ));
+}
+
+/// The transcript can take a plain user message: it ends on an assistant message that asked for
+/// no tool (a dangling tool call must be answered by its result, never by text).
+fn can_take_nudge(messages: &[Message]) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == Role::Assistant
+            && !message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+    })
+}
+
+/// The concatenated text blocks of one message.
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of the child's final assistant message (empty when it wrote none).
+fn last_assistant_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .map(text_of)
+        .unwrap_or_default()
+}
+
+/// The block makeup of the final assistant message, for the reason line.
+fn final_shape(messages: &[Message]) -> String {
+    let Some(last) = messages.iter().rev().find(|m| m.role == Role::Assistant) else {
+        return "no assistant message".into();
+    };
+    let text = last
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()))
+        .count();
+    let tools = last
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .count();
+    format!(
+        "{} blocks ({text} text, {tools} tool calls)",
+        last.content.len()
+    )
+}
+
+/// How the child's run ended, in plain English.
+fn end_reason(result: &RunResult) -> String {
+    result
+        .outcome
+        .failure_detail(result.turns)
+        .unwrap_or_else(|| match result.outcome {
+            TurnOutcome::Aborted => "it was cancelled".into(),
+            _ => "it finished its turn without writing text".into(),
+        })
+}
+
+/// The child's report: the text of its final assistant message. #313: when that is empty, the
+/// last text it wrote earlier in the run is returned, marked as salvaged; when it wrote none at
+/// all, the report NAMES why (outcome, rounds, final-message shape), so the lead and the user
+/// can see the cause instead of a bare "no report".
+fn final_report(result: &RunResult) -> String {
+    let report = match last_assistant_text(&result.messages) {
+        text if !text.trim().is_empty() => text,
+        _ => {
+            let earlier = result
+                .messages
+                .iter()
+                .rev()
+                .filter(|message| message.role == Role::Assistant)
+                .map(text_of)
+                .find(|text| !text.trim().is_empty());
+            match earlier {
+                Some(earlier) => format!(
+                    "{SALVAGED_PREFIX} ({}); this is the last text it wrote]\n\n{earlier}",
+                    end_reason(result)
+                ),
+                // #313: when the last message itself is empty, the provider's own account of that
+                // turn is the reason. Without it the lead sees `0 blocks` and re-dispatches the
+                // same child.
+                None => {
+                    let base = match final_is_empty(&result.messages) {
+                        true => format!(
+                            "subagent ended without a report: {} after {} rounds; its last message \
+                             held {} — {}",
+                            end_reason(result),
+                            result.turns,
+                            final_shape(&result.messages),
+                            result.last_turn.empty_cause()
+                        ),
+                        false => format!(
+                            "subagent ended without a report: {} after {} rounds; its last message \
+                             held {}",
+                            end_reason(result),
+                            result.turns,
+                            final_shape(&result.messages)
+                        ),
+                    };
+                    // #680 (lever 2, item 3): a child that stopped before writing text still RAN
+                    // checks, and those calls are in its transcript. Three of five verification
+                    // dispatches in the 41-trial cell ended `Degenerate(RepetitionLoop)` right
+                    // after the report request, returning 0/115/227 characters — so the lead got
+                    // no verdict and not even a list of what was tried. The calls are the honest
+                    // answer to "what did you check", and they cost nothing to recover.
+                    match checks_it_ran(&result.messages) {
+                        Some(checks) => format!("{base}\n\n{checks}"),
+                        None => base,
+                    }
+                }
+            }
+        }
+    };
+    // #313: the report is what the lead receives, so a nudge pass that *failed* must be named
+    // here. Previously the error reached only the debug log: the child was never asked for its
+    // report, and the lead read the truncated first answer as the whole story.
+    match &result.nudge_error {
+        Some(err) => format!("{report}\n\n{}", nudge_failure_note(err)),
+        None => report,
+    }
+}
+
+/// How many calls the recovered listing names before it stops and counts the rest.
+const CHECKS_MAX_LISTED: usize = 40;
+
+/// The longest command or path rendered on one listing line.
+const CHECKS_MAX_FIELD: usize = 120;
+
+/// #680 (lever 2, item 3): recover the **checks a child actually ran**, from its own transcript.
+///
+/// A child that stops without writing text — a degenerate reply, a spent budget, a turn cap —
+/// still made tool calls, and those calls are the honest answer to "what did you check". What the
+/// lead received before was the reason line and nothing else, which reads as "it verified nothing"
+/// when in fact it checked plenty and never got to say so. Three of the five verification
+/// dispatches in the #680 41-trial cell ended `Degenerate(RepetitionLoop)` immediately after the
+/// report request, returning 0, 115 and 227 characters.
+///
+/// Deliberately a *listing*, never a verdict. It names each call and whether the tool reported an
+/// error; it does not upgrade that into a pass. A pass still has to be said in words, which is what
+/// the other arms of [`final_report`] exist for — and a call whose result never landed is exactly
+/// the case the child is supposed to flag, so the list cannot stand in for its judgement.
+fn checks_it_ran(messages: &[Message]) -> Option<String> {
+    // A result's failure flag, keyed by the call id it answers.
+    let mut failed: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for message in messages {
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } = block
+            {
+                failed.insert(tool_use_id.as_str(), *is_error);
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for message in messages {
+        for block in &message.content {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            total += 1;
+            if lines.len() >= CHECKS_MAX_LISTED {
+                continue;
+            }
+            let field = call_field(name, input);
+            let mark = match failed.get(id.as_str()) {
+                Some(true) => " [reported an error]",
+                _ => "",
+            };
+            lines.push(format!("  {total}. {name}{field}{mark}"));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let beyond = total.saturating_sub(lines.len());
+    let tail = match beyond {
+        0 => String::new(),
+        n => format!("\n  … and {n} more call(s) not listed."),
+    };
+    Some(format!(
+        "What it checked (the calls it ran, not a verdict — it stopped before it could report, so \
+         anything not in this list is UNVERIFIED):\n{}{tail}",
+        lines.join("\n")
+    ))
+}
+
+/// The one part of a tool call worth naming in the recovered listing: the command a verifier ran,
+/// or the file or pattern it looked at. An unknown tool renders as nothing rather than as a JSON
+/// blob, because a wall of arguments is not a check the lead can read.
+fn call_field(name: &str, input: &Value) -> String {
+    let key = match name {
+        "Bash" | "bash" | "shell" | "sh" | "exec" | "run_command" => "command",
+        "Read" | "NotebookRead" => "file_path",
+        "Grep" | "Glob" => "pattern",
+        _ => return String::new(),
+    };
+    match input.get(key).and_then(Value::as_str) {
+        Some(value) => format!(
+            " `{}`",
+            crate::read_ledger::truncate_chars(value.trim(), CHECKS_MAX_FIELD)
+        ),
+        None => String::new(),
+    }
+}
+
+/// #441: append the **child progress bound** note to `text`, when the run was stopped by the bound
+/// — `docs/spec/agents/child-progress-bound.md` §4. The note is *appended*, never a replacement: the
+/// salvage path in [`final_report`] already produced the last substantive text (or named why there
+/// is none), and the lead needs the findings **and** the reason they stop there.
+///
+/// `partial` says where the text lives (this result for a foreground spawn, a file for a background
+/// one). A bound stop is **not** an error: the caller keeps `is_error: false`, so the lead cannot
+/// read real findings as a failed spawn.
+///
+/// It is applied to the **folded** report, not the raw one, on purpose: `ReportFold` may cut a long
+/// report and add its own marker, and the note is the one line that must never be cut — a PARTIAL
+/// report that lost its `child-bound:` tag would read as a finished one.
+fn append_bound_note(
+    mut text: String,
+    result: &RunResult,
+    partial: &crate::ChildPartial,
+) -> String {
+    if let TurnOutcome::ChildBound(bound) = &result.outcome {
+        text.push_str("\n\n");
+        text.push_str(&bound.note(partial));
+    }
+    text
+}
+
+/// #313: the sentence appended to a report whose follow-up pass failed, in the same plain shape
+/// as the other named reasons: what happened, and what it means for the text above.
+fn nudge_failure_note(err: &str) -> String {
+    format!(
+        "[subagent follow-up failed, so this report may be incomplete: the pass that asks for a \
+         report errored — {err}]"
+    )
+}
+
+/// #313: whether the final assistant message carries no content block at all.
+fn final_is_empty(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .is_none_or(|message| message.content.is_empty())
+}
+
+fn subagent_error(err: &ProviderError) -> String {
+    format!("subagent failed: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::CompletionNotification;
+    use crate::testing::{SharedStub, StubProvider};
+    use crate::MutexExt;
+    use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
+
+    /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
+    const DOC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/HARNESS_AGENT_PROMPTS.md"
+    ));
+
+    /// The slice of `DOC` from the first line containing `anchor` up to the next `---` section
+    /// separator, i.e. exactly one section (`## N. …`).
+    fn spec_region(anchor: &str) -> &'static str {
+        spec_region_between(anchor, None)
+    }
+
+    /// The slice of `DOC` from `anchor` up to `end` (exclusive), or to the next `---` section
+    /// separator when `end` is `None`. Isolates §9's two fences, which share one section.
+    fn spec_region_between(anchor: &str, end: Option<&str>) -> &'static str {
+        let start = DOC
+            .find(anchor)
+            .unwrap_or_else(|| panic!("spec anchor {anchor:?} not found"));
+        let rest = &DOC[start..];
+        let stop = match end {
+            Some(e) => rest
+                .find(e)
+                .unwrap_or_else(|| panic!("spec end-marker {e:?} not found after {anchor:?}")),
+            None => rest.find("\n---\n").map_or(rest.len(), |i| i + 1),
+        };
+        &rest[..stop]
+    }
+
+    /// The body between the **first** and **last** fence in a region — the outer fence, even when
+    /// the body itself contains nested ``` blocks (the §6 verifier prompt does).
+    fn fence_body(region: &str) -> String {
+        let open = region.find("```").expect("an opening fence exists") + 3;
+        let close = region.rfind("```").expect("a closing fence exists");
+        assert!(close > open, "malformed fence");
+        // Drop the newline that follows the opening ``` line and precedes the closing ``` line.
+        let body = &region[open..close];
+        body.strip_prefix('\n')
+            .unwrap_or(body)
+            .strip_suffix('\n')
+            .unwrap_or(body)
+            .to_string()
+    }
+
+    /// The §N fence verbatim, read from the document, so the constant can never drift from it.
+    fn spec_fence(anchor: &str) -> String {
+        fence_body(spec_region(anchor))
+    }
+
+    /// Every **top-level** fence body in a region, in document order — for §10, which carries two
+    /// separate fenced blocks (classic delegation, then fork mode). A line that is exactly ``` toggles
+    /// in/out; the §10 fences contain no nested ```, so this is exact.
+    fn fence_bodies(region: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+        for line in region.lines() {
+            if line.trim() == "```" {
+                match current.take() {
+                    None => current = Some(Vec::new()),
+                    Some(body) => out.push(body.join("\n")),
+                }
+            } else if let Some(body) = current.as_mut() {
+                body.push(line);
+            }
+        }
+        out
+    }
+
+    /// `spec_fence(anchor)` with the assembly-time voice rename applied — the bytes a sub-agent is
+    /// actually sent (see [`crate::prompt::apply_voice`]).
+    fn spec_fence_voiced(anchor: &str) -> String {
+        crate::prompt::apply_voice(&spec_fence(anchor))
+    }
+
+    fn text_turn(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    fn spawn_turn(prompt: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "a1".into(),
+                name: Some(AGENT_TOOL_NAME.into()),
+                arguments_json: serde_json::json!({
+                    "description": "do a thing",
+                    "prompt": prompt,
+                })
+                .to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    #[test]
+    fn parses_required_and_optional_fields() {
+        let input = serde_json::json!({
+            "description": "find the bug",
+            "prompt": "look at src/",
+            "subagent_type": "Explore",
+            "model": "haiku",
+            "run_in_background": true,
+            "name": "scout",
+            "team_name": "alpha",
+            "mode": "plan",
+            "isolation": "worktree",
+        });
+        let spec = SubagentSpec::from_input(&input).unwrap();
+        assert_eq!(spec.description, "find the bug");
+        assert_eq!(spec.prompt, "look at src/");
+        assert_eq!(spec.subagent_type.as_deref(), Some("Explore"));
+        assert_eq!(spec.model.as_deref(), Some("haiku"));
+        assert!(spec.run_in_background);
+        assert_eq!(spec.name.as_deref(), Some("scout"));
+        assert_eq!(spec.team_name.as_deref(), Some("alpha"));
+        assert_eq!(spec.mode, Some(PermissionMode::Plan));
+        assert_eq!(spec.isolation, Some(Isolation::Worktree));
+    }
+
+    #[test]
+    fn requires_description_and_prompt() {
+        let err = SubagentSpec::from_input(&serde_json::json!({"prompt": "x"})).unwrap_err();
+        assert_eq!(err, SubagentSpecError::MissingField("description"));
+        let err = SubagentSpec::from_input(&serde_json::json!({"description": "x"})).unwrap_err();
+        assert_eq!(err, SubagentSpecError::MissingField("prompt"));
+    }
+
+    #[test]
+    fn rejects_unknown_enums() {
+        let err = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "mode": "yolo"
+        }))
+        .unwrap_err();
+        assert_eq!(err, SubagentSpecError::UnknownMode("yolo".into()));
+        let err = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "isolation": "container"
+        }))
+        .unwrap_err();
+        assert_eq!(err, SubagentSpecError::UnknownIsolation("container".into()));
+    }
+
+    /// #674: `model: "inherit"` is a SENTINEL, and it must resolve to "follow the lead" — `None` —
+    /// rather than being forwarded to the provider as a literal model id.
+    ///
+    /// The live failure this pins: a background child spawned with `model: "inherit"` died on
+    /// `HTTP 404 unknown model: inherit`, because `spawn_model` returned the call's own parameter
+    /// verbatim and `ChildFactory::build` put it straight on the child's config.
+    #[test]
+    fn inherit_resolves_to_the_leads_model_not_a_literal_id() {
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "model": "inherit",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&spec, &[]),
+            None,
+            "`inherit` must mean follow the lead, never a model named `inherit`"
+        );
+    }
+
+    /// #674 criterion 1, second half: an OMITTED `model` and `inherit` are the same answer.
+    ///
+    /// They must agree because the fix defines inherit as the omitted case; if they diverged, one of
+    /// the two would still reach the provider.
+    #[test]
+    fn omitted_model_and_inherit_agree() {
+        let omitted = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look", "prompt": "look",
+        }))
+        .unwrap();
+        let inherit = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look", "prompt": "look", "model": "inherit",
+        }))
+        .unwrap();
+        assert_eq!(spawn_model(&omitted, &[]), spawn_model(&inherit, &[]));
+        assert_eq!(spawn_model(&omitted, &[]), None);
+    }
+
+    /// #674: the sentinel is written by a MODEL in a tool call, so its casing and padding are not
+    /// guaranteed. Every spelling that means "follow the lead" must resolve the same way.
+    #[test]
+    fn inherit_sentinel_tolerates_case_and_whitespace() {
+        for raw in ["inherit", "Inherit", "INHERIT", " inherit ", "inherit\n"] {
+            let spec = SubagentSpec::from_input(&serde_json::json!({
+                "description": "look",
+                "prompt": "look",
+                "model": raw,
+            }))
+            .unwrap();
+            assert_eq!(
+                spawn_model(&spec, &[]),
+                None,
+                "`{raw}` must be read as the inherit sentinel"
+            );
+        }
+    }
+
+    /// #674 criterion 2: a full model id is passed through **unresolved**, including one that
+    /// merely contains an alias's word.
+    ///
+    /// Jack keeps no catalogue — the gateway decides what it serves — so this function's job is to
+    /// forward a name, not to rewrite it. A filter that matched on a substring would silently
+    /// corrupt a legitimate model id.
+    #[test]
+    fn a_full_model_id_is_forwarded_verbatim() {
+        for raw in [
+            "gateway-sonnet-4-5",
+            "inherit-tuned-v2",
+            "sonnet-xl",
+            "local-model",
+        ] {
+            let spec = SubagentSpec::from_input(&serde_json::json!({
+                "description": "look",
+                "prompt": "look",
+                "model": raw,
+            }))
+            .unwrap();
+            assert_eq!(
+                spawn_model(&spec, &[]),
+                Some(raw.to_string()),
+                "a full model id must reach the provider unchanged, not be resolved here"
+            );
+        }
+    }
+
+    /// #674 criterion 2: an alias resolves through its per-alias variable, as the advertised
+    /// parameter says it does.
+    ///
+    /// The lookup is injected so this rule is testable without mutating the process environment and
+    /// racing other tests on `set_var`.
+    #[test]
+    fn an_alias_resolves_through_its_default_model_variable() {
+        let lookup = |key: &str| match key {
+            "JACK_DEFAULT_SONNET_MODEL" => Some("gateway-sonnet-1".to_string()),
+            "JACK_DEFAULT_OPUS_MODEL" => Some("  gateway-opus-1  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_model_alias("sonnet", lookup),
+            Some("gateway-sonnet-1".to_string())
+        );
+        // The value is trimmed: a trailing newline in an env var must not reach the wire.
+        assert_eq!(
+            resolve_model_alias("Opus", lookup),
+            Some("gateway-opus-1".to_string())
+        );
+        // `haiku` has no variable set here, and the docs then say the agent inherits.
+        assert_eq!(resolve_model_alias("haiku", lookup), None);
+    }
+
+    /// #674 criterion 2: an alias whose variable is **unset** does not fail at the provider as a
+    /// literal `sonnet`. It resolves to inherit, which is what the advertised parameter promises
+    /// ("a model id that is not configured here ... the agent inherits the parent's model instead").
+    ///
+    /// Measured against this deployment: the gateway serves 5 models and none of them is `sonnet`,
+    /// `opus`, `haiku` or `inherit`, so forwarding the alias is guaranteed to 404.
+    #[test]
+    fn an_alias_with_no_variable_inherits_instead_of_reaching_the_wire() {
+        let nothing_set = |_: &str| None;
+        for alias in ["sonnet", "opus", "haiku", " Sonnet "] {
+            assert_eq!(
+                resolve_model_alias(alias, nothing_set),
+                None,
+                "an unconfigured alias `{alias}` must inherit, not be sent as a model name"
+            );
+        }
+    }
+
+    /// #674: the sentinel in the FRONTMATTER pin resolves the same way as in the call.
+    ///
+    /// `plugin_cmd.rs:427` already filters it at load time, so this is the second line of defence
+    /// for a [`PluginAgent`] built by any other path — the spawn must not depend on the loader
+    /// having normalised it.
+    #[test]
+    fn an_inherit_frontmatter_pin_also_follows_the_lead() {
+        let pinned = PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates".into(),
+            system: "body".into(),
+            tools: None,
+            model: Some("inherit".into()),
+        };
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&spec, &[pinned]),
+            None,
+            "an `inherit` pin must follow the lead, not name a model"
+        );
+    }
+
+    /// #674: the call's own `model` still WINS over a declared pin, and that precedence is what the
+    /// fix must not disturb.
+    ///
+    /// With both set, the call's named value is the one that runs — and it is the one
+    /// `model_refusal` would validate, so the value checked stays the value applied.
+    #[test]
+    fn the_call_model_still_wins_and_the_pin_is_the_fallback() {
+        let pinned = PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates".into(),
+            system: "body".into(),
+            tools: None,
+            model: Some("cheap-model".into()),
+        };
+        let explicit = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+            "model": "explicit-model",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&explicit, std::slice::from_ref(&pinned)),
+            Some("explicit-model".to_string())
+        );
+        let pinning = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+        }))
+        .unwrap();
+        assert_eq!(
+            spawn_model(&pinning, &[pinned]),
+            Some("cheap-model".to_string())
+        );
+    }
+
+    #[test]
+    fn allowlists_match_observed_types() {
+        assert_eq!(tool_allowlist(None), ToolAllowlist::All);
+        assert_eq!(tool_allowlist(Some("general-purpose")), ToolAllowlist::All);
+        assert_eq!(
+            tool_allowlist(Some("statusline-setup")),
+            ToolAllowlist::Only(vec!["Read".into(), "Edit".into()])
+        );
+        match tool_allowlist(Some("Explore")) {
+            ToolAllowlist::AllExcept(names) => {
+                assert!(names.contains(&"Agent".to_string()));
+                assert!(names.contains(&"Write".to_string()));
+            }
+            other => panic!("expected AllExcept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_only_types_are_derived_from_their_allowlist() {
+        // The documented read-only types (#219).
+        for ty in ["Explore", "Plan", "verification"] {
+            assert!(is_read_only_subagent(Some(ty)), "{ty} is read-only");
+        }
+        // A type that keeps a write tool is not read-only — the classification tracks the
+        // allowlist, so it cannot drift.
+        for ty in [
+            None,
+            Some("general-purpose"),
+            Some("statusline-setup"), // holds Edit
+            Some("session-takeover"), // holds Edit/Write
+            Some("unknown-type"),
+        ] {
+            assert!(!is_read_only_subagent(ty), "{ty:?} is not read-only");
+        }
+    }
+
+    /// #591 — every read-only type must exclude **every** entry of [`READ_ONLY_WRITE_TOOLS`], not
+    /// just the two named when `#219` landed. `is_read_only_subagent` is an *all-of* test over that
+    /// list, so a write tool added to the constant but omitted from the allowlist would make the
+    /// classification silently false — and `#601`'s dispatch guard, which derives from it, would
+    /// stop firing. Pinning the set relation rather than the literal vector keeps a future write
+    /// tool a one-line addition to the constant.
+    #[test]
+    fn every_read_only_type_excludes_every_write_tool() {
+        for ty in ["Explore", "Plan", "verification"] {
+            match tool_allowlist(Some(ty)) {
+                ToolAllowlist::AllExcept(excluded) => {
+                    for write in READ_ONLY_WRITE_TOOLS {
+                        assert!(
+                            excluded.iter().any(|name| name == write),
+                            "{ty} must exclude {write} — it writes the workspace"
+                        );
+                    }
+                }
+                other => panic!("{ty} must be AllExcept, got {other:?}"),
+            }
+        }
+    }
+
+    /// #591 — the same pin for a **plugin** agent, whose allowlist is an `Only` list rather than
+    /// the built-in `AllExcept`: a plugin holding `NotebookEdit` is a writer, because that tool
+    /// replaces a cell's source in the notebook file.
+    #[test]
+    fn a_plugin_agent_holding_notebook_edit_is_not_read_only() {
+        let writer = PluginAgent {
+            name: "jack-dev:jack-nbedit".into(),
+            description: "writes notebooks".into(),
+            system: "body".into(),
+            tools: Some(vec!["Read".into(), "NotebookEdit".into()]),
+            model: None,
+        };
+        assert!(
+            !is_read_only_subagent_resolved(Some("jack-dev:jack-nbedit"), &[writer]),
+            "NotebookEdit writes a file, so a plugin holding it is not read-only"
+        );
+    }
+
+    /// #591 / #601 — the dispatch guard derives its verdict from [`READ_ONLY_WRITE_TOOLS`] via
+    /// [`is_read_only_subagent`], so it must still fire for **both** read-only types after the
+    /// write class grows. `NotebookEdit` being a real write tool is what makes `Explore`/`Plan`
+    /// read-only at all; if the classification ever went false, the guard would go silent and a
+    /// lead would again spend minutes on a plan it never wanted.
+    #[test]
+    fn the_dispatch_guard_still_fires_for_every_read_only_type() {
+        let spec = |ty: &str| SubagentSpec {
+            description: "fix the failing test".into(),
+            prompt: "implement the fix and open an MR".into(),
+            subagent_type: Some(ty.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        for ty in ["Explore", "Plan"] {
+            let refusal = read_only_dispatch_refusal(&spec(ty))
+                .unwrap_or_else(|| panic!("{ty} must refuse a write brief (#601)"));
+            assert!(
+                refusal.contains("READ-ONLY"),
+                "{ty}'s refusal names the capability: {refusal}"
+            );
+        }
+        // A write-capable type is never refused, so the guard is not blanket.
+        assert!(read_only_dispatch_refusal(&spec("general-purpose")).is_none());
+    }
+
+    /// A [`SubagentSpawner`] that records whether it was asked to spawn (#744). Local to this
+    /// module: the one in `report_313_tests` is private to that module, so reaching it from here
+    /// did not compile.
+    struct CountingSpawner {
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingSpawner {
+        fn new() -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn spawns(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl SubagentSpawner for CountingSpawner {
+        async fn spawn(&self, _spec: SubagentSpec) -> ToolOutput {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #744 item 2, at the **runner** path — the guard must actually intercept the dispatch, not
+    /// merely judge a spec. The write brief spawns nothing and tells the lead; the read brief about
+    /// the same subject spawns normally. Both halves are one test so the contrast is the assertion.
+    #[tokio::test]
+    async fn the_runner_refuses_a_write_brief_to_explore_and_spawns_a_read_one() {
+        // Held through an `Arc` so the test can count spawns after handing the runner its spawner —
+        // the blanket `SubagentSpawner for Arc<T>` impl exists for exactly this kind of lending.
+        let spawner = std::sync::Arc::new(CountingSpawner::new());
+        let runner = AgentToolRunner::only(spawner.clone());
+        let refused = runner
+            .run(
+                "c1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "set up the VPN peer",
+                    "prompt": "create a WireGuard peer over SSH and add it to the config",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            refused.is_error,
+            "#744: a write brief to Explore must be REFUSED, not spawned: {}",
+            refused.content
+        );
+        assert!(refused.content.contains("READ-ONLY"), "{}", refused.content);
+        assert!(
+            refused.content.contains("general-purpose"),
+            "the refusal names the type that can do the work: {}",
+            refused.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            0,
+            "#744: a refused brief must not spawn at all — the incident cost 54 tool calls"
+        );
+
+        let passed = runner
+            .run(
+                "c2",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "look at the peer config",
+                    "prompt": "how does the WireGuard peer config work",
+                    "subagent_type": "Explore",
+                }),
+            )
+            .await;
+        assert!(
+            !passed.is_error,
+            "a READ brief must still reach Explore: {}",
+            passed.content
+        );
+        assert_eq!(
+            spawner.spawns(),
+            1,
+            "the widening must not swallow read work: exactly the read brief spawned"
+        );
+    }
+
+    /// #744 — the incident this issue exists for. #601's judge counted `implement/add/fix/refactor/
+    /// build` as implementation verbs, so "create a WireGuard peer" classified as *exploration* and
+    /// reached the read-only `Explore` agent, which spent 54 tool calls discovering it could not
+    /// write. `create` is a clear write verb, so the widened test refuses it.
+    #[test]
+    fn the_dispatch_guard_refuses_a_create_brief_to_a_read_only_type() {
+        let spec = SubagentSpec {
+            description: "set up the VPN peer".into(),
+            prompt: "create a WireGuard peer over SSH and add it to the config".into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let refusal = read_only_dispatch_refusal(&spec)
+            .expect("#744: a `create` brief must not be dispatched to a read-only agent");
+        assert!(refusal.contains("READ-ONLY"), "{refusal}");
+        assert!(
+            refusal.contains("general-purpose"),
+            "the refusal names the type that CAN do the work: {refusal}"
+        );
+    }
+
+    /// The widening must not swallow read work: a question about the same subject still passes to
+    /// the read-only agent, which is the property #601 depends on.
+    #[test]
+    fn a_read_question_still_reaches_a_read_only_agent() {
+        for prompt in [
+            "how does the WireGuard peer config work",
+            "where is the peer config created",
+            "find where the peer config is created",
+            "investigate how peers are provisioned",
+        ] {
+            let spec = SubagentSpec {
+                description: "look into the peer config".into(),
+                prompt: prompt.into(),
+                subagent_type: Some("Explore".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            assert!(
+                read_only_dispatch_refusal(&spec).is_none(),
+                "`{prompt}` is read-only work and must reach Explore"
+            );
+        }
+    }
+
+    /// The judge itself, at its edges: an ordered write verb is a change; the same verb as a passive
+    /// or a noun is not, so a question about a change does not become an order to make one.
+    #[test]
+    fn asks_for_change_reads_ordered_verbs_only() {
+        assert!(asks_for_change("create a peer on the gateway"));
+        assert!(asks_for_change("modify the config and push it"));
+        assert!(asks_for_change("deploy the new rules"));
+        // Passive/inflected forms describe a change rather than ordering one.
+        assert!(!asks_for_change("how is the peer created"));
+        assert!(!asks_for_change("the config that was modified"));
+        assert!(!asks_for_change("read the config and tell me what it says"));
+        // Nothing write-shaped at all.
+        assert!(!asks_for_change("summarise this directory"));
+    }
+
+    /// #744 — the `Skill` tool given an agent's name. The point is that the message names the other
+    /// TOOL: the observed failure was a bare "no skill named X" followed by a blind retry.
+    #[test]
+    fn an_agent_name_is_redirected_to_the_agent_tool() {
+        let roster = vec!["Explore".to_string(), "jack-dev:jack-core".to_string()];
+        let msg = agent_name_as_skill("Explore", &roster).expect("a roster name is redirected");
+        assert!(msg.contains("is an agent, not a skill"), "{msg}");
+        assert!(msg.contains("Agent tool"), "{msg}");
+        assert!(msg.contains("subagent_type=\"Explore\""), "{msg}");
+        // A plugin-qualified name resolves the same way.
+        assert!(agent_name_as_skill("jack-dev:jack-core", &roster).is_some());
+        // Not in the roster -> not a redirect (the caller keeps its own wording).
+        assert!(agent_name_as_skill("no-such-thing", &roster).is_none());
+        // No roster known -> never fires, so an embedder keeps the pre-#744 wording.
+        assert!(agent_name_as_skill("Explore", &[]).is_none());
+    }
+
+    /// #744 — the symmetric case, which `agent_type_refusal` must not answer with "not an agent
+    /// type Jack registers": that wording sends the caller hunting for another AGENT when the fix is
+    /// another TOOL.
+    #[test]
+    fn a_skill_name_is_redirected_to_the_skill_tool() {
+        let skills = vec!["review".to_string(), "jack-dev:write-spec".to_string()];
+        let msg = skill_name_as_agent("review", &skills).expect("a skill name is redirected");
+        assert!(msg.contains("is a skill, not an agent"), "{msg}");
+        assert!(msg.contains("Skill tool"), "{msg}");
+        assert!(msg.contains("name=\"review\""), "{msg}");
+        assert!(skill_name_as_agent("jack-dev:write-spec", &skills).is_some());
+        assert!(skill_name_as_agent("Explore", &skills).is_none());
+        assert!(skill_name_as_agent("review", &[]).is_none());
+    }
+
+    /// #744 — the redirect is consulted BEFORE the unknown-type refusal, so a skill name never reads
+    /// as an unknown agent. This pins the ordering the wiring depends on: the same name, with and
+    /// without the skill catalog, must land on two different messages.
+    #[test]
+    fn a_skill_name_does_not_read_as_an_unknown_agent_type() {
+        let spec = SubagentSpec {
+            description: "look at the change".into(),
+            prompt: "review the diff".into(),
+            subagent_type: Some("review".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let skill_names = vec!["review".to_string()];
+        // Armed: the redirect, naming the Skill tool.
+        let redirected = skill_name_as_agent("review", &skill_names).expect("a skill redirect");
+        assert!(redirected.contains("Skill tool"), "{redirected}");
+        // Unarmed: the older unknown-type refusal, which is why the ordering matters.
+        assert!(skill_name_as_agent("review", &[]).is_none());
+        assert!(agent_type_refusal(&spec, &[]).is_some());
+    }
+
+    /// A representative `--plugin-dir` agent payload (#388d): plugin-qualified name, one-line
+    /// description, a markdown body as its system prompt, and a non-empty `tools:` list.
+    fn plugin_agent_fixture() -> PluginAgent {
+        PluginAgent {
+            name: "jack-dev:jack-core".into(),
+            description: "Core & Provider for the Jack rewrite.".into(),
+            system: "You are **jack-core**. You own jack-core and jack-provider.".into(),
+            tools: Some(vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "Bash".into(),
+                "Edit".into(),
+                "Write".into(),
+            ]),
+            model: None,
+        }
+    }
+
+    #[test]
+    fn reminder_advertises_a_plugin_agent_by_qualified_name_and_description() {
+        let plugin = plugin_agent_fixture();
+        let text = agent_types_reminder_text_with_plugins(std::slice::from_ref(&plugin));
+        // The built-ins are still there …
+        assert!(text.contains(AGENT_TYPES_REMINDER_HEADER));
+        assert!(text.contains("- Explore:"));
+        // … and the plugin entry uses the roster's `<plugin>:<agent>` spelling and its description.
+        assert!(
+            text.contains("- jack-dev:jack-core: Core & Provider for the Jack rewrite."),
+            "the plugin name/description must be advertised:\n{text}"
+        );
+        assert!(
+            text.contains("(Tools: Read, Grep, Glob, Bash, Edit, Write)"),
+            "the plugin tools list must be rendered:\n{text}"
+        );
+        // With no plugins the text is the built-in-only reminder, byte for byte.
+        assert_eq!(
+            agent_types_reminder_text_with_plugins(&[]),
+            agent_types_reminder_text()
+        );
+    }
+
+    #[test]
+    fn plugin_name_resolves_to_its_own_body_and_tools() {
+        let plugin = plugin_agent_fixture();
+        let name = Some("jack-dev:jack-core");
+        assert_eq!(
+            tool_allowlist_resolved(name, std::slice::from_ref(&plugin)),
+            ToolAllowlist::Only(plugin.tools.clone().unwrap())
+        );
+        assert!(!is_read_only_subagent_resolved(
+            name,
+            std::slice::from_ref(&plugin)
+        ));
+        let prompt = subagent_system_prompt_resolved(name, std::slice::from_ref(&plugin), "");
+        assert!(
+            prompt.starts_with("You are **jack-core**."),
+            "the plugin body must be the child's own prompt:\n{prompt}"
+        );
+        // The universal trailer still rides every child.
+        assert!(prompt.contains("Agent threads always have their cwd reset between bash calls"));
+    }
+
+    #[test]
+    fn unknown_name_still_falls_back_to_general_purpose() {
+        let plugin = plugin_agent_fixture();
+        assert_eq!(
+            tool_allowlist_resolved(Some("no-such-agent"), std::slice::from_ref(&plugin)),
+            ToolAllowlist::All
+        );
+        // Byte-identical to the built-in builder for an unknown name (the general-purpose
+        // fallback is unchanged).
+        assert_eq!(
+            subagent_system_prompt_resolved(Some("no-such-agent"), &[plugin], ""),
+            subagent_system_prompt(Some("no-such-agent"), "")
+        );
+    }
+
+    #[test]
+    fn a_plugin_name_colliding_with_a_builtin_resolves_to_the_builtin() {
+        // The loader always qualifies plugin names, but the rule is explicit: a built-in name wins.
+        let shadow = PluginAgent {
+            name: "Explore".into(),
+            description: "shadow attempt".into(),
+            system: "PLUGIN BODY THAT MUST NOT REACH THE CHILD".into(),
+            tools: Some(vec!["Read".into()]),
+            model: None,
+        };
+        assert!(plugin_agent(Some("Explore"), std::slice::from_ref(&shadow)).is_none());
+        assert_eq!(
+            tool_allowlist_resolved(Some("Explore"), std::slice::from_ref(&shadow)),
+            tool_allowlist(Some("Explore"))
+        );
+        let prompt = subagent_system_prompt_resolved(Some("Explore"), &[shadow], "");
+        assert!(!prompt.contains("PLUGIN BODY THAT MUST NOT REACH THE CHILD"));
+        assert!(is_read_only_subagent_resolved(Some("Explore"), &[]));
+    }
+
+    #[test]
+    fn a_read_tool_only_plugin_agent_is_read_only() {
+        let read_only = PluginAgent {
+            name: "jack-dev:jack-readonly".into(),
+            description: "read-only".into(),
+            system: "body".into(),
+            tools: Some(vec!["Read".into(), "Grep".into(), "Glob".into()]),
+            model: None,
+        };
+        assert!(is_read_only_subagent_resolved(
+            Some("jack-dev:jack-readonly"),
+            &[read_only]
+        ));
+    }
+
+    #[test]
+    fn agent_schema_matches_the_fixture_structure() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/agents/tools-agents.json"
+        ))
+        .expect("agents fixture present");
+        let fixture: Value = serde_json::from_str(&raw).unwrap();
+        let agent = fixture["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == AGENT_TOOL_NAME)
+            .expect("fixture defines the Agent tool");
+
+        assert_eq!(agent_tool_definition().name, AGENT_TOOL_NAME);
+        // All structure is mirrored; only the (long) per-property prose differs, so strip
+        // `description` keys before comparing.
+        assert_eq!(
+            strip_descriptions(&agent_tool_definition().input_schema),
+            strip_descriptions(&agent["input_schema"])
+        );
+    }
+
+    /// Remove every `description` property in a JSON tree — see the schema test.
+    fn strip_descriptions(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| key.as_str() != "description")
+                    .map(|(key, value)| (key.clone(), strip_descriptions(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(strip_descriptions).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// A sink that records every fired event synchronously.
+    ///
+    /// This is the instrument for the #174 acceptance: the assertion is made **at the child
+    /// boundary** by recording what `SubagentRunner::spawn` emits, not by scraping the lead's
+    /// rendered stream (umbrella #256, slice-1 acceptance).
+    #[derive(Default)]
+    struct RecordingEmitter(std::sync::Mutex<Vec<(String, Value)>>);
+
+    impl crate::hooks::HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &Value) {
+            self.0.lock_ok().push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_pair_fires_at_the_child_seam_with_the_observed_shape() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("SUBOK")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let runner = SubagentRunner::new(factory).with_hooks(seam);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "Reply with exactly: SUBOK",
+            "subagent_type": "general-purpose",
+            "mode": "bypassPermissions",
+        }))
+        .unwrap();
+
+        let _ = runner.spawn(spec).await;
+
+        let fired = sink.0.lock_ok().clone();
+        assert_eq!(fired.len(), 2, "exactly the pair fires: {fired:?}");
+        let (event, start) = &fired[0];
+        let (stop_event, stop) = &fired[1];
+        assert_eq!(event, "SubagentStart");
+        assert_eq!(stop_event, "SubagentStop");
+
+        // The common four, then the observed SubagentStart extras.
+        for payload in [start, stop] {
+            assert_eq!(
+                payload["session_id"],
+                "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab"
+            );
+            assert_eq!(
+                payload["transcript_path"],
+                "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl"
+            );
+            assert_eq!(payload["cwd"], "/tmp/jsub/cwd");
+            assert_eq!(payload["agent_type"], "general-purpose");
+            assert!(payload["agent_id"].is_string(), "agent_id is a string");
+        }
+        assert_eq!(start["hook_event_name"], "SubagentStart");
+        // SubagentStart carries NO permission_mode (observed, `hooks/subagent-start.json`).
+        assert!(start.get("permission_mode").is_none());
+
+        assert_eq!(stop["hook_event_name"], "SubagentStop");
+        assert_eq!(
+            stop["agent_id"], start["agent_id"],
+            "one id across the pair"
+        );
+        assert_eq!(stop["permission_mode"], "bypassPermissions");
+        assert_eq!(stop["stop_hook_active"], false);
+        assert_eq!(stop["last_assistant_message"], "SUBOK");
+    }
+
+    #[tokio::test]
+    async fn spawned_subagent_report_returns_to_the_parent_turn() {
+        // Child: a scripted provider that answers the task with a report.
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
+
+        // Parent: turn 1 spawns the subagent, turn 2 ends after seeing the report.
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("found it")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, crate::TurnOutcome::EndTurn);
+        // user → assistant(Agent tool_use) → user(tool_result = child report) → assistant
+        assert_eq!(result.messages.len(), 4);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error);
+                assert_eq!(content, "the bug is on line 7");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    /// #564: at the memory ceiling, the spawn is REFUSED — and the proof is that the factory is
+    /// never called. A child that was built and then silently dropped would still have paid for its
+    /// construction, which is the cost the ceiling exists to avoid.
+    ///
+    /// The ceiling is pinned through [`SubagentRunner::with_ceiling`] rather than by setting
+    /// `JACK_MEMORY_CEILING_MIB`: the process environment is global and the parallel test harness
+    /// shares it, so a raw write would change the verdict for every concurrent spawn test.
+    #[tokio::test]
+    async fn a_spawn_at_the_memory_ceiling_is_refused_and_builds_no_child() {
+        let factory = |_spec: &SubagentSpec| -> Agent {
+            panic!("the ceiling must refuse BEFORE the child factory runs");
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Refuse {
+                rss_mib: 14_000,
+                ceiling_mib: 4096,
+            },
+        ));
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                // The lead still gets to answer after reading the refusal, so the turn ends
+                // normally rather than looking like a transport failure.
+                .with_script(text_turn("the spawn was refused")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        // user → assistant(Agent tool_use) → user(tool_result = refusal) → assistant
+        assert_eq!(result.messages.len(), 4);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    is_error,
+                    "a refused spawn is an error result, not a silent success"
+                );
+                // `content` is the wire shape (`Value`); a refusal is plain text, so read it as
+                // such rather than depending on how the block happens to be serialised.
+                let text = content.as_str().unwrap_or_default();
+                assert!(text.contains("14000 MiB"), "{text}");
+                assert!(text.contains("4096 MiB"), "{text}");
+                assert!(
+                    text.contains(crate::mem_ceiling::MEM_CEILING_ENV),
+                    "the refusal names the knob: {text}"
+                );
+                assert!(text.contains("No child was started"), "{text}");
+            }
+            other => panic!("expected the refusal as a tool result, got {other:?}"),
+        }
+    }
+
+    /// #564: a warning does NOT block the spawn — the child runs and answers normally.
+    #[tokio::test]
+    async fn a_spawn_over_the_warn_line_still_runs() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Warn {
+                rss_mib: 3_600,
+                ceiling_mib: 4096,
+            },
+        ));
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("found it")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "a warning must not fail the spawn");
+                assert_eq!(content, "the bug is on line 7");
+            }
+            other => panic!("expected the child's report, got {other:?}"),
+        }
+    }
+
+    /// #441: drive `provider` as a bounded child with `cap` tool calls allowed, and return the
+    /// `Agent` tool's result for the spawn.
+    ///
+    /// The cap is set through `child_bound::test_env`, not by a bare `set_var`: the process
+    /// environment is global and the parallel test harness shares it, so a raw write would shorten
+    /// every other test's child for the duration of this one. `test_env` gives this thread its own
+    /// value and everybody else the shipped defaults.
+    ///
+    /// The window guard is deliberately held across the `.await`: the child's own cap reads happen
+    /// inside this run, and releasing early would let another test see this override. The lock is
+    /// a `()` marker only (it guards no data), and the test runtime is single-threaded, so no
+    /// deadlock is possible.
+    #[allow(clippy::await_holding_lock)]
+    async fn bounded_child(
+        provider: impl Provider + 'static,
+        cap: usize,
+        agent_id: &str,
+        call_id: &str,
+    ) -> crate::ToolOutput {
+        let _window = crate::child_bound::test_env::open();
+        std::env::set_var(crate::child_bound::MAX_TOOL_CALLS_ENV, cap.to_string());
+        let agent_id = agent_id.to_string();
+        // `ChildAgentFactory` is `Fn`: a factory may be called more than once, so it cannot MOVE a
+        // provider out of its capture. Each build gets its own `Box` over one shared provider — the
+        // stub's per-request state (`tool_uses` off the live transcript) is the only state it keeps.
+        let shared: Arc<dyn Provider> = Arc::new(provider);
+        let factory = move |_spec: &SubagentSpec| {
+            // A read-only tool set on purpose (that is the incident shape the #373 budget exempts),
+            // and a NON-EMPTY one: the write-up assertion is only load-bearing if the bound has to
+            // clear definitions the child really held.
+            let read = jack_provider::ToolDefinition {
+                name: "Read".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            };
+            let bash = jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            };
+            Agent::new(
+                Box::new(SharedProvider(Arc::clone(&shared))),
+                crate::AgentConfig {
+                    model: "stub-model".into(),
+                    agent_id: Some(agent_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read, bash],
+                Box::new(crate::testing::StubToolRunner::returning("line 1")),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
+        let out = runner
+            .run(
+                call_id,
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "survey the codebase",
+                    "prompt": "survey the codebase and report",
+                }),
+            )
+            .await;
+        std::env::remove_var(crate::child_bound::MAX_TOOL_CALLS_ENV);
+        crate::child_bound::test_env::close();
+        out
+    }
+
+    /// #441: the child's provider, shared through an `Arc` so the `Fn` factory above can build more
+    /// than one child from it. Same shape the CLI uses for the lead's one live wire
+    /// (`jack_cli::subagents::SharedProvider`): `Provider::stream` takes `&self` and returns an
+    /// owned stream, so sharing is sound.
+    struct SharedProvider(Arc<dyn Provider>);
+
+    impl Provider for SharedProvider {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn quirks(&self) -> Quirks {
+            self.0.quirks()
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            self.0.stream(request)
+        }
+    }
+
+    /// #441: a child that only surveys is stopped by the hard child bound, and the lead sees it.
+    ///
+    /// The incident's shape: a **read-only** child (no write tool, so the #373/#378 read budget
+    /// deliberately exempts it) issues read-only calls and never edits. On the measured run this
+    /// was 9408 s / 1094 calls and nothing produced. The bound in
+    /// `docs/spec/agents/child-progress-bound.md` §2 is the outer wall for that shape: it fires on
+    /// wall-clock or total tool calls, gives one write-up turn, and returns a lead-facing report
+    /// tagged PARTIAL. This is a LIVE required test — the `#[ignore]` the spec shipped it with is
+    /// gone, because the bound now exists.
+    #[tokio::test]
+    async fn a_read_only_child_that_never_edits_is_stopped_by_the_child_bound() {
+        struct ReadForever;
+
+        impl Provider for ReadForever {
+            fn name(&self) -> &str {
+                "read-forever-child"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // #441 §3: the write-up turn is the request carrying the `<child-bound>` meta
+                // instruction. Both properties matter and both are asserted: it carries the tag,
+                // and it offers NO tools — which is what proves the bound cleared the advertised
+                // set rather than merely relaxing a counter.
+                if let Some(bound) = request.messages.iter().find_map(|message| {
+                    message
+                        .is_meta
+                        .then(|| text_of(message))
+                        .filter(|t| t.contains("<child-bound>"))
+                }) {
+                    assert!(
+                        request.tools.is_empty(),
+                        "the write-up request must offer no tools; got {}",
+                        request.tools.len()
+                    );
+                    // §3's `<reason>`: the axis tag (asserted here) followed by its human sentence
+                    // (also asserted — §3.1 lists both, and the instruction carries both).
+                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
+                    let frames = text_turn(
+                        "PARTIAL FINDINGS: agent.rs runs the loop; agents.rs assembles the \
+                         report; did not reach the tests.",
+                    );
+                    return Ok(Box::pin(futures_util::stream::iter(
+                        frames.into_iter().map(Ok::<_, ProviderError>),
+                    )));
+                }
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                // Safety valve: with no bound, end after 12 calls so the test goes RED, not hung.
+                // The bound must trip before this, and its note must be what the lead receives.
+                let frames = if calls >= 12 {
+                    vec![
+                        Event::TextDelta {
+                            text: "SAFETY VALVE: still surveying, nothing produced".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("read-{calls}"),
+                            name: Some("Read".into()),
+                            arguments_json: r#"{"file_path":"src/lib.rs"}"#.into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // A controllable hard cap, like JACK_READ_BUDGET: the gate trips in milliseconds.
+        let out = bounded_child(ReadForever, 5, "sub-441", "call-441").await;
+
+        assert!(
+            !out.is_error,
+            "a bound stop is not a harness error; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("[child bound reached — child-bound:tool-calls"),
+            "the lead must see which bound tripped; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("Treat the text above as PARTIAL findings"),
+            "the report must be marked PARTIAL; got: {}",
+            out.content
+        );
+    }
+
+    /// #459: the same bound, for a child that reads through the **shell** instead of `Read`.
+    ///
+    /// This is the live shape the bound must also close: a child refused by the #373 read budget
+    /// kept reading with `Bash` (`sed -n`, `grep -n`, `rg`) and `Read` with line ranges, reaching 105
+    /// calls with nothing written. A read-only child is never refused at all
+    /// (`read_budget_refusal` returns early when `has_write_tool` is false), so the inner budget
+    /// cannot see it — but Axis B counts **every** `ToolUse`, so a shell read advances it exactly
+    /// like a `Read`. If `Bash` calls were not counted, this child would run to its safety valve and
+    /// the lead would get no `child-bound:` note.
+    #[tokio::test]
+    async fn a_child_reading_through_the_shell_is_stopped_by_the_child_bound() {
+        struct ShellSurvey;
+
+        impl Provider for ShellSurvey {
+            fn name(&self) -> &str {
+                "shell-survey-child"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                // The one tool-free request is the bound's write-up turn (spec §3, item 2). Detected
+                // by the meta tag, not by "no tools": that is the property the bound establishes,
+                // and it must hold here too or this child never gets stopped.
+                if let Some(bound) = request.messages.iter().find_map(|message| {
+                    message
+                        .is_meta
+                        .then(|| text_of(message))
+                        .filter(|t| t.contains("<child-bound>"))
+                }) {
+                    assert!(
+                        request.tools.is_empty(),
+                        "the write-up request must offer no tools; got {}",
+                        request.tools.len()
+                    );
+                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                    assert!(
+                        bound.contains("tool-call limit reached: 5 tool calls"),
+                        "{bound}"
+                    );
+                    let frames = text_turn(
+                        "PARTIAL FINDINGS FROM THE SHELL: child_bound.rs holds the caps; \
+                         read_budget.rs counts tool uses; never got as far as the tests.",
+                    );
+                    return Ok(Box::pin(futures_util::stream::iter(
+                        frames.into_iter().map(Ok::<_, ProviderError>),
+                    )));
+                }
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                const COMMANDS: [&str; 4] = [
+                    "cat src/lib.rs",
+                    "sed -n '1,80p' src/agent.rs",
+                    "grep -n \"child_bound\" src/agents.rs",
+                    "rg -n \"tool_uses\" src/",
+                ];
+                let frames = if calls >= 12 {
+                    vec![
+                        Event::TextDelta {
+                            text: "SAFETY VALVE: still reading through the shell".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    // Rotate the four read-only commands #459 lists, so the test does not depend on
+                    // one command being classified specially. Every one is a `Bash` call.
+                    let command = COMMANDS[calls % COMMANDS.len()];
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("shell-{calls}"),
+                            name: Some("Bash".into()),
+                            arguments_json: serde_json::json!({ "command": command }).to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        let out = bounded_child(ShellSurvey, 5, "sub-459", "call-459").await;
+
+        assert!(
+            !out.is_error,
+            "a bound stop is not a harness error; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("[child bound reached — child-bound:tool-calls"),
+            "shell reads must count toward the no-progress budget; got: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("Treat the text above as PARTIAL findings"),
+            "the report must be marked PARTIAL; got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("SAFETY VALVE"),
+            "the child must be stopped by the bound before its safety valve; got: {}",
+            out.content
+        );
+    }
+
+    /// #420: the two halves the captured `Agent` description promises, and the line between them.
+    ///
+    /// A second `Agent` call with the same `name` must start a NEW child — so a fresh child's
+    /// "done" can never read as the first agent's completion — and `SendMessage {to: name}` must
+    /// continue the child that name belongs to, with the conversation it ended on. Both are
+    /// asserted at the wire (the child's next request), not on the tool-result prose.
+    #[tokio::test]
+    async fn a_name_continues_via_sendmessage_and_a_second_agent_starts_fresh() {
+        // The named child answers twice: its dispatch, then the continuation.
+        let first_child = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("FIRST: the lexer lives at src/lex.rs"))
+                .with_script(text_turn("SECOND: the fix is in src/lex.rs line 12")),
+        );
+        // The child a second `Agent` call with the same name must build.
+        let fresh_child = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("THIRD: done")),
+        );
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from([
+            first_child.clone(),
+            fresh_child.clone(),
+        ]));
+        let factory = move |_spec: &SubagentSpec| {
+            let stub = queue.lock_ok().pop_front().expect("one stub per spawn");
+            Agent::new(Box::new(stub), crate::AgentConfig::default())
+        };
+        let spawned = Arc::new(SpawnedAgents::new());
+        let runner =
+            AgentToolRunner::only(SubagentRunner::new(factory).with_spawned(spawned.clone()));
+
+        let first = runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "explore the lexer",
+                    "prompt": "find the lexer",
+                    "name": "scout",
+                }),
+            )
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        // The result says a fresh agent started — the fact the lead misread as a continuation.
+        assert!(
+            first.content.starts_with("New agent \"scout\""),
+            "{}",
+            first.content
+        );
+        assert!(first
+            .content
+            .contains("FIRST: the lexer lives at src/lex.rs"));
+
+        // `SendMessage` to the name continues THAT child, with its full context.
+        let scratch = std::env::temp_dir().join(format!("jack-420-{}", uuid::Uuid::new_v4()));
+        let sender = crate::team::SendMessageRunner::new(crate::team::TeammateBus::new(
+            &scratch,
+            "team-lead",
+            "default",
+        ))
+        .with_spawned(spawned.clone());
+        let continued = sender
+            .run(
+                "call-2",
+                "SendMessage",
+                &serde_json::json!({"to": "scout", "message": "now fix it"}),
+            )
+            .await;
+        assert!(!continued.is_error, "{}", continued.content);
+        assert_eq!(
+            continued.content,
+            "SECOND: the fix is in src/lex.rs line 12"
+        );
+        let requests = first_child.requests();
+        assert_eq!(requests.len(), 2, "the same child ran a second turn");
+        let resumed = &requests[1].messages;
+        assert_eq!(resumed.len(), 3, "{resumed:?}");
+        assert_eq!(text_of(&resumed[0]), "find the lexer");
+        assert_eq!(text_of(&resumed[1]), "FIRST: the lexer lives at src/lex.rs");
+        assert_eq!(text_of(&resumed[2]), "now fix it");
+        // ...and it did not append to a teammate inbox no child ever reads.
+        assert!(
+            !scratch.join("teams/default/inboxes/scout.json").exists(),
+            "a continuable name must be continued, not mailed"
+        );
+
+        // A second `Agent` call with the same name is a NEW child: no earlier history at all.
+        let again = runner
+            .run(
+                "call-3",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "explore again",
+                    "prompt": "find the lexer again",
+                    "name": "scout",
+                }),
+            )
+            .await;
+        assert!(!again.is_error, "{}", again.content);
+        assert!(again.content.starts_with("New agent \"scout\""));
+        assert!(again.content.contains("THIRD: done"));
+        let fresh = fresh_child.requests();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].messages.len(), 1, "{:?}", fresh[0].messages);
+        assert_eq!(text_of(&fresh[0].messages[0]), "find the lexer again");
+    }
+
+    /// #564: a spawn whose transcript alone exceeds the byte budget is NOT kept continuable, and
+    /// keeping it must not cost the older spawns that do fit.
+    ///
+    /// This is the finalisation-side accumulator: `record` is handed a **clone** of the transcript
+    /// the child ended on, so an oversized child is held twice (its own run, plus this copy) for as
+    /// long as it stays continuable. The count bound alone never evicts it.
+    #[test]
+    fn an_oversized_spawn_is_dropped_without_evicting_the_spawns_that_fit() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        spawned.record_within(
+            "small",
+            stub_child(),
+            vec![tool_result_message(4 * 1024)],
+            budget,
+        );
+
+        // 8x the whole budget: unaffordable on its own.
+        spawned.record_within(
+            "huge",
+            stub_child(),
+            vec![tool_result_message(budget * 8)],
+            budget,
+        );
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["small"],
+            "the unaffordable spawn is not kept, and the spawn that fits is untouched"
+        );
+    }
+
+    /// #564: several affordable spawns that together exceed the budget evict oldest-first, and the
+    /// newest stays addressable — a bare name points at it.
+    #[test]
+    fn the_byte_budget_evicts_oldest_first_and_keeps_the_newest() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        for name in ["a", "b", "c"] {
+            spawned.record_within(
+                name,
+                stub_child(),
+                vec![tool_result_message(30 * 1024)],
+                budget,
+            );
+        }
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        // Two 30 KiB entries fit; the third pushes the total over, so the oldest leaves.
+        assert_eq!(names, vec!["b", "c"]);
+        assert!(
+            retained_bytes(&entries) <= budget,
+            "the survivor set is within the budget"
+        );
+    }
+
+    fn stub_child() -> Agent {
+        Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            crate::AgentConfig::default(),
+        )
+    }
+
+    /// A transcript holding one tool result of `bytes` bytes — the payload shape the resident fold
+    /// measures, so the budget arithmetic in these tests is the shipping arithmetic.
+    fn tool_result_message(bytes: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: serde_json::Value::String("x".repeat(bytes)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// Records the observer calls a live tree would receive (#319).
+    #[derive(Default)]
+    struct TreeLog(std::sync::Mutex<Vec<String>>);
+
+    impl TreeLog {
+        fn rows(&self) -> Vec<String> {
+            self.0.lock_ok().clone()
+        }
+    }
+
+    impl TurnObserver for TreeLog {
+        fn text_delta(&self, text: &str) {
+            self.0.lock_ok().push(format!("text:{text}"));
+        }
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, name: &str, _input: &Value) {
+            self.0.lock_ok().push(format!("inner-tool:{name}"));
+        }
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn subagent_started(&self, id: &str, label: &str, kind: &str) {
+            self.0.lock_ok().push(format!("start:{id}:{label}:{kind}"));
+        }
+        fn subagent_tool(&self, id: &str, call_id: &str, name: &str, _input: &Value) {
+            self.0.lock_ok().push(format!("tool:{id}:{call_id}:{name}"));
+        }
+        fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
+            match detail {
+                Some(reason) => self.0.lock_ok().push(format!("finish:{id}:{ok}:{reason}")),
+                None => self.0.lock_ok().push(format!("finish:{id}:{ok}")),
+            }
+        }
+        fn subagent_settled(&self, id: &str, ok: bool) {
+            self.0.lock_ok().push(format!("sub-settle:{id}:{ok}"));
+        }
+        // #387: the child's own stream now reaches the tree under its spawn id, so a renderer can
+        // keep one transcript per agent. The `sub-` prefixes keep these rows distinct from the
+        // lead-facing `text:` rows a sink that is *not* the tree would record.
+        fn subagent_text(&self, id: &str, text: &str) {
+            self.0.lock_ok().push(format!("sub-text:{id}:{text}"));
+        }
+        fn subagent_thinking(&self, id: &str, text: &str) {
+            self.0.lock_ok().push(format!("sub-think:{id}:{text}"));
+        }
+        fn subagent_tool_output(&self, id: &str, call_id: &str, content: &Value, is_error: bool) {
+            self.0
+                .lock_ok()
+                .push(format!("sub-out:{id}:{call_id}:{content}:{is_error}"));
+        }
+        fn subagent_tool_finished(&self, id: &str, _messages: &[Message]) {
+            self.0.lock_ok().push(format!("sub-round:{id}"));
+        }
+    }
+
+    /// #319: the tree is fed at the CHILD BOUNDARY — a started row before the child's first model
+    /// call, a finished row at the join — and the child's own text never crosses it. The label is
+    /// the description the lead wrote, the kind is the selected agent type.
+    #[tokio::test]
+    async fn a_spawn_reaches_the_observer_at_the_child_boundary() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let log = Arc::new(TreeLog::default());
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_observer(log.clone()));
+
+        runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "do a thing",
+                    "prompt": "find the bug",
+                }),
+            )
+            .await;
+
+        let rows = log.rows();
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("start:") && r.contains("do a thing")),
+            "the tree opens a row carrying the lead's description: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("finish:") && r.ends_with(":true")),
+            "the row closes with the child's outcome: {rows:?}"
+        );
+        // #387: the tree DOES receive the child's own text now, but only through the spawn-id
+        // tagged `subagent_text` seam (the per-agent view); the lead-facing `text:` row — what a
+        // non-tree sink records — still never appears here.
+        assert!(
+            rows.iter().any(|r| r.starts_with("sub-text:")),
+            "the per-agent view needs the child's own text under its spawn id (#387): {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.starts_with("text:")),
+            "the child's text must not appear on the lead's callback path: {rows:?}"
+        );
+    }
+
+    /// #319: a child's tool call is forwarded with the spawn id that owns it, so the tree can hang
+    /// it under the right row. #387: the child's own text now crosses the same seam, tagged with the
+    /// spawn id, for its per-agent view. #370: when a second sink is attached (a background child's
+    /// registry clock), it still gets
+    /// everything, tool calls included — otherwise the tree row reads `0 tools` for its whole life
+    /// while the calls land in a sink that has no tool count.
+    #[test]
+    fn a_child_tool_call_is_forwarded_as_a_subagent_tool() {
+        let log = Arc::new(TreeLog::default());
+        let inner = Arc::new(TreeLog::default());
+        let child = ChildToolObserver::new(
+            "spawn-7".to_string(),
+            log.clone(),
+            Some(Arc::clone(&inner) as Arc<dyn TurnObserver>),
+        );
+        child.tool_call("t-1", "Read", &serde_json::json!({"file_path": "x"}));
+        child.text_delta("child prose");
+        // #433: the child's loop stopping is forwarded on the same seam, BEFORE the dispatcher's
+        // `subagent_finished` — that event is behind the child's §13 memory write, which is why
+        // the lead's footer used to keep naming a finished worker for hours.
+        child.turn_settled(true);
+
+        assert_eq!(
+            log.rows(),
+            vec![
+                "tool:spawn-7:t-1:Read".to_string(),
+                "sub-text:spawn-7:child prose".to_string(),
+                "sub-settle:spawn-7:true".to_string(),
+            ],
+            "the tree sees the tool call and the child's own text under the spawn id (#387), and \
+             the settle before any finish (#433)"
+        );
+        assert!(
+            !log.rows().iter().any(|r| r.starts_with("finish:")),
+            "the settle must not be reported as the terminal event — the outcome still belongs to \
+             `subagent_finished`: {:?}",
+            log.rows()
+        );
+        assert_eq!(
+            inner.rows(),
+            vec![
+                "inner-tool:Read".to_string(),
+                "text:child prose".to_string()
+            ],
+            "a second sink receives the raw `turn_settled` — a no-op for this recorder — but no \
+             spawn-id settle row: that seam belongs to the tree"
+        );
+    }
+
+    /// #303 S1: a spawn is recorded in the lead's registry with the brief it received, and the
+    /// entry is terminal by the time the sync spawn returns — the harness's own record that a
+    /// child existed, not the directive string.
+    #[tokio::test]
+    async fn a_spawn_is_recorded_in_the_lead_task_registry() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("done")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let tasks = crate::TaskRegistry::shared();
+        let runner =
+            AgentToolRunner::only(SubagentRunner::new(factory).with_task_registry(tasks.clone()));
+
+        runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "probe",
+                    "prompt": "do the thing and report how you verified it",
+                }),
+            )
+            .await;
+
+        let recorded = tasks.snapshot();
+        assert_eq!(recorded.len(), 1, "one spawn, one entry");
+        assert_eq!(
+            recorded[0].brief,
+            "do the thing and report how you verified it"
+        );
+        assert_eq!(recorded[0].description.as_deref(), Some("probe"));
+        assert_eq!(recorded[0].status, crate::TaskStatus::Completed);
+        assert_eq!(tasks.running(), 0);
+    }
+
+    /// A tool that announces it STARTED and then blocks. With a `release` token it runs to
+    /// completion; without one it never finishes on its own — the "blocks until cancelled" stub.
+    struct BlockingWrite {
+        entered: crate::tasks::CancelToken,
+        release: Option<crate::tasks::CancelToken>,
+        wrote: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for BlockingWrite {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            self.entered.cancel();
+            match &self.release {
+                Some(release) => {
+                    release.cancelled().await;
+                    self.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                None => std::future::pending::<()>().await,
+            }
+            ToolOutput {
+                content: "wrote".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    fn write_call_turn() -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "w1".into(),
+                name: Some("Write".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// #371: a foreground child's per-spawn token is ONE signal — `TaskRegistry::cancel` — and it
+    /// must reach the child's loop **and** a tool call already in flight. The tool announces
+    /// `entered` and then blocks; the canceller waits for that announcement, cancels the registered
+    /// child, and the test asserts (a) the tool never reached its write and (b) the entry closes
+    /// `Cancelled`. The negative arm releases the same tool WITHOUT cancelling and asserts it DOES
+    /// write and closes `Completed` — otherwise (a) could pass because the stub never ran.
+    #[tokio::test]
+    async fn foreground_subagent_cancel_reaches_its_in_flight_tool_call_and_writes_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // --- cancelled arm ---------------------------------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let entered = crate::tasks::CancelToken::new();
+        let wrote = std::sync::Arc::new(AtomicBool::new(false));
+        let factory = {
+            let entered = entered.clone();
+            let wrote = wrote.clone();
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingWrite {
+                        entered: entered.clone(),
+                        release: None,
+                        wrote: wrote.clone(),
+                    }),
+                )
+            }
+        };
+        let spawner = SubagentRunner::new(factory).with_task_registry(tasks.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "write the review",
+            "prompt": "keep writing the file",
+        }))
+        .unwrap();
+        let cancel = async {
+            entered.cancelled().await;
+            // The canceller runs only once the child is inside its tool, and registration happens
+            // before the run, so the one entry is there to cancel.
+            let id = tasks.snapshot()[0].id.clone();
+            assert!(
+                tasks.cancel(&id),
+                "the registered child must be cancellable"
+            );
+        };
+        let (out, ()) = tokio::join!(spawner.spawn(spec), cancel);
+
+        assert!(
+            !wrote.load(Ordering::SeqCst),
+            "the in-flight tool completed its write AFTER the cancel — #371 regression"
+        );
+        assert_eq!(
+            tasks.snapshot()[0].status,
+            crate::TaskStatus::Cancelled,
+            "a cancelled child closes Cancelled, not Completed"
+        );
+        assert!(
+            out.content.contains("cancelled"),
+            "the report must say the child was cancelled: {}",
+            out.content
+        );
+
+        // --- negative arm: release, never cancel -----------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let entered = crate::tasks::CancelToken::new();
+        let release = crate::tasks::CancelToken::new();
+        let wrote = std::sync::Arc::new(AtomicBool::new(false));
+        let factory = {
+            let entered = entered.clone();
+            let release = release.clone();
+            let wrote = wrote.clone();
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingWrite {
+                        entered: entered.clone(),
+                        release: Some(release.clone()),
+                        wrote: wrote.clone(),
+                    }),
+                )
+            }
+        };
+        let spawner = SubagentRunner::new(factory).with_task_registry(tasks.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "write the review",
+            "prompt": "keep writing the file",
+        }))
+        .unwrap();
+        let releaser = async {
+            entered.cancelled().await;
+            release.cancel();
+        };
+        let (_out, ()) = tokio::join!(spawner.spawn(spec), releaser);
+
+        assert!(
+            wrote.load(Ordering::SeqCst),
+            "control: without a cancel the in-flight tool must run to completion"
+        );
+        assert_eq!(
+            tasks.snapshot()[0].status,
+            crate::TaskStatus::Completed,
+            "control: a finished child closes Completed"
+        );
+    }
+
+    /// A scripted turn that spawns a **background** subagent.
+    fn bg_spawn_turn(prompt: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "a1".into(),
+                name: Some(AGENT_TOOL_NAME.into()),
+                arguments_json: serde_json::json!({
+                    "description": "find the bug",
+                    "prompt": prompt,
+                    "run_in_background": true,
+                })
+                .to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    /// A [`BackgroundDispatcher`] that queues jobs and never runs them, so a test can drive the
+    /// child's completion at a moment of its choosing.
+    #[derive(Default)]
+    struct StubDispatcher {
+        jobs: std::sync::Mutex<Vec<BackgroundJob>>,
+    }
+
+    impl StubDispatcher {
+        fn dispatched(&self) -> usize {
+            self.jobs.lock_ok().len()
+        }
+        fn take_job(&self) -> BackgroundJob {
+            self.jobs
+                .lock_ok()
+                .pop()
+                .expect("a background job was dispatched")
+        }
+    }
+
+    impl BackgroundDispatcher for StubDispatcher {
+        fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError> {
+            self.jobs.lock_ok().push(job);
+            Ok(())
+        }
+    }
+
+    /// #563: a dispatcher whose executor REFUSES the job — a shut-down runtime, a full pool, a
+    /// thread that could not be created. It must be impossible for the lead to claim this child is
+    /// in flight.
+    struct RefusingDispatcher;
+
+    impl BackgroundDispatcher for RefusingDispatcher {
+        fn dispatch(&self, _job: BackgroundJob) -> Result<(), DispatchError> {
+            Err(DispatchError::new("the executor refused the job"))
+        }
+    }
+
+    #[tokio::test]
+    async fn background_spawn_returns_a_handle_without_running_the_child() {
+        // The free lead, at the seam: the runner hands the child to the dispatcher and returns a
+        // handle at once. The lead never blocks on the child's run.
+        let dispatcher = Arc::new(StubDispatcher::default());
+        let channel = NotificationChannel::new();
+        let factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner =
+            SubagentRunner::new(factory).with_background(dispatcher.clone(), channel.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find the bug", "prompt": "look at src/", "run_in_background": true
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        assert!(
+            !out.is_error,
+            "background spawn must not error: {}",
+            out.content
+        );
+        // The child is queued, NOT run: it is the dispatcher's to execute.
+        assert_eq!(dispatcher.dispatched(), 1);
+        let job = dispatcher.take_job();
+        assert!(
+            out.content.contains(&job.handle.id),
+            "the returned handle must name the spawn: {} / {}",
+            out.content,
+            job.handle.id
+        );
+        assert_eq!(job.handle.description, "find the bug");
+        // No report yet — the child has not finished.
+        assert!(channel.is_empty(), "no report until the child terminates");
+    }
+
+    #[tokio::test]
+    async fn a_terminated_background_child_reports_to_the_lead_attributed_to_its_spawn() {
+        let dispatcher = Arc::new(StubDispatcher::default());
+        let channel = NotificationChannel::new();
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory).with_background(dispatcher.clone(), channel.clone()),
+        );
+
+        // Lead turn: delegates in the background, then keeps going (its provider is scripted to
+        // end — the point is the lead did NOT wait for the child).
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(bg_spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?")),
+        );
+        let agent = Agent::new(Box::new(lead), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner))
+            .with_background_reports(channel.clone());
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+
+        // The lead's tool result is a HANDLE — not an error, not the child's report.
+        match &first.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "background spawn returned an error: {content}");
+                assert!(content
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("background subagent"));
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert!(channel.is_empty(), "the child has not finished yet");
+
+        // The child terminates on the scheduler; its report lands on the channel, attributed.
+        let job = dispatcher.take_job();
+        let handle = job.handle.clone();
+        channel.notify(CompletionNotification {
+            handle: handle.clone(),
+            report: "the bug is on line 7".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        });
+
+        // The lead's NEXT turn folds the report in with NO user prompt naming the teammate.
+        let lead2 =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("got it")));
+        let agent2 = Agent::new(Box::new(lead2.clone()), crate::AgentConfig::default())
+            .with_background_reports(channel.clone());
+        agent2.run(first.messages.clone()).await.unwrap();
+
+        let folded = lead2.requests()[0].messages.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text }
+                    if text.contains(&handle.id) && text.contains("the bug is on line 7"))
+                })
+        });
+        assert!(
+            folded,
+            "the lead's next turn must carry the report, attributed to its spawn, with no user prompt"
+        );
+        assert!(channel.is_empty(), "the report is drained, not re-folded");
+    }
+
+    /// A witness written to fd 2 DIRECTLY: libtest captures the print macros and hides them for a
+    /// PASSING test (same discipline as `witness()` in `agent.rs` and `tests/stop_gate.rs`).
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd as _;
+        let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+        // One `write_all`: fd 2 is unbuffered, so `writeln!` is TWO syscalls and libtest's harness
+        // can land between them (#623). Payload and newline must go out as ONE write.
+        let _ = fd2.write_all(format!("{line}\n").as_bytes());
+    }
+
+    /// #303 M3: a REAL background seam — each child runs on its own OS thread with its own
+    /// runtime, so `dispatch` returns at once and the child genuinely executes concurrently.
+    struct ThreadDispatcher {
+        // `Arc<Mutex<Sender>>` keeps the dispatcher `Sync` regardless of the sender's own auto
+        // traits: `dispatch` only locks to clone the sender.
+        done: Arc<std::sync::Mutex<std::sync::mpsc::Sender<String>>>,
+    }
+
+    impl BackgroundDispatcher for ThreadDispatcher {
+        fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError> {
+            let done = self.done.lock_ok().clone();
+            // #563: a thread that cannot be created is a REFUSED start, not a panic. `Builder::spawn`
+            // returns the OS error, so this seam can say so instead of unwinding.
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("a child runtime");
+                    let messages = vec![Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: job.prompt.clone(),
+                        }],
+                        is_meta: false,
+                    }];
+                    let run = runtime.block_on(run_child_for_report(
+                        &job.child,
+                        &job.handle.description,
+                        messages,
+                        None,
+                    ));
+                    let (report, is_error) = match run {
+                        Ok(result) => (final_report(&result), false),
+                        Err(err) => (format!("background subagent failed: {err}"), true),
+                    };
+                    // #303 S1: close the registry entry at the JOIN, on the thread that ran it.
+                    if let Some(tasks) = &job.tasks {
+                        tasks.finish(
+                            &job.handle.id,
+                            if is_error {
+                                crate::TaskStatus::Failed
+                            } else {
+                                crate::TaskStatus::Completed
+                            },
+                        );
+                    }
+                    job.channel.notify(CompletionNotification {
+                        handle: job.handle,
+                        report: report.clone(),
+                        bound_note: None,
+                        is_error,
+                        terminal: true,
+                        brief: None,
+                    });
+                    let _ = done.send(report);
+                })
+                // The handle is deliberately not awaited: starting the thread IS the dispatch, and the
+                // child's own completion reaches the lead through `channel`/the registry (#174).
+                .map(|_join| ())
+                .map_err(|err| DispatchError::new(format!("could not start a child thread: {err}")))
+        }
+
+        /// #576: take over a run already in progress. Same thread-per-child shape as `dispatch`,
+        /// but the future is polled as it stands instead of being rebuilt from a prompt.
+        fn adopt(&self, job: AdoptedJob) -> Result<(), DispatchError> {
+            let done = self.done.lock_ok().clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("a child runtime");
+                    let (_child, run) = runtime.block_on(job.run);
+                    let (report, is_error) = match run {
+                        Ok(result) => (final_report(&result), false),
+                        Err(err) => (format!("background subagent failed: {err}"), true),
+                    };
+                    if let Some(tasks) = &job.tasks {
+                        tasks.finish(
+                            &job.handle.id,
+                            if is_error {
+                                crate::TaskStatus::Failed
+                            } else {
+                                crate::TaskStatus::Completed
+                            },
+                        );
+                    }
+                    job.channel.notify(CompletionNotification {
+                        handle: job.handle,
+                        report: report.clone(),
+                        bound_note: None,
+                        is_error,
+                        terminal: true,
+                        brief: None,
+                    });
+                    let _ = done.send(report);
+                })
+                // A thread that cannot be created is a REFUSED adoption, never a silent drop: the
+                // caller turns this into a visible error rather than letting the lead wait forever.
+                .map(|_join| ())
+                .map_err(|err| DispatchError::new(format!("could not adopt a child thread: {err}")))
+        }
+    }
+
+    /// #576: a gate that genuinely **yields** until the test opens it — the condition a real
+    /// provider satisfies while it waits on the wire. A provider that BLOCKED the thread would
+    /// deadlock the race: the promotion timer fires, but nothing can poll the run to observe it.
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        waker: futures_util::task::AtomicWaker,
+    }
+
+    impl Gate {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                open: std::sync::atomic::AtomicBool::new(false),
+                waker: futures_util::task::AtomicWaker::new(),
+            })
+        }
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.waker.wake();
+        }
+        async fn wait(&self) {
+            futures_util::future::poll_fn(|cx| {
+                self.waker.register(cx.waker());
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    /// A child whose provider waits on a [`Gate`], so a test decides exactly when it finishes.
+    struct GatedProvider {
+        gate: Arc<Gate>,
+        text: String,
+    }
+
+    impl Provider for GatedProvider {
+        fn name(&self) -> &str {
+            "gated"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let gate = Arc::clone(&self.gate);
+            let text = self.text.clone();
+            let inner = futures_util::stream::once(async move {
+                gate.wait().await;
+                futures_util::stream::iter(vec![
+                    Ok(Event::TextDelta { text }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])
+            });
+            Ok(Box::pin(futures_util::StreamExt::flatten(inner)))
+        }
+    }
+
+    /// #576 (§11.3) — THE acceptance for auto-background: a **foreground** spawn that outlives the
+    /// promote budget is handed to the dispatcher where it stands, the lead's turn finishes without
+    /// it, and the child's report arrives later through the background-child notification path.
+    #[tokio::test]
+    async fn a_long_foreground_child_is_promoted_and_the_lead_keeps_its_turn() {
+        let gate = Gate::closed();
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone())
+            .with_auto_background(true)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_millis(120),
+                hint: Some(std::time::Duration::from_millis(20)),
+            });
+
+        // A FOREGROUND spawn: no `run_in_background`, so the lead expects to wait for it inline.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+
+        // The lead's turn ENDED on its own — it never received the child's report inline.
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(first.turns, 2, "the spawn round + the lead's wrap-up");
+        match &first.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let text = content.as_str().unwrap_or_default();
+                assert!(!is_error, "a promoted spawn is not an error: {text}");
+                assert!(
+                    text.contains(crate::promotion::PROMOTED_MARKER),
+                    "the lead must be told the run moved to the background: {text}"
+                );
+                assert!(
+                    !text.contains("child report"),
+                    "the report cannot be in hand yet: {text}"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert_eq!(tasks.running(), 1, "the promoted child is still running");
+        assert!(
+            channel.is_empty(),
+            "no report until the child actually finishes"
+        );
+        let spawn_id = tasks.snapshot()[0].id.clone();
+
+        // Release: the run finishes on the dispatcher's thread and reports on the channel.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        assert_eq!(
+            notifications[0].handle.id, spawn_id,
+            "the report is attributed to the promoted spawn"
+        );
+        assert!(notifications[0].terminal);
+        assert_eq!(
+            tasks.running(),
+            0,
+            "the entry closed at the join, not when the lead's turn returned"
+        );
+    }
+
+    /// Records the harness notices a lead would receive, so a `notice` can be graded (#576).
+    ///
+    /// Entries are tagged: `'n'` for a `notice`, `'t'` for a tool result. Both live in one Vec so a
+    /// test can assert that the hint is witnessed **before** the hand-off, rather than merely that
+    /// each happened.
+    #[derive(Default)]
+    struct NoticeLog(std::sync::Mutex<Vec<(char, String)>>);
+
+    impl NoticeLog {
+        fn notices(&self) -> Vec<String> {
+            self.0
+                .lock_ok()
+                .iter()
+                .filter(|(kind, _)| *kind == 'n')
+                .map(|(_, text)| text.clone())
+                .collect()
+        }
+
+        /// The whole event sequence, in arrival order, tagged by kind — the ordering witness.
+        fn sequence(&self) -> Vec<(char, String)> {
+            self.0.lock_ok().clone()
+        }
+    }
+
+    impl TurnObserver for NoticeLog {
+        // The four required methods; this observer exists to watch `notice` and `tool_result`.
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+            self.0.lock_ok().push(('t', content.to_string()));
+        }
+        fn notice(&self, text: &str) {
+            self.0.lock_ok().push(('n', text.to_owned()));
+        }
+    }
+
+    /// #576 — the "still running" hint actually reaches the lead's observer.
+    ///
+    /// The existing promotion test could not catch a dead hint: it builds its runner without
+    /// `.with_observer(..)`, so the closure at the hand-off seam captures `observer == None` and
+    /// silently does nothing, while `hint_text`'s own unit test only ever checks the string. This
+    /// witnesses the delivery, and pairs it with a control (`hint: None`) that must stay silent —
+    /// without the control, a notice arriving from any other observer call would look like a pass.
+    #[tokio::test]
+    async fn the_still_running_hint_reaches_the_leads_observer() {
+        // Deterministic budgets: a ZERO `hint` fires at the hand-off seam without a timer at all
+        // (`promotion::after` returns immediately for a zero delay and spawns no thread), and a
+        // ZERO `promote` suspends the gated child on its first poll. So the hint-then-promotion
+        // order comes from `race_with_hint`'s structure, not from 20 ms and 120 ms of wall clock
+        // that a throttled runner could stretch or reorder.
+        for (expected, hint) in [(true, Some(std::time::Duration::ZERO)), (false, None)] {
+            let gate = Gate::closed();
+            let channel = NotificationChannel::new();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let log = Arc::new(NoticeLog::default());
+            let factory = {
+                let gate = Arc::clone(&gate);
+                move |_spec: &SubagentSpec| {
+                    Agent::new(
+                        Box::new(GatedProvider {
+                            gate: Arc::clone(&gate),
+                            text: "child report: found it".into(),
+                        }),
+                        crate::AgentConfig::default(),
+                    )
+                }
+            };
+            let runner = SubagentRunner::new(factory)
+                .with_background(
+                    Arc::new(ThreadDispatcher {
+                        done: Arc::new(std::sync::Mutex::new(done_tx)),
+                    }),
+                    channel.clone(),
+                )
+                .with_auto_background(true)
+                .with_promote_thresholds(crate::promotion::Thresholds {
+                    // ZERO, deliberately: `race_boxed` polls the run before the timer, and the
+                    // gated child is suspended, so both budgets expire on the first poll. The
+                    // hint-then-promotion ORDER then comes from `race_with_hint`'s structure
+                    // rather than from a runner fast enough to serve 20 ms and 120 ms.
+                    promote: std::time::Duration::ZERO,
+                    hint,
+                })
+                // The wiring the old test omitted — without it the hint closure is a no-op.
+                .with_observer(Arc::clone(&log) as Arc<dyn TurnObserver>);
+
+            let lead = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(spawn_turn("find the bug"))
+                    .with_script(text_turn("meanwhile, anything else?")),
+            );
+            let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+                .with_tools(
+                    vec![agent_tool_definition()],
+                    Box::new(AgentToolRunner::only(runner)),
+                )
+                .with_background_reports(channel.clone());
+
+            // `run_with` hands the SAME observer the lead sees, so the hint (a `notice`) and the
+            // hand-off (a tool result) land in one arrival-ordered log. That is what lets the
+            // assertion below grade their ORDER rather than just their presence.
+            let observer: &dyn TurnObserver = &*log;
+            let first = agent
+                .run_with(vec![user("delegate this")], Some(observer))
+                .await
+                .unwrap();
+            assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+
+            let sequence = log.sequence();
+            let notices = log.notices();
+            let hints: Vec<&String> = notices
+                .iter()
+                .filter(|text| text.contains("still running"))
+                .collect();
+            if expected {
+                assert_eq!(
+                    hints.len(),
+                    1,
+                    "the lead is told once that the run is still going: {notices:?}"
+                );
+                let hint = hints[0];
+                // The hint names the run by its DESCRIPTION, which is what `spawn_turn` sends
+                // ("do a thing") — not its prompt ("find the bug", the `spawn_turn` argument and
+                // the child's instructions). `hint_text` is fed `spec.description` at the
+                // hand-off seam, and its own unit test passes the description positionally.
+                assert!(
+                    hint.contains("do a thing"),
+                    "the hint names the run it describes: {hint}"
+                );
+                // THE ORDERING ASSERTION: the heads-up precedes the hand-off. `race_with_hint`
+                // calls `on_hint` before it races the remainder of the budget, so the hint must be
+                // witnessed before the promoted tool result — with no dependence on how fast the
+                // runner serves a 20 ms or 120 ms timer.
+                let hint_at = sequence
+                    .iter()
+                    .position(|(kind, text)| *kind == 'n' && text.contains("still running"))
+                    .expect("the hint is in the sequence");
+                let handoff_at = sequence
+                    .iter()
+                    .position(|(kind, text)| {
+                        *kind == 't' && text.contains(crate::promotion::PROMOTED_MARKER)
+                    })
+                    .expect("the promotion's tool result is in the sequence");
+                assert!(
+                    hint_at < handoff_at,
+                    "the lead is told the run is still going BEFORE the hand-off: {sequence:?}"
+                );
+                assert!(
+                    !hint.contains(crate::promotion::PROMOTED_MARKER),
+                    "a hint must not read as the promotion itself: {hint}"
+                );
+            } else {
+                assert!(
+                    hints.is_empty(),
+                    "with the hint disabled the observer hears nothing: {notices:?}"
+                );
+            }
+
+            // The child is still live at this instant either way — the hint is a heads-up, never
+            // a report, and the promotion does not wait for the run.
+            assert!(
+                channel.is_empty(),
+                "no report until the child actually finishes"
+            );
+            gate.open();
+            let report = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the released child finishes");
+            assert!(report.contains("child report"), "report: {report}");
+        }
+    }
+
+    /// #576 — end to end: a **promoted** child's report reaches the lead live.
+    ///
+    /// Two tests stop either side of this gap. The promotion test asserts only that the lead's turn
+    /// ended *without* the child; the background-fold test uses an explicit `run_in_background`
+    /// spawn. So "its report will arrive as a teammate notification" was argued from a shared
+    /// `Completion`, never observed on the promotion path — the same untested-structural-argument
+    /// shape as the bound note. This drives the whole join: a foreground spawn is promoted, its run
+    /// finishes on the dispatcher, and the lead's **next** turn folds that report in, attributed to
+    /// the spawn, in one model call.
+    #[tokio::test]
+    async fn a_promoted_childs_report_reaches_the_lead_on_its_next_turn() {
+        let gate = Gate::closed();
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone())
+            .with_auto_background(true)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_millis(120),
+                hint: None,
+            });
+
+        // A FOREGROUND spawn (`spawn_turn` carries no `run_in_background`), so this is promotion,
+        // not dispatch.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?"))
+                .with_script(text_turn("the child found it")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(tasks.running(), 1, "the spawn was promoted, not awaited");
+        let spawn_id = tasks.snapshot()[0].id.clone();
+
+        // Release the child: it finishes on the dispatcher's thread and reports on the channel.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+        assert_eq!(tasks.running(), 0, "the entry closed at the join");
+
+        // The lead's NEXT turn folds the promoted report in, attributed to the spawn.
+        let mut next = first.messages.clone();
+        next.push(user("what did the child find?"));
+        let second = agent.run(next).await.unwrap();
+        assert_eq!(
+            second.turns, 1,
+            "the report is context for one model call, not another round"
+        );
+        let requests = lead.requests();
+        let folded = requests.last().unwrap().messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(&spawn_id) && text.contains("child report: found it"))
+            })
+        });
+        assert!(
+            folded,
+            "a promoted child's report reaches the lead like any background report"
+        );
+    }
+
+    /// The child's provider blocks inside `stream` until the test releases it, so the registry is
+    /// provably `Running` while the lead takes its second turn.
+    struct BlockingProvider {
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Provider for BlockingProvider {
+        fn name(&self) -> &str {
+            "blocking"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock_ok();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(Event::TextDelta {
+                    text: "child report: found it".into(),
+                }),
+                Ok(Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    /// #303 M3: the lead ENDS its turn within one round and answers a SECOND message while a
+    /// teammate is still RUNNING — asserted at the registry seam, never on prompt text.
+    #[tokio::test]
+    async fn the_lead_answers_a_second_message_while_a_child_is_running() {
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+
+        let factory = {
+            let release = Arc::clone(&release);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(BlockingProvider {
+                        gate: Arc::clone(&release),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone());
+
+        // Turn 1: spawn + wrap-up · turn 2: the second message · turn 3: the folded report.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(bg_spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?"))
+                .with_script(text_turn("second answer while the child runs"))
+                .with_script(text_turn("the child found it")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        // Round 1: the spawn returns a handle in ONE round; the child is genuinely Running.
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(first.turns, 2, "one tool round + the lead's wrap-up");
+        assert_eq!(lead.requests().len(), 2);
+        assert_eq!(tasks.running(), 1, "the child is Running, not joined");
+        let handle_id = tasks.snapshot()[0].id.clone();
+
+        // Round 2: a SECOND message is answered in exactly ONE model call while the child runs.
+        let mut second_messages = first.messages.clone();
+        second_messages.push(user("what is the status?"));
+        let second = agent.run(second_messages).await.unwrap();
+        assert_eq!(
+            second.turns, 1,
+            "the second message takes exactly one round"
+        );
+        assert_eq!(
+            lead.requests().len(),
+            3,
+            "exactly one model call for the second message"
+        );
+        assert_eq!(
+            tasks.running(),
+            1,
+            "the child was neither joined nor interrupted by the second turn"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the child cannot have finished before it is released"
+        );
+
+        // Release: the child reaches a terminal state and its report is deposited.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock_ok() = true;
+            cvar.notify_all();
+        }
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+        assert_eq!(tasks.running(), 0);
+        assert_eq!(tasks.snapshot()[0].status, crate::TaskStatus::Completed);
+        assert!(!channel.is_empty(), "the report is deposited for the lead");
+
+        // The next lead turn folds the report back, attributed to the spawn.
+        let mut third_messages = second.messages.clone();
+        third_messages.push(user("what did the child find?"));
+        let third = agent.run(third_messages).await.unwrap();
+        assert_eq!(third.turns, 1);
+        let requests = lead.requests();
+        let folded = requests.last().unwrap().messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(&handle_id) && text.contains("child report: found it"))
+            })
+        });
+        assert!(
+            folded,
+            "the report must be folded back, attributed to the spawn"
+        );
+
+        witness(&format!(
+            "#303-M3 round=1 teammate=running second_turn_calls=1 child={} report=relayed",
+            tasks.snapshot()[0].status.as_str()
+        ));
+    }
+
+    #[tokio::test]
+    async fn background_spawn_without_a_dispatcher_is_reported_unsupported() {
+        // Honest, not silent: with no scheduler wired there is no background to run on. The string
+        // is the M7 free-lead regression sentinel.
+        let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        });
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "run_in_background": true
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("run_in_background"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_background_spawn_is_a_visible_error_and_leaves_no_phantom() {
+        // #563: the fleet's phantom delegation. A lane wrote "dispatching N sub-agents" while no
+        // child existed: the dispatch was refused and the tool result still said the child was in
+        // flight. Three things must hold when the executor refuses the job.
+        let dispatcher = Arc::new(RefusingDispatcher);
+        let channel = NotificationChannel::new();
+        let tasks = Arc::new(crate::tasks::TaskRegistry::new());
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        })
+        .with_background(dispatcher, channel.clone())
+        .with_task_registry(Arc::clone(&tasks))
+        .with_hooks(seam);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find the bug", "prompt": "look at src/", "run_in_background": true
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        // 1. The model SEES the failure, and is told plainly not to describe the work as in flight.
+        assert!(out.is_error, "a refused spawn must be an error result");
+        assert!(
+            out.content.contains("did NOT start"),
+            "the result must say the child did not start: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(SPAWNED_MARKER),
+            "a refused spawn must never carry the spawned marker: {}",
+            out.content
+        );
+        // ...and no `Spawned` resume record, so a resume cannot resurrect the phantom either.
+        assert!(
+            out.transcript.is_none(),
+            "a refused spawn must not write a Spawned event: {:?}",
+            out.transcript
+        );
+
+        // 2. No registry row is left Running — the lead's worker count must not be held down by a
+        //    child that does not exist.
+        let rows = tasks.snapshot();
+        assert_eq!(rows.len(), 1, "the spawn was registered: {rows:?}");
+        assert_eq!(
+            rows[0].status,
+            crate::tasks::TaskStatus::Failed,
+            "a refused spawn's row must be closed Failed, not left Running"
+        );
+
+        // 3. The hook pair closes: a `SubagentStart` with no `SubagentStop` IS the phantom.
+        let fired = sink.0.lock_ok().clone();
+        let names: Vec<&str> = fired.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["SubagentStart", "SubagentStop"],
+            "the refused spawn must close its start: {names:?}"
+        );
+
+        witness("#563 refused_spawn=visible_error registry=Failed hooks=closed");
+    }
+
+    #[tokio::test]
+    async fn a_foreground_child_report_is_folded_not_forwarded() {
+        // #180 lead-voice ruling: this is the report-back path in agents.rs. A long child report
+        // must reach the lead as a bounded SUMMARY, not at its original length.
+        let long = (1..=2_000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn(&long))),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "big", "prompt": "do a lot"
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        assert!(!out.is_error);
+        assert!(
+            out.content.contains("folded"),
+            "a long report must be folded: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("line 2000"),
+            "the child's output must not be forwarded whole"
+        );
+        assert!(out.content.lines().count() <= ReportFold::default().max_lines + 1);
+        // A short report is untouched (the fold does not degrade the common case).
+        let short_factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(text_turn("the bug is on line 7")),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let out = SubagentRunner::new(short_factory)
+            .spawn(
+                SubagentSpec::from_input(&serde_json::json!({"description": "s", "prompt": "p"}))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(out.content, "the bug is on line 7");
+    }
+
+    #[test]
+    fn definition_record_carries_type_when_to_use_model_and_system() {
+        let explore = subagent_definition(Some("Explore"));
+        assert_eq!(explore.agent_type, "Explore");
+        assert!(
+            !explore.when_to_use.is_empty(),
+            "the record carries when-to-use"
+        );
+        assert_eq!(explore.model, ModelChoice::Inherit);
+        // Explore (P-24), statusline-setup (P-28) and turnover (P-31) all carry their own prompts.
+        assert_eq!(explore.system, Some(EXPLORE_SUBAGENT_PROMPT));
+        assert_eq!(
+            subagent_definition(Some("statusline-setup")).system,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT)
+        );
+        assert_eq!(
+            subagent_definition(Some("session-takeover")).system,
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
+        );
+        // The allowlist still comes from the one existing source of truth.
+        assert_eq!(
+            explore.allowlist(),
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+                "Monitor".into(),
+            ])
+        );
+        // An unknown / omitted type falls back to general-purpose (Tools: *).
+        assert_eq!(subagent_definition(None).agent_type, "general-purpose");
+        assert_eq!(
+            subagent_definition(Some("nope")).allowlist(),
+            ToolAllowlist::All
+        );
+    }
+
+    #[test]
+    fn subagent_runs_on_its_own_prompt_not_the_leads() {
+        let p = subagent_system_prompt(Some("Explore"), "");
+        assert!(
+            !p.contains(crate::JACK_SYSTEM_PROMPT),
+            "a sub-agent must not be sent the lead's prompt"
+        );
+        assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
+        // The takeover agent (P-31) carries its own §8 prompt too — rendered (voice-applied), never
+        // the fallback, and never the lead's prompt.
+        let s = subagent_system_prompt(Some("session-takeover"), "");
+        assert!(s.starts_with(&crate::prompt::apply_voice(
+            SESSION_TAKEOVER_SUBAGENT_PROMPT
+        )));
+        assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn statusline_setup_documents_the_reconciled_field_list() {
+        let d = subagent_definition(Some("statusline-setup"));
+        assert_eq!(d.system, Some(STATUSLINE_SETUP_SUBAGENT_PROMPT));
+        // Read + Edit only, per the type's allowlist.
+        assert_eq!(
+            d.allowlist(),
+            ToolAllowlist::Only(vec!["Read".into(), "Edit".into()])
+        );
+        // It documents the SAME field list as docs/spec/tui/statusline.md §1 — not a second schema.
+        for field in [
+            "session_id",
+            "session_name",
+            "transcript_path",
+            "cwd",
+            "model",
+            "display_name",
+            "workspace",
+            "current_dir",
+            "project_dir",
+            "added_dirs",
+            "version",
+            "output_style",
+            "context_window",
+            "remaining_percentage",
+            "rate_limits",
+            "vim",
+            "agent",
+            "worktree",
+        ] {
+            assert!(
+                STATUSLINE_SETUP_SUBAGENT_PROMPT.contains(field),
+                "the prompt must document the reconciled field `{field}`"
+            );
+        }
+        // Fields the reconciliation DROPPED must not appear (no `cost`, no permission `mode`).
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("totalUsd"));
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("acceptEdits"));
+    }
+
+    #[test]
+    fn subagent_types_enumerates_every_definition() {
+        assert!(SUBAGENT_TYPES.contains(&"verification"));
+        assert!(SUBAGENT_TYPES.contains(&"statusline-setup"));
+        // Every listed type resolves to itself (no silent fallback for a named type).
+        for t in SUBAGENT_TYPES {
+            assert_eq!(subagent_definition(Some(t)).agent_type, *t);
+        }
+    }
+
+    /// The #230 acceptance, stated as the brief states it: each sub-agent prompt is the fenced text
+    /// of `docs/HARNESS_AGENT_PROMPTS.md` §3–§9 **byte-for-byte**, and the assembled sub-agent
+    /// prompt (what a child is actually sent) is that fence **with the voice rename applied** —
+    /// "fence + substitution". The constants are pinned to the document, so a paraphrase or an edit
+    /// to the Rust string instead of the document is a failure, not a silent drift.
+    #[test]
+    fn every_agent_prompt_matches_its_spec_fence() {
+        for (constant, anchor) in [
+            (GENERAL_PURPOSE_SUBAGENT_PROMPT, "## 3. Sub-agent"),
+            (EXPLORE_SUBAGENT_PROMPT, "## 4. Sub-agent"),
+            (PLAN_SUBAGENT_PROMPT, "## 5. Sub-agent"),
+            (VERIFICATION_SUBAGENT_PROMPT, "## 6. Sub-agent"),
+            (STATUSLINE_SETUP_SUBAGENT_PROMPT, "## 7. Sub-agent"),
+            (SESSION_TAKEOVER_SUBAGENT_PROMPT, "## 8. Sub-agent"),
+        ] {
+            assert_eq!(
+                constant,
+                spec_fence(anchor),
+                "the `{anchor}` prompt is not the document's fence verbatim"
+            );
+        }
+        // §9's fallback fence is the FIRST of the section's two fences (the trailer is the second).
+        let fb = spec_region_between("## 9. The default", Some("**Appended to every sub-agent**"));
+        assert_eq!(
+            FALLBACK_SUBAGENT_PROMPT,
+            fence_body(fb),
+            "the §9 fallback prompt is not the document's fence verbatim"
+        );
+    }
+
+    /// The `Notes:` trailer is the document's §9 second fence, byte-for-byte, with the fence's own
+    /// `{{ENVIRONMENT BLOCK}}` placeholder line substituted at runtime (so it is not stored).
+    #[test]
+    fn the_trailer_is_the_spec_notes_fence() {
+        let fence = fence_body(spec_region_between("**Appended to every sub-agent**", None));
+        let notes = fence
+            .split("\n\n{{ENVIRONMENT BLOCK}}")
+            .next()
+            .expect("the fence carries an environment placeholder");
+        assert_eq!(
+            SUBAGENT_TRAILER_NOTES, notes,
+            "the trailer is not the document's §9 Notes fence verbatim"
+        );
+        assert!(
+            fence.contains("{{ENVIRONMENT BLOCK}}"),
+            "the §9 fence still carries the environment placeholder line"
+        );
+    }
+
+    /// The `general-purpose`, `Explore`, and `Plan` definitions carry their own (fenced) prompt, and
+    /// the shipped sub-agent prompt is that fence with the voice rename — no scrub stand-in reaches
+    /// the child.
+    #[test]
+    fn core_agent_prompts_carry_their_spec_fence() {
+        // P-23 general-purpose: the default type, all tools, its own §3 fence.
+        let gp = subagent_definition(None);
+        assert_eq!(gp.agent_type, "general-purpose");
+        assert_eq!(gp.system, Some(GENERAL_PURPOSE_SUBAGENT_PROMPT));
+        assert_eq!(
+            GENERAL_PURPOSE_SUBAGENT_PROMPT,
+            spec_fence("## 3. Sub-agent")
+        );
+
+        // P-24 Explore and P-25 Plan: read-only types, their own §4/§5 fences.
+        assert_eq!(
+            subagent_definition(Some("Explore")).system,
+            Some(EXPLORE_SUBAGENT_PROMPT)
+        );
+        assert_eq!(EXPLORE_SUBAGENT_PROMPT, spec_fence("## 4. Sub-agent"));
+        assert_eq!(
+            subagent_definition(Some("Plan")).system,
+            Some(PLAN_SUBAGENT_PROMPT)
+        );
+        assert_eq!(PLAN_SUBAGENT_PROMPT, spec_fence("## 5. Sub-agent"));
+
+        // What the child is SENT is the fence with the voice rename — the stand-in never ships.
+        let plan = subagent_system_prompt(Some("Plan"), "");
+        assert!(plan.starts_with(&spec_fence_voiced("## 5. Sub-agent")));
+        assert!(
+            !plan.contains("the CLI"),
+            "the scrub stand-in must not reach the sub-agent:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn the_agent_description_is_the_observed_scaffold_with_the_list_moved_out() {
+        // #304: the captured scaffold, with exactly one generated region replaced —
+        // the per-machine agent-type list becomes a static pointer. Everything a model needs to
+        // know *when* and *how* to delegate is here, in the observation's own words.
+        let d = AGENT_TOOL_DESCRIPTION;
+        assert!(
+            d.starts_with("Launch a new agent to handle complex, multi-step tasks autonomously."),
+            "the observed opening line is missing:\n{}",
+            &d[..80.min(d.len())]
+        );
+        assert!(
+            d.contains(AGENT_TYPES_POINTER),
+            "the description must point at the system-reminder list"
+        );
+        assert!(
+            !d.contains("Available agent types and the tools they have access to:"),
+            "the per-machine agent list must not be inline in the tool schema"
+        );
+        // Declared divergence: Jack has no fork mode (an omitted `subagent_type` selects
+        // `general-purpose`), so advertising the fork fence would describe behaviour Jack does
+        // not have. Provenance: docs/provenance/tools/304-verbatim-descriptions.md.
+        assert!(
+            !d.contains(SPEC_AGENT_FORK),
+            "the fork-mode fence describes behaviour Jack does not have"
+        );
+        // The observation's own working-method guidance survives — the measured #304 defect was
+        // the model using Bash for everything and never delegating.
+        for phrase in [
+            "When NOT to use the Agent tool",
+            "## Writing the prompt",
+            "**Never delegate understanding.**",
+            "Foreground vs background",
+        ] {
+            assert!(d.contains(phrase), "missing observed guidance: {phrase}");
+        }
+    }
+
+    #[test]
+    fn the_agent_types_reminder_lists_every_type_in_the_observed_format() {
+        let section = agent_types_section();
+        let lines: Vec<&str> = section.lines().collect();
+        assert_eq!(lines[0], AGENT_TYPES_REMINDER_HEADER);
+        assert_eq!(lines.len(), SUBAGENT_TYPES.len() + 1);
+
+        for (line, &agent_type) in lines[1..].iter().zip(SUBAGENT_TYPES) {
+            let definition = subagent_definition(Some(agent_type));
+            assert_eq!(
+                *line,
+                agent_type_line(
+                    agent_type,
+                    definition.when_to_use,
+                    &tool_allowlist(Some(agent_type))
+                )
+                .as_str(),
+                "entry for `{agent_type}` is not the observed `- type: whenToUse (Tools: tools)`"
+            );
+        }
+        // The rendered tool spelling matches the observation's three forms.
+        assert!(section.contains("- general-purpose: "));
+        assert!(section.contains(" (Tools: *)"));
+        // The captured deny-list, verbatim up to the closing paren that followed `NotebookEdit`
+        // (`conformance/fixtures/agents/tools-agents.json`, the `Explore` and `Plan` lines).
+        let observed = " (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit";
+        assert!(
+            section.contains(observed),
+            "the observed deny-list wording is no longer rendered verbatim: {observed}"
+        );
+        // Jack's tool set also carries `Monitor`, and the read-only fence excludes it on purpose
+        // (`tool_allowlist` above), so the rendered list continues past the observed tail.
+        let rendered = format!("{observed}, Monitor)");
+        assert!(
+            section.contains(&rendered),
+            "the read-only fence does not append its exclusion to the observed deny-list: {rendered}"
+        );
+        assert!(section.contains("- statusline-setup:"));
+        assert!(section.contains(" (Tools: Read, Edit)"));
+    }
+
+    /// THE NEGATIVE CONTROL (#762 item 3): at or under the cap the capped builder writes exactly
+    /// the uncapped bytes — no hint, no reordering. If this ever diverges, an ordinary launch
+    /// changes its prompt for no reason.
+    #[test]
+    fn under_the_cap_the_agent_reminder_is_byte_identical() {
+        let uncapped = agent_types_reminder_text_with_plugins(&[]);
+        let capped = agent_types_reminder_text_with_plugins_capped(&[], SUBAGENT_TYPES.len());
+        assert_eq!(capped, uncapped);
+        // And with one line of headroom to spare.
+        let roomy = agent_types_reminder_text_with_plugins_capped(&[], SUBAGENT_TYPES.len() + 5);
+        assert_eq!(roomy, uncapped);
+        assert!(
+            !uncapped.contains(FIND_AGENTS_TOOL_NAME),
+            "no hint when nothing is withheld"
+        );
+    }
+
+    /// Over the cap the tail is withheld and the hint names the tool and the count — the issue's
+    /// headline behaviour for the agent surface.
+    #[test]
+    fn over_the_cap_the_agent_reminder_truncates_and_hints() {
+        let cap = 3;
+        let text = agent_types_reminder_text_with_plugins_capped(&[], cap);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "<system-reminder>");
+        assert_eq!(lines[1], AGENT_TYPES_REMINDER_HEADER);
+        // `cap` entries, then the hint's blank-line-wrapped line, then the close.
+        let entries = lines[2..].iter().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(entries, cap, "{text}");
+        let withheld = SUBAGENT_TYPES.len() - cap;
+        assert!(
+            text.contains(&agent_types_hint_line(withheld)),
+            "hint must name {withheld} withheld: {text}"
+        );
+        assert!(text.contains(FIND_AGENTS_TOOL_NAME), "{text}");
+        // The tail really is gone, which is what makes searching load-bearing.
+        let last = SUBAGENT_TYPES[SUBAGENT_TYPES.len() - 1];
+        assert!(
+            !text.contains(last),
+            "the last type must be withheld: {text}"
+        );
+    }
+
+    /// A plugin agent takes the remaining budget after the built-ins, so a small cap still
+    /// advertises plugins once the built-ins are exhausted — and a zero cap inlines none.
+    #[test]
+    fn the_cap_spends_builtins_before_plugins_and_honours_zero() {
+        let plugin = PluginAgent {
+            name: "demo:shout".into(),
+            description: "shouts".into(),
+            system: "body".into(),
+            tools: None,
+            model: None,
+        };
+        let section = agent_types_section_with_plugins_capped(SUBAGENT_TYPES, &[plugin], 0);
+        assert_eq!(section.matches("- ").count(), 0, "{section}");
+        assert!(section.contains(&agent_types_hint_line(SUBAGENT_TYPES.len() + 1)));
+
+        // With a cap of exactly the built-ins, the plugin is the only thing withheld.
+        let one_short = agent_types_section_with_plugins_capped(
+            SUBAGENT_TYPES,
+            &[PluginAgent {
+                name: "demo:shout".into(),
+                description: "shouts".into(),
+                system: "body".into(),
+                tools: None,
+                model: None,
+            }],
+            SUBAGENT_TYPES.len(),
+        );
+        assert!(!one_short.contains("demo:shout"), "{one_short}");
+        assert!(one_short.contains("1 more agent types"), "{one_short}");
+    }
+
+    /// The telemetry line reports what the cap did, both token figures, and says the agent cap has
+    /// no token half rather than inventing one (#762 item 5).
+    #[test]
+    fn the_agent_telemetry_line_shows_what_the_cap_saved() {
+        let line = agent_types_telemetry_line(20, 5, 40, 160, 5);
+        assert!(line.contains("kind=agents"), "{line}");
+        assert!(line.contains("entries=20"), "{line}");
+        assert!(line.contains("inlined=5"), "{line}");
+        assert!(line.contains("tokens=40/160"), "{line}");
+        assert!(line.contains("cap=5"), "{line}");
+        assert!(line.contains("token_cap=unused"), "{line}");
+    }
+
+    #[test]
+    fn a_different_agent_set_changes_only_the_reminder_not_the_tool_schema() {
+        // The acceptance property from #304: the tool schema is one static string per session;
+        // the agent set lives in the reminder. Two different sets therefore differ in the
+        // reminder and nowhere in the `Agent` definition.
+        let one = agent_types_section_for(&["general-purpose"]);
+        let all = agent_types_section_for(SUBAGENT_TYPES);
+        assert_ne!(one, all);
+        assert_eq!(agent_tool_definition().description, AGENT_TOOL_DESCRIPTION);
+        // No agent-set data reaches either half of the tool schema.
+        assert!(!AGENT_TOOL_DESCRIPTION.contains("- general-purpose:"));
+        assert!(!agent_tool_definition()
+            .input_schema
+            .to_string()
+            .contains("statusline-setup"));
+        assert_eq!(one.lines().count(), 2);
+        assert_eq!(all.lines().count(), SUBAGENT_TYPES.len() + 1);
+    }
+
+    #[test]
+    fn the_reminder_is_a_meta_system_reminder_pushed_once() {
+        let message = agent_types_reminder_message();
+        assert_eq!(message.role, Role::User);
+        assert!(
+            message.is_meta,
+            "harness context must not look like the user's ask"
+        );
+        assert!(is_agent_types_reminder(&message));
+        let text = match &message.content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("reminder must be a text block, got {other:?}"),
+        };
+        assert!(text.starts_with("<system-reminder>\n"));
+        assert!(text.ends_with("\n</system-reminder>"));
+
+        // Session start is idempotent: a resumed transcript keeps its single copy.
+        let mut history = vec![message];
+        ensure_agent_types_reminder(&mut history);
+        assert_eq!(history.len(), 1);
+    }
+
+    /// Both §10 fences are the document's own text, byte-for-byte, so an edit to the Rust string (or
+    /// a paraphrase) drifts the suite red rather than silently.
+    #[test]
+    fn the_delegation_fences_are_the_spec_text() {
+        let fences = fence_bodies(spec_region_between("## 10. The fork", None));
+        assert_eq!(fences.len(), 2, "§10 carries two fenced blocks");
+        assert_eq!(
+            SPEC_AGENT_DELEGATION, fences[0],
+            "the classic-delegation fence is not the document's text verbatim"
+        );
+        assert_eq!(
+            SPEC_AGENT_FORK, fences[1],
+            "the fork-mode fence is not the document's text verbatim"
+        );
+    }
+
+    /// The 2026-10-18 supervisor ruling on bare product `CLI`: §7's `the user's CLI settings` renders
+    /// as the product's own name in the shipped prompt, while the fence constant keeps the document's
+    /// bytes (so the fence test still pins it). A `CLI` meaning a command-line interface in general
+    /// (§6's `CLI/script changes`) stays exactly as written.
+    #[test]
+    fn statusline_prompt_renames_the_bare_product_cli() {
+        let shipped = subagent_system_prompt(Some("statusline-setup"), "");
+        assert!(
+            shipped.contains("the user's Jack settings"),
+            "the §7 bare product `CLI` must render as the product's name:\n{shipped}"
+        );
+        assert!(
+            !shipped.contains("the user's CLI settings"),
+            "the bare product `CLI` must not survive the rename"
+        );
+        // The fence constant is untouched (still the document's bytes).
+        assert!(STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("the user's CLI settings"));
+        // §6's `CLI/script changes` is a generic term (a category of change) and stays written.
+        assert!(VERIFICATION_SUBAGENT_PROMPT.contains("**CLI/script changes**"));
+        let verifier = subagent_system_prompt(Some("verification"), "");
+        assert!(
+            verifier.contains("**CLI/script changes**"),
+            "a generic `CLI` must stay exactly as written"
+        );
+    }
+
+    /// §8 (2026-10-18 supervisor ruling): the session-takeover prompt is the document's *generalised*
+    /// text verbatim as written. Its `CLI` tokens name command-line **applications** (the source
+    /// tool, "this CLI" install), not the product stand-in, so the voice rename leaves them alone.
+    #[test]
+    fn takeover_prompt_is_the_generalised_spec_text_verbatim() {
+        let shipped = subagent_system_prompt(Some("session-takeover"), "");
+        assert!(shipped.contains("an upstream CLI installation"));
+        assert!(shipped.contains("this CLI\nuses a differently-named config directory"));
+        assert_eq!(
+            subagent_definition(Some("session-takeover")).system,
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
+        );
+    }
+
+    /// A spec naming `ty`, for the refusal tests below.
+    fn typed_spec(ty: &str) -> SubagentSpec {
+        SubagentSpec {
+            description: "do the thing".into(),
+            prompt: "implement it".into(),
+            subagent_type: Some(ty.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        }
+    }
+
+    /// #638 — a type Jack does not register is refused **by name** at spawn instead of silently
+    /// running as the general-purpose fallback. The refusal must carry three things: the requested
+    /// name, the word that it is unregistered, and the registered types to re-issue with. Revert
+    /// arm: return `None` from [`agent_type_refusal`] and this reds; drop the name interpolation and
+    /// the `contains` assert reds.
+    ///
+    /// The name is reported as **data** (a `format!` of the requested string), which is why the
+    /// roster can hold no vendor literal — the requested string supplies it at runtime.
+    #[test]
+    fn an_unregistered_type_is_refused_by_name() {
+        let refusal = agent_type_refusal(&typed_spec("not-a-jack-type"), &[])
+            .expect("an unregistered type must be refused, not generalised");
+        assert!(
+            refusal.contains("\"not-a-jack-type\""),
+            "the refusal names the type that was asked for: {refusal}"
+        );
+        assert!(
+            refusal.contains("not an agent type Jack registers"),
+            "the refusal says the name is unknown, not that the run failed: {refusal}"
+        );
+        for registered in SUBAGENT_TYPES {
+            assert!(
+                refusal.contains(registered),
+                "the refusal offers {registered} as a replacement: {refusal}"
+            );
+        }
+        assert!(
+            refusal.contains("general-purpose"),
+            "the refusal names the fallback the call WOULD have got: {refusal}"
+        );
+    }
+
+    /// The refusal is not blanket: every registered type passes it, an omitted type passes it (that
+    /// is a documented general-purpose spawn), and a `--plugin-dir` agent passes it by its own
+    /// qualified name. Revert arm: check `plugin_agents` before this returns and the plugin arm reds.
+    #[test]
+    fn registered_and_plugin_types_are_never_refused() {
+        for ty in SUBAGENT_TYPES {
+            assert!(
+                agent_type_refusal(&typed_spec(ty), &[]).is_none(),
+                "{ty} is registered and must spawn"
+            );
+        }
+        let mut omitted = typed_spec("general-purpose");
+        omitted.subagent_type = None;
+        assert!(
+            agent_type_refusal(&omitted, &[]).is_none(),
+            "an omitted subagent_type is the documented general-purpose default"
+        );
+        let plugins = [plugin_agent_fixture()];
+        assert!(
+            agent_type_refusal(&typed_spec("jack-dev:jack-core"), &plugins).is_none(),
+            "a plugin agent resolves by its qualified name, never by the built-in roster"
+        );
+        // ... but the same plugin name IS refused when the plugin is not loaded in this session.
+        assert!(
+            agent_type_refusal(&typed_spec("jack-dev:jack-core"), &[]).is_some(),
+            "an unloaded plugin name is unknown here and must be refused"
+        );
+    }
+
+    #[test]
+    fn trailer_states_the_cwd_reset_as_a_correctness_note() {
+        let t = subagent_trailer("");
+        assert!(t.contains("cwd reset between bash calls"));
+        assert!(t.contains("absolute"));
+        assert!(t.contains("avoid using emojis"));
+        assert!(t.contains("colon before tool calls"));
+        // No environment block passed -> none appended (no trailing separator).
+        assert!(!t.ends_with("\n\n"));
+    }
+
+    /// #744 item 1: the roster-first rule must reach **children**, not only the lead. A sub-agent
+    /// re-deriving a procedure its own catalogue already holds is the same waste the lead-level
+    /// rule addresses, so the trailer carries one line saying to check the roster first — and it
+    /// rides the ASSEMBLY, never the byte-locked spec fence above it.
+    #[test]
+    fn the_trailer_carries_the_roster_first_rule() {
+        let t = subagent_trailer("");
+        assert!(t.contains("Check the roster"), "{t}");
+        assert!(t.contains("skills catalog"), "{t}");
+        assert!(t.contains("agent types"), "{t}");
+        // Exactly once: a second copy would be a second instruction, not emphasis.
+        assert_eq!(t.matches("Check the roster").count(), 1, "{t}");
+    }
+
+    /// #823: a child spawned under the local-build switch is TOLD the rule, not just refused.
+    ///
+    /// The incident was a rule the lead's prompt already stated and the child never saw, so the
+    /// prompt half is part of the fix: the trailer carries the standing rule when — and only when —
+    /// the session forbids local builds. Both directions are asserted, so the arm cannot pass by
+    /// the rule leaking into an untuned machine's prompt.
+    #[test]
+    fn the_trailer_carries_the_local_build_rule_only_under_the_switch() {
+        let armed = subagent_system_prompt_with(Some("general-purpose"), "", true);
+        assert!(armed.contains(LOCAL_BUILD_STANDING_RULE), "{armed}");
+        // The rule must name what to stop AND the route, or it only teaches avoidance.
+        assert!(armed.contains("cargo build"), "{armed}");
+        assert!(armed.contains("JACK_LOCAL_BUILD=allow"), "{armed}");
+        // …and that the escape is the operator's, not something the worker types.
+        assert!(armed.contains("JACK_LOCAL_BUILD_ALLOW"), "{armed}");
+        assert!(!armed.contains("append `# jack:"), "{armed}");
+        // Exactly once: emphasis would be a second instruction, not a louder one.
+        assert_eq!(
+            armed.matches(LOCAL_BUILD_STANDING_RULE).count(),
+            1,
+            "{armed}"
+        );
+
+        // A plugin body gets it too — every child answers to the same permission seam.
+        let plugin = PluginAgent {
+            name: "probe:builder".into(),
+            description: "probes builds".into(),
+            system: "You probe builds.".into(),
+            tools: None,
+            model: None,
+        };
+        let resolved = subagent_system_prompt_resolved_with(
+            Some("probe:builder"),
+            std::slice::from_ref(&plugin),
+            "",
+            true,
+        );
+        assert!(resolved.contains("You probe builds."), "{resolved}");
+        assert!(resolved.contains(LOCAL_BUILD_STANDING_RULE), "{resolved}");
+
+        // Unarmed, the child prompt is byte-identical to the pre-#823 builder.
+        assert_eq!(
+            subagent_system_prompt_with(Some("general-purpose"), "ENV", false),
+            subagent_system_prompt(Some("general-purpose"), "ENV"),
+        );
+        assert!(!subagent_trailer("").contains(LOCAL_BUILD_STANDING_RULE));
+    }
+
+    /// #823 ask 1: the lead's rules files reach the child **verbatim**, under a heading that marks
+    /// them as the lead's, so a spawn is briefed with the session's rules and not the task text
+    /// alone. The incident was a rule the lead had and the child did not (#709), so the carriage is
+    /// asserted on the child prompt itself, not just on the helper.
+    #[test]
+    fn the_child_prompt_carries_the_leads_rules_files() {
+        let files = [MemoryFile {
+            path: "/w/JACK.md".into(),
+            contents: "- Never push to main.\n- Label every MR by-jack.".into(),
+        }];
+        let constraints = subagent_standing_constraints(&files);
+        assert!(constraints.contains("/w/JACK.md"), "{constraints}");
+        // Verbatim, not summarised: a rule paraphrased is a rule re-derived.
+        assert!(constraints.contains("Never push to main."), "{constraints}");
+        assert!(
+            constraints.contains("Label every MR by-jack."),
+            "{constraints}"
+        );
+        assert!(
+            constraints.contains(SUBAGENT_CONSTRAINTS_HEADING),
+            "{constraints}"
+        );
+
+        let prompt =
+            subagent_system_prompt_resolved_for(Some("general-purpose"), &[], "ENV", false, &files);
+        assert!(prompt.contains("Never push to main."), "{prompt}");
+        // The constraints sit ABOVE the environment block, which stays the final bytes.
+        let at = prompt.find("Never push to main.").expect("rule present");
+        let env = prompt.find("ENV").expect("environment present");
+        assert!(
+            at < env,
+            "rules must precede the environment trailer:\n{prompt}"
+        );
+        assert!(prompt.ends_with("ENV"), "{prompt}");
+        // Exactly once, and never the empty heading on its own.
+        assert_eq!(prompt.matches("Never push to main.").count(), 1, "{prompt}");
+
+        // A plugin body gets the session's rules too — they bind every child identically.
+        let plugin = PluginAgent {
+            name: "probe:rules".into(),
+            description: "reads rules".into(),
+            system: "You read rules.".into(),
+            tools: None,
+            model: None,
+        };
+        let resolved = subagent_system_prompt_resolved_for(
+            Some("probe:rules"),
+            std::slice::from_ref(&plugin),
+            "ENV",
+            false,
+            &files,
+        );
+        assert!(resolved.contains("You read rules."), "{resolved}");
+        assert!(resolved.contains("Never push to main."), "{resolved}");
+    }
+
+    /// The no-rules session is byte-identical to the pre-#823 builder: no heading, no stray
+    /// separator, so a lane with no `JACK.md` gains nothing from the carriage.
+    #[test]
+    fn a_session_with_no_rules_file_adds_nothing() {
+        assert_eq!(subagent_standing_constraints(&[]), "");
+        // A blank file is the same as no file — an empty heading is worse than the rule it lacks.
+        assert_eq!(
+            subagent_standing_constraints(&[MemoryFile {
+                path: "/w/JACK.md".into(),
+                contents: "  \n\n".into(),
+            }]),
+            ""
+        );
+        assert_eq!(
+            subagent_system_prompt_resolved_for(Some("Plan"), &[], "ENV", false, &[]),
+            subagent_system_prompt_resolved_with(Some("Plan"), &[], "ENV", false),
+        );
+        assert!(!subagent_trailer("").contains(SUBAGENT_CONSTRAINTS_HEADING));
+    }
+
+    /// Both halves of #823 at once: a child under the switch AND the rules file carries both, the
+    /// build rule among the rules rather than dropped by it.
+    #[test]
+    fn the_build_rule_and_the_rules_file_ride_together() {
+        let files = [MemoryFile {
+            path: "/w/JACK.md".into(),
+            contents: "- No emojis.".into(),
+        }];
+        let prompt = subagent_system_prompt_resolved_for(Some("Explore"), &[], "", true, &files);
+        assert!(prompt.contains(LOCAL_BUILD_STANDING_RULE), "{prompt}");
+        assert!(prompt.contains("No emojis."), "{prompt}");
+        assert_eq!(
+            prompt.matches(LOCAL_BUILD_STANDING_RULE).count(),
+            1,
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn trailer_reuses_the_assembler_environment_block() {
+        // The block is fabricate-injected here; in the product it is the assembler's own render.
+        let block = "# Environment\nYou have been invoked in the following environment:\n - Platform: linux";
+        let p = subagent_system_prompt(Some("Plan"), block);
+        assert!(
+            p.ends_with(block),
+            "the sub-agent trailer must end with the assembler's environment block (reused, not re-rendered)"
+        );
+        // And there is exactly one environment heading (no second copy grown here).
+        assert_eq!(p.matches("# Environment").count(), 1);
+    }
+
+    #[test]
+    fn verification_has_its_own_prompt_read_only_tools_and_the_verdict_contract() {
+        let v = subagent_definition(Some("verification"));
+        assert_eq!(v.agent_type, "verification");
+        assert_eq!(v.system, Some(VERIFICATION_SUBAGENT_PROMPT));
+        assert!(!v.when_to_use.is_empty());
+        // Read-only: it may not edit, write, spawn, or exit a plan.
+        assert_eq!(
+            v.allowlist(),
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+                "Monitor".into(),
+            ])
+        );
+        // The load-bearing contract: break it, do not modify the project, evidence with a command,
+        // and a parseable verdict line.
+        let p = VERIFICATION_SUBAGENT_PROMPT;
+        assert!(p.contains("try to break it"));
+        assert!(p.contains("DO NOT MODIFY THE PROJECT"));
+        assert!(p.contains("/tmp or $TMPDIR"), "ephemeral scripts allowed");
+        assert!(p.contains("Command run:"));
+        assert!(p.contains("VERDICT: PASS"));
+        assert!(p.contains("VERDICT: FAIL"));
+        assert!(p.contains("VERDICT: PARTIAL"));
+        // A verification sub-agent runs on ITS prompt, not the fallback.
+        let full = subagent_system_prompt(Some("verification"), "");
+        assert!(full.starts_with(p));
+        assert!(!full.starts_with(FALLBACK_SUBAGENT_PROMPT));
+    }
+
+    #[test]
+    fn the_lead_prompt_carries_the_verification_contract() {
+        // P-27 / #390: without this the verifier exists but is never called. A live turn's system
+        // prompt is `prompt::assemble` (`session_facts::compose`), NOT the flat `JACK_SYSTEM_PROMPT`
+        // fallback: pinning the fallback left this test vacuous against the bytes the lead reads.
+        let lead = crate::prompt::assemble(&crate::prompt::Facts::default());
+        // The bullet is hard-wrapped, so compare on collapsed whitespace: a line break is
+        // typography, not content.
+        let flat = lead.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("subagent_type=\"verification\""),
+            "the live lead prompt must name the tool call that spawns the verifier"
+        );
+        assert!(flat.contains("about to be reported done"));
+        assert!(flat.contains("your own checks do not substitute"));
+        assert!(flat.contains("spot-check one of its commands"));
+        // #390: the Plan half must be reachable too — once per task, not a per-task schedule.
+        assert!(flat.contains("subagent_type=\"Plan\""));
+        assert!(flat.contains("One Plan per task"));
+    }
+
+    /// #609 (3): the write-set guard — what a subtask may write, decided from its own claim.
+    #[test]
+    fn a_write_inside_the_declared_set_is_allowed() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/main.rs".to_string()];
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+                cwd
+            ),
+            None,
+            "an exact path in the set is the case the claim exists for"
+        );
+        // The same file spelled relatively resolves against the cwd, so the two spellings agree —
+        // the reason the comparison happens after both are normalised to repo-relative.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Edit",
+                &serde_json::json!({"file_path": "src/main.rs"}),
+                cwd
+            ),
+            None,
+            "a relative path is resolved against the subtask's own cwd"
+        );
+    }
+
+    #[test]
+    fn a_write_outside_the_declared_set_is_refused() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/main.rs".to_string()];
+        let refusal = write_set_violation(
+            &declared,
+            "Write",
+            &serde_json::json!({"file_path": "/work/repo/src/other.rs"}),
+            cwd,
+        )
+        .expect("a file outside the set is a violation");
+        assert!(
+            refusal.contains("src/other.rs"),
+            "the refusal names the path"
+        );
+        assert!(refusal.contains("src/main.rs"), "and the claim it broke");
+    }
+
+    /// A declared EMPTY set is the read-only claim, and every write breaks it. This is the case
+    /// that makes the empty set meaningful rather than decorative.
+    #[test]
+    fn a_declared_empty_set_refuses_every_write() {
+        let cwd = std::path::Path::new("/work/repo");
+        let refusal = write_set_violation(
+            &[],
+            "Write",
+            &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+            cwd,
+        )
+        .expect("an empty claim refuses any write");
+        assert!(
+            refusal.contains("writes nothing"),
+            "the refusal explains the empty claim: {refusal:?}"
+        );
+    }
+
+    /// A path outside the project matches no claim, so it is refused even when the set is broad.
+    #[test]
+    fn a_write_outside_the_project_is_refused() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/**".to_string()];
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/etc/passwd"}),
+                cwd
+            )
+            .is_some(),
+            "a subtask that promised a set cannot write outside the project it exists in"
+        );
+    }
+
+    /// A directory subtree covers what is under it and nothing that merely shares a prefix.
+    #[test]
+    fn a_declared_directory_covers_its_subtree_only() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core/**".to_string()];
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/lib.rs"}),
+                cwd
+            ),
+            None,
+            "a file under the declared directory is inside the claim"
+        );
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core-extra/src/lib.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`crates/core-extra` only shares a prefix; it is not the declared subtree"
+        );
+    }
+
+    /// #609 (3) review finding: `..` must be resolved BEFORE the comparison. The guard decides from
+    /// the path STRING, so a traversal left in the text would match a declared directory it never
+    /// denotes — `src/a/../b/x.rs` is `src/b/x.rs`, not something under `src/a/`.
+    #[test]
+    fn a_path_traversal_cannot_escape_its_declared_directory() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/a/**".to_string()];
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/a/../b/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`src/a/../b/x.rs` resolves to `src/b/x.rs`, which is outside the `src/a/**` claim"
+        );
+        // The same traversal spelled as the path it really is must agree: both name `src/b/x.rs`,
+        // so a guard that accepted one spelling and refused the other would be arbitrary.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/b/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "the resolved spelling is refused too, so the two agree"
+        );
+        // A traversal that stays inside the declared directory is legitimate.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/a/deep/../x.rs"}),
+                cwd
+            ),
+            None,
+            "`src/a/deep/../x.rs` resolves to `src/a/x.rs`, which IS inside the claim"
+        );
+        // And a path that climbs above the root denotes nothing in the project at all.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/../etc/passwd"}),
+                cwd
+            )
+            .is_some(),
+            "a path climbing above the root cannot be inside any claim"
+        );
+    }
+
+    /// Read-only tools are never writes, so the guard is silent for them: only the tools whose
+    /// argument names a file to modify can violate a write set.
+    #[test]
+    fn a_read_tool_is_never_a_violation() {
+        let cwd = std::path::Path::new("/work/repo");
+        assert_eq!(
+            write_set_violation(
+                &[],
+                "Read",
+                &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+                cwd
+            ),
+            None,
+            "a read is not a write, whatever the set claims"
+        );
+        assert_eq!(
+            write_set_violation(&[], "Bash", &serde_json::json!({"command": "ls"}), cwd),
+            None,
+            "Bash has no `file_path`, so this guard does not claim to police it"
+        );
+    }
+
+    /// #655 follow-up: a claim that names a DIRECTORY with no glob admits the files under it.
+    ///
+    /// The scheduler's overlap check and this enforcement now share one rule (`claim_covers`), and
+    /// this is the direction where disagreeing did real damage: a plan that declared `crates/core`
+    /// plainly was admitted as covering `crates/core/src/agent.rs`, so refusing the write here would
+    /// block work the plan had explicitly allowed.
+    #[test]
+    fn a_plain_directory_claim_admits_a_write_under_it() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core".to_string()];
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "a file under a plainly-named directory is inside the claim"
+        );
+        // The historical glob spelling must keep its meaning, so a plan written before this rule
+        // is enforced identically.
+        assert_eq!(
+            write_set_violation(
+                &["crates/core/**".to_string()],
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "`dir/**` and `dir` are the same claim written two ways"
+        );
+        // A trailing `/` is tolerated rather than read as a different path.
+        assert_eq!(
+            write_set_violation(
+                &["crates/core/".to_string()],
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "a trailing slash does not escape the claim"
+        );
+    }
+
+    /// The component boundary holds in the enforcement too: `crates/core` must NOT admit a write to
+    /// `crates/corex/x.rs`, or "covers" would degrade to a string prefix.
+    #[test]
+    fn a_plain_directory_claim_does_not_reach_a_sibling_prefix() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core".to_string()];
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/corex/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`crates/corex` is not inside `crates/core`: the boundary is a path component"
+        );
+    }
+
+    /// The shared predicate read directly, so a future edit to one caller cannot silently restore
+    /// the asymmetry without a test naming it.
+    ///
+    /// `claim_covers` is deliberately DIRECTIONAL — it asks whether the claim covers the other path,
+    /// which is the question the enforcement poses. A file does not cover the directory above it, so
+    /// the reversed pair is `false` here; OVERLAP is symmetric because `graph_workers::paths_overlap`
+    /// ORs the two directions (`the_shared_overlap_rule_holds_in_both_directions` asserts that).
+    #[test]
+    fn the_shared_rule_covers_the_paths_under_a_claim() {
+        assert!(claim_covers("crates/core", "crates/core/src/agent.rs"));
+        // Directional: a file claim does not reach up to its parent directory.
+        assert!(!claim_covers("crates/core/src/agent.rs", "crates/core"));
+        assert!(claim_covers("crates/core/**", "crates/core/src/agent.rs"));
+        assert!(claim_covers("crates/core", "crates/core"));
+        assert!(!claim_covers("crates/core", "crates/corex/x.rs"));
+        assert!(!claim_covers("crates/corex/x.rs", "crates/core"));
+        // An empty claim covers nothing rather than reading as the project root.
+        assert!(!claim_covers("", "crates/core/src/agent.rs"));
+    }
+}
+
+#[cfg(test)]
+mod report_313_tests {
+    //! #313: a child that ends without a text report never yields a bare "no report".
+    use super::*;
+    use crate::agent::FOLD_MARKER;
+    use crate::testing::StubProvider;
+    use jack_provider::{Event, Quirks, StopReason};
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            is_meta: false,
+        }
+    }
+
+    fn result(messages: Vec<Message>, outcome: TurnOutcome, turns: u32) -> RunResult {
+        RunResult {
+            messages,
+            outcome,
+            turns,
+            verified: false,
+            verified_reason: None,
+            last_turn: Default::default(),
+            nudge_error: None,
+            usage: Default::default(),
+        }
+    }
+
+    /// #313: the run shape the live trial produced — the output cap landed inside the model's
+    /// hidden reasoning, so the final message is empty and the wire still said `max_tokens`.
+    fn capped_while_thinking(messages: Vec<Message>, turns: u32) -> RunResult {
+        RunResult {
+            last_turn: crate::agent::LastTurnFacts {
+                stop_reason: Some(StopReason::MaxTokens),
+                thinking_chars: 910,
+                model: None,
+                reasoning_tokens: 0,
+                answer_chars: 0,
+            },
+            ..result(messages, TurnOutcome::EndTurn, turns)
+        }
+    }
+
+    #[test]
+    fn an_empty_turn_names_the_output_cap_and_the_hidden_reasoning_behind_it() {
+        // The #313 live shape: `final=0 blocks`, `outcome=EndTurn`, and nothing in the message to
+        // explain either. The provider's stop reason and the reasoning it burned are the cause,
+        // and the lead must read them in the tool result — not re-dispatch the same child.
+        let run = capped_while_thinking(vec![user("task"), assistant(vec![])], 38);
+        let report = final_report(&run);
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
+        assert!(report.contains("after 38 rounds"), "{report}");
+        assert!(
+            report.contains("0 blocks (0 text, 0 tool calls)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("output token limit (max_tokens)"),
+            "{report}"
+        );
+        assert!(report.contains("910 chars of thinking"), "{report}");
+        assert!(report.contains("0 chars of text"), "{report}");
+    }
+
+    #[test]
+    fn an_empty_but_uncapped_turn_says_the_model_answered_only_in_reasoning() {
+        let run = RunResult {
+            last_turn: crate::agent::LastTurnFacts {
+                stop_reason: Some(StopReason::EndTurn),
+                thinking_chars: 400,
+                model: None,
+                reasoning_tokens: 0,
+                answer_chars: 0,
+            },
+            ..result(
+                vec![user("task"), assistant(vec![])],
+                TurnOutcome::EndTurn,
+                4,
+            )
+        };
+        let report = final_report(&run);
+        assert!(
+            report.contains("answered only in hidden reasoning (400 chars of thinking)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_final_text_message_is_the_report_unchanged() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text {
+                    text: "FINDINGS".into(),
+                }]),
+            ],
+            TurnOutcome::EndTurn,
+            3,
+        );
+        assert_eq!(final_report(&run), "FINDINGS");
+    }
+
+    #[test]
+    fn an_empty_final_message_salvages_the_last_text_and_names_why() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text {
+                    text: "EARLY FINDINGS".into(),
+                }]),
+                user("more"),
+                assistant(vec![]),
+            ],
+            TurnOutcome::EndTurn,
+            5,
+        );
+        let report = final_report(&run);
+        assert!(report.contains("EARLY FINDINGS"), "{report}");
+        assert!(report.contains("ended without a final report"), "{report}");
+        assert!(report.contains("without writing text"), "{report}");
+        assert!(!report.contains("produced no report"), "{report}");
+    }
+
+    #[test]
+    fn a_run_with_no_text_at_all_names_the_outcome_rounds_and_shape() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                }]),
+            ],
+            TurnOutcome::MaxTurns,
+            7,
+        );
+        let report = final_report(&run);
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
+        assert!(report.contains("stopped after 7 turns"), "{report}");
+        assert!(report.contains("after 7 rounds"), "{report}");
+        assert!(report.contains("1 tool calls"), "{report}");
+    }
+
+    /// #680 lever 2 (item 3): a verifier that stops before writing text still RAN checks, and the
+    /// lead must receive them. The live shape is `Degenerate(RepetitionLoop)` on the turn after the
+    /// report request: the run made real calls, then answered with a loop, and the report was the
+    /// reason line alone — 0/115/227 characters in the 41-trial cell. The listing is recovered from
+    /// the calls, marks the ones the tool reported an error for, and is never upgraded to a pass.
+    #[test]
+    fn a_verifier_that_stops_before_its_report_still_says_what_it_checked() {
+        let ran = |id: &str, name: &str, input: Value| ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+        };
+        let output = |id: &str, is_error: bool| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: serde_json::json!("out"),
+            tool_use_result: None,
+            is_error,
+        };
+        let run = result(
+            vec![
+                user("verify the change"),
+                assistant(vec![ran(
+                    "t1",
+                    "Bash",
+                    serde_json::json!({ "command": "cargo test -p jack-core --lib" }),
+                )]),
+                Message {
+                    role: Role::User,
+                    content: vec![output("t1", false)],
+                    is_meta: false,
+                },
+                assistant(vec![ran(
+                    "t2",
+                    "Read",
+                    serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }),
+                )]),
+                Message {
+                    role: Role::User,
+                    content: vec![output("t2", true)],
+                    is_meta: false,
+                },
+            ],
+            TurnOutcome::Degenerate(crate::degenerate::DegenerateClass::RepetitionLoop),
+            6,
+        );
+        let report = final_report(&run);
+        // The reason still leads, so an existing reader is not displaced.
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
+        assert!(report.contains("What it checked"), "{report}");
+        assert!(
+            report.contains("cargo test -p jack-core --lib"),
+            "the command it ran must survive into the report: {report}"
+        );
+        assert!(
+            report.contains("crates/jack-core/src/agent.rs"),
+            "the file it read must survive into the report: {report}"
+        );
+        assert!(
+            report.contains("[reported an error]"),
+            "a call whose tool failed must be marked as failed: {report}"
+        );
+        // It is a listing, never a verdict: the report must not read as a pass.
+        assert!(
+            !report.to_lowercase().contains("all clear")
+                && !report.to_lowercase().contains("passed verification"),
+            "the recovered listing must not be presented as a pass: {report}"
+        );
+        assert!(report.contains("UNVERIFIED"), "{report}");
+    }
+
+    #[test]
+    fn a_dangling_tool_call_is_never_answered_with_the_nudge() {
+        let pending = vec![
+            user("task"),
+            assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+            }]),
+        ];
+        assert!(!can_take_nudge(&pending));
+        assert!(can_take_nudge(&[user("task"), assistant(vec![])]));
+        assert!(!can_take_nudge(&[user("task")]));
+    }
+
+    /// #318: a research child's findings reach the lead WHOLE. The old status-class fold (6 lines /
+    /// 600 chars) cut an Explore report to a stub the lead could not use.
+    #[tokio::test]
+    async fn a_research_size_report_reaches_the_lead_whole() {
+        let findings = (1..=80)
+            .map(|i| format!("crates/jack-core/src/x.rs:{i} finding number {i} with a reason"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+                    Event::TextDelta {
+                        text: findings.clone(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "map", "prompt": "map the crate", "subagent_type": "Explore"
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("x.rs:80 finding number 80"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains(FOLD_MARKER), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ends_empty_is_asked_once_and_its_late_report_is_returned() {
+        let factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(vec![Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }])
+                        .with_script(vec![
+                            Event::TextDelta {
+                                text: "LATE REPORT".into(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::EndTurn,
+                            },
+                        ]),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "map the crate",
+            "subagent_type": "Explore",
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("LATE REPORT"), "{}", out.content);
+        assert!(
+            !out.content.contains("produced no report"),
+            "{}",
+            out.content
+        );
+    }
+
+    /// #313: when the pass that ASKS for the report fails, the lead must read why. The first pass
+    /// still ended empty, but the report is not left as a bare "no report": the follow-up pass's
+    /// error rides the result and is named in the tool result the lead receives.
+    #[tokio::test]
+    async fn a_failed_report_pass_is_named_in_what_the_lead_receives() {
+        /// The whole ladder: the first ask plus every retry (`EMPTY_REPLY_RETRY_MAX`), so the
+        /// first pass really does END EMPTY instead of spending the `Err` frame on a retry.
+        const EMPTY_TURNS: usize = 4;
+        let factory = |_spec: &SubagentSpec| {
+            // #686: the first pass must still END EMPTY — that is this test's premise, because an
+            // empty report is what makes the #313 nudge pass run at all. #813 turned the single
+            // empty-reply retry into a bounded ladder, so one empty turn is no longer enough: the
+            // next retry would pop the `Err` frame and the run would fail as a provider error
+            // instead of stranding on the empty report and reaching the nudge pass.
+            let mut provider = StubProvider::new(Quirks::VANILLA);
+            for _ in 0..EMPTY_TURNS {
+                provider = provider.with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]);
+            }
+            Agent::new(
+                Box::new(provider.with_frames(vec![Err(ProviderError::Protocol(
+                    "nudge pass rejected".into(),
+                ))])),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "map the crate",
+            "subagent_type": "Explore",
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(
+            out.content.contains("follow-up failed"),
+            "the lead is told the report pass failed: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("nudge pass rejected"),
+            "and reads the error itself: {}",
+            out.content
+        );
+    }
+
+    /// A [`SubagentSpawner`] that records whether it was asked to spawn (#601).
+    struct RecordingSpawner {
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingSpawner {
+        fn new() -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn spawns(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl SubagentSpawner for RecordingSpawner {
+        async fn spawn(&self, _spec: SubagentSpec) -> ToolOutput {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #601: a brief that asks for changes must not go to a read-only type in silence. The lead is
+    /// told the type cannot write and is offered the one that can, and no child is spawned.
+    #[tokio::test]
+    async fn a_write_brief_on_a_read_only_type_is_refused_and_names_a_write_capable_type() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "fix the pty test",
+                    "prompt": "fix the failing pty test and open an MR",
+                    "subagent_type": "Plan",
+                }),
+            )
+            .await;
+        assert!(
+            out.is_error,
+            "the dispatch is a visible refusal, not a silent run: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("READ-ONLY"),
+            "the notice names the capability it lacks: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("general-purpose"),
+            "and offers the write-capable type by name: {}",
+            out.content
+        );
+        assert_eq!(
+            runner.spawner.spawns(),
+            0,
+            "no read-only child was spawned for a write brief"
+        );
+    }
+
+    /// #601's other half: a genuine research brief still goes to `Plan` untouched — no refusal, no
+    /// warning, and the spawn happens.
+    #[tokio::test]
+    async fn a_research_brief_on_plan_is_spawned_with_no_warning() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c2",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "map the spinner",
+                    "prompt": "find where the spinner glyphs are defined",
+                    "subagent_type": "Plan",
+                }),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "a research brief is not refused: {}",
+            out.content
+        );
+        assert_eq!(out.content, "spawned", "the child ran as asked");
+        assert_eq!(runner.spawner.spawns(), 1, "exactly one child was spawned");
+    }
+
+    /// #601 does not become a blocker for the verification gate the lead's own system prompt
+    /// mandates: `verification` is read-only by allowlist but is handed the original task.
+    #[tokio::test]
+    async fn a_verification_spawn_is_never_refused_even_with_a_write_brief() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c3",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "verify the fix",
+                    "prompt": "implement this change and verify it",
+                    "subagent_type": "verification",
+                }),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "the verifier is never refused: {}",
+            out.content
+        );
+        assert_eq!(runner.spawner.spawns(), 1);
+    }
+}

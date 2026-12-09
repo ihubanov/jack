@@ -1,0 +1,29 @@
+# Jack's pinned SAGE — its own brain (#147). Recorded in ONE place.
+#
+# A tag can be MOVED upstream under us, so the full commit sha is the pin of record;
+# the tag is a human label. BOTH are recorded.
+#
+# Upstream cut a release the same day #147 was filed, and the version first quoted
+# (v11.23.16 / 58812b01) was already stale inside 24 hours — a bare number rots
+# immediately. The sha plus the check below are what make this a pin, not a wish.
+#
+# Refresh rule (how this stays honest):
+#   BUMP   — take the upstream latest release (SAGE_UPSTREAM below), set SAGE_TAG to
+#            its tag and SAGE_SHA to the FULL commit sha, and re-bundle the sage-gui
+#            that install.sh places beside the binary.
+#   CHECK  — `scripts/sage-pin-check.sh` runs `sage-gui version` and compares the
+#            reported tag + commit against these values.
+#   RED    — a bundle whose version/commit does not match exits NON-ZERO, and
+#            `install.sh` REFUSES to install a drifting bundle. With no bundle
+#            present the check is INDETERMINATE (stated, exit 0) — never a silent pass.
+#
+# Why the sha alone is not enough either: it pins the source, not the artifact. The
+# check compares the BUILT binary's own report, so it catches a bundle built from the
+# wrong commit, which the lock file alone cannot.
+
+SAGE_UPSTREAM=https://github.com/l33tdawg/sage
+SAGE_TAG=v11.25.14
+SAGE_SHA=be34e4347b499cf71126503136ae756cf7aa2420
+SAGE_LICENCE=Apache-2.0
+SAGE_PINNED_AT=2026-12-01
+SAGE_PIN_PREVIOUS=v11.25.13 (3167b816444b10d19328063e2925d34699ea3441) — recall stops app-v23 admission checks once the page is full, which upstream's release body reports as ~4x faster hybrid recall (upstream PR #586, no flag); it also adds a dormant invocation-scoped content-authority seam (#584, #585) and serializes PostgreSQL taint-mirror schema startup (#587). The release body names no embedding-format migration, so no repack is expected — but that is the release body's silence, not a verified absence, so the #695 pre-upgrade snapshot still fires and is the safeguard: the recorded sentinel (v11.25.13) differs from the incoming tag, which is what `needs_snapshot` keys on.

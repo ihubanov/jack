@@ -1,0 +1,47 @@
+//! Compiled-in **bundled** skills (#176).
+//!
+//! Jack ships its own skills, **compiled into the binary**, so a built-in never waits on the plugin
+//! mechanism (#155) or reads the user's config home. They load at the **lowest** precedence: a
+//! `managed`/`user`/`project` skill of the same name overrides the bundled one.
+//!
+//! The source form — compiled-in `SKILL.md` rather than an on-disk bundle or a plugin — is a
+//! **supervisor ruling under precedent** (`docs/operator-decisions.md`, #176), not an operator
+//! ruling: the plugin mechanism is itself an open issue, and making every built-in depend on it
+//! would make each wait on it. If plugins later deliver these, the *sources* move; the decision does
+//! not reverse.
+
+/// One compiled-in bundled skill.
+pub struct BundledSkill {
+    /// The skill's name (matches its directory under `bundled/`).
+    pub name: &'static str,
+    /// The `SKILL.md` text, compiled in.
+    pub body: &'static str,
+}
+
+/// The bundled skills Jack ships. Ordered by name; precedence is lowest (overridable per layer).
+pub const BUNDLED: &[BundledSkill] = &[
+    BundledSkill {
+        name: "board",
+        body: include_str!("../bundled/board/SKILL.md"),
+    },
+    BundledSkill {
+        name: "ci-watch",
+        body: include_str!("../bundled/ci-watch/SKILL.md"),
+    },
+    BundledSkill {
+        name: "peers",
+        body: include_str!("../bundled/peers/SKILL.md"),
+    },
+    BundledSkill {
+        name: "review",
+        body: include_str!("../bundled/review/SKILL.md"),
+    },
+    BundledSkill {
+        name: "security-review",
+        body: include_str!("../bundled/security-review/SKILL.md"),
+    },
+    BundledSkill {
+        name: "team",
+        body: include_str!("../bundled/team/SKILL.md"),
+    },
+];

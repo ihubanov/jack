@@ -1,0 +1,11 @@
+# No merge driver for provenance.
+#
+# docs/provenance.md is a thin INDEX over the per-area logs in docs/provenance/<area>.md, and the
+# per-area files are edited by disjoint areas — so neither needs a merge driver.
+#
+# The `merge=union` driver that used to live here is REMOVED. It was a stopgap for the old single
+# append-log, and it actively corrupts the index: union keeps BOTH sides' lines, so when a branch
+# whose docs/provenance.md still holds the old full log merges, the old rows are re-appended into
+# the index (observed on main: 75 stray rows duplicating the per-area files). Correct behavior: a
+# stale branch must CONFLICT and rebase onto the split, moving its rows into docs/provenance/<area>.md
+# and dropping its docs/provenance.md edit.

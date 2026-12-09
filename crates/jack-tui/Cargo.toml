@@ -1,0 +1,65 @@
+# jack-tui — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml; this crate is meant to be picked up
+# as a member of it (crates/jack-tui). Until that root exists, this builds standalone.
+
+[package]
+name = "jack-tui"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's Ui contract + headless renderer. The ratatui TUI lands behind the `tui` feature (M5)."
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ratatui + crossterm, behind the `tui` feature (off by default): a heavier terminal stack
+# gated like the other heavy deps (jack-provider's live-transport, jack-sandbox's linux-sandbox).
+# The `Ui` contract itself stays runtime/terminal-agnostic, so the default build stays lean. [#73]
+#
+# `unstable-rendered-line-info` exposes `Paragraph::line_count` — the renderer's OWN wrapped-height
+# measure. The transcript pane auto-scrolls to its tail (#186); a hand-rolled row count would have
+# to mirror ratatui's word-wrap exactly or it clips the very content it is meant to keep on screen,
+# so we use the same number the widget uses. Same feature set the root reserves; no new dependency.
+ratatui = { version = "0.29", optional = true, features = ["unstable-rendered-line-info"] }
+# `use-dev-tty` selects crossterm's LEVEL-triggered Unix event source instead of its default
+# edge-triggered mio one (#718). The default source returns from `try_read` as soon as it has
+# parsed ONE event while mio registers the tty with EPOLLET, so a burst larger than the 1024-byte
+# read buffer strands its tail in the kernel: `poll()` then reports nothing and the remainder —
+# including the operator's Enter — is never delivered. A >2 kB literal paste hit this exactly at
+# 2048 bytes (2 reads), which is the "Enter does nothing" in #718. crossterm 0.29 still returns
+# after one event, and ratatui 0.29 pins crossterm ^0.28.1, so this feature is the available fix;
+# it is confined to the `tui` stack and leaves the default build unchanged.
+crossterm = { version = "0.28", optional = true, features = ["use-dev-tty"] }
+# Transitive MSRV pin (#124): no code names `instability`; it is here so the bound is in the
+# resolved graph when `tui` is on — ratatui 0.29 -> instability 0.3.11+ -> darling 0.24 needs
+# rustc 1.88, while instability 0.3.10 (rustc 1.64) resolves darling 0.20.x (rustc 1.56)
+# instead. Same constraint-not-code-dep shape as the root icu pins (#111).
+instability = { version = ">=0.3, <0.3.11", optional = true }
+# #758: the display clock renders in the operator's LOCAL zone by default, and only the C library
+# knows which zone that is (`TZ` / `/etc/localtime`, DST included). Parsing `TZ` and applying a
+# fixed offset would be wrong twice a year. Optional behind `tui`, like ratatui/crossterm above:
+# the headless renderer never draws a clock, so the default build gains no dependency.
+libc = { version = "0.2", optional = true }
+
+# The herdr pane producer server (§87), behind the `herdr` feature (off by default): the M6
+# bridge publishes this session's `UiEvent`s as `herdr-agent-stream/1` frames. [#88]
+jack-herdr = { path = "../jack-herdr", optional = true }
+
+# tokio is the workspace's chosen runtime (§6.1). The lib itself stays runtime-agnostic
+# — `Ui` is just `async fn` — so it is pulled in only to drive the async tests below.
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[features]
+# No `default` feature: the non-interactive renderer is compiled unconditionally
+# (`src/lib.rs` exposes `pub mod headless` with no `cfg`), so the old `headless` feature
+# selected nothing and misdescribed the build. `tui` and `herdr` stay opt-in (#431).
+# Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
+# (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
+tui = ["dep:ratatui", "dep:crossterm", "dep:instability", "dep:libc"]
+# The herdr pane bridge (#88): publish this session's `UiEvent`s as herdr frames (plan §7-M6).
+herdr = ["dep:jack-herdr"]

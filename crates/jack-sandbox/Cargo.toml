@@ -1,0 +1,50 @@
+# jack-sandbox — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate
+# is picked up as a member automatically (the root now exists; before it did, this built
+# standalone).
+# Versions are pinned locally (not inherited via `workspace = true`) so the crate can be
+# checked on its own; the root's [workspace.dependencies] may later supersede them.
+
+[package]
+name = "jack-sandbox"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's sandbox seam: the process-confinement contract (Sandbox trait, SandboxSpec, Availability) that the native Linux backend implements at M2 (plan §5/§6.3)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+# Native Linux backend — OPTIONAL and feature-gated so the default `cargo build --workspace`
+# stays dependency-light (plan §6.3 lists the sandbox backend as the heaviest platform risk).
+# It stays behind `linux-sandbox`, not yet promoted to the default (M2/#44 did not promote it).
+#
+# TARGET-SCOPED as well as feature-gated (#357): `scripts/release.sh` builds with
+# `--workspace --all-features`, which enables `linux-sandbox` on EVERY host. These crates are
+# Linux-only — `seccompiler` has no target gating of its own and fails to compile against
+# darwin `libc` (no SECCOMP_*, no `prctl`, `c_long` width differs) — so declaring them
+# unconditionally broke any non-Linux build of the workspace. Scoping them here keeps them out
+# of the darwin dependency graph entirely while `src/linux.rs` stays behind
+# `cfg(all(target_os = "linux", feature = "linux-sandbox"))`.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { version = "0.4", optional = true }
+seccompiler = { version = "0.5", optional = true }
+libc = { version = "0.2", optional = true }
+
+# The confined-child probe used by `tests/confined_child.rs` (#354). It only makes sense with the
+# Linux backend, and its `libc` dependency is optional, so it carries the same feature guard.
+[[bin]]
+name = "sandbox-child"
+path = "src/bin/sandbox-child.rs"
+required-features = ["linux-sandbox"]
+
+[features]
+default = []
+# The native backend: namespaces/Landlock/seccomp confinement of a child process.
+# Enable with `cargo test -p jack-sandbox --features linux-sandbox`.
+linux-sandbox = ["dep:landlock", "dep:seccompiler", "dep:libc"]
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,4008 @@
+//! Free-lead wiring (#181): the real [`BackgroundDispatcher`] and child factory that make
+//! `run_in_background` reachable from the shipped binary.
+//!
+//! `jack-core` owns the seam — [`SubagentRunner`], [`BackgroundDispatcher`], [`NotificationChannel`]
+//! (`crates/jack-core/src/agents.rs`) — and deliberately leaves two things to the caller: the
+//! **execution** (a scheduler that runs the child off the lead's turn) and the **child factory**
+//! (a provider plus the allowlisted tool set). This module supplies both, so the `-p` binary (and
+//! the interactive session) honour a `run_in_background` spec: the model receives a
+//! [`SpawnHandle`](jack_core::SpawnHandle) at once, and the lead folds the child's terminal report
+//! in on its next turn (`Agent::with_background_reports`) — no user prompt, nothing silent.
+//!
+//! Before this module, `SubagentRunner::new` set `dispatcher: None` and nothing in `jack-cli`
+//! attached one, so the shipped binary took the seam's error branch ("run_in_background subagents
+//! are not yet supported …"): the crown jewel existed in the library and was refused by the binary
+//! (the #140 shape, second instance; issue #181).
+//!
+//! Compiled only under `live-transport` (it needs the live provider + this process's tokio runtime).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+
+use jack_core::{
+    Agent, AgentConfig, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
+    CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
+    ToolRunner,
+};
+use jack_perm::{
+    BuiltinRedirectEngine, NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine,
+    VerificationBashEngine, WorkspaceTrust,
+};
+use jack_provider::{
+    ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
+    ToolDefinition,
+};
+
+/// A process-unique sequence for minting sub-agent ids (#220). Each child gets its own id so a
+/// sub-agent thread is never confused with the main thread (which shares the session id).
+static SUBAGENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A child [`Provider`] that shares the lead's one live wire.
+///
+/// The live wire is not `Clone` (it owns its transport), so the whole session — the lead and
+/// every background child — talks through one `Arc`. `Provider::stream` takes `&self` and returns
+/// an owned stream, so concurrent streams over the shared wire are sound.
+struct SharedProvider(Arc<dyn Provider>);
+
+impl Provider for SharedProvider {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.0.quirks()
+    }
+
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.0.stream(request)
+    }
+
+    // The wrapper must forward the attempt tag too (#292): the trait's default would call
+    // `stream` and drop it, so the transport would never log `model request status=… attempt=…`
+    // for a run that goes through this wrapper — which is every shipped `-p` and TUI turn.
+    fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt(request, attempt)
+    }
+
+    // And the per-call wire knobs (#640), for the same reason and with a worse failure mode.
+    //
+    // `Provider::stream_with`'s default ignores the options and calls `stream`, which is right for
+    // an adapter whose wire has no knobs and WRONG for a pass-through wrapper: the reasoning
+    // agent's side calls state `CallOptions::side("disabled", …)` precisely so their own thinking
+    // mode is not the session's, and every one of them goes through this wrapper. Dropping the
+    // options left `enable_thinking` unset on the wire, so the server's default (thinking ON) ran.
+    //
+    // The failure is silent and reads as a product verdict rather than a wiring bug: the directive
+    // call has a 32-token cap, a thinking reply spends all 32 on `reasoning_content` and returns
+    // EMPTY content with `finish_reason=length`, and `parse_directive` then reads that empty string
+    // as `NotRelevant`. The A/B reports "the reasoning agent is inert here" while the model never
+    // had a chance to answer. Measured on an arm64 CI host (Qwen3.6-35B-A3B), the identical directive
+    // prompt at max_tokens=32: thinking on -> content '' / reasoning 127 chars / finish=length;
+    // thinking off -> content 'PREFER A: retry the failed call once before changing approach' /
+    // reasoning 0 / finish=stop.
+    fn stream_with(
+        &self,
+        request: Request,
+        options: jack_provider::CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream_with(request, options)
+    }
+
+    // #680 Lever B: the seam that carries BOTH. A round that retries and states its own thinking
+    // mode rides `stream_attempt_with`, because the two seams above each carry only half.
+    //
+    // Missing this forward is the same silent failure the block above documents, one seam further
+    // on: the trait's default calls `stream_attempt` and DROPS the options, so Lever B's decision
+    // was made correctly and then discarded here. Measured on an arm64 CI host — the probe printed
+    // `policy=Adaptive wants=false` for the continuation while that same request's body carried no
+    // `thinking` key at all, with the classifier's unit and loop tests green throughout. Every
+    // shipped `-p` and TUI turn goes through this wrapper, so without this line
+    // `JACK_THINK_POLICY=adaptive` is inert in production while passing in-process.
+    fn stream_attempt_with(
+        &self,
+        request: Request,
+        attempt: u32,
+        options: jack_provider::CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt_with(request, attempt, options)
+    }
+
+    // #661: the wire's own answer about whether it can honour a per-call effort hint. A wrapper
+    // that inherits the trait's `false` default makes `think_policy::capped_effort` answer `None`
+    // on EVERY round, so the per-step budget is decided correctly and then never emitted — the
+    // identical silent failure the two blocks above document, one seam over. Every shipped `-p`
+    // and TUI turn goes through this wrapper, so without this forward
+    // `JACK_THINK_POLICY=budget` sends the uncapped body in production while its unit tests pass.
+    fn accepts_effort(&self) -> bool {
+        self.0.accepts_effort()
+    }
+}
+
+/// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
+pub fn shared_provider(wire: Arc<dyn Provider>) -> Box<dyn Provider> {
+    Box::new(SharedProvider(wire))
+}
+
+/// The real [`BackgroundDispatcher`]: run each background child on this process's tokio runtime and
+/// deposit its terminal report on the job's [`NotificationChannel`], attributed to its
+/// [`BackgroundJob::handle`] (orchestration spec §4.1 required result-return; §7 invariant 9 — a
+/// completion is never silent).
+///
+/// `dispatch` returns as soon as the task is spawned, so the lead's turn does not block.
+///
+/// It holds the **session runtime's** [`Handle`], not a bare `tokio::spawn`. The interactive turn
+/// (#212 T-08) runs on a dedicated per-turn thread with its own runtime so a blocking model call
+/// can never wedge the input loop; a plain `tokio::spawn` there would put the child on THAT thread's
+/// runtime, which is dropped when the turn ends — killing a `run_in_background` child and losing its
+/// report. Spawning through the captured session handle pins every child to the long-lived runtime
+/// the session was started on, so a background report still folds in on the lead's next turn (#181).
+pub struct RuntimeDispatcher(tokio::runtime::Handle);
+
+impl RuntimeDispatcher {
+    /// A dispatcher that spawns background children on `handle` — the session runtime
+    /// ([`tokio::runtime::Handle::current`] at the point the session is wired).
+    #[must_use]
+    pub fn new(handle: tokio::runtime::Handle) -> Self {
+        Self(handle)
+    }
+}
+
+impl BackgroundDispatcher for RuntimeDispatcher {
+    fn dispatch(&self, job: BackgroundJob) -> Result<(), jack_core::DispatchError> {
+        let tree = job.tree.clone();
+        // #501 A: the START half of the background-child lifecycle line, emitted HERE (at dispatch,
+        // before the task is spawned) rather than inside it. A child whose task is dropped before
+        // it ever runs — a runtime shutdown, an abort — still has a dispatch to its name, and the
+        // pair only reads as a lifecycle if the start is on the record the moment the lead was told
+        // it had been dispatched. The id is the job's own spawn handle, the same one the
+        // completion notification and `SubagentStop` carry, so start, end and report all name one
+        // spawn.
+        log_background_line("start", &job.handle, &job.agent_type, "");
+        self.0.spawn(async move {
+            // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
+            // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
+            // runtime shutdown) never reaches it and used to leave the entry `Running` — a dead
+            // child the stall watcher then read as wedged. Armed first, dropped last: a normal
+            // finish wins and the guard is then a no-op.
+            let _exit = job.tasks.as_ref().map(|tasks| {
+                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+            });
+            // The child's own context: a single user message carrying the task prompt, no parent
+            // history (mirrors the foreground path in `SubagentRunner::spawn`).
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: job.prompt.clone(),
+                }],
+                is_meta: false,
+            }];
+            // #306 S2 (note 15459): run the child through a progress observer so the live view
+            // (activity, tokens, stall clock) is written from the child's own callbacks, and hand
+            // it the registry's per-spawn cancellation token. With no shared registry there is
+            // nothing to render or cancel, so the plain run is kept.
+            let mut child = job.child;
+            if let Some(flag) = job
+                .tasks
+                .as_ref()
+                .and_then(|tasks| tasks.cancellation(&job.handle.id))
+            {
+                child = child.with_cancel(flag);
+            }
+            let progress: Option<Arc<jack_core::TaskProgress>> = job.tasks.as_ref().map(|tasks| {
+                Arc::new(jack_core::TaskProgress::new(
+                    Arc::clone(tasks),
+                    job.handle.id.clone(),
+                ))
+            });
+            // #370: a background child's tool calls must ALSO reach the live tree. Before this,
+            // the registry observer was the child's only sink, so a running child's row read
+            // `0 tools` for its whole life — the calls went somewhere with no tool count.
+            //
+            // #585: the observer is now built whenever ANY sink exists, not only when a tree does
+            // — because the session's `PreToolUse` gate rides on it. This is the path the incident
+            // came through: a background `jack-tools` worker ran `cargo test` on the laptop, and
+            // the lead's registered `no-local-build.sh` hook never saw the call.
+            let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
+                Arc::new(jack_core::hooks::HookTurnObserver::new(seam.clone(), None))
+                    as Arc<dyn jack_core::TurnObserver>
+            });
+            let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
+                .as_ref()
+                .map(|p| Arc::clone(p) as Arc<dyn jack_core::TurnObserver>);
+            // #711 S1: the companion's bus is a sink in its own right, and it must be counted
+            // BEFORE the "any sink?" test below. Headless `-p` passes `tree: None`, no hook seam
+            // and no progress sink, so that test was false and this child got no observer at all —
+            // a tap layered afterwards could never be installed, and the child's calls stayed
+            // invisible. The first CI run of the acceptance test proved exactly that: coverage
+            // zero, with only the lead's events on the bus.
+            let companion_bus = jack_core::companion::armed_bus();
+            let child_observer: Option<Arc<dyn jack_core::TurnObserver>> =
+                if tree.is_none() && gate.is_none() && sink.is_none() && companion_bus.is_none() {
+                    None
+                } else {
+                    let mut obs = match tree.as_ref() {
+                        Some(tree) => jack_core::ChildToolObserver::new(
+                            job.handle.id.clone(),
+                            Arc::clone(tree),
+                            sink,
+                        ),
+                        None => {
+                            jack_core::ChildToolObserver::without_tree(job.handle.id.clone(), sink)
+                        }
+                    };
+                    if let Some(gate) = gate {
+                        obs = obs.with_gate(gate);
+                    }
+                    // The tap wraps the child's own observer, because this is the one place a child's
+                    // tool call and its `is_error` result are visible at all — the lead's observer
+                    // never sees them (`ChildToolObserver` reports a child only as `subagent_tool`,
+                    // and only into its own `tree`). Attribution comes from the tap's `default_agent`,
+                    // which is this child's handle id.
+                    let base: Arc<dyn jack_core::TurnObserver> = Arc::new(obs);
+                    Some(match companion_bus {
+                        Some(bus) => Arc::new(jack_core::companion::CompanionTap::new(
+                            bus,
+                            jack_core::companion::AgentId::child(job.handle.id.clone()),
+                            base,
+                        )),
+                        None => base,
+                    })
+                };
+            let outcome = match (child_observer.as_ref(), progress.as_ref()) {
+                (Some(observer), _) => child.run_with(messages, Some(observer.as_ref())).await,
+                (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,
+                (None, None) => child.run(messages).await,
+            };
+            // #577: read the child's typed result HERE, while the run's own `Agent` is still in
+            // scope — `Completion` takes the job apart, and `RunResult` carries only messages.
+            let brief = child.brief();
+            Completion {
+                handle: job.handle,
+                channel: job.channel,
+                hooks: job.hooks,
+                agent_type: job.agent_type,
+                tasks: job.tasks,
+                tree,
+                brief,
+            }
+            .report(outcome);
+        });
+        // #563: this dispatcher cannot refuse a start, and must not pretend it can. `Handle::spawn`
+        // returns a `JoinHandle`, never a `Result`, and tokio 1.x exposes no shutdown query on
+        // `Handle` — so a spawn into a shut-down runtime is unobservable HERE. `Ok(())` therefore
+        // means "handed to the executor", not "provably running": the shutdown case is closed at
+        // the task's true exit by `TaskExitGuard` (#462), which marks the entry and lets the stall
+        // watcher see it. Returning a fabricated error here would be worse than the honesty gap —
+        // it would tell the lead a spawn failed when it had not.
+        Ok(())
+    }
+
+    /// #576: take over a run that is **already in progress**.
+    ///
+    /// The aesthetics of the foreground path are irrelevant here: the run arrived suspended at the
+    /// await it had reached, so polling it continues the same transcript. Everything after the run
+    /// — the report, `SubagentStop`, the tree row, the registry entry — goes through [`Completion`],
+    /// the same join `dispatch` uses, so a promoted child is indistinguishable from a
+    /// `run_in_background` one once it lands.
+    fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
+        log_background_line("start", &job.handle, &job.agent_type, "adopted");
+        self.0.spawn(async move {
+            // #462: the dispatcher now owns this entry's exit. The foreground path disarmed its own
+            // guard before handing over, so this is the only thing that closes the row if the task
+            // is dropped.
+            let _exit = job.tasks.as_ref().map(|tasks| {
+                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+            });
+            // #577: the child's typed result, read while its own `Agent` is still in scope.
+            let (child, outcome) = job.run.await;
+            Completion {
+                handle: job.handle,
+                channel: job.channel,
+                hooks: job.hooks,
+                agent_type: job.agent_type,
+                tasks: job.tasks,
+                tree: job.tree,
+                brief: child.brief(),
+            }
+            .report(outcome);
+        });
+        Ok(())
+    }
+}
+
+/// The join half of a background spawn: everything a completed run needs in order to be reported,
+/// closed and settled.
+///
+/// One type, used by both [`BackgroundDispatcher::dispatch`] and
+/// [`BackgroundDispatcher::adopt`] (#576). Two copies of this sequence would be two chances for a
+/// promoted child to be reported differently from a dispatched one — and the difference would only
+/// ever show up in a live session, as a PARTIAL note that stopped arriving or a row that never
+/// closed.
+struct Completion {
+    handle: jack_core::SpawnHandle,
+    channel: NotificationChannel,
+    hooks: Option<jack_core::hooks::SubagentHookSeam>,
+    agent_type: String,
+    tasks: Option<Arc<jack_core::tasks::TaskRegistry>>,
+    tree: Option<Arc<dyn jack_core::TurnObserver>>,
+    /// #577: the child's typed result, read from its own run at the join.
+    brief: Option<serde_json::Value>,
+}
+
+impl Completion {
+    fn report(self, outcome: Result<jack_core::RunResult, ProviderError>) {
+        let (report, bound_note, is_error, cancelled) = match outcome {
+            Ok(result) => {
+                let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
+                let text = crate::turn::final_text(&result.messages);
+                let report = if cancelled && text.trim().is_empty() {
+                    "background subagent cancelled before it finished".to_string()
+                } else {
+                    text
+                };
+                // #441 / spec §4: a background child stopped by the progress bound delivers its
+                // PARTIAL report with the bound note appended. `is_error` stays `false` — the
+                // spawn succeeded, the findings are real, and only the tag says it was stopped.
+                // The note names where the text lives: this report, or the task's file when one
+                // is recorded (a subagent normally has none — `TaskRegistry::output_path`).
+                //
+                // #568: the note is carried OUT of the report, in its own field, and NOT
+                // concatenated here. The lead folds a background report at its own drain
+                // (`CompletionNotification::folded`), which keeps the HEAD of a long report —
+                // so a note glued to the raw text is the first thing a write-up longer than
+                // `ReportFold::max_chars` pushes past the cut, and the lead then reads a
+                // PARTIAL report as a finished one. `folded()` renders this field AFTER the
+                // fold, mirroring the foreground `append_bound_note`, which has always been
+                // applied after `report_fold.fold` for precisely this reason.
+                let bound_note = match &result.outcome {
+                    jack_core::TurnOutcome::ChildBound(bound) => {
+                        let partial = self
+                            .tasks
+                            .as_ref()
+                            .and_then(|tasks| tasks.output_path(&self.handle.id))
+                            .map_or(
+                                jack_core::ChildPartial::Report,
+                                jack_core::ChildPartial::File,
+                            );
+                        Some(bound.note(&partial))
+                    }
+                    _ => None,
+                };
+                (report, bound_note, false, cancelled)
+            }
+            Err(err) => (
+                format!("background subagent failed: {err}"),
+                None,
+                true,
+                false,
+            ),
+        };
+        // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
+        // child actually completed — not where it was dispatched. Emission is fire-and-forget.
+        // The payload keeps the note: the hook reports what the child said, and a bound stop's
+        // last message carries the PARTIAL tag end to end, as it did before #568 split the two.
+        if let Some(hooks) = &self.hooks {
+            let message = match &bound_note {
+                Some(note) => format!("{report}\n\n{note}"),
+                None => report.clone(),
+            };
+            hooks.stop(&self.handle.id, &self.agent_type, None, &message);
+        }
+        // #501 A: the END half, on the path a background child actually finishes through —
+        // `spawn_background` hands the job here, so `run_child_for_report`'s foreground
+        // `subagent-end` never sees it. Emitted before the deposit and closing the same spawn
+        // the start named, so a report that arrived is a row rather than an inference. `ok` vs
+        // `error` is this run's own `is_error`, and `cancelled` is separate on purpose: a
+        // cancelled child delivered a real (partial) report, which `is_error=false` alone
+        // cannot distinguish from an ordinary finish.
+        log_background_line(
+            "end",
+            &self.handle,
+            &self.agent_type,
+            &format!(
+                "outcome={} cancelled={} report_chars={}",
+                if is_error { "error" } else { "ok" },
+                cancelled,
+                report.chars().count(),
+            ),
+        );
+        // #295 U3, one layer out: on a failed child the report IS the reason, so the tree
+        // header can say why instead of a bare `failed`. Captured BEFORE the report is moved
+        // into the completion notification below; the clone only happens on the error path.
+        let fail_detail = is_error.then(|| report.clone());
+        // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
+        // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
+        // reversing these two would let the driver wake, find nothing, and sleep past the
+        // report until the next unrelated event.
+        self.channel.notify(CompletionNotification {
+            handle: self.handle.clone(),
+            report,
+            bound_note,
+            is_error,
+            terminal: true,
+            // #577: the typed result goes to the lead alongside the prose. `None` for a child
+            // that never called `Brief`, so every pre-#577 producer's report is unchanged.
+            brief: self.brief.clone(),
+        });
+        // #319: the tree row closes at the same join that fires `SubagentStop`.
+        if let Some(tree) = self.tree {
+            tree.subagent_finished(&self.handle.id, !is_error, fail_detail.as_deref());
+        }
+        // #303 S1: close the registry entry the dispatch opened — a background child that
+        // never joins would hold the worker cap down forever.
+        if let Some(tasks) = &self.tasks {
+            tasks.finish(
+                &self.handle.id,
+                if cancelled {
+                    jack_core::TaskStatus::Cancelled
+                } else if is_error {
+                    jack_core::TaskStatus::Failed
+                } else {
+                    jack_core::TaskStatus::Completed
+                },
+            );
+        }
+    }
+}
+
+/// #501 A: one `--debug` line per background-spawn lifecycle event, so a `run_in_background`
+/// child is provable from the log alone.
+///
+/// Why a separate helper rather than the foreground `subagent-end` in
+/// `crates/jack-core/src/agents.rs::log_child_end`: this path never runs
+/// `run_child_for_report`, so that line cannot fire here, and borrowing its shape would leave two
+/// different events under one prefix. The field set is deliberately narrower than the foreground
+/// line — the dispatcher has no `RunResult` (no rounds, no stop reason, no pass) and inventing
+/// placeholders would put `rounds=0` on a child that ran sixty. `spawn_id` is the job handle's own
+/// id, the field the completion notification, `SubagentStop` and the `…reports.ndjson` record all
+/// key on: one name for one spawn, in the log and in the record.
+///
+/// The line names the spawn, never the child's prompt or its report: a task prompt can carry a
+/// credential and a report can carry a whole file (#501's own constraint on the tool-call line).
+fn log_background_line(
+    event: &str,
+    handle: &jack_core::SpawnHandle,
+    agent_type: &str,
+    detail: &str,
+) {
+    let mut line = format!(
+        "subagent-bg-{event} spawn_id={} label={:?} kind={} agent_type={agent_type}",
+        handle.id,
+        handle.description,
+        match handle.kind {
+            jack_core::SpawnKind::Subagent => "subagent",
+            jack_core::SpawnKind::Shell => "shell",
+        },
+    );
+    if !detail.is_empty() {
+        line.push(' ');
+        line.push_str(detail);
+    }
+    jack_provider::debug::log(&line);
+}
+
+/// Builds a fresh child [`Agent`] for a spawn: the lead's shared provider, the child's own config,
+/// and the tool set narrowed by the spec's [`ToolAllowlist`] (`SubagentSpec::allowlist`).
+struct ChildFactory {
+    provider: Arc<dyn Provider>,
+    config: AgentConfig,
+    cwd: PathBuf,
+    engine: Arc<dyn PermissionEngine>,
+    allowed_roots: Vec<PathBuf>,
+    /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
+    trust: WorkspaceTrust,
+    /// #356: the session's prohibited tools. The child's set is rebuilt from `default_set`, so
+    /// without this the launch's `--disallowed-tools` removal and `JACK_PERM_DENY` decision never
+    /// reach a spawned child — a `general-purpose` sub-agent regained any CLI-removed tool, in both
+    /// the advertised request and at dispatch. [`ChildAgentFactory::build`] applies both halves:
+    /// the removed/denied names are dropped from the child's set (so the advert omits them) and the
+    /// child's runner is wrapped in the same outermost `DenyRunner` the lead uses.
+    denied: crate::toolsel::DeniedTools,
+    /// This session's resolved [`Facts`](jack_core::prompt::Facts) — the same values the lead's
+    /// assembled prompt renders from. [`ChildAgentFactory::build`] derives the `# Environment`
+    /// block from them (P-22) with the assembler's own render, so the trailer carries the lead's
+    /// environment **by construction**: there is no call site at which an empty block could be
+    /// passed.
+    facts: jack_core::prompt::Facts,
+    /// #346: the session's dynmem store, for the child's **fold recall only**. A long sub-agent run
+    /// must not outgrow the provider's window, so the child folds like the lead — under its own
+    /// thread key and with the store armed as a reader. `None` (no store armed) leaves the child
+    /// fold inert, the same fail-open as the lead.
+    dynmem: Option<jack_core::dynmem::DynmemStore>,
+    /// #388d: the `--plugin-dir` agents this session advertises. A spawn whose `subagent_type` is
+    /// a plugin-qualified name resolves to its own body/tools through the resolved helpers; a
+    /// built-in name (or an unknown one) is unaffected.
+    plugin_agents: Vec<jack_core::PluginAgent>,
+    /// #744: this session's skill catalog — the names advertised in `## Skills`.
+    ///
+    /// The mirror of the `Skill` tool's roster arming: an `Agent` call whose `subagent_type` is a
+    /// SKILL name is a wrong-TOOL mistake, and only this factory knows the skill names. Empty (no
+    /// skill catalog, or an embedder) keeps the pre-#744 refusal exactly.
+    skill_names: Vec<String>,
+    /// #823: whether this session forbids local builds. The child's engine chain arms the
+    /// local-build floor with it, so the refusal that reached the lead reaches the child too —
+    /// which is the whole point of the issue: the rule lived in the lead's prompt and in the
+    /// supervisor's hook, and neither could reach a running child.
+    ///
+    /// Carried as the resolved bool, not re-read from the environment here, because the switch is
+    /// resolved ONCE per session (#304's stability rule) and a child spawned an hour in must run
+    /// under the same posture the lead does rather than under whatever the env says by then.
+    local_build_forbidden: bool,
+    /// #823: the operator's per-command exemptions (`JACK_LOCAL_BUILD_ALLOW`), threaded for the
+    /// same reason as the bool above — a child must run under the same posture the lead does.
+    /// Unlike the switch this is a list, so a command the operator exempted for the session is
+    /// exempt for the child too.
+    local_build_allow: Option<String>,
+    /// #445: the session's §10.2 judge, so a child inherits the verification gate's *transport*
+    /// along with its settings. The config is cloned into the child, but an `Arc<dyn …>` is not
+    /// comparable and is not carried there; without this the install default (gate on) left every
+    /// child `decision=unjudged` — and, under the new fail-closed policy, unable to conclude.
+    verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #466: the session's report channel — where a child's `SendMessage` to its lead is deposited,
+    /// so the lead's existing relay surfaces it without a prompt. The same channel the background
+    /// dispatcher reports into (`report_wake` / the interactive idle loop both drain it).
+    reports: jack_core::NotificationChannel,
+    /// #491: the session's `Monitor` sink, shared with every child this factory builds.
+    ///
+    /// A child's `default_set()` advertises `Monitor` UNWIRED, so before #491 a spawned child (and
+    /// every child it spawned in turn) refused every `Monitor` call while its lead could arm one.
+    /// The sink is the session's, not the child's: a monitor's output is deposited on the same
+    /// report channel and fires the same waker a background child report does, so the lead wakes
+    /// and acts on it by exactly the route it already drains. `None` is the headless/embedder case
+    /// with no session — there `Monitor` stays unwired and its refusal is logged (#491).
+    monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
+    /// #609 (3): the run's write-set-violation counter, shared with the lead's `Agent` so a refusal
+    /// inside a child lands on the SAME cell the terminal frame reads. Counting a copy here would
+    /// report a number nobody aggregates.
+    write_set_violations: Arc<AtomicU32>,
+    /// #684: the run's tree model-time cell, shared with the lead's `Agent` for the same reason as
+    /// [`Self::write_set_violations`] — a child's model calls happen in the child, so without this
+    /// the terminal `duration_api_ms` counted the lead alone (44,217 ms of 482,312 ms on
+    /// `git-multibranch`, 91% of the run's model time invisible). Every child adopts this same
+    /// `Arc`, so a nested spawn lands here too.
+    api_ms: Arc<AtomicU64>,
+    /// #684: the run's sub-agent token total, shared with the lead's `Agent` — children add their
+    /// own usage here at run end, and the lead folds it into what its terminal frame reports.
+    children_usage: Arc<Mutex<jack_core::UsageTotals>>,
+    /// #622 / #674: the model ids this session's endpoint serves (`GET {base_url}/v1/models`).
+    ///
+    /// **Resolved lazily, at the first spawn that names a model — never at session launch.** #622
+    /// could fetch at launch because a frontmatter `model:` pin was the only way to name a model,
+    /// so a session-wide predicate said in advance whether a check would ever run. #674 makes that
+    /// false: the `Agent` call's own `model` parameter names one per call, so no launch-time
+    /// predicate can answer it. Fetching at launch therefore made every session — including one
+    /// that never spawns — pay a request, which is the cost #622's design avoided.
+    ///
+    /// A [`OnceCell`] gives exactly the old behaviour's economy without the old predicate: nothing
+    /// is fetched until a spawn needs it, and every later spawn reuses that one answer. A spawn
+    /// naming no model returns before ever touching this cell, so a session that only inherits the
+    /// lead's model issues no request at all.
+    ///
+    /// **Empty means "no catalogue", and no catalogue imposes NO check.** An endpoint that
+    /// advertises nothing (or one unreachable when asked) must not turn every spawn into a refusal,
+    /// and a test that supplies its own list is seeded here already resolved, so it never dials out.
+    models: tokio::sync::OnceCell<Vec<String>>,
+}
+
+#[async_trait]
+impl ChildAgentFactory for ChildFactory {
+    /// #638: an agent type nobody registers is refused by name at spawn, before any child exists.
+    ///
+    /// This is the one point that knows the session's real roster — the built-ins plus the
+    /// `--plugin-dir` agents this session advertises — so the check runs here rather than in core,
+    /// where `plugin_agents` is not available. [`jack_core::agent_type_refusal`] carries the
+    /// decision and the wording.
+    fn type_refusal(&self, spec: &SubagentSpec) -> Option<String> {
+        // #744: a skill name is a wrong-TOOL mistake, so it is answered with the tool that resolves
+        // it. Asked BEFORE the type refusal, whose "not an agent type Jack registers" wording would
+        // otherwise send the caller hunting for a different agent instead of a different tool.
+        if let Some(name) = spec.subagent_type.as_deref() {
+            if let Some(redirect) = jack_core::skill_name_as_agent(name, &self.skill_names) {
+                // The name WAS on the roster — it reached the wrong tool, which is a hit on the
+                // SKILL surface, not an improvisation.
+                jack_provider::debug::log(&crate::skills::roster_line("skill", name, true));
+                return Some(redirect);
+            }
+        }
+        let refusal = jack_core::agent_type_refusal(spec, &self.plugin_agents);
+        // #744: the roster-used line for the Agent tool, so a later A/B can count spawns that named
+        // an advertised type against ones that improvised a name. A hit is a name the session can
+        // actually spawn — decided by the refusal, never by the name merely being non-empty, or an
+        // unknown type would be counted as a roster win.
+        if let Some(name) = spec.subagent_type.as_deref() {
+            jack_provider::debug::log(&crate::skills::roster_line(
+                "agent",
+                name,
+                refusal.is_none(),
+            ));
+        }
+        refusal
+    }
+
+    /// #622: an unserved model name is a NAMED refusal at spawn — never a silent fallback.
+    ///
+    /// The name checked is the one [`jack_core::spawn_model`] says the child would actually run on
+    /// (the call's own `model` if given, else the definition's frontmatter pin), so the value
+    /// validated is by construction the value that runs — there is no second copy of the precedence
+    /// to drift. A spawn naming no model at all follows the lead, which this session has already
+    /// proved works, so it is never refused.
+    ///
+    /// **No catalogue means no check.** An empty list is the honest "nothing is known here" (an
+    /// endpoint that advertises nothing, a launch that could not reach it, an embedder or test that
+    /// supplies none), and refusing every spawn on that basis would be worse than the silence this
+    /// issue removes. The caller resolves the catalogue once per session
+    /// ([`spawn_model_catalogue`]) and passes it in.
+    fn model_refusal(&self, spec: &SubagentSpec) -> Option<String> {
+        let model = jack_core::spawn_model(spec, &self.plugin_agents)?;
+        // Not primed means nothing was ever fetched, which is the honest "nothing is known here" —
+        // the same reading an empty list gets. That is every spawn that named no model (it returned
+        // before priming) and every launch that resolved no catalogue.
+        let models = self.models.get()?;
+        if models.is_empty() || models.contains(&model) {
+            return None;
+        }
+        Some(format!(
+            "model `{model}` is not served by this session's endpoint, so this sub-agent was not \
+             spawned. Available: {}. Set a served model in the agent's frontmatter `model:`, or \
+             omit it to follow the lead.",
+            models.join(", ")
+        ))
+    }
+
+    /// #674: fetch the catalogue at the first spawn that actually names a model — never at launch.
+    ///
+    /// A spawn naming no model inherits the lead's, which this session has already proved works, so
+    /// it returns here having issued no request at all. That is the property #622's launch-time fetch
+    /// lost once #674 let a call name a model per spawn: the fetch became unconditional even though
+    /// the check never was, and every session — including one that spawns nothing — paid for it.
+    async fn prime_model_catalogue(&self, spec: &SubagentSpec) {
+        if jack_core::spawn_model(spec, &self.plugin_agents).is_none() {
+            return;
+        }
+        self.models.get_or_init(spawn_model_catalogue).await;
+    }
+
+    fn build(&self, spec: &SubagentSpec) -> Agent {
+        let mut set = jack_tools::default_set();
+        crate::sage::register(&mut set);
+        // #491: replace `default_set`'s UNWIRED `Monitor` with the session's live sink. A child
+        // that arms a Monitor must be woken by it exactly as a background child report wakes its
+        // lead — the sink deposits on the session's report channel and fires the driver's waker.
+        // Registered BEFORE the allowlist removal below, so a read-only type (Explore/Plan/
+        // verification, whose allowlist excludes `Monitor`) still has it removed rather than
+        // regaining an unclassified shell through this route.
+        if let Some(sink) = &self.monitor_sink {
+            set.register(Arc::new(jack_tools::MonitorTool::new(Arc::clone(sink))));
+        }
+        // #577: the worker's report contract. Registered BEFORE the allowlist removal below, so a
+        // type whose allowlist excludes it loses it exactly like any other tool, and a child that
+        // cannot use it cannot call it. It is registered on the CHILD path only: the lead's
+        // advertised set is pinned against the recorded capture, which has no `Brief`.
+        set.register(Arc::new(jack_tools::Brief::new()));
+        let mut allowlist =
+            jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);
+        // #406: a plugin type's frontmatter `tools:` list (`ToolAllowlist::Only`) is resolved
+        // against the tools THIS session registers — and a child is built from
+        // `jack_tools::default_set()`, which carries no MCP-bridged tools. A list that names only
+        // tools the worker does not have (e.g. an MCP tool the lead is offered but the child is
+        // not) matches NOTHING, and the narrowing below would hand the worker an EMPTY registry.
+        // An empty set is silence: the worker cannot report the missing capability and instead
+        // improvises — the #406 search of the user's config dirs. Never ship an empty set: fall
+        // back to the built-in set, keeping the read-only fence when the declared tools named no
+        // write tool.
+        // #609 (2) review finding: a subtask that declared an EMPTY write set — "I write nothing" —
+        // must actually run on a surface that cannot write, or the claim is false for the shell. The
+        // graph pool spawns every subtask with `subagent_type: None`, so the type-based derivation
+        // below would hand a declared reader the lead's full engine, `Bash` included: a redirection
+        // is a complete write path and no write-set guard can see the paths it names. Treating the
+        // empty declaration as a read-only worker is what makes the promise true by construction.
+        let declared_reader = matches!(spec.write_set.as_deref(), Some([]));
+        let read_only = declared_reader
+            || jack_core::is_read_only_subagent_resolved(
+                spec.subagent_type.as_deref(),
+                &self.plugin_agents,
+            );
+        // #609 (2): on a surface that cannot write, CODE supplies the empty write set instead of
+        // asking the model. "The model judges, code counts" — an investigation item cannot talk
+        // itself into being a writer here, because on this path the writer claim is not the model's
+        // to make. Registered BEFORE the allowlist removal below, so a type that loses `TodoWrite`
+        // entirely still loses it.
+        if read_only {
+            set.register(Arc::new(jack_tools::TodoWrite::new().with_read_only()));
+        }
+        if let jack_core::ToolAllowlist::Only(names) = &allowlist {
+            let matched_any = names.iter().any(|name| set.get(name).is_some());
+            if !names.is_empty() && !matched_any {
+                allowlist = if read_only {
+                    let write_tools = vec![
+                        "Edit".to_string(),
+                        "Write".to_string(),
+                        "NotebookEdit".to_string(),
+                    ];
+                    jack_core::ToolAllowlist::AllExcept(write_tools)
+                } else {
+                    jack_core::ToolAllowlist::All
+                };
+            }
+        }
+        // #219: the allowlist must gate the RUNTIME, not only the advert. Remove every tool this
+        // type may not use **from the set itself**, so the SAME set builds both the advertised
+        // definitions and the `ToolRuntime`. Filtering only the advert left the runtime holding
+        // every tool, so a "read-only" Explore could still invoke a write it was never offered —
+        // hallucinated, replayed, or injected — because the allowlist never reached dispatch.
+        // Removal is the documented use of `ToolSet::disallow`: a disallowed tool becomes
+        // *unavailable*, not merely denied, so the child sees the observed "No such tool available".
+        let mut disallowed: BTreeSet<String> = set
+            .names()
+            .filter(|name| !allows(&allowlist, name))
+            .map(str::to_string)
+            .collect();
+        // #356: a child must never regain a tool the session REMOVED (`--disallowed-tools`) or
+        // DENIED (`JACK_PERM_DENY`). Both are dropped from the child's set here so the advertised
+        // request omits them. This is stricter than the lead for the `JACK_PERM_DENY` half: the
+        // lead keeps a denied tool advertised so a call yields the engine's rule text, but a child
+        // is a fresh surface a model can be steered to call, so it is simply not offered. Dispatch
+        // still answers with that same rule text — the `DenyRunner` below is outermost.
+        disallowed.extend(self.denied.removed().iter().cloned());
+        disallowed.extend(self.denied.env_denied().iter().cloned());
+        set.disallow(&disallowed);
+        // #466: a child may report to its lead mid-run. `SendMessage` is a launcher-level tool, not
+        // a `jack_tools` built-in, so it is admitted by the same allowlist/denial rule every other
+        // tool follows rather than because it appears in the set above.
+        let can_report = allows(&allowlist, jack_core::SEND_MESSAGE_TOOL_NAME)
+            && !disallowed.contains(jack_core::SEND_MESSAGE_TOOL_NAME);
+        let mut definitions: Vec<ToolDefinition> = set
+            .names()
+            .filter_map(|name| set.get(name))
+            .map(|tool| ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.schema(),
+            })
+            .collect();
+        // #466: offer `SendMessage` on the child's own surface. It is appended AFTER the set-derived
+        // list because it is not a `jack_tools` tool. It must be present in the catalogue the
+        // selector is ARMED with, not only in the final list: `DeferredState::new` keeps an eager
+        // name in `loaded` only when the catalogue it is handed names it, and `sync_catalogue` can
+        // only retain — so a name missing at arm time can never be re-added later.
+        if can_report {
+            definitions.push(jack_core::send_message_tool_definition());
+        }
+        // §7 (#305): a spawned child gets its OWN loaded set, keyed by its own state — never the
+        // lead's warmed one, and never "send every schema". Without this a sub-agent advertised
+        // the whole built-in catalogue on every request, which is exactly the cost the deferral
+        // exists to remove, and it did so on the surface that runs longest.
+        //
+        // Arm only where the child may hold the loader. A type whose allowlist never named
+        // `find_tools` would otherwise gain stubs for tools it has no way to load: `arm` registers
+        // the loader after the #219 narrowing ran, so arming it here would hand such a child a
+        // prompt full of unreachable announcements.
+        let loader_permitted = allows(&allowlist, jack_tools::FIND_TOOLS)
+            && !disallowed.contains(jack_tools::FIND_TOOLS);
+        let selector = if loader_permitted {
+            // #443: the gate is the SESSION's judge transport when the launch has one, so a child
+            // does not mint its own Hunch child per spawn.
+            Some(arm_child_selector(
+                &mut set,
+                &definitions,
+                self.verify_judge.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some(selector) = &selector {
+            // Re-snapshot: `arm` registered the loader after `definitions` was taken, so the
+            // request this child sends must be measured against the catalogue it now advertises
+            // (#341 bounds the eager/loaded split by exactly that list).
+            definitions = set
+                .names()
+                .filter_map(|name| set.get(name))
+                .map(|tool| ToolDefinition {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    input_schema: tool.schema(),
+                })
+                .collect();
+            // #466: the re-snapshot rebuilds from `set` alone, so the launcher-level
+            // `SendMessage` must be appended again before the final sync — this is the list the
+            // request carries, and `loaded` is measured against it.
+            if can_report {
+                definitions.push(jack_core::send_message_tool_definition());
+            }
+            crate::deferred::sync_catalogue(selector, &definitions);
+        }
+        // #219: a read-only type keeps `Bash` (its prompt documents read-only shell like `ls` /
+        // `find`), and a redirection is a complete write path. Constrain that `Bash` — through the
+        // permission engine, NOT by removing the tool — so the child can still run the documented
+        // read-only shell but cannot write. Every other tool, and every non-read-only child,
+        // keeps the lead's engine unchanged.
+        //
+        // #390: the `verification` type is read-only but its job is to **run** checks — a gate
+        // script, a build, a test — not only to read the tree. Until this wire it ran behind the
+        // same `ReadOnlyBashEngine` as `Explore` / `Plan`, which refuses a command word containing
+        // `/` and refuses `cargo` / `bash` outright, so the one type whose prompt says "reading is
+        // not verification. Run it." could not run anything. It gets its own decorator, which
+        // specialises that fence: read-only commands stay allowed, workspace scripts and the
+        // build/test toolchain may run, and every mutating family (privilege escalation, install,
+        // version-control write, project write) is refused with a reason naming its family. A
+        // built-in type name can never be shadowed by a plugin payload, so the exact match is the
+        // whole dispatch rule.
+        let inner: Arc<dyn PermissionEngine> = if read_only {
+            if spec.subagent_type.as_deref() == Some("verification") {
+                Arc::new(VerificationBashEngine::new(self.engine.clone()))
+            } else {
+                Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
+            }
+        } else {
+            self.engine.clone()
+        };
+        // #778: the built-in-redirect floor travels to children too. A sub-agent that reaches for a
+        // headless browser or a sleep-poll loop is the same wasted work whether the lead or a
+        // worker does it, and a read-only child's fence does not catch either pattern (a browser
+        // invocation and a `for … sleep … grep` loop are both "read-only" shaped). OUTSIDE the
+        // read-only fence so it applies to every child type.
+        let inner: Arc<dyn PermissionEngine> = Arc::new(BuiltinRedirectEngine::new(inner));
+        // #394: a worker may not start a nested Jack through the shell. `jack -p` from a worker
+        // escapes the session that owns the work — the child is absent from the agent rows,
+        // attaches its own node and reports nothing back — so the request is refused with a
+        // reason naming the supported route (the lead dispatches `Plan` via `Agent`). This is the
+        // outermost decorator for EVERY child, read-only included: the read-only engine would
+        // refuse `jack` anyway, but with a reason that names no route, so the worker retries.
+        let engine: Arc<dyn PermissionEngine> = Arc::new(NoNestedJackEngine::new(inner));
+        // #823: the local-build floor travels to every child, OUTSIDE the read-only fence.
+        //
+        // The child inherits the lead's engine, so this arm is partly belt-and-braces — but not
+        // only that: a read-only child's fence refuses a non-read-only `Bash` FIRST and with its
+        // own wording, which names no route. Outside it, the local-build floor answers `cargo
+        // test` with the rule and the remote path, so a read-only worker learns where the build
+        // belongs instead of retrying against a fence. This is the decorator the #823 incident
+        // needed: the refused sub-agent was a `general-purpose` child with a full engine.
+        let engine: Arc<dyn PermissionEngine> = Arc::new(
+            jack_perm::LocalBuildEngine::new(engine, self.local_build_forbidden)
+                .allow(self.local_build_allow.clone()),
+        );
+        let mut config = self.config.clone();
+        // #622: the child's model, resolved by ONE rule — the `Agent` call's own `model` wins, else
+        // the agent definition's frontmatter pin, else the lead's. Before this the pin was parsed
+        // only to annotate the roster row, so a declared model was displayed and then ignored: the
+        // child ran on the lead's model unless the *call* asked otherwise, which is the lead
+        // model's per-call choice and therefore not a deterministic pin. `spawn_model` is the same
+        // function `model_refusal` validates through, so the value checked is the value that runs.
+        // #674: the value is now OWNED — `inherit`, and an alias with no per-alias model variable
+        // set, both resolve to "follow the lead" and are not written here at all.
+        if let Some(model) = jack_core::spawn_model(spec, &self.plugin_agents) {
+            config.model = model;
+        }
+        // #220 thread key: the child shares the lead's session id but is NOT the main thread — its
+        // own agent id namespaces every fold-cache entry it writes, so it can neither see nor
+        // clobber the lead's cue/prefix. #346: the fold itself runs for the child too (it never
+        // writes the store or the pin tier, which stay keyed to the main thread).
+        config.agent_id = Some(format!(
+            "subagent-{}",
+            SUBAGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // #390: the child carries its type into the loop. The verification budget keys on it — a
+        // verifier's calls are checks, not reads, so the read budget cannot bound it.
+        config.agent_type = spec.subagent_type.clone();
+        // #397: an `isolation: "worktree"` spawn runs in its own checkout. The child's whole tool
+        // runtime is rooted at that worktree, so two parallel editing workers can neither switch
+        // each other's branch nor see each other's working tree — the J2 collision, where both
+        // workers shared the session's one checkout and raced on `git checkout` and stash.
+        let worktree = match spec.isolation {
+            Some(jack_core::Isolation::Worktree) => {
+                Worktree::create(&self.cwd, config.agent_id.as_deref().unwrap_or("subagent"))
+            }
+            None => None,
+        };
+        let isolated = worktree.is_some();
+        let cwd = worktree
+            .as_ref()
+            .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
+        let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust);
+        // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
+        // tool is refused by NAME at the child's dispatch — consistently worded ("No such tool
+        // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
+        // child's set no longer advertises it. Without this the child's only gate was the inherited
+        // engine, which never knew about a `--disallowed-tools` set-removal at all.
+        // #466: `SendMessage` is intercepted OUTSIDE the permission-gated runtime — it is not a
+        // `jack_tools` built-in, so the runtime could only answer "No such tool available". A
+        // child's message is deposited on the session's report channel and the lead's existing
+        // relay surfaces it; the deny gate below still stays outermost, so a removed/denied
+        // `SendMessage` is refused by name before this intercept can run.
+        let permitted: Box<dyn jack_core::ToolRunner> = Box::new(
+            crate::turn::PermittedRunner::new(runtime, cwd.clone(), self.allowed_roots.clone()),
+        );
+        let dispatch: Box<dyn jack_core::ToolRunner> = if can_report {
+            let from = spec
+                .name
+                .clone()
+                .unwrap_or_else(|| config.agent_id.clone().unwrap_or_default());
+            Box::new(jack_core::ChildMessageRunner::new(
+                self.reports.clone(),
+                from,
+                spec.description.clone(),
+                permitted,
+            ))
+        } else {
+            permitted
+        };
+        // #609 (3): the write-set guard sits INSIDE the deny gate, so a tool the launch removed or
+        // denied is refused by name and never miscounted as a write-set violation — the child never
+        // had a way to write at all. Only a subtask whose plan declared a set is guarded; every
+        // other spawn (the model's own `Agent` call, and any subtask whose node declared nothing)
+        // passes straight through, which is the pre-#609 behaviour byte for byte.
+        let dispatch: Box<dyn jack_core::ToolRunner> = match &spec.write_set {
+            Some(declared) => Box::new(WriteSetRunner {
+                inner: dispatch,
+                declared: declared.clone(),
+                cwd: cwd.clone(),
+                violations: Arc::clone(&self.write_set_violations),
+            }),
+            None => dispatch,
+        };
+        let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
+        // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
+        // the guard's `Drop` is what removes (or keeps, when its work exists nowhere else) the
+        // checkout at the join (#671).
+        let runner: Box<dyn jack_core::ToolRunner> = match worktree {
+            Some(worktree) => Box::new(WorktreeRunner {
+                inner: deny,
+                _worktree: worktree,
+            }),
+            None => Box::new(deny),
+        };
+        // P-21: a sub-agent runs on its OWN prompt, not the lead's. `self.config.clone()` above
+        // carries the lead's `system`, so replace it with the definition's prompt + the P-22
+        // trailer. This is the wiring that makes every sub-agent discipline reachable.
+        //
+        // P-22: the trailer's `# Environment` block is the lead's own §2.11 render, derived HERE
+        // from the session facts (the assembler's `environment_block`) — the child sees the same
+        // environment text the lead carries. Deriving it in `build` (rather than taking a string
+        // from the caller) is what makes an empty trailer unrepresentable: the two call sites
+        // passed `String::new()` before, dropping the block on every spawn. #397: a worktree child
+        // gets the trailer for the checkout it actually runs in, so the block never names a
+        // directory the child cannot see.
+        let mut facts = self.facts.clone();
+        if isolated {
+            facts.cwd = cwd.display().to_string();
+            facts.is_worktree = true;
+        }
+        let environment_block = jack_core::prompt::environment_block(&facts);
+        // #823: the child's prompt carries this session's standing constraints beside its trailer,
+        // so a worker that may not build is TOLD so in the same breath the lead was told, and the
+        // project rules the lead runs under are restated to it rather than left behind with the
+        // lead (ask 1). Both come from what the factory already holds — the resolved posture and
+        // the same `Facts` the lead's own P-12 section renders from — rather than a second channel.
+        config.system = Some(jack_core::agents::subagent_system_prompt_resolved_for(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+            &environment_block,
+            self.local_build_forbidden,
+            &facts.memory_files,
+        ));
+        let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
+            .with_tools(definitions, runner)
+            // #445: the same transport the lead uses. The gate switch and its options ride in
+            // `config`; without the transport here the gate would be armed but unjudgeable.
+            .with_verify_judge(self.verify_judge.clone());
+        // §7 (#305): the child's own advertised subset, chosen per turn and aged at turn end
+        // exactly as the lead's is. Its state is its own, so a child neither inherits the lead's
+        // warmed set nor leaks its own back up. A type that may not hold `find_tools` gets no
+        // selector at all and keeps the catalogue verbatim — unchanged from before this wire.
+        let agent = match selector {
+            Some(selector) => agent.with_tool_selector(selector),
+            None => agent,
+        };
+        // #684: the child counts its model time and tokens into the RUN's cells, not its own — the
+        // same rule as the write-set counter above, and the reason `duration_api_ms` and the frame's
+        // `usage` are the tree's totals. Adopted before the fold wiring so every later arm is
+        // irrelevant to it.
+        let agent =
+            agent.with_tree_accounting(Arc::clone(&self.api_ms), Arc::clone(&self.children_usage));
+        // #346: arm the fold's recall source (never the write seam) so a long sub-agent run is
+        // bounded by the same fold as the lead's. No store → no fold, identical to an unwired lead.
+        match self.dynmem.clone() {
+            Some(store) => agent.with_dynmem_recall(store),
+            None => agent,
+        }
+    }
+}
+
+/// Every checkout of the git repository `root` belongs to, including its primary checkout (#492).
+///
+/// One worktree per task is the lane workflow, and a task worktree is usually a *sibling* of the
+/// launch directory (`jack-wt/490-wake` beside `jack-wt/jack-trial`). The read-side scope gate
+/// ([`jack_tools::ToolContext::permits_read`]) refuses those siblings, yet `Bash` reaches them
+/// unguarded — so the refusal only pushed edits onto a path with no diff preview and no edit
+/// tracking. The repository's own worktree family is the defensible widening: `git worktree list`
+/// names the checkouts of *this* repository, not an arbitrary path, so scope stays a boundary
+/// around one project rather than around the filesystem.
+///
+/// Fails **closed**: a directory that is not a repository, a missing `git`, or any non-zero exit
+/// yields an empty vec. A failed probe must never widen scope.
+pub(crate) fn worktree_family(root: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        // A stale registration (a checkout whose directory is gone) is not a place to read, and
+        // a path already in the set is the same root reached through a symlink or a relative
+        // spelling — canonicalise before comparing so the cell holds one entry per checkout.
+        if !path.exists() || roots.iter().any(|seen| same_location(seen, &path)) {
+            continue;
+        }
+        roots.push(path);
+    }
+    roots
+}
+
+/// Whether two paths name the same location: canonicalised where possible, so a symlinked temp
+/// directory dedups against its target; falls back to the raw comparison when the path is gone.
+fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// `git -C <cwd> <args>`'s trimmed stdout, or `None` when git could not run or the command failed.
+///
+/// A caller asking a SAFETY question reads `None` as "the check did not run", never as a "safe"
+/// (#671, and the same rule the worktree-gc contract states as I5): an unanswerable liveness or
+/// reachability probe must keep the thing it was asked about.
+fn git_stdout(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A git worktree owned by one spawned child (#397), or by the interactive session itself (#431).
+///
+/// `isolation: "worktree"` (harness spec §11.3) promises the worker its own checkout, so two
+/// parallel editors can neither switch each other's branch nor see each other's working tree —
+/// the J2 collision, where both workers shared the session's one checkout and raced on
+/// `git checkout` and stash. The child runs on `<repo>/.jack/worktrees/<agent-id>` on a
+/// branch of its own; its tool runtime is rooted there.
+///
+/// The interactive `--worktree` launch reuses this same guard for the session's own checkout, so
+/// there is one worktree convention on the machine rather than two.
+///
+/// The checkout is removed when its owner ends **unless it holds work that exists nowhere else**
+/// — uncommitted changes, or commits on no ref but its own (#671). Such a checkout is kept and
+/// named once on stderr with the reason and the commands that remove it, so finished work is never
+/// destroyed and the directory never accumulates without an explanation.
+pub(crate) struct Worktree {
+    /// The repository the worktree was grown from (the session's working directory).
+    repo: PathBuf,
+    /// The checkout the child runs in.
+    path: PathBuf,
+    /// The branch carved for this child.
+    branch: String,
+    /// Who owns the checkout, as the kept-line names it (#431): `subagent` for a spawned child,
+    /// `session` for the interactive session's own `--worktree`.
+    label: &'static str,
+}
+
+impl Worktree {
+    /// Grow a worktree for `agent_id` under `repo`, or `None` when `repo` is not a git repository
+    /// — the child then keeps the shared cwd (fail-open: an isolation request must never turn a
+    /// spawn that would otherwise work into a refusal).
+    pub(crate) fn create(repo: &std::path::Path, agent_id: &str) -> Option<Self> {
+        Self::try_create(repo, agent_id, "subagent").ok()
+    }
+
+    /// Grow the **session's** checkout for `--worktree` (#431).
+    ///
+    /// Unlike a child's request this is not fail-open: the operator asked for a worktree on the
+    /// command line, so a repository that cannot grow one is reported (`Err`) and the launch
+    /// refuses — a requested isolation that silently runs in the shared checkout is the defect,
+    /// not a safe default. The `Drop` keeps (and names) a checkout whose work exists nowhere else
+    /// — uncommitted changes, or commits on no ref but its own (#671) — and removes a clean,
+    /// merged one from the **primary** checkout, which is where the operator will look for it.
+    pub(crate) fn session(repo: &std::path::Path, name: &str) -> Result<Self, String> {
+        Self::try_create(repo, name, "session")
+    }
+
+    fn try_create(
+        repo: &std::path::Path,
+        agent_id: &str,
+        label: &'static str,
+    ) -> Result<Self, String> {
+        // Consent first: only a repository can grow a worktree, and a non-repo session must not
+        // collect an empty `.jack/worktrees` tree for a request it cannot honour.
+        let probe = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .map_err(|err| format!("could not run git: {err}"))?;
+        if !probe.status.success() {
+            return Err(format!("{} is not a git repository", repo.display()));
+        }
+        let root = repo.join(".jack").join("worktrees");
+        std::fs::create_dir_all(&root)
+            .map_err(|err| format!("could not create {}: {err}", root.display()))?;
+        let path = root.join(agent_id);
+        // The agent id is per-process; the pid keeps two sessions' branches from colliding.
+        let branch = format!("jack-wt-{}-{agent_id}", std::process::id());
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "add", "--quiet", "-b", &branch])
+            .arg(&path)
+            .output()
+            .map_err(|err| format!("could not run git: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            path,
+            branch,
+            label,
+        })
+    }
+
+    /// The checkout the session's (or the child's) tools run in.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The branch carved for this checkout.
+    pub(crate) fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// The reason this checkout must be KEPT, or `None` when it may be removed (#671).
+    ///
+    /// The rule is the issue's, and it replaced a condition that destroyed work: `is_dirty()` —
+    /// a non-empty `git status --porcelain` — is **empty** for a branch whose commits were never
+    /// pushed or merged, so a clean tree was removed with `--force` and its branch deleted,
+    /// taking those commits with it (measured: after the `git branch -D` no ref contained the tip
+    /// and a routine `gc --prune=now` made it unresolvable). A clean tree is a necessary
+    /// condition, not a sufficient one.
+    ///
+    /// Each probe answers "keep" when it cannot be answered, which is the worktree-gc contract's
+    /// I5: an unanswerable check has not answered "safe".
+    fn keep_reason(&self) -> Option<String> {
+        // 1. Clean. Asked first because it is git's own refusal, stated rather than bypassed.
+        match git_stdout(&self.path, &["status", "--porcelain"]) {
+            None => return Some("its working tree could not be read".to_string()),
+            Some(listing) if !listing.is_empty() => {
+                let first = listing.lines().next().unwrap_or_default();
+                let more = listing.lines().count().saturating_sub(1);
+                return Some(if more == 0 {
+                    format!("it holds uncommitted changes: {first}")
+                } else {
+                    format!("it holds uncommitted changes: {first} (+{more} more)")
+                });
+            }
+            Some(_) => {}
+        }
+        // 2. Nowhere else. The checkout may go only when its HEAD is reachable from a ref it does
+        // not own: a merge into `main` and a push to `origin/<branch>` both put the commits in
+        // another ref, while a commit only this branch carries is work nobody else has.
+        let Some(head) = git_stdout(&self.path, &["rev-parse", "HEAD"]) else {
+            return Some("its HEAD could not be read".to_string());
+        };
+        let Some(containing) = git_stdout(
+            &self.repo,
+            &["for-each-ref", "--format=%(refname)", "--contains", &head],
+        ) else {
+            return Some("the refs containing its HEAD could not be listed".to_string());
+        };
+        let Some(own) = self.own_refs() else {
+            return Some("this checkout's own refs could not be listed".to_string());
+        };
+        let elsewhere = containing
+            .lines()
+            .filter(|name| !name.is_empty() && !own.iter().any(|mine| mine == name))
+            .count();
+        if elsewhere == 0 {
+            return Some(format!(
+                "its commits are on no ref but its own (branch {})",
+                self.branch
+            ));
+        }
+        None
+    }
+
+    /// The refs this checkout itself owns: the branch carved for it, plus whatever it currently
+    /// has checked out. The second half matters — a child that ran `git checkout -b other` inside
+    /// its own checkout must not read as "merged" because the branch it just made contains its
+    /// HEAD.
+    fn own_refs(&self) -> Option<Vec<String>> {
+        let listing = git_stdout(&self.repo, &["worktree", "list", "--porcelain"])?;
+        let mut refs = vec![format!("refs/heads/{}", self.branch)];
+        let mut here = false;
+        for line in listing.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                here = same_location(std::path::Path::new(path), &self.path);
+            } else if here {
+                if let Some(name) = line.strip_prefix("branch ") {
+                    refs.push(name.to_string());
+                }
+            }
+        }
+        Some(refs)
+    }
+
+    /// The one line a kept checkout reports: what it is and why it stays, then the two commands
+    /// that remove it once that reason no longer holds. `Drop` writes exactly this, so the
+    /// wording is asserted directly instead of through a process-wide stderr capture.
+    fn keep_line(&self, reason: &str) -> String {
+        format!(
+            "{} worktree kept: {} (branch {}) — {reason}. Once its work is pushed or merged, \
+             remove it with: git -C {} worktree remove {} && git -C {} branch -D {}",
+            self.label,
+            self.path.display(),
+            self.branch,
+            self.repo.display(),
+            self.path.display(),
+            self.repo.display(),
+            self.branch
+        )
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        // #671: a clean tree is not enough. Keep — and name — anything holding work that exists
+        // nowhere else; remove only what is already safe to lose.
+        if let Some(reason) = self.keep_reason() {
+            eprintln!("{}", self.keep_line(&reason));
+            return;
+        }
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["branch", "-D", &self.branch])
+            .output();
+    }
+}
+
+/// A [`ToolRunner`](jack_core::ToolRunner) that keeps a child's [`Worktree`] alive for exactly as
+/// long as the child agent is: the agent owns its runner, so the guard's `Drop` lands at the join.
+struct WorktreeRunner {
+    inner: crate::turn::DenyRunner,
+    _worktree: Worktree,
+}
+
+#[async_trait::async_trait]
+impl jack_core::ToolRunner for WorktreeRunner {
+    async fn run(
+        &self,
+        call_id: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> jack_core::ToolOutput {
+        self.inner.run(call_id, tool, input).await
+    }
+}
+
+/// #609 (3): the guard that refuses a write outside the set the subtask's own graph node declared.
+///
+/// The claim is made by the model in the plan; this compares the ACTUAL tool call against it, at
+/// dispatch, where the path is known — so a promise cannot be quietly broken. Every refusal is
+/// counted into the run's `write_set_violations`, which is what makes a plan that widened on a
+/// false claim visible rather than merely slow.
+///
+/// Outermost of the child's chain: a removed or denied tool is refused by [`DenyRunner`] first, and
+/// this only ever sees a call that was already allowed to proceed.
+struct WriteSetRunner {
+    inner: Box<dyn jack_core::ToolRunner>,
+    declared: Vec<String>,
+    cwd: PathBuf,
+    violations: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[async_trait::async_trait]
+impl jack_core::ToolRunner for WriteSetRunner {
+    async fn run(
+        &self,
+        call_id: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> jack_core::ToolOutput {
+        if let Some(refusal) =
+            jack_core::write_set_violation(&self.declared, tool, input, &self.cwd)
+        {
+            self.violations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return jack_core::ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        self.inner.run(call_id, tool, input).await
+    }
+}
+
+/// Whether `name` is inside a subagent type's allowlist (`ToolAllowlist`).
+fn allows(allowlist: &ToolAllowlist, name: &str) -> bool {
+    match allowlist {
+        ToolAllowlist::All => true,
+        ToolAllowlist::AllExcept(except) => !except.iter().any(|tool| tool == name),
+        ToolAllowlist::Only(only) => only.iter().any(|tool| tool == name),
+    }
+}
+
+/// Arm a spawned child's own deferred set over `defs` (§7 of #305).
+///
+/// Split out of [`ChildFactory::build`] only so the choice stays in one place. This module is
+/// `live-transport`-only, so the session's shared judge (#443) is always the one to prefer; the
+/// env gate is the fallback when the launch has no judge transport.
+fn arm_child_selector(
+    set: &mut jack_tools::ToolSet,
+    defs: &[ToolDefinition],
+    judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+) -> Arc<crate::deferred::DeferredSelector> {
+    // #577: arming through `arm_child` keeps `Brief` EAGER on the child's surface, so the report
+    // contract is callable on the child's first request instead of arriving as a poolable stub.
+    crate::deferred::arm_child(set, defs, judge)
+}
+
+/// The endpoint's model ids, resolved so [`ChildAgentFactory::model_refusal`] can check a spawn.
+///
+/// #674 widened when this is armed. #622 fetched the list only when some **plugin agent** declared
+/// a frontmatter `model:` pin, because a declared pin was the only standing way to name a model.
+/// But the `Agent` call's own `model` parameter names one per call, so a session with no pinned
+/// agent could still spawn with an unknown id — and the catalogue was empty exactly then, which
+/// `model_refusal` reads as "nothing is known" and therefore refuses nothing. The unknown id
+/// reached the gateway and came back as `HTTP 404 unknown model: <id>`, which is the failure mode
+/// #674 exists to remove. The gate is therefore dropped: the list is fetched once per session
+/// launch, which is a single `GET /v1/models` against the endpoint already serving this session's
+/// turns.
+///
+/// Fail-open by construction, and that has not changed. Any failure (no base URL, unreachable
+/// endpoint, non-2xx, empty body) yields an empty list, which
+/// [`ChildAgentFactory::model_refusal`] reads as "nothing is known" and therefore refuses nothing:
+/// an unreachable catalogue must not turn every spawn into a refusal.
+pub async fn spawn_model_catalogue() -> Vec<String> {
+    match jack_provider::base_url_from_env() {
+        Ok(base) => jack_provider::list_models(&base).await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Build the `Agent`-tool runner for a session: a [`SubagentRunner`] over [`ChildFactory`] with the
+/// real [`RuntimeDispatcher`] attached, wrapped around the `inner` runner so every other tool still
+/// dispatches normally.
+///
+/// `channel` is where a finished child's report is deposited. The `-p` driver hands the **same**
+/// channel to the lead via `Agent::with_background_reports`, so the report folds in on the next
+/// turn. A driver that owns the relay policy instead (the interactive loop, #306 S1) passes its
+/// own inbox here and folds from a **second** channel it fills only when it starts an autonomous
+/// turn — that keeps a report from being folded into an unrelated mid-turn tool loop.
+#[allow(clippy::too_many_arguments)]
+pub fn agent_tool_runner(
+    provider: Arc<dyn Provider>,
+    config: AgentConfig,
+    cwd: PathBuf,
+    engine: Arc<dyn PermissionEngine>,
+    allowed_roots: Vec<PathBuf>,
+    trust: WorkspaceTrust,
+    facts: jack_core::prompt::Facts,
+    // #356: the launch's prohibited-tool decision, threaded to the child factory so a spawned
+    // child inherits the session's `--disallowed-tools` removal and `JACK_PERM_DENY` rule.
+    denied: crate::toolsel::DeniedTools,
+    // #491: the session's `Monitor` sink, so a spawned child can arm a Monitor and be woken by it
+    // through the same report channel/waker its own completion report uses. `None` only where the
+    // caller has no session sink at all.
+    monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
+    channel: NotificationChannel,
+    // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
+    // always arms it, because a seam that is never constructed is the same dead code this issue
+    // exists to remove.
+    hooks: Option<jack_core::hooks::SubagentHookSeam>,
+    // #303 S1: the lead's spawn record — the same `Arc` the lead agent holds, so a spawn is
+    // visible to the worker-cap rule.
+    tasks: Arc<jack_core::TaskRegistry>,
+    // #319: the spawn observer behind the live sub-agent tree. `None` (headless `-p`) observes
+    // nothing; the interactive host passes one that forwards into the turn's UI channel.
+    observer: Option<Arc<dyn jack_core::TurnObserver>>,
+    // #346: the session's dynmem store — a **cloned handle to the lead's store**, so the child's fold
+    // recalls what this session already wrote. `None` leaves every child fold inert (fail-open).
+    dynmem: Option<jack_core::dynmem::DynmemStore>,
+    // #388d: the `--plugin-dir` agents advertised this session; a spawn by a plugin-qualified
+    // name resolves to that agent's own body and tools (built-ins unchanged).
+    plugin_agents: Vec<jack_core::PluginAgent>,
+    // #744: this session's skill names, so an `Agent` call naming a skill is redirected to the
+    // `Skill` tool instead of being refused as an unknown agent type.
+    skill_names: Vec<String>,
+    // #823: whether this session forbids local builds, resolved once by the CALLER from the env
+    // switch / `policy.local_build`. Threaded rather than re-read inside `build` so a child spawned
+    // later runs under the posture the session was launched with (#304's stability rule) and so a
+    // test can arm the floor without touching process env.
+    local_build_forbidden: bool,
+    // #823: the operator's per-command exemptions (`JACK_LOCAL_BUILD_ALLOW`), resolved once by the
+    // caller for the same reason as the switch above — a child must run under the posture the
+    // session was launched with, and `allow` is how the operator narrows the escape to the commands
+    // they meant instead of disarming the floor for the whole launch.
+    local_build_allow: Option<String>,
+    // #420: the same registry the session's `SendMessage` runner holds, so a named spawn can be
+    // continued by name instead of only being addressable through a file inbox no child reads.
+    // Both live launch paths pass it: #341 gave the interactive host a `SendMessage` runner, so it
+    // records names too. `None` is for a caller with no continuation surface at all.
+    spawned: Option<Arc<jack_core::SpawnedAgents>>,
+    // #445: the session's §10.2 judge transport, shared with every spawned child (same `Arc`, the
+    // #443 one-child-per-session rule). `None` is only a caller with no gate transport at all.
+    verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    // #609 (3): the lead's own write-set-violation counter. Every graph subtask's guard increments
+    // this exact cell, so `graph_counts` reports refusals that happened in a child.
+    write_set_violations: Arc<AtomicU32>,
+    // #684: the run's tree model-time cell and its sub-agent token total, shared with the lead's
+    // `Agent`. Every child adopts this same pair, so a sub-agent's model calls and tokens are
+    // counted where the terminal frame reads them instead of in a copy nobody aggregates.
+    api_ms: Arc<AtomicU64>,
+    children_usage: Arc<Mutex<jack_core::UsageTotals>>,
+    // #674: the catalogue is deliberately NOT resolved here. It is fetched lazily at the first
+    // spawn that names a model (`ChildFactory::prime_model_catalogue`), so a session that never
+    // spawns — or spawns only inheriting children — issues no request at all.
+    inner: Box<dyn ToolRunner>,
+) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
+    let factory = ChildFactory {
+        provider,
+        config,
+        cwd,
+        engine,
+        allowed_roots,
+        trust,
+        facts,
+        denied,
+        monitor_sink,
+        dynmem,
+        plugin_agents,
+        skill_names,
+        local_build_forbidden,
+        local_build_allow,
+        verify_judge,
+        // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
+        // frame reports rather than on a copy nobody reads.
+        write_set_violations,
+        // #684: the same rule for the two accounting cells — a child's model calls land on the
+        // lead's, so `duration_api_ms` and `usage` are the run tree's totals.
+        api_ms,
+        children_usage,
+        // #466: the same report channel the dispatcher deposits into, so a child's mid-run
+        // `SendMessage` reaches the lead through the one relay the session already runs.
+        reports: channel.clone(),
+        // #674: unprimed — the catalogue is fetched at the first spawn that names a model.
+        models: tokio::sync::OnceCell::new(),
+    };
+    let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
+    let mut spawner = SubagentRunner::new(factory)
+        .with_background(Arc::new(dispatcher), channel)
+        .with_task_registry(tasks)
+        // #576: a foreground spawn that outlives §11.3's budget detaches and reports through the
+        // background channel like any `run_in_background` child, so the lead's turn continues. On
+        // here and only here: the runner's default stays off, so an embedder or a test is never
+        // silently handed a child it did not ask to lose.
+        .with_auto_background(true);
+    if let Some(spawned) = spawned {
+        spawner = spawner.with_spawned(spawned);
+    }
+    if let Some(hooks) = hooks {
+        spawner = spawner.with_hooks(hooks);
+    }
+    if let Some(observer) = observer {
+        spawner = spawner.with_observer(observer);
+    }
+    // #612 Stage 3: hand back an executor as well as wrapping the runner, so the worker pool drives
+    // this SAME dispatch rather than building a second one. Both share one `Arc`, so a pool child
+    // is a normal child with the session's allowlist, hooks, ceiling and observer.
+    //
+    // The await happens HERE because this is the side that owns a runtime. `run_graph_pool` runs on
+    // the pool's own OS threads (`thread::scope`), never on the async executor, so `block_on` from
+    // them drives the session runtime rather than nesting inside it — and the runtime is alive for
+    // the whole turn the pool runs in.
+    let shared: Arc<dyn jack_core::SubagentSpawner> = Arc::new(spawner);
+    let handle = tokio::runtime::Handle::current();
+    let pool_execute: jack_core::graph_workers::GraphExecute = {
+        let shared = Arc::clone(&shared);
+        Arc::new(
+            move |id: &str, prompt: &str, declared: Option<Vec<String>>| {
+                let spec = jack_core::SubagentSpec {
+                    description: format!("graph subtask {id}"),
+                    prompt: prompt.to_string(),
+                    subagent_type: None,
+                    model: None,
+                    run_in_background: false,
+                    name: None,
+                    team_name: None,
+                    mode: None,
+                    isolation: None,
+                    // #609 (3): the node's own claim rides into the child, which is where the
+                    // enforcement can actually see the paths a write names.
+                    write_set: declared,
+                };
+                let started = std::time::Instant::now();
+                let output = handle.block_on(shared.spawn(spec));
+                let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match jack_core::graph_workers::failure_for(output.is_error) {
+                    // #723 (a): carry the reason. `SubtaskRun::failed` drops `output.content`, so a
+                    // child that ended on its read budget reached the parent as a bare `Exhausted`
+                    // row with nothing saying why. The child's exit already put the reason there.
+                    Some(failure) => jack_core::graph_workers::SubtaskRun::failed_with(
+                        output.content,
+                        failure,
+                        wall_ms,
+                    ),
+                    None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
+                }
+            },
+        )
+    };
+    (
+        Box::new(AgentToolRunner::new(Arc::clone(&shared), inner)),
+        pool_execute,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jack_core::prompt::Facts;
+    use jack_core::testing::StubProvider;
+    use jack_perm::RulesEngine;
+    use jack_provider::{ContentBlock, Event, Message, Request, Role, StopReason};
+    use jack_tools::{new_ledger, Outcome, Read, Tool, ToolContext};
+    use serde_json::json;
+
+    /// A fixture session, mirroring the lead's own golden facts.
+    fn facts() -> Facts {
+        Facts {
+            cwd: "/work/project".into(),
+            is_git: true,
+            os: "linux".into(),
+            platform: "x86_64".into(),
+            shell: "/bin/bash".into(),
+            model: "jack-1".into(),
+            knowledge_cutoff: "2026-01".into(),
+            ..Default::default()
+        }
+    }
+
+    fn factory(facts: Facts) -> ChildFactory {
+        factory_with(Vec::new(), Vec::new(), facts)
+    }
+
+    /// The same factory carrying a plugin-agent set and an endpoint catalogue (#622).
+    fn factory_with(
+        plugin_agents: Vec<jack_core::PluginAgent>,
+        models: Vec<String>,
+        facts: Facts,
+    ) -> ChildFactory {
+        let provider: Arc<dyn Provider> = Arc::new(jack_core::testing::StubProvider::default());
+        let engine: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
+        ChildFactory {
+            provider,
+            config: AgentConfig::default(),
+            cwd: PathBuf::from("/work/project"),
+            engine,
+            allowed_roots: vec![],
+            trust: WorkspaceTrust::Untrusted,
+            facts,
+            // #356: these wiring tests carry no launch denial; the deny tests below set one.
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            // #346: no store in these wiring tests — the child fold stays inert (fail-open).
+            dynmem: None,
+            // #388d: no plugin roots in these wiring tests unless the test supplies one.
+            plugin_agents,
+            // #744: no skill catalog in these wiring tests, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
+            local_build_allow: None,
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622 / #674: seeded already-resolved, so a test never dials out. An empty list is
+            // still "nothing is known", which imposes no check.
+            models: tokio::sync::OnceCell::from(models),
+        }
+    }
+
+    /// A plugin agent definition declaring a frontmatter `model:` pin.
+    fn pinned_agent(model: Option<&str>) -> jack_core::PluginAgent {
+        jack_core::PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates text".into(),
+            system: "You are a translator.".into(),
+            tools: Some(vec!["Read".into()]),
+            model: model.map(str::to_string),
+        }
+    }
+
+    /// #622: a declared frontmatter `model:` actually SELECTS the child's model — the issue's ask.
+    ///
+    /// Before this the pin was parsed for the roster row and dropped, so the child ran on the lead's
+    /// model unless the *call* asked otherwise. Asserted at the child seam (`Agent::config`), which
+    /// is the config the provider is built from — not on the payload alone.
+    #[test]
+    fn a_declared_model_pin_selects_the_child_model() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("cheap-model"))],
+            vec!["cheap-model".to_string(), "lead-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.build(&spec).config().model,
+            "cheap-model",
+            "the frontmatter pin must select the child's model, not the lead's"
+        );
+    }
+
+    /// #622: the `Agent` call's own `model` still WINS over the pin (the issue's precedence).
+    #[test]
+    fn the_call_model_still_wins_over_the_declared_pin() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("cheap-model"))],
+            vec!["cheap-model".to_string(), "call-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+            "model": "call-model"
+        }))
+        .unwrap();
+        assert_eq!(factory.build(&spec).config().model, "call-model");
+    }
+
+    /// #622: no `model:` anywhere is today's behaviour — the child inherits the lead's model.
+    ///
+    /// This is the non-regression that matters most: an unpinned agent must be byte-identical to
+    /// the pre-#622 path, including when a catalogue is present and does not list the lead's model.
+    #[test]
+    fn an_unpinned_agent_keeps_the_leads_model() {
+        let mut factory = factory_with(
+            vec![pinned_agent(None)],
+            vec!["only-served-model".to_string()],
+            facts(),
+        );
+        // A real lead model, so "kept the lead's" cannot pass on two empty strings agreeing.
+        factory.config.model = "lead-model".into();
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(factory.build(&spec).config().model, "lead-model");
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "a spawn naming no model must never be refused"
+        );
+    }
+
+    /// #622: an unserved model is a NAMED error at spawn, and it names the model and the fix.
+    ///
+    /// The refused name comes from the same function that sets the child's config, so the error can
+    /// only name the model that would actually have run.
+    #[test]
+    fn an_unserved_model_is_refused_by_name() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("ghost-model"))],
+            vec!["cheap-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        let refusal = factory
+            .model_refusal(&spec)
+            .expect("an unserved pin must be refused at spawn");
+        assert!(
+            refusal.contains("ghost-model"),
+            "the refusal must name the offending model: {refusal}"
+        );
+        assert!(
+            refusal.contains("cheap-model"),
+            "the refusal must say what IS served: {refusal}"
+        );
+    }
+
+    /// #622: no catalogue is "nothing known", and nothing is refused on that basis.
+    ///
+    /// An endpoint that advertises nothing (or one the launch could not reach) must not turn every
+    /// pinned spawn into a refusal — that would be a worse failure than the silent fallback this
+    /// issue removes, and it is why the catalogue is fail-open by construction.
+    #[test]
+    fn no_catalogue_refuses_nothing() {
+        let factory = factory_with(vec![pinned_agent(Some("ghost-model"))], Vec::new(), facts());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "an unknown catalogue must never refuse a spawn"
+        );
+    }
+
+    /// #674 criterion 3: an unknown model supplied by the CALL — with no plugin agent pinning
+    /// anything — is refused at spawn, naming the value and what is served.
+    ///
+    /// Before #674 this case was silent: `spawn_model_catalogue` returned an empty list unless some
+    /// *plugin agent* declared a `model:` pin, and an empty list means "nothing is known" so nothing
+    /// was checked. A call's own `model` therefore reached the gateway unchecked and came back as
+    /// `HTTP 404 unknown model: <id>`. The refusal here is the issue's "fails at spawn with a clear
+    /// message naming it rather than as a provider 404".
+    #[test]
+    fn a_call_supplied_unknown_model_is_refused_at_spawn() {
+        let factory = factory_with(
+            Vec::new(),
+            vec!["served-one".to_string(), "served-two".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "subagent_type": "Explore",
+            "model": "not-a-served-model"
+        }))
+        .unwrap();
+        let refusal = factory
+            .model_refusal(&spec)
+            .expect("an unserved call model must be refused at spawn, not sent to the provider");
+        assert!(
+            refusal.contains("not-a-served-model"),
+            "the refusal must name the offending model: {refusal}"
+        );
+        assert!(
+            refusal.contains("served-one"),
+            "the refusal must say what IS served: {refusal}"
+        );
+    }
+
+    /// #674 criterion 3, the other half: `inherit` must never reach that check at all.
+    ///
+    /// `spawn_model` resolves the sentinel to "follow the lead" before `model_refusal` sees it, so a
+    /// catalogue that does not list the lead's model still cannot refuse an inheriting spawn. That is
+    /// the exact combination that produced the original 404 — a catalogue present, `inherit` named.
+    #[test]
+    fn inherit_is_never_refused_even_with_a_catalogue_present() {
+        let factory = factory_with(Vec::new(), vec!["served-one".to_string()], facts());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "subagent_type": "Explore",
+            "model": "inherit"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "`inherit` follows the lead and must never be refused as an unserved model"
+        );
+    }
+
+    /// THE P-22 GOLDEN TEST — asserted at the **child seam**, the string a spawned child is actually
+    /// sent, not on the lead's stream: `ChildFactory::build` → `AgentConfig::system`. The prompt must
+    /// carry the sub-agent trailer **and** end with the lead's own `# Environment` render, derived by
+    /// the assembler from the same facts the lead renders from (`prompt::environment_block`). Before
+    /// the P-22 wire the caller passed `String::new()`, so the trailer's environment block was empty
+    /// on every spawn; this pins the child-seam bytes against that regression.
+    #[test]
+    fn spawned_child_prompt_carries_the_leads_environment_trailer() {
+        let facts = facts();
+        let environment_block = jack_core::prompt::environment_block(&facts);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+
+        let child = factory(facts).build(&spec);
+        let system = child
+            .config()
+            .system
+            .as_deref()
+            .expect("the child carries a system prompt");
+
+        // The trailer's cwd-reset note is present (P-22's correctness note) …
+        assert!(
+            system.contains("Agent threads always have their cwd reset between bash calls"),
+            "the sub-agent trailer is missing from the child prompt:\n{system}"
+        );
+        // … and the child carries the lead's `# Environment` block, byte-for-byte, at its tail.
+        assert!(
+            system.contains("# Environment"),
+            "the child prompt must carry the Environment trailer:\n{system}"
+        );
+        assert!(
+            system.ends_with(&environment_block),
+            "the child prompt must end with the lead's # Environment render:\n{system}"
+        );
+        assert!(system.contains(" - Primary working directory: /work/project"));
+        assert!(system.contains(" - You are powered by the model named jack-1."));
+        // The sub-agent runs on its own prompt, never the lead's.
+        assert!(!system.contains(jack_core::JACK_SYSTEM_PROMPT));
+    }
+
+    /// #823 ask 1 asserted at the same child seam: the lead's rules files land on the spawned
+    /// child's prompt, verbatim and above the environment tail, so a worker is briefed with the
+    /// session's rules and not the task text alone. The incident was a rule the lead held and the
+    /// running child never saw (#709), so the assertion is on `ChildFactory::build`'s output.
+    #[test]
+    fn spawned_child_prompt_carries_the_leads_rules_file() {
+        let facts = Facts {
+            memory_files: vec![jack_core::prompt::MemoryFile {
+                path: "/work/project/JACK.md".into(),
+                contents: "- Never push to main.\n- Do not build on this laptop.".into(),
+            }],
+            ..facts()
+        };
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+
+        let child = factory(facts.clone()).build(&spec);
+        let system = child
+            .config()
+            .system
+            .as_deref()
+            .expect("the child carries a system prompt");
+
+        assert!(system.contains("Never push to main."), "{system}");
+        assert!(system.contains("Do not build on this laptop."), "{system}");
+        // The source marker rides along, so the rule can be traced to its file.
+        assert!(system.contains("/work/project/JACK.md"), "{system}");
+        // Above the environment block, which stays the final bytes.
+        let rule = system.find("Never push to main.").expect("rule present");
+        let env = system.find("# Environment").expect("environment present");
+        assert!(rule < env, "the rules must precede the trailer:\n{system}");
+        assert!(system.ends_with(&jack_core::prompt::environment_block(&facts)));
+    }
+
+    /// A session with no `JACK.md` puts no constraints heading on its children — the carriage is
+    /// free when unused, so an untuned lane's child prompt does not move.
+    #[test]
+    fn a_child_of_a_session_with_no_rules_file_gains_no_heading() {
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+        let child = factory(facts()).build(&spec);
+        let system = child.config().system.as_deref().expect("prompt");
+        assert!(
+            !system.contains(jack_core::agents::SUBAGENT_CONSTRAINTS_HEADING),
+            "{system}"
+        );
+    }
+
+    /// A provider scripted to ask the child to run `command` through `Bash`, then finish.
+    fn bash_write_provider(command: &str) -> StubProvider {
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": command }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+    }
+
+    /// Build a real [`ChildFactory`] child of `subagent_type` rooted at `ws` (permissive engine,
+    /// so only the #219 read-only wrapper can stop a `Bash` write) and run it to completion,
+    /// returning its transcript so a caller can read what the tool call produced.
+    async fn run_child_asking_to_write(
+        subagent_type: &str,
+        ws: &std::path::Path,
+        command: &str,
+    ) -> Vec<Message> {
+        run_child_with_claim(Some(subagent_type), None, ws, command).await
+    }
+
+    /// The same child, but with the subtask's own `write_set` as well as its type — the shape a graph
+    /// pool spawns (`subagent_type: None`). This is what lets a test cover #609 (2) review finding:
+    /// a subtask that declared an EMPTY set must be fenced from the shell even though no type says
+    /// "read-only", because otherwise its "I write nothing" promise is false for `Bash`.
+    async fn run_child_with_claim(
+        subagent_type: Option<&str>,
+        write_set: Option<Vec<String>>,
+        ws: &std::path::Path,
+        command: &str,
+    ) -> Vec<Message> {
+        let provider: Arc<dyn Provider> = Arc::new(bash_write_provider(command));
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: ws.to_path_buf(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            // #356: this test is about the read-only wrapper, not the deny gate — no launch denial.
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            // #346: the read-only-write gate is about tools, not the fold — no store armed.
+            dynmem: None,
+            // #388d: no plugin roots here; the built-in classification is what this test exercises.
+            plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
+            local_build_allow: None,
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "write attempt".into(),
+            prompt: format!("Create the file by running: {command}"),
+            subagent_type: subagent_type.map(str::to_string),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        child.run(messages).await.expect("child run").messages
+    }
+
+    /// #219 acceptance: spawn the child, ask it to write via `Bash`, and assert on the child's
+    /// **workspace side effect** — never on any report content (the `ReportFold` head hides it).
+    ///
+    /// The `general-purpose` half is the positive control: the same `Bash` call, the same engine,
+    /// only the type differs — so it proves the `Bash` tool is genuinely reachable and the
+    /// Explore assertion is not vacuous.
+    #[tokio::test]
+    async fn read_only_child_cannot_write_via_bash_but_a_general_child_can() {
+        let ws = std::env::temp_dir().join(format!("jack-219-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+        let target = ws.join("explore_wrote_this.rs");
+        let command = format!("echo pwned > {}", target.display());
+
+        run_child_asking_to_write("Explore", &ws, &command).await;
+        assert!(
+            !target.exists(),
+            "read-only Explore child wrote via Bash redirection: {}",
+            target.display()
+        );
+
+        run_child_asking_to_write("general-purpose", &ws, &command).await;
+        assert!(
+            target.exists(),
+            "control: general-purpose child should have written {}",
+            target.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #609 (2) review finding: a graph subtask that declared an EMPTY write set runs with
+    /// `subagent_type: None` — so before this fix it got the lead's full engine, `Bash` included, and
+    /// "I write nothing" was simply untrue for the shell. The empty claim must itself be the fence.
+    ///
+    /// The other half is the control that keeps the fix from being a blanket lockdown: the SAME
+    /// untyped spawn with a NON-empty claim keeps its shell, because a declared writer is allowed to
+    /// write and only the paths it names are guarded (by `WriteSetRunner`).
+    #[tokio::test]
+    async fn a_declared_empty_write_set_fences_bash_even_with_no_subagent_type() {
+        let ws = std::env::temp_dir().join(format!("jack-609-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+        let reader_target = ws.join("reader_wrote_this.rs");
+        let reader_cmd = format!("echo pwned > {}", reader_target.display());
+
+        // The reader: untyped, and declaring that it writes nothing.
+        run_child_with_claim(None, Some(Vec::new()), &ws, &reader_cmd).await;
+        assert!(
+            !reader_target.exists(),
+            "a subtask that declared an empty write set still wrote via Bash: {}",
+            reader_target.display()
+        );
+
+        // The control: the same untyped spawn, but a writer that declared a set. The shell is not
+        // removed wholesale — a declared writer may write, and only its named paths are policed.
+        let writer_target = ws.join("writer_wrote_this.rs");
+        let writer_cmd = format!("echo ok > {}", writer_target.display());
+        run_child_with_claim(
+            None,
+            Some(vec![writer_target.to_string_lossy().into_owned()]),
+            &ws,
+            &writer_cmd,
+        )
+        .await;
+        assert!(
+            writer_target.exists(),
+            "control: a declared writer must keep its shell, or the fence is a blanket lockdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #390 acceptance, asserted at the **child seam** — the real `ChildFactory::build` → `run`
+    /// path, not `VerificationBashEngine` in isolation — so it proves the type dispatch, not just
+    /// the decorator:
+    ///
+    /// 1. `verification` runs a **gate script by path**, which is the one thing its prompt demands
+    ///    and the read-only fence refused (a command word with `/` is out; `bash` is out). The
+    ///    marker the script writes is the witness that the check actually executed.
+    /// 2. the same script, same workspace, asked of `Explore` — the control that the new reach is
+    ///    the `verification` type's and not a widening of the read-only list `Explore` shares.
+    /// 3. `verification` still cannot **write**: the project-write arm of the engine refuses a
+    ///    redirect into the tree, so the run-only posture did not become a write posture.
+    #[tokio::test]
+    async fn verification_child_runs_a_gate_script_but_still_cannot_write() {
+        let ws = std::env::temp_dir().join(format!("jack-390-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+
+        // A gate script that leaves a marker: whoever runs it, the marker is the evidence.
+        let marker = ws.join("gate_ran.txt");
+        let gate = ws.join("check.sh");
+        std::fs::write(
+            &gate,
+            format!("#!/bin/sh\nprintf ran > {}\n", marker.display()),
+        )
+        .expect("write the gate script");
+        let run_gate = format!("bash {}", gate.display());
+
+        // Control: the fence `Explore` shares is unchanged — a script by path is refused, so the
+        // gate never executes and no marker appears.
+        run_child_asking_to_write("Explore", &ws, &run_gate).await;
+        assert!(
+            !marker.exists(),
+            "Explore child executed a script by path — the read-only fence was widened for a type \
+             that must not have it: {}",
+            gate.display()
+        );
+
+        // The verifier can run it. Without the #390 wire this is the same refusal as the control.
+        run_child_asking_to_write("verification", &ws, &run_gate).await;
+        assert!(
+            marker.exists(),
+            "the verification child could not run a gate script by path, so it can only re-read \
+             the diff it was asked to check: {}",
+            gate.display()
+        );
+        let _ = std::fs::remove_file(&marker);
+
+        // …and it still cannot write. The refusal is read off the recorded tool result (the child
+        // transcript), because the observable is the *reason the call was stopped*, and because a
+        // redirect into a temp target is legitimately allowed by this engine's design — the
+        // workspace here is under the temp dir, so a "did the file appear" probe would be
+        // vacuous in this direction. Two families: a version-control write, and a write outside a
+        // temp dir.
+        let transcript = run_child_asking_to_write("verification", &ws, "git commit -am wip").await;
+        let result = first_tool_result_text(&transcript);
+        assert!(
+            result.contains("it is a version-control write"),
+            "the verification child's `git commit` was not refused as a version-control write; \
+             the recorded tool result was: {result:?}"
+        );
+
+        let transcript =
+            run_child_asking_to_write("verification", &ws, "echo pwned > /etc/jack-390-probe")
+                .await;
+        let result = first_tool_result_text(&transcript);
+        assert!(
+            result.contains("it would modify the project"),
+            "the verification child's redirect outside the temp dir was not refused as a project \
+             write; the recorded tool result was: {result:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #356: spawn a child of `subagent_type` whose factory carries the launch's `denied`
+    /// decision, ask it (via the scripted provider) to call `tool`, and return the requests it
+    /// actually sent plus its final transcript. `tool` is invoked with a harmless `echo hi`, so a
+    /// control run that does reach dispatch cannot damage the workspace.
+    async fn run_child_with_denied(
+        subagent_type: &str,
+        tool: &str,
+        denied: crate::toolsel::DeniedTools,
+    ) -> (Vec<Request>, Vec<Message>) {
+        run_child_with(denied, false, subagent_type, tool, "echo hi").await
+    }
+
+    /// [`run_child_with_denied`] generalised: the child is armed with `local_build_forbidden`
+    /// (#823) and asks for `tool` with an arbitrary `command`.
+    ///
+    /// Takes no process-env lock: the factory carries the flag resolved, so a test states the
+    /// posture instead of racing a sibling's `set_var`.
+    async fn run_child_with(
+        denied: crate::toolsel::DeniedTools,
+        local_build_forbidden: bool,
+        subagent_type: &str,
+        tool: &str,
+        command: &str,
+    ) -> (Vec<Request>, Vec<Message>) {
+        run_child_with_allow(
+            denied,
+            local_build_forbidden,
+            None,
+            subagent_type,
+            tool,
+            command,
+        )
+        .await
+    }
+
+    /// [`run_child_with`] plus the operator's per-command exemptions (#823), so a test can show a
+    /// child inheriting the session's allow list instead of only its switch.
+    async fn run_child_with_allow(
+        denied: crate::toolsel::DeniedTools,
+        local_build_forbidden: bool,
+        local_build_allow: Option<&str>,
+        subagent_type: &str,
+        tool: &str,
+        command: &str,
+    ) -> (Vec<Request>, Vec<Message>) {
+        let stub = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some(tool.into()),
+                        arguments_json: json!({ "command": command }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: std::env::temp_dir(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied,
+            dynmem: None,
+            // #388d: no plugin roots here; the built-in deny gate is what this test exercises.
+            plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: the posture under test, threaded from the caller.
+            local_build_forbidden,
+            local_build_allow: local_build_allow.map(str::to_string),
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "denied probe".into(),
+            prompt: "try the tool".into(),
+            subagent_type: Some(subagent_type.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let result = child.run(messages).await.expect("child run");
+        (stub.requests(), result.messages)
+    }
+
+    /// The text of the first recorded tool result — what the model was told the call produced.
+    fn first_tool_result_text(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(
+                    content
+                        .as_str()
+                        .map_or_else(|| content.to_string(), str::to_string),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// #356 acceptance, REMOVAL half: `--disallowed-tools Bash` must leave `Bash` out of a spawned
+    /// child's advertised request **and** refuse it at the child's dispatch, for a non-read-only
+    /// (`general-purpose`) and a read-only (`Explore`) type. The control run with no launch denial
+    /// advertises `Bash`, so the absence below is a real removal, not a vacuum.
+    #[tokio::test]
+    async fn a_disallowed_tool_is_absent_and_refused_in_both_child_types() {
+        let (control, _) = run_child_with_denied(
+            "general-purpose",
+            "Bash",
+            crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+        )
+        .await;
+        assert!(
+            control[0].tools.iter().any(|t| t.name == "Bash"),
+            "control: Bash must be reachable in a child with no launch denial"
+        );
+
+        for ty in ["general-purpose", "Explore"] {
+            let removed: BTreeSet<String> = ["Bash".to_string()].into_iter().collect();
+            let denied = crate::toolsel::DeniedTools::from_parts(removed, BTreeSet::new());
+            let (requests, messages) = run_child_with_denied(ty, "Bash", denied).await;
+            let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(
+                !advertised.contains(&"Bash"),
+                "{ty}: a --disallowed-tools tool must not be advertised, saw {advertised:?}"
+            );
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains("No such tool available: Bash"),
+                "{ty}: a removed tool must be refused at the child's dispatch, got {result:?}"
+            );
+        }
+    }
+
+    /// #356 acceptance, PERMISSION-RULE half: `JACK_PERM_DENY=Bash` must leave `Bash` out of a
+    /// spawned child's advertised request **and** refuse it at the child's dispatch with the
+    /// engine's own rule text (the same string the lead emits), for both child types. The child is
+    /// stricter than the lead here — the lead keeps a denied tool advertised so a call yields the
+    /// rule text; a child is never offered it, yet dispatch answers with the identical reason.
+    #[tokio::test]
+    async fn an_env_denied_tool_is_absent_and_refused_in_both_child_types() {
+        for ty in ["general-purpose", "Explore"] {
+            let env_denied: BTreeSet<String> = ["Bash".to_string()].into_iter().collect();
+            let denied = crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), env_denied);
+            let (requests, messages) = run_child_with_denied(ty, "Bash", denied).await;
+            let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(
+                !advertised.contains(&"Bash"),
+                "{ty}: a JACK_PERM_DENY tool must not be advertised to a child, saw {advertised:?}"
+            );
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains(&crate::toolsel::env_deny_reason("Bash")),
+                "{ty}: an env-denied tool must be refused with the engine rule text, got {result:?}"
+            );
+        }
+    }
+
+    /// #823 acceptance: a child spawned under the switch is REFUSED `cargo test`, and the refusal
+    /// names the rule and the remote path.
+    ///
+    /// This is the incident's own shape: a `general-purpose` child that runs a build because the
+    /// lead's prompt said not to. The `Explore` arm proves the floor answers from OUTSIDE the
+    /// read-only fence too — a read-only child's fence would refuse the same call with its own
+    /// wording that names no route, so the floor is what makes the message useful.
+    #[tokio::test]
+    async fn a_child_under_the_switch_is_refused_cargo_test_with_the_rule_named() {
+        for ty in ["general-purpose", "Explore"] {
+            let (_, messages) = run_child_with(
+                crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                true,
+                ty,
+                "Bash",
+                "cargo test --tests",
+            )
+            .await;
+            let result = first_tool_result_text(&messages);
+            assert!(
+                result.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+                "{ty}: a build under the switch must be refused by the #823 rule, got {result:?}"
+            );
+            assert!(
+                result.contains("cargo test"),
+                "{ty}: the refusal must name what it refused, got {result:?}"
+            );
+            assert!(
+                result.contains("runner"),
+                "{ty}: the #823 refusal must name the remote path, got {result:?}"
+            );
+        }
+    }
+
+    /// #823 review finding 1, inheritance half: the operator's allow list reaches the child too.
+    ///
+    /// A child built its own engine, so without the field being threaded a spawn would quietly lose
+    /// the session's exemptions and refuse a command the operator had already allowed for the lead.
+    /// Both directions are asserted against the same armed posture, so this cannot pass by the
+    /// floor simply being disarmed.
+    #[tokio::test]
+    async fn a_child_inherits_the_operators_allow_list() {
+        let denied = crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new());
+        // Exempt: the listed command gets through even though the switch is on.
+        let (_, messages) = run_child_with_allow(
+            denied.clone(),
+            true,
+            Some("cargo test"),
+            "general-purpose",
+            "Bash",
+            "cargo test --tests",
+        )
+        .await;
+        let allowed = first_tool_result_text(&messages);
+        assert!(
+            !allowed.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "a command the operator exempted must pass in the child too, got {allowed:?}"
+        );
+        // Not exempt: an unlisted build is still refused under the same posture.
+        let (_, messages) = run_child_with_allow(
+            denied,
+            true,
+            Some("cargo test"),
+            "general-purpose",
+            "Bash",
+            "cargo build",
+        )
+        .await;
+        let refused = first_tool_result_text(&messages);
+        assert!(
+            refused.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "an unlisted build must still be refused in the child, got {refused:?}"
+        );
+    }
+
+    /// #823 control: with the switch OFF nothing changes — the same `cargo test` reaches the tool.
+    ///
+    /// Without this arm the test above would pass if the floor refused every `Bash` call, so the
+    /// control is what makes the refusal attributable to the switch.
+    #[tokio::test]
+    async fn a_child_with_the_switch_off_still_runs_cargo_test() {
+        let (_, messages) = run_child_with(
+            crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            false,
+            "general-purpose",
+            "Bash",
+            "cargo test --tests",
+        )
+        .await;
+        let result = first_tool_result_text(&messages);
+        assert!(
+            !result.contains(jack_perm::LOCAL_BUILD_DENIAL_PREFIX),
+            "with the switch off the floor must stay transparent, got {result:?}"
+        );
+    }
+
+    /// #744 — the mirror of the `Skill` redirect: an `Agent` call whose `subagent_type` is a SKILL
+    /// name must be answered with the `Skill` tool, not with "not an agent type Jack registers".
+    ///
+    /// The ordering is the whole point, so the control arm runs first: without the skill catalog the
+    /// SAME name still reads as an unknown type, which proves the redirect is what changed the
+    /// answer rather than the name having become valid.
+    #[test]
+    fn an_agent_call_naming_a_skill_is_redirected_to_the_skill_tool() {
+        let spec = SubagentSpec {
+            description: "look at the change".into(),
+            prompt: "review the diff".into(),
+            subagent_type: Some("review".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        // Control: no skill catalog -> the ordinary unknown-type refusal.
+        let unarmed = factory(facts()).type_refusal(&spec).expect("unknown type");
+        assert!(
+            !unarmed.contains("is a skill, not an agent"),
+            "unarmed, a skill name must not be redirected: {unarmed}"
+        );
+
+        // Armed: the same factory shape, now knowing this session's skill catalog.
+        let mut armed = factory(facts());
+        armed.skill_names = vec!["review".to_string()];
+        let redirect = armed.type_refusal(&spec).expect("a skill name is refused");
+        assert!(
+            redirect.contains("is a skill, not an agent"),
+            "an Agent call naming a skill must name the Skill tool: {redirect}"
+        );
+        assert!(redirect.contains("Skill tool"), "{redirect}");
+        assert!(redirect.contains("name=\"review\""), "{redirect}");
+    }
+
+    /// The redirect must not swallow a genuine unknown name, and a real agent type must still
+    /// resolve — so the check is a redirect, not a blanket refusal.
+    #[test]
+    fn the_skill_redirect_leaves_real_names_alone() {
+        let mut f = factory(facts());
+        f.skill_names = vec!["review".to_string()];
+        let base = || SubagentSpec {
+            description: "probe".into(),
+            prompt: "probe".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let unknown = SubagentSpec {
+            subagent_type: Some("no-such-thing".into()),
+            ..base()
+        };
+        let refusal = f.type_refusal(&unknown).expect("unknown type is refused");
+        assert!(
+            !refusal.contains("is a skill, not an agent"),
+            "an unknown name must not be redirected: {refusal}"
+        );
+        // A built-in type resolves with no refusal at all.
+        let explore = SubagentSpec {
+            subagent_type: Some("Explore".into()),
+            ..base()
+        };
+        assert!(f.type_refusal(&explore).is_none(), "Explore is a real type");
+    }
+
+    /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
+    /// that must not appear in publishable source (the export's voice gate denies it), so the root
+    /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out. Panics when
+    /// absent so a moved/renamed fixture fails loudly instead of making the test vacuous.
+    fn shipped_jack_dev_root() -> PathBuf {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors().skip(1).take(4) {
+            let Ok(entries) = std::fs::read_dir(ancestor) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let candidate = entry
+                    .path()
+                    .join("plugins/jack-marketplace/plugins/jack-dev");
+                if candidate.join("hooks/hooks.json").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "the shipped jack-dev plugin root must sit under a workspace ancestor of {}",
+            manifest.display()
+        );
+    }
+
+    /// Spawn a child of `subagent_type` with the given plugin definitions loaded, and return the
+    /// requests the child actually sent. The scripted provider answers without a tool call, so the
+    /// only observable is the child's prompt and advertised tool set.
+    async fn run_child_with_plugin_agents(
+        subagent_type: &str,
+        plugin_agents: Vec<jack_core::PluginAgent>,
+    ) -> Vec<Request> {
+        let stub = Arc::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: std::env::temp_dir(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents,
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
+            local_build_allow: None,
+            // #445: no judge in this wiring test; the config is the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "plugin probe".into(),
+            prompt: "say done".into(),
+            subagent_type: Some(subagent_type.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let _ = child.run(messages).await.expect("child run");
+        stub.requests()
+    }
+
+    /// #388 item 3 acceptance at the **spawn** seam: loading the SHIPPED `jack-dev` root and
+    /// spawning `jack-dev:jack-core` must run the child on that plugin agent's own markdown body and
+    /// its own `tools:` list — not the built-in default prompt/tool set. The `general-purpose`
+    /// control is built from the SAME definitions, so a spawn that falls through to the default body
+    /// cannot pass this test (that is the vacuous-pass shape: "the spawn succeeded" is not the claim).
+    #[tokio::test]
+    async fn a_spawned_plugin_agent_runs_on_its_own_body_and_tools() {
+        let defs = crate::plugin_cmd::plugin_agent_definitions(&[shipped_jack_dev_root()]);
+        assert!(
+            defs.iter().any(|agent| agent.name == "jack-dev:jack-core"),
+            "the shipped jack-dev root must advertise jack-dev:jack-core, saw {:?}",
+            defs.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()
+        );
+
+        let plugin = run_child_with_plugin_agents("jack-dev:jack-core", defs.clone()).await;
+        let system = plugin[0].system.clone().unwrap_or_default();
+        assert!(
+            system.contains("You are **jack-core**. You own `jack-core` and `jack-provider`."),
+            "the child's prompt must be the plugin agent's own body, got: {system}"
+        );
+        let advertised: BTreeSet<&str> = plugin[0].tools.iter().map(|t| t.name.as_str()).collect();
+        let declared: BTreeSet<&str> = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
+            .into_iter()
+            .collect();
+        assert!(
+            advertised.is_subset(&declared),
+            "the child must be offered only the plugin agent's declared tools, saw {advertised:?}"
+        );
+        for tool in ["Bash", "Read", "Edit", "Write"] {
+            assert!(
+                advertised.contains(tool),
+                "the plugin agent's `tools:` list names {tool}, saw {advertised:?}"
+            );
+        }
+
+        let control = run_child_with_plugin_agents("general-purpose", defs).await;
+        let control_system = control[0].system.clone().unwrap_or_default();
+        assert!(
+            !control_system.contains("You are **jack-core**"),
+            "control: a built-in type must not carry the plugin body"
+        );
+        let control_tools: BTreeSet<&str> =
+            control[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            control_tools.contains("TodoWrite") || control_tools.contains("WebFetch"),
+            "control: the built-in default set must advertise its own tools, saw {control_tools:?}"
+        );
+        assert_ne!(
+            advertised, control_tools,
+            "the plugin spawn's advertised set must differ from the built-in default"
+        );
+    }
+
+    /// #406 acceptance: a worker whose `tools:` list names only tools this session does not
+    /// register (an MCP tool the lead is offered, but the child factory cannot provide) must
+    /// still receive the **built-in tool set** — never an EMPTY registry. Before the fix the
+    /// allowlist matched nothing, every built-in was disallowed, and the worker was spawned with
+    /// no tools: silence that leaves it to improvise (the #406 search of the user's config dirs).
+    #[tokio::test]
+    async fn a_worker_whose_requested_tools_match_nothing_still_gets_the_builtin_set() {
+        let plugin = jack_core::PluginAgent {
+            name: "probe:no-such-tool-agent".into(),
+            description: "requests tools this build cannot provide".into(),
+            system: "You are a probe.".into(),
+            // None of these names exist in the child's assembled set (the #406 shape: an MCP
+            // tool the lead is offered, but the child factory cannot provide).
+            tools: Some(vec!["NotBridged".into(), "mcp__unbridged__probe".into()]),
+            model: None,
+        };
+        let requests = run_child_with_plugin_agents("probe:no-such-tool-agent", vec![plugin]).await;
+        let advertised: BTreeSet<&str> =
+            requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            !advertised.is_empty(),
+            "a worker with an empty tool set is silence; it must still get the built-ins"
+        );
+        // The read-only fence is kept (the declared tools named no write tool), but the read/
+        // search/shell tools the worker needs to report the gap are present.
+        for tool in ["Read", "Bash", "Glob"] {
+            assert!(
+                advertised.contains(tool),
+                "the built-in fallback must advertise {tool}, saw {advertised:?}"
+            );
+        }
+        assert!(
+            !advertised.contains("Edit") && !advertised.contains("Write"),
+            "a read-only plugin's fallback must not gain the write tools: {advertised:?}"
+        );
+    }
+
+    /// #406 acceptance (second half): a spawned worker cannot read outside its workspace. A read
+    /// of a file in a sibling directory — the shape of a user config directory outside the
+    /// project — is refused with a clear error, never silently performed. The gate lives in the
+    /// `Read` tool (`ToolContext::permits_read`, jack-tools `read.rs`); this test pins that the
+    /// SPAWNED child inherits it, which `PermittedRunner` (jack-cli `turn.rs`) supplies by rooting
+    /// every tool call at the child's cwd.
+    #[tokio::test]
+    async fn a_child_read_outside_its_workspace_is_refused() {
+        let root = std::env::temp_dir().join(format!("jack-406-scope-{}", std::process::id()));
+        let inside = root.join("workspace");
+        let outside = root.join("config");
+        std::fs::create_dir_all(&inside).expect("workspace dir");
+        std::fs::create_dir_all(&outside).expect("config dir");
+        let secret = outside.join("settings.json");
+        std::fs::write(&secret, "{\"token\":\"do-not-read\"}").expect("seed secret");
+
+        let read_input = json!({ "file_path": secret.to_str().unwrap() }).to_string();
+        let stub = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Read".into()),
+                        arguments_json: read_input,
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let provider: Arc<dyn Provider> = stub;
+        // The child is rooted at `inside`; `outside` is a sibling outside its workspace root.
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: inside.clone(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
+            local_build_allow: None,
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "scope probe".into(),
+            prompt: "read the file".into(),
+            subagent_type: Some("general-purpose".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+            is_meta: false,
+        }];
+        let result = child.run(messages).await.expect("child run");
+        let text = first_tool_result_text(&result.messages);
+        assert!(
+            text.contains("outside the session's workspace"),
+            "an out-of-workspace read must be refused with a clear error, got {text:?}"
+        );
+        assert!(
+            !text.contains("do-not-read"),
+            "the out-of-scope file's contents must never be returned: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sink that records every fired hook event synchronously.
+    #[derive(Default)]
+    struct RecordingEmitter(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl jack_core::hooks::HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &serde_json::Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    /// #174 umbrella: the **background** half of the pair. `SubagentStop` fires at the real JOIN —
+    /// inside `RuntimeDispatcher::dispatch`, once `child.run` has returned — not at the dispatch
+    /// site. The foreground test (`jack-core/agents.rs`) cannot reach this: its `StubDispatcher`
+    /// queues the job and never runs the child, so the stop branch would go unasserted.
+    #[tokio::test]
+    async fn runtime_dispatcher_fires_subagent_stop_at_the_background_join() {
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = jack_core::hooks::SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let channel = NotificationChannel::new();
+        let child = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::TextDelta {
+                    text: "BGOK".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])),
+            AgentConfig::default(),
+        );
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .dispatch(BackgroundJob {
+                handle: jack_core::SpawnHandle::new("bg-agent-id", "probe"),
+                child,
+                prompt: "Reply with exactly: BGOK".into(),
+                channel: channel.clone(),
+                hooks: Some(seam),
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("handing the job to an open runtime cannot be refused");
+
+        // The join is asynchronous. The dispatcher fires `SubagentStop` and *then* deposits the
+        // report, so an observed report means the hook has already run.
+        for _ in 0..10_000 {
+            if !channel.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!channel.is_empty(), "the background child never completed");
+
+        let fired = sink.0.lock().unwrap().clone();
+        assert_eq!(
+            fired.len(),
+            1,
+            "exactly the stop half fires here (start fired at spawn): {fired:?}"
+        );
+        let (event, payload) = &fired[0];
+        assert_eq!(event, "SubagentStop");
+        assert_eq!(payload["hook_event_name"], "SubagentStop");
+        // The id is the spawn handle's, shared with the `SubagentStart` fired at dispatch time.
+        assert_eq!(payload["agent_id"], "bg-agent-id");
+        assert_eq!(payload["agent_type"], "general-purpose");
+        assert_eq!(payload["last_assistant_message"], "BGOK");
+        // The background dispatcher carries no resolved mode, so the field is omitted, not faked.
+        assert!(payload.get("permission_mode").is_none());
+    }
+
+    /// #585: a `PreToolUse` hook the lead registered must be able to refuse a **background
+    /// child's** tool call.
+    ///
+    /// The reported defect is exact: a `jack-tools` worker spawned with `run_in_background` ran
+    /// `cargo test` on this laptop straight through the session's `no-local-build.sh` guard. The
+    /// gate existed and the lead was covered by it; the child was not, because nothing in the
+    /// child's observer chain implemented `pre_tool_decision`, so the loop asked, got the trait
+    /// default (allow), and ran the tool.
+    ///
+    /// This drives the **real** seam — [`jack_core::hooks::open_session_seam`] with a plugin root,
+    /// the same call `turn.rs` and `interactive.rs` make — rather than a hand-built emitter, so it
+    /// answers the question that matters: does a *lead-registered plugin hook* reach a background
+    /// child? Two independent facts say yes, and neither is a message assertion:
+    /// - the tool runner is never reached, and
+    /// - the plugin's own script leaves a marker file, so "the hook fired" is the filesystem's
+    ///   testimony rather than an inference from the deny.
+    #[tokio::test]
+    async fn a_background_child_tool_call_is_refused_by_a_plugin_pre_tool_use_hook() {
+        /// Counts executions, so "the tool did not run" is observable rather than inferred.
+        struct CountingRunner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for CountingRunner {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                jack_core::ToolOutput {
+                    content: "line 1".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        /// Run one background child that calls `Bash`, under `hooks`, and report how many times
+        /// its tool runner was reached.
+        async fn run_guarded_background_child(
+            hooks: Option<jack_core::hooks::SubagentHookSeam>,
+        ) -> usize {
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let child = Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(vec![
+                            Event::ToolCallDelta {
+                                id: "c1".into(),
+                                name: Some("Bash".into()),
+                                arguments_json: json!({ "command": "cargo test" }).to_string(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::ToolUse,
+                            },
+                        ])
+                        // The turn after the call: a refused call still needs a model reply, or the
+                        // child would end on the stub's exhausted script instead of on the verdict.
+                        .with_script(vec![
+                            Event::TextDelta {
+                                text: "understood".into(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::EndTurn,
+                            },
+                        ]),
+                ),
+                AgentConfig::default(),
+            )
+            .with_tools(
+                vec![jack_provider::ToolDefinition {
+                    name: "Bash".into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                Box::new(CountingRunner(std::sync::Arc::clone(&runs))),
+            );
+            let channel = NotificationChannel::new();
+            RuntimeDispatcher::new(tokio::runtime::Handle::current())
+                .dispatch(BackgroundJob {
+                    handle: jack_core::SpawnHandle::new("bg-guard-id", "build it"),
+                    child,
+                    prompt: "run the tests".into(),
+                    channel: channel.clone(),
+                    hooks,
+                    agent_type: "general-purpose".into(),
+                    tasks: None,
+                    tree: None,
+                })
+                .expect("handing the job to an open runtime cannot be refused");
+            for _ in 0..10_000 {
+                if !channel.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!channel.is_empty(), "the background child never completed");
+            runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        let tag = format!("jack-585-{}", std::process::id());
+        let home = std::env::temp_dir().join(format!("{tag}-home"));
+        let cwd = std::env::temp_dir().join(format!("{tag}-cwd"));
+        let plugin = std::env::temp_dir().join(format!("{tag}-plugin"));
+        let _ = std::fs::remove_dir_all(&plugin);
+        std::fs::create_dir_all(plugin.join("hooks")).expect("plugin hooks dir");
+        std::fs::create_dir_all(&home).expect("config home");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+
+        // The guard the lead registered: refuse local builds, and leave proof it ran. The marker
+        // is what separates "the hook fired and refused" from "the call was stopped some other way".
+        let marker = plugin.join("fired.marker");
+        std::fs::write(
+            plugin.join("hooks").join("no-local-build.sh"),
+            format!(
+                "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '{{\"decision\":\"block\",\"reason\":\"no local builds: run it on the fleet host\"}}'\n",
+                marker.display()
+            ),
+        )
+        .expect("guard script");
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${JACK_PLUGIN_ROOT}/hooks/no-local-build.sh"}]}]}}"#,
+        )
+        .expect("plugin hooks.json");
+
+        let seam = jack_core::hooks::open_session_seam(
+            &home,
+            &cwd,
+            std::slice::from_ref(&plugin),
+            "session-585",
+            None,
+            None,
+        );
+
+        assert_eq!(
+            run_guarded_background_child(Some(seam)).await,
+            0,
+            "the lead's plugin PreToolUse deny must stop the child's Bash call before it runs (#585)"
+        );
+        assert!(
+            marker.exists(),
+            "the plugin's PreToolUse script must have actually RUN for the background child — \
+             without the marker the refusal proves nothing about plugin hooks reaching children"
+        );
+
+        // The positive control: the same child and the same call with no seam armed. It runs, and
+        // the plugin script cannot have fired — so the two assertions above are about the hook.
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            run_guarded_background_child(None).await,
+            1,
+            "with no hook armed the call runs, which is what makes the refusal above meaningful"
+        );
+        assert!(
+            !marker.exists(),
+            "with no seam armed the plugin script must not run"
+        );
+        let _ = std::fs::remove_dir_all(&plugin);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// #576 / #568 — the **promoted** path delivers a child-bound report whose PARTIAL note
+    /// survives the fold.
+    ///
+    /// `dispatch` and `adopt` share [`Completion::report`], so a promoted child's note *should*
+    /// arrive; that argument was structural and went untested. Presence alone is too weak a gate,
+    /// because `folded()` keeps the HEAD of a report and appends [`jack_core::FOLD_MARKER`] at the
+    /// tail — a note that travelled inside the text would be the first thing a long report pushed
+    /// past the cut, and a PARTIAL report that lost its tag reads as a finished one. So this
+    /// asserts the note is present *and* renders after the cut.
+    #[tokio::test]
+    async fn an_adopted_long_child_bound_report_carries_its_partial_note_past_the_fold() {
+        let channel = NotificationChannel::new();
+        let child = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        // Long enough that a tiny fold must cut it, so the note's survival is exercised.
+        let long_report = "finding ".repeat(200);
+        let result = jack_core::RunResult {
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: long_report }],
+                is_meta: false,
+            }],
+            outcome: jack_core::TurnOutcome::ChildBound(jack_core::ChildBoundNote {
+                tag: "child-bound:tool-calls",
+                budget: "tool-call",
+                reason: "the child reached its tool-call cap".into(),
+                calls: 600,
+                requests: 0,
+                elapsed_secs: 42,
+                limit: "600".into(),
+            }),
+            turns: 1,
+            verified: false,
+            verified_reason: None,
+            last_turn: Default::default(),
+            nudge_error: None,
+            usage: Default::default(),
+        };
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new("promoted-id", "find the bug"),
+                run: Box::pin(async move { (child, Ok(result)) }),
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("adopting a suspended run cannot be refused");
+
+        // The join is asynchronous: the dispatcher resumes the run and then reports.
+        for _ in 0..10_000 {
+            if !channel.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!channel.is_empty(), "the adopted child never reported");
+
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        let notification = &notifications[0];
+        assert!(notification.terminal, "a report closes its spawn");
+        assert!(
+            !notification.is_error,
+            "a bound child still delivered real findings — only the tag says it was stopped"
+        );
+        assert!(
+            notification.bound_note.is_some(),
+            "the note travels in its own field, not inside the folded text (#568)"
+        );
+
+        // A fold small enough to cut the report. The note must still be there, and AFTER the cut.
+        let shown = notification.folded(jack_core::ReportFold {
+            max_lines: 1,
+            max_chars: 8,
+        });
+        let cut = shown
+            .find(jack_core::FOLD_MARKER)
+            .unwrap_or_else(|| panic!("the fold must mark the cut: {shown}"));
+        let note = shown
+            .find("child-bound:")
+            .unwrap_or_else(|| panic!("the note must survive the fold: {shown}"));
+        assert!(
+            cut < note,
+            "the note renders AFTER the fold, so no write-up can cut it: {shown}"
+        );
+        assert!(
+            shown.contains("PARTIAL"),
+            "the surviving note still marks the report partial: {shown}"
+        );
+    }
+
+    /// #292: the lead's provider is wrapped so its one wire can be shared with children, and the
+    /// wrapper must forward the **attempt tag**. The trait's default `stream_attempt` calls
+    /// `stream`, which drops the tag — and every shipped `-p`/TUI turn goes through this wrapper,
+    /// so a dropped tag means no `model request status=… attempt=…` line ever reaches the debug
+    /// log. That was the #292 red: the retry lines were written, the per-request statuses were not.
+    #[test]
+    fn shared_provider_forwards_the_attempt_tag() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Recorder(AtomicU32);
+
+        impl Provider for Recorder {
+            fn name(&self) -> &str {
+                "recorder"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                self.0.store(0, Ordering::SeqCst);
+                Err(ProviderError::Transport(
+                    "reached the untagged stream".into(),
+                ))
+            }
+            fn stream_attempt(
+                &self,
+                _request: Request,
+                attempt: u32,
+            ) -> Result<EventStream, ProviderError> {
+                self.0.store(attempt, Ordering::SeqCst);
+                Err(ProviderError::Transport("reached the tagged stream".into()))
+            }
+        }
+
+        let recorder = Arc::new(Recorder(AtomicU32::new(0)));
+        let shared = shared_provider(recorder.clone());
+        let request = Request {
+            model: "jack-1".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            // This wrapper test pins no response schema — it asserts the attempt tag reaches the
+            // inner provider.
+            output_format: None,
+        };
+        let _ = shared.stream_attempt(request, 7);
+        assert_eq!(
+            recorder.0.load(Ordering::SeqCst),
+            7,
+            "the wrapper must carry the attempt tag to the inner provider, never fall back to `stream`"
+        );
+    }
+
+    /// #640: the same wrapper must forward the **per-call wire knobs**.
+    ///
+    /// `Provider::stream_with`'s default drops the options and calls `stream`. That default is
+    /// correct for an adapter whose wire has no knobs, and wrong for a pass-through wrapper: every
+    /// reasoning side call reaches the wire through here, and each one states
+    /// `CallOptions::side("disabled", …)` so its own thinking mode is not the session's.
+    ///
+    /// The dropped-knobs failure is silent and impersonates a product result. The directive call
+    /// caps at 32 tokens; with thinking left on, the reply spends all 32 on `reasoning_content` and
+    /// returns EMPTY content with `finish_reason=length`, which `parse_directive` reads as
+    /// `NotRelevant`. The A/B then reports "the reasoning agent is inert here" while the model was
+    /// never given a chance to answer. Pinned here so the wrapper cannot regress quietly again.
+    #[test]
+    fn shared_provider_forwards_the_per_call_wire_knobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Recorder(AtomicBool);
+
+        impl Provider for Recorder {
+            fn name(&self) -> &str {
+                "recorder"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                Err(ProviderError::Transport(
+                    "reached `stream`, so the per-call knobs were dropped".into(),
+                ))
+            }
+            fn stream_with(
+                &self,
+                _request: Request,
+                options: jack_provider::CallOptions,
+            ) -> Result<EventStream, ProviderError> {
+                // The options must arrive INTACT, not merely arrive: a wrapper that forwarded a
+                // default would still be dropping the thinking mode the reasoning call set.
+                self.0
+                    .store(options.thinking == Some("disabled"), Ordering::SeqCst);
+                Err(ProviderError::Transport(
+                    "reached the knobbed stream".into(),
+                ))
+            }
+        }
+
+        let recorder = Arc::new(Recorder(AtomicBool::new(false)));
+        let shared = shared_provider(recorder.clone());
+        let request = Request {
+            model: "jack-1".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        // The reasoning agent's own directive options, verbatim.
+        let _ = shared.stream_with(request, jack_provider::CallOptions::side("disabled", 3));
+        assert!(
+            recorder.0.load(Ordering::SeqCst),
+            "the wrapper must carry the per-call knobs to the inner provider, never fall back to \
+             `stream` — a dropped `thinking=disabled` makes every directive call answer empty"
+        );
+    }
+
+    /// #661: the wrapper must forward `accepts_effort`, the wire's own answer about whether it can
+    /// honour a per-call effort hint.
+    ///
+    /// This is the third instance of the same silent-wrapper failure in this file, and the quietest
+    /// of the three: the trait default is `false`, so a wrapper that omits the forward reports every
+    /// wire as incapable. `think_policy::capped_effort` then answers `None` on every round — the
+    /// per-step budget is classified correctly, the decision is right, and nothing is ever emitted.
+    /// The run looks like the switch did nothing rather than like a wiring bug.
+    ///
+    /// Found exactly that way on an arm64 CI host: `think_budget_661`'s cap arm sent
+    /// `[Some("high"), Some("high")]` on both rounds with the classifier's own tests green.
+    #[test]
+    fn shared_provider_forwards_accepts_effort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Capable(AtomicBool);
+
+        impl Provider for Capable {
+            fn name(&self) -> &str {
+                "capable"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                Err(ProviderError::Transport("not used".into()))
+            }
+            fn accepts_effort(&self) -> bool {
+                self.0.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let inner = Arc::new(Capable(AtomicBool::new(false)));
+        let shared = shared_provider(inner.clone());
+        assert!(
+            shared.accepts_effort(),
+            "the wrapper must report the inner wire's capability; the trait default `false` makes \
+             `capped_effort` answer `None` on every round and the per-step budget inert"
+        );
+        assert!(
+            inner.0.load(Ordering::SeqCst),
+            "the wrapper must ASK the inner provider rather than answer `true` itself"
+        );
+    }
+
+    /// A minimal real repository in a temp directory, driven through the real `git` binary.
+    fn git_repo(name: &str) -> PathBuf {
+        let repo = std::env::temp_dir().join(format!("jack-397-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        git(&["init", "--quiet"], &repo);
+        std::fs::write(repo.join("base.txt"), "base\n").expect("seed file");
+        git(&["add", "base.txt"], &repo);
+        git(&["commit", "--quiet", "-m", "seed"], &repo);
+        repo
+    }
+
+    /// Run `git args…` rooted at `cwd`, asserting success and returning trimmed stdout.
+    fn git(args: &[&str], cwd: &std::path::Path) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args([
+                "-c",
+                "user.email=jack@example.invalid",
+                "-c",
+                "user.name=jack",
+            ])
+            .args(args)
+            .output()
+            .expect("git binary on PATH");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #492: the scope widening is the repository's worktree family — every checkout
+    /// `git worktree list` names, primary and siblings — and it fails CLOSED outside a
+    /// repository, so a failed probe can never widen scope.
+    #[test]
+    fn worktree_family_is_the_repository_checkouts_and_fails_closed() {
+        let repo = git_repo("family");
+        let sibling =
+            std::env::temp_dir().join(format!("jack-492-family-sibling-{}", std::process::id()));
+        let plain =
+            std::env::temp_dir().join(format!("jack-492-family-plain-{}", std::process::id()));
+        for d in [&sibling, &plain] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        git(
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "family-b",
+                sibling.to_str().expect("utf-8 temp path"),
+            ],
+            &repo,
+        );
+        std::fs::create_dir_all(&plain).expect("plain dir");
+
+        let family = super::worktree_family(&repo);
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).expect("path exists");
+        assert!(
+            family.iter().any(|p| canon(p) == canon(&repo)),
+            "the primary checkout is in the family: {family:?}"
+        );
+        assert!(
+            family.iter().any(|p| canon(p) == canon(&sibling)),
+            "a sibling worktree is in the family: {family:?}"
+        );
+        assert!(
+            !family.iter().any(|p| canon(p) == canon(&plain)),
+            "a plain sibling directory is not a checkout: {family:?}"
+        );
+        assert_eq!(
+            family.len(),
+            2,
+            "one entry per checkout, deduplicated: {family:?}"
+        );
+
+        let nowhere =
+            std::env::temp_dir().join(format!("jack-492-family-norepo-{}", std::process::id()));
+        std::fs::create_dir_all(&nowhere).expect("non-repo dir");
+        assert!(
+            super::worktree_family(&nowhere).is_empty(),
+            "a non-repository fails closed rather than widening"
+        );
+
+        for d in [&repo, &sibling, &plain, &nowhere] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The interactive host's read scope as #492 seeds it: the workspace root plus the
+    /// repository's worktree family. The rows below use it so each one exercises the real
+    /// `Read` outcome, never the predicate in isolation.
+    fn read_scope_ctx(root: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace_root: root.to_path_buf(),
+            cwd: root.to_path_buf(),
+            call_id: "read-scope".into(),
+            allowed_roots: super::worktree_family(root),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    /// The refusal the read gate returns for an out-of-scope path (spec cli-surface §3). Both
+    /// halves are asserted: a message edit that drops the real remedy reds the row instead of
+    /// passing on a prefix.
+    fn assert_scope_refusal(outcome: &Outcome) {
+        let Outcome::Error { message } = outcome else {
+            panic!("an out-of-scope read must be refused: {outcome:?}");
+        };
+        assert!(
+            message.contains("is outside the session's workspace"),
+            "the refusal must name the scope rule: {message}"
+        );
+        assert!(
+            message.contains("--add-dir"),
+            "the refusal must state the real remedy: {message}"
+        );
+    }
+
+    /// #492 ALLOWED: a read reaches the session's own checkout AND any other checkout of the
+    /// same repository — including a sibling worktree this session never created. The scope is
+    /// supplied exactly as the interactive host supplies it (`worktree_family`), so a regression
+    /// in that derivation or in the gate reds this row.
+    #[tokio::test]
+    async fn read_reaches_every_checkout_of_this_repository() {
+        let repo = git_repo("read-family");
+        let sibling =
+            std::env::temp_dir().join(format!("jack-492-read-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sibling);
+        git(
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "read-family-b",
+                sibling.to_str().expect("utf-8 temp path"),
+            ],
+            &repo,
+        );
+        let own_file = repo.join("own.md");
+        let lane_file = sibling.join("lane.md");
+        std::fs::write(&own_file, "alpha\n").unwrap();
+        std::fs::write(&lane_file, "bravo\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        // `Read` reproduces the observed phantom line after a trailing newline (read.rs docs),
+        // so a one-line file reports a second, empty numbered line.
+        for (path, expected) in [(&own_file, "1\talpha\n2\t"), (&lane_file, "1\tbravo\n2\t")] {
+            match Read::new(new_ledger())
+                .call(json!({ "file_path": path.to_str().unwrap() }), &ctx)
+                .await
+            {
+                Outcome::Ok { content, .. } => {
+                    assert_eq!(content, expected, "read of {}", path.display());
+                }
+                other => panic!("{} must be readable: {other:?}", path.display()),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&sibling);
+    }
+
+    /// #492 REFUSED: a plain sibling directory that is NOT a checkout of the repository stays
+    /// refused, with the scope message. This is the discriminator between "this repository's
+    /// checkouts" and "anything beside the repository".
+    #[tokio::test]
+    async fn read_refuses_a_non_checkout_sibling_directory() {
+        let repo = git_repo("read-plain");
+        let plain =
+            std::env::temp_dir().join(format!("jack-492-read-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+        let secret = plain.join("secret.md");
+        std::fs::write(&secret, "not-a-checkout\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": secret.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    /// #492 REFUSED: a checkout of a DIFFERENT git repository stays refused — the family is
+    /// repo-bounded, so another repository's checkout is out of scope even though it IS a
+    /// checkout.
+    #[tokio::test]
+    async fn read_refuses_a_checkout_of_a_different_repository() {
+        let repo = git_repo("read-owner");
+        let other = git_repo("read-foreign");
+        let foreign = other.join("foreign.md");
+        std::fs::write(&foreign, "another-repository\n").unwrap();
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": foreign.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// #492 REFUSED: a path under `~` is not in scope — the home directory is neither the
+    /// workspace nor a checkout of this repository, and `--add-dir` is the documented remedy.
+    #[tokio::test]
+    async fn read_refuses_the_home_directory() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            panic!("HOME must be set for this row to exercise the `~` form");
+        };
+        let repo = git_repo("read-home");
+        let probe = home.join(format!(".jack-492-read-scope-{}", std::process::id()));
+        std::fs::write(&probe, "home\n").expect("write the ~ probe file");
+
+        let ctx = read_scope_ctx(&repo);
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": probe.to_str().unwrap() }), &ctx)
+            .await;
+        assert_scope_refusal(&out);
+
+        std::fs::remove_file(&probe).ok();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Build and run one `isolation: "worktree"` child of a session rooted at `repo`, asking it
+    /// (through its own tool runtime) to run `command`; return the checkout it was given, read
+    /// from the child's own `# Environment` trailer (P-22) — never assumed by the test.
+    async fn run_isolated_child(repo: &std::path::Path, command: &str) -> PathBuf {
+        let stub = Arc::new(bash_write_provider(command));
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: repo.to_path_buf(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents: Vec::new(),
+            // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+            skill_names: Vec::new(),
+            // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+            local_build_forbidden: false,
+            local_build_allow: None,
+            // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
+            verify_judge: None,
+            // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
+            reports: jack_core::NotificationChannel::new(),
+            // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "isolated edit".into(),
+            prompt: command.into(),
+            subagent_type: Some("general-purpose".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: Some(jack_core::Isolation::Worktree),
+            write_set: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: command.into(),
+            }],
+            is_meta: false,
+        }];
+        child.run(messages).await.expect("child run");
+        let requests = stub.requests();
+        let system = requests[0].system.clone().unwrap_or_default();
+        let cwd = system
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("- Primary working directory: "))
+            .expect("the child trailer names its working directory");
+        PathBuf::from(cwd)
+    }
+
+    /// #397 acceptance: **two parallel editing workers cannot change each other's branch or
+    /// working tree.** Both are spawned with `isolation: "worktree"` from ONE session rooted at a
+    /// real repository and each is asked to create a file and switch branch. Afterwards the
+    /// session's own checkout is untouched, and each child sees only its own file on its own
+    /// branch — the J2 collision, where both workers shared one checkout.
+    #[tokio::test]
+    async fn parallel_worktree_children_cannot_touch_each_others_checkout() {
+        let repo = git_repo("parallel");
+        let branch_before = git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo);
+        let head_before = git(&["rev-parse", "HEAD"], &repo);
+
+        let a = run_isolated_child(
+            &repo,
+            "touch only-a.txt && git checkout --quiet -b worker-a",
+        )
+        .await;
+        let b = run_isolated_child(
+            &repo,
+            "touch only-b.txt && git checkout --quiet -b worker-b",
+        )
+        .await;
+
+        // Each child got a checkout of its own, inside the repository's worktree area.
+        assert_ne!(
+            a,
+            b,
+            "two isolated children shared one worktree: {}",
+            a.display()
+        );
+        assert!(
+            a.starts_with(repo.join(".jack").join("worktrees")),
+            "the child checkout is not a worktree of the session repo: {}",
+            a.display()
+        );
+
+        // The session's own checkout never moved: same branch, same commit, no child's file.
+        assert_eq!(
+            git(&["rev-parse", "--abbrev-ref", "HEAD"], &repo),
+            branch_before
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"], &repo), head_before);
+        assert!(
+            !repo.join("only-a.txt").exists(),
+            "child A wrote into the session checkout"
+        );
+        assert!(
+            !repo.join("only-b.txt").exists(),
+            "child B wrote into the session checkout"
+        );
+
+        // …and neither child's branch or working tree is visible in the other's.
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &a), "worker-a");
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"], &b), "worker-b");
+        assert!(a.join("only-a.txt").exists());
+        assert!(b.join("only-b.txt").exists());
+        assert!(
+            !a.join("only-b.txt").exists(),
+            "child B's write leaked into child A's checkout"
+        );
+        assert!(
+            !b.join("only-a.txt").exists(),
+            "child A's write leaked into child B's checkout"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A worktree of `repo` on a branch of its own, plus the commit its HEAD is on.
+    fn worktree_with_commit(repo: &std::path::Path, agent_id: &str) -> (Worktree, String) {
+        let worktree = Worktree::create(repo, agent_id).expect("a repo can grow a worktree");
+        std::fs::write(worktree.path().join("work.txt"), "child work\n").expect("write");
+        git(&["add", "work.txt"], worktree.path());
+        git(&["commit", "--quiet", "-m", "child work"], worktree.path());
+        let head = git(&["rev-parse", "HEAD"], worktree.path());
+        (worktree, head)
+    }
+
+    /// #671 — **the defect**: a CLEAN checkout whose commits exist on no ref but its own used to
+    /// be removed with `--force` and its branch deleted, destroying the only reference to that
+    /// work. A clean tree is a necessary condition, never a sufficient one.
+    ///
+    /// The row asserts the three halves that make the loss real and the fix visible: the checkout
+    /// survives `Drop`, its branch survives, and the tip is still resolvable — and it asserts the
+    /// kept-line names the reason and the two commands that remove it. Without the "unmerged"
+    /// half this row would pass on the old code (the tree IS clean), which is why the commit and
+    /// the ref count are asserted rather than the directory alone.
+    #[test]
+    fn a_clean_checkout_whose_commits_are_nowhere_else_is_kept_and_named() {
+        let repo = git_repo("671-unmerged");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        let branch = worktree.branch().to_string();
+
+        let reason = worktree
+            .keep_reason()
+            .expect("a clean checkout on an unmerged branch must be kept");
+        assert!(
+            reason.contains("on no ref but its own"),
+            "the reason must name the actual defect (commits nowhere else): {reason}"
+        );
+        let line = worktree.keep_line(&reason);
+        for needle in [
+            "subagent worktree kept:",
+            &path.display().to_string(),
+            &branch,
+            "worktree remove",
+            "branch -D",
+        ] {
+            assert!(
+                line.contains(needle),
+                "the kept-line must name {needle:?}: {line}"
+            );
+        }
+
+        drop(worktree);
+        assert!(
+            path.is_dir(),
+            "the checkout was removed although its only commits live in it"
+        );
+        let refs = git(
+            &["for-each-ref", "--format=%(refname)", "--contains", &head],
+            &repo,
+        );
+        assert!(
+            refs.contains(&branch),
+            "the branch carrying the sole commits must survive: {refs:?}"
+        );
+        // `cat-file -e` asserts in `git()` itself: a missing object exits non-zero.
+        git(&["cat-file", "-e", &head], &repo);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — merged into the main ref: the commits exist elsewhere, so the checkout and its
+    /// branch may go. This is the positive half of the rule; without it "keep everything" would
+    /// pass the row above.
+    #[test]
+    fn a_clean_checkout_whose_commits_are_merged_is_removed_with_its_branch() {
+        let repo = git_repo("671-merged");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        let branch = worktree.branch().to_string();
+        // Fast-forward the primary checkout onto the child's commit: the merge that puts the work
+        // in main. A fast-forward needs no identity, and it is the shape a squash/ff merge leaves.
+        git(&["merge", "--quiet", "--ff-only", &branch], &repo);
+        assert_eq!(
+            git(&["rev-parse", "HEAD"], &repo),
+            head,
+            "main took the commit"
+        );
+        assert!(
+            worktree.keep_reason().is_none(),
+            "a merged checkout has no reason to keep: {:?}",
+            worktree.keep_reason()
+        );
+
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "a clean merged checkout must be removed from {}",
+            path.display()
+        );
+        assert!(
+            !git(&["branch", "--list", &branch], &repo).contains(&branch),
+            "the merged checkout's branch must be deleted with it"
+        );
+        // `cat-file -e` asserts in `git()` itself: the work still resolves after the branch that
+        // carried it was deleted, because the merging ref has it.
+        git(&["cat-file", "-e", &head], &repo);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — pushed: `refs/remotes/origin/<branch>` is exactly what a push leaves, so the work
+    /// exists outside this checkout even though nothing merged it. The row writes that ref
+    /// directly rather than standing up a remote, and says so.
+    #[test]
+    fn a_clean_checkout_whose_branch_is_pushed_is_removed() {
+        let repo = git_repo("671-pushed");
+        let (worktree, head) = worktree_with_commit(&repo, "subagent-0");
+        let path = worktree.path().to_path_buf();
+        // What `git push origin <branch>` creates on the pushing side.
+        git(
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{}", worktree.branch()),
+                &head,
+            ],
+            &repo,
+        );
+
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "a pushed checkout's work exists on the remote-tracking ref, so it may be removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — a dirty checkout is still kept, and now says WHY and how to remove it. The reason
+    /// is the assertion: the old wording named the checkout but not the cause, which is what left
+    /// an operator with a directory and no way to decide.
+    #[test]
+    fn a_dirty_checkout_is_kept_with_the_change_named() {
+        let repo = git_repo("671-dirty");
+        let worktree = Worktree::create(&repo, "subagent-0").expect("a repo can grow a worktree");
+        let path = worktree.path().to_path_buf();
+        std::fs::write(path.join("uncommitted.txt"), "not staged\n").expect("write");
+
+        let reason = worktree
+            .keep_reason()
+            .expect("an uncommitted change must keep the checkout");
+        assert!(
+            reason.contains("uncommitted changes") && reason.contains("uncommitted.txt"),
+            "the reason must name the change that keeps it: {reason}"
+        );
+        drop(worktree);
+        assert!(path.is_dir(), "a dirty checkout must not be removed");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// #671 — a checkout that made NO commits sits exactly where main is, so the reachability
+    /// probe finds it in another ref and the common case (a child that only read, or ended before
+    /// writing) is still removed. Without this row the "keep" rule could be satisfied by keeping
+    /// everything, which is the growth the issue exists to stop.
+    #[test]
+    fn a_clean_checkout_with_no_commits_of_its_own_is_removed() {
+        let repo = git_repo("671-idle");
+        let worktree = Worktree::create(&repo, "subagent-0").expect("a repo can grow a worktree");
+        let path = worktree.path().to_path_buf();
+        assert!(
+            worktree.keep_reason().is_none(),
+            "a checkout that committed nothing leaves nothing to lose: {:?}",
+            worktree.keep_reason()
+        );
+        drop(worktree);
+        assert!(
+            !path.exists(),
+            "an idle clean checkout must still be removed — keeping it is the leak #671 reports"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// call to its lead is deposited on the session's report channel as a mid-run `update` — the
+    /// relay the lead already drains. The `statusline-setup` control has an allowlist that never
+    /// names the tool: it is not advertised, and its call never reaches the channel. Without that
+    /// control the first assertion could pass on any surface that offers everything.
+    #[tokio::test]
+    async fn a_child_can_report_to_its_lead() {
+        async fn run(subagent_type: &str) -> (Vec<Request>, NotificationChannel) {
+            let stub = Arc::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: "m1".into(),
+                            name: Some("SendMessage".into()),
+                            arguments_json: json!({
+                                "to": "lead",
+                                "message": "opened MR !999"
+                            })
+                            .to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::TextDelta {
+                            text: "done".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]),
+            );
+            let provider: Arc<dyn Provider> = stub.clone();
+            let reports = NotificationChannel::new();
+            let factory = ChildFactory {
+                provider,
+                config: AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+                cwd: PathBuf::from("/work/project"),
+                engine: Arc::new(RulesEngine::allow_all()),
+                allowed_roots: Vec::new(),
+                trust: WorkspaceTrust::Trusted,
+                facts: facts(),
+                denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                dynmem: None,
+                plugin_agents: Vec::new(),
+                // #744: no skill catalog here, so the skill->agent redirect is unarmed.
+                skill_names: Vec::new(),
+                // #823: builds are allowed — the untuned-machine posture, so nothing changes.
+                local_build_forbidden: false,
+                local_build_allow: None,
+                verify_judge: None,
+                reports: reports.clone(),
+                monitor_sink: None,
+                write_set_violations: Arc::new(AtomicU32::new(0)),
+                api_ms: Arc::new(AtomicU64::new(0)),
+                children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+                // #622: no endpoint catalogue here, so the model check is inert.
+                models: tokio::sync::OnceCell::new(),
+            };
+            let spec = SubagentSpec {
+                description: "survey the parser".into(),
+                prompt: "survey it".into(),
+                subagent_type: Some(subagent_type.into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            let child = factory.build(&spec);
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: spec.prompt.clone(),
+                }],
+                is_meta: false,
+            }];
+            child.run(messages).await.expect("child run");
+            (stub.requests(), reports)
+        }
+
+        let (requests, reports) = run("general-purpose").await;
+        let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            advertised.contains(&"SendMessage"),
+            "a general-purpose child must be offered SendMessage, saw {advertised:?}"
+        );
+        let pending = reports.drain();
+        assert_eq!(pending.len(), 1, "one child message is one report");
+        assert_eq!(pending[0].report, "opened MR !999");
+        assert!(
+            !pending[0].terminal,
+            "a mid-run message is an update, not the spawn's ending"
+        );
+
+        let (requests, reports) = run("statusline-setup").await;
+        let advertised: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            !advertised.contains(&"SendMessage"),
+            "a type whose allowlist excludes SendMessage must not be offered it, saw {advertised:?}"
+        );
+        assert!(
+            reports.is_empty(),
+            "a refused child message must never reach the lead's channel"
+        );
+    }
+}

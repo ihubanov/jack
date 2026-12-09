@@ -1,0 +1,16 @@
+# jack-hooks — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically. Builds standalone until then.
+
+[package]
+name = "jack-hooks"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's hook bus seam: the observed hook config schema, event set, payload shapes, and a FAIL-OPEN command-hook runner (plan §5; spec docs/spec/hooks/hook-events.md)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

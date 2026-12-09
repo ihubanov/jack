@@ -1,0 +1,15 @@
+2026-11-22T10:00:00.000Z [DEBUG] [#1] jack-turn: start messages=1 pid=4242 session=s-a sink=/tmp/trial-a/debug.log
+2026-11-22T10:00:00.010Z [DEBUG] [#2] request final_user chars=42 user_blocks=1 messages=1 preview="fix the failing test"
+2026-11-22T10:00:02.010Z [DEBUG] [#3] model request status=200 attempt=1
+2026-11-22T10:00:02.020Z [DEBUG] [#4] tool-call name=Bash call_id=c1 outcome=ok duration_ms=1200 agent=main
+2026-11-22T10:00:03.220Z [DEBUG] [#5] tool-call name=Bash call_id=c2 outcome=error duration_ms=800 agent=main
+2026-11-22T10:00:03.230Z [DEBUG] [#6] request final_user chars=10 user_blocks=2 messages=3 preview="keep going"
+2026-11-22T10:00:04.230Z [DEBUG] [#7] model retry attempt 2/10 cause HTTP 504
+2026-11-22T10:00:06.230Z [DEBUG] [#8] model request status=200 attempt=2
+2026-11-22T10:00:06.240Z [DEBUG] [#9] tool-call name=Read call_id=c3 outcome=ok duration_ms=50 agent=main
+2026-11-22T10:00:06.250Z [DEBUG] [#10] stop-gate: axis=A decision=ok score=0.92 reason=pass
+2026-11-22T10:00:07.250Z [DEBUG] [#11] jack-turn: start messages=5 pid=4242 session=s-a sink=/tmp/trial-a/debug.log
+2026-11-22T10:00:07.260Z [DEBUG] [#12] request final_user chars=5 user_blocks=3 messages=5 preview="again"
+2026-11-22T10:00:09.260Z [DEBUG] [#13] model request status=200 attempt=1
+2026-11-22T10:00:09.270Z [DEBUG] [#14] tool-call name=Bash call_id=c4 outcome=error duration_ms=300 agent=main
+2026-11-22T10:00:09.280Z [DEBUG] [#15] stop-gate: axis=B decision=ok score=0.80 reason=pass
