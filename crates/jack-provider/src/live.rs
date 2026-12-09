@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn a_transport_error_carries_its_cause_chain() {
         let err = Layer(
-            "error sending request for url (http://gw:9510/v1/messages)",
+            "error sending request for url (http://gw:8080/v1/messages)",
             Some(Box::new(Layer(
                 "client error (SendRequest)",
                 Some(Box::new(Layer(
@@ -760,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             error_chain(&err),
-            "error sending request for url (http://gw:9510/v1/messages): client error \
+            "error sending request for url (http://gw:8080/v1/messages): client error \
              (SendRequest): connection closed before message completed"
         );
     }
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn the_pooled_connection_classifier_separates_a_dead_socket_from_a_bad_endpoint() {
         for dead in [
-            "error sending request for url (http://gw:9510/v1/messages): client error \
+            "error sending request for url (http://gw:8080/v1/messages): client error \
              (SendRequest): connection closed before message completed",
             "operation timed out",
             "connection reset by peer",

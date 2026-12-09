@@ -46,6 +46,24 @@ case "${1:-}" in
     echo "gateway 10.11.12.13" > "$out/leak.txt"
     run && { echo "SELF-TEST FAIL: an internal-class value stayed GREEN."; exit 1; }
     rm -f "$out/leak.txt"
+
+    # LEAKED-NAME class (#860): each pattern this scrub removed must RED a tree carrying it, so a
+    # re-introduction cannot pass unnoticed. Each plant carries ONLY its own pattern, so the arm
+    # proves that pattern and not a neighbour. `fdef` is planted in its PATH and OWNER shapes,
+    # never bare, because the bare word also occurs inside the P-vector "abcdbcdecdefdefg..." that
+    # deliberately STAYS — and that vector is asserted GREEN right after.
+    for plant in 'https://h:9510/v1' 'model org/x-NVFP4' 'model nvidia/x' \
+                 'install .claude-local' 'install .claude_local' 'session 3T-download' \
+                 'cwd /work/fdef' 'schedule owner fdef' 'fixture fdef-only'; do
+      echo "$plant" > "$out/name.txt"
+      run && { echo "SELF-TEST FAIL: a leaked-name plant stayed GREEN ($plant)."; exit 1; }
+    done
+    rm -f "$out/name.txt"
+    # The control: the surviving SHA vectors must NOT be reddened by the `fdef` branch.
+    printf 'h b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"\n' > "$out/sha.txt"
+    run || { echo "SELF-TEST FAIL: an SHA vector containing 'defdef' was flagged (over-broad fdef)."; exit 1; }
+    rm -f "$out/sha.txt"
+
     # Carry the scanner's `/home/u/` accepted-by-construction rule — BOTH directions:
     echo "home /home/u/.jack/x" > "$out/synth.txt"
     run || { echo "SELF-TEST FAIL: the /home/u synthetic placeholder was flagged (over-broad)."; exit 1; }
@@ -252,7 +270,7 @@ content_scan() {
   #: The CLASS — org-agnostic, NO literal internal value here (so the file could ship without
   #: leaking one). Same family as conformance/gates/ip-fixtures/scan.py: local absolute paths,
   #: RFC1918 literals, a generic internal-host prefix shape, a URL-encoded path separator.
-  local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+'
+  local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+|nvidia/|NVFP4|:9510|claude[-_]local|3T-download|/work/fdef|owner[ _]fdef|fdef[-_]'
 
   # CONTENT-SCAN exemptions (#201): files that hold a PATTERN by construction — a detector's own
   # regex, or its self-test fixture (which MUST contain a flagged string or it tests nothing). ONE

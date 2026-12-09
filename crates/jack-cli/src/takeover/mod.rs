@@ -2035,8 +2035,15 @@ mod tests {
     ///
     /// The transcripts live under a scratch home, never the operator's install: `find_session` is
     /// handed these roots explicitly (see its `others` parameter), so no test walks a real tree.
+    ///
+    /// There is only ONE default layout name now, so index 0 is that name and any other index gets
+    /// a suffixed directory: the cross-root tests need two DISTINCT roots, not two layouts.
     fn root_with_session(home: &Home, layout: usize, id: &str) -> source::SourceRoot {
-        let path = home.dir.join(ident::SOURCE_CONFIG_DIR_NAMES[layout]);
+        let name = match layout {
+            0 => ident::SOURCE_CONFIG_DIR_NAMES[0].to_owned(),
+            n => format!("{}-{n}", ident::SOURCE_CONFIG_DIR_NAMES[0]),
+        };
+        let path = home.dir.join(name);
         let slug = path.join("projects").join("-home-u-proj");
         std::fs::create_dir_all(&slug).expect("create the slug directory");
         std::fs::write(
@@ -2044,16 +2051,9 @@ mod tests {
             "{\"type\":\"user\",\"cwd\":\"/home/u/proj\",\"message\":{}}",
         )
         .expect("write a transcript");
-        // The index names the layout the same way `source::default_under` does, so the origin a
-        // test reports is the one that layout would really carry.
-        let origin = if layout == 0 {
-            source::DefaultLayout::Official
-        } else {
-            source::DefaultLayout::Renamed
-        };
         source::SourceRoot {
             path,
-            origin: source::RootOrigin::Default(origin),
+            origin: source::RootOrigin::Default(source::DefaultLayout::Official),
         }
     }
 

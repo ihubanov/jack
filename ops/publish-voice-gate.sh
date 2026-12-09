@@ -183,7 +183,7 @@ has_hits() {
 # workflow rewritten into a supplier-free sense), and SAGE's child env names changed UPSTREAM so no
 # external contract depends on the word. Until then `vendor` stays out, and the self-test keeps a
 # `vendor-neutral prose` GREEN control so a later lane cannot add it silently.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)|jetson|fdef-|hubanov|(^|[^[:alnum:]])kai([^[:alnum:]]|$)|gitlab[[:space:]._-]*runner|gitlab-ci\.yml:[0-9]|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)|kaiv2|demobaza|dreamteam|beast-sage'
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)|jetson|fdef-|hubanov|(^|[^[:alnum:]])kai([^[:alnum:]]|$)|gitlab[[:space:]._-]*runner|gitlab-ci\.yml:[0-9]|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)|kaiv2|demobaza|dreamteam|beast-sage|nvidia/|NVFP4|:9510|3T-download'
 
 # #588 — a file above this size is scanned for its FIRST match only (see the SCOPE note above).
 VOICE_MAX_BYTES=8388608
@@ -720,7 +720,11 @@ do_self_test() {
     'g.rs|// (`bin/` in squire, demobaza and thedotmack).|internal project name|demobaza' \
     'h.rs|// https://gitlab.example.com/dreamteam/jack/-/merge_requests/1150|the GitLab group|dreamteam' \
     'i.rs|pub const OBSERVED_PROVIDER: &str = "beast-sage";|the internal downstream name (wire VALUE)|beast-sage' \
-    'j.rs|        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");|the operator nick in a TEST FIXTURE|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)'
+    'j.rs|        assert_eq!(nick(Some("ivo"), Some("sniffski")), "ivo");|the operator nick in a TEST FIXTURE|(^|[^[:alnum:]_])ivo([^[:alnum:]_]|$)' \
+    'k.rs|// A request to https://h:9510/v1/messages was rejected.|the internal gateway port|:9510' \
+    'l.rs|        model: "a-vendor/Qwen3.8-Flash-Next-NVFP4".into(),|the vendor prefix|nvidia/' \
+    'm.rs|/// A quantization suffix, `-NVFP4`, which says nothing to a reader.|the quantization suffix|NVFP4' \
+    'n.rs|//! #805 review of the 3T-download session: one report stated it three ways.|the upstream session name|3T-download'
   do
     local f6="${t_case%%|*}"; local rest6="${t_case#*|}"
     t_line="${rest6%%|*}"; rest6="${rest6#*|}"
