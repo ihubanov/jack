@@ -1,0 +1,11 @@
+;; jack — the startup wordmark (#809). GENERATED; do not hand-edit — edit wordmark.gen.py.
+;; PROVENANCE: ORIGINAL art for Jack, chosen by the operator from live demos (#809 note 42656):
+;; the word "jack", DejaVu Sans Regular, braille 2-dot minimum stroke. No existing logo traced.
+;; Braille cells, 4 rows x 16 columns. The three renditions share this grid exactly.
+;; Per-row colour, top to bottom along the approved acid ramp, as LITERAL 256-colour indices.
+;; The asset is the PICTURE only: the -!- info rows are composed live at render time by
+;; irc::banner_info, and the load animation is overlaid by the renderer, so neither is here.
+ [38;5;226m⠰[0m[38;5;226m⠆[0m         [38;5;226m⣶[0m   
+ [38;5;154m⢸[0m[38;5;154m⡇[0m[38;5;154m⢈[0m[38;5;154m⣉[0m[38;5;154m⣙[0m[38;5;154m⡦[0m[38;5;154m⢀[0m[38;5;154m⡾[0m[38;5;154m⠉[0m[38;5;154m⠉[0m [38;5;154m⣿[0m[38;5;154m⡴[0m[38;5;154m⠋[0m 
+ [38;5;82m⢸[0m[38;5;82m⡇[0m[38;5;82m⢻[0m[38;5;82m⣥[0m[38;5;82m⡴[0m[38;5;82m⣏[0m[38;5;82m⠈[0m[38;5;82m⢷[0m[38;5;82m⣤[0m[38;5;82m⣤[0m [38;5;82m⣿[0m[38;5;82m⠙[0m[38;5;82m⢦[0m[38;5;82m⡀[0m
+[38;5;40m⠠[0m[38;5;40m⠞[0m[38;5;40m⠁[0m             

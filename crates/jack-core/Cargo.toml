@@ -1,0 +1,58 @@
+[package]
+name = "jack-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's agent core: the turn engine, stop conditions, and context assembly, driven through the Provider seam."
+
+[dependencies]
+jack-provider.workspace = true
+# The config-home rule (`JACK_CONFIG_DIR` else `$HOME/.jack`) is owned by jack-config; the session
+# store resolves its home through it rather than duplicating it (#153: one definition, not two).
+jack-config = { path = "../jack-config" }
+# The token estimator (spec §15.6) is the RULER the dynmem fold measures history with; jack-core
+# wires it but does not re-implement counting (#220 slice 2).
+jack-context = { path = "../jack-context" }
+# The fold core (#220). `provider-msg` is enabled as a REAL dependency feature (not dev-only) so
+# the concrete `impl HistoryItem for jack_provider::Message` is available to the live request path
+# in `agent.rs` — the fold in `request_messages` runs over the real `Message` type.
+jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
+# The hook bus seam (#174 / umbrella #256). `jack-hooks` depends only on serde, so this direction
+# is acyclic; before it, no lifecycle event could fire from a running binary.
+jack-hooks = { path = "../jack-hooks" }
+# The persisted task graph (#610, RFC #609 §2): !1597 moved the format out of core into this
+# dep-light crate so jack-tools and jack-core name the SAME types. Stage 2's planner split reads
+# the frontier and the evidence count off it.
+jack-graph = { path = "../jack-graph" }
+# #764 item 5: the poll-loop nudge. `jack-perm` is a LEAF (async-trait/serde/serde_json and
+# nothing of ours), so this edge is acyclic, and the nudge can ask the SAME `refused_rule`
+# matcher the permission floor uses instead of growing a second one that would drift from it.
+jack-perm = { path = "../jack-perm" }
+async-trait.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+# Session ids are UUIDs (spec §6 requires UUID validation); v4 generation without a runtime.
+# Version is pinned in the workspace root to the 1.87-safe upper bound (#80).
+uuid.workspace = true
+
+# #465: team files are shared across several Jack processes, so a read-modify-write must hold a
+# CROSS-PROCESS lock. `flock(2)` has no std wrapper at the declared 1.86 floor, and `libc` is
+# already in the workspace graph (jack-peer, jack-tools, jack-cli), so reusing it adds no new
+# tree. Target-scoped: the non-Unix build keeps its process-local fallback and needs no libc.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# The live HTTP transport for the active-thread tier's judge (#221): enables jack-dynmem's
+# `live-transport`, the real judge client. OFF by default so the fleet's rustc-1.87 default build
+# stays green (reqwest's tree needs ≥1.88); jack-cli forwards its own `live-transport` feature here
+# for a release/CI build. Without it the judge is the fail-open floor — the tier is a quiet no-op.
+live-transport = ["jack-dynmem/live-transport"]
+
+[dev-dependencies]
+# Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
+# #480: one test parks a StopWorker mid-flight while the lead is stopped, so it needs a second
+# worker thread; the default current-thread runtime would deadlock on the blocked stopper.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

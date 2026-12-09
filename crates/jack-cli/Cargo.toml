@@ -1,0 +1,123 @@
+[package]
+name = "jack-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's command-line entry point: argument parsing and wiring into jack-core."
+
+[[bin]]
+name = "jack"
+path = "src/main.rs"
+
+[features]
+default = []
+# The live HTTP transport: a real `jack -p` turn against JACK_BASE_URL. Off by default
+# so the fleet's rustc-1.87 default build stays green (reqwest's tree needs ≥1.88); a
+# release/CI build enables it. `--no-stream` (Request::stream = false) remains the escape.
+live-transport = [
+    "jack-provider/live-transport",
+    # The active-thread tier's judge reaches the wire only when the dynmem live transport is on
+    # (#221); off by default with everything else here so the rustc-1.87 build stays green.
+    "jack-core/live-transport",
+    "dep:jack-mcp",
+    "jack-mcp/remote-transport",
+]
+# The interactive (no-`-p`) launch (#81): construct jack-tui's ratatui `TuiUi` and drive the
+# agent loop through it. Pulls the terminal stack (ratatui/crossterm) behind the same gate as
+# `jack-tui/tui`; implies `live-transport` because a session needs a provider to talk to.
+tui = ["jack-tui/tui", "dep:crossterm", "live-transport"]
+
+[dependencies]
+jack-config.workspace = true
+jack-core.workspace = true
+# #201 + #305, ONE entry: a duplicate key in this table is a hard manifest error.
+# #201: the read side's decisions tier. `RecallDeps` is jack-dynmem's trait, so the SAGE adapter
+# in this crate must implement exactly that type. Same feature set as jack-core's own dependency
+# so cargo unifies a single build of the crate.
+# #305: also the judge transport for the §7 deferred-tool gate. Its `live-transport` feature is
+# forwarded through jack-core's, so this edge adds no build variant: without the feature the
+# transport is the documented fail-open floor.
+jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
+jack-provider.workspace = true
+# The on-disk task board (`<config-home>/tasks`, #175) behind the hidden `--dump-tasks` surface.
+# A path dep like jack-sage: the crate joins the workspace via the `crates/*` glob, so the root
+# manifest needs no edit (and touching it would flip the m8 release-surface staleness gate).
+jack-tasks = { path = "../jack-tasks" }
+# #610 Stage 1: the persisted task graph. The launchers build the `Journal` a session's task state
+# lives in (`SessionStore::graph_path`) and hand it to `ToolSet::register_with_journal`, so the
+# write surface is wired here and jack-core never needs the type (no cycle: jack-graph depends on
+# nothing but serde_json). Path dep, like jack-tasks — the crate joins via the `crates/*` glob.
+jack-graph = { path = "../jack-graph" }
+jack-tools.workspace = true
+# The payload budget (#546): the composer expands a bracketed paste into the request, so the
+# expansion site is where an over-budget blob must be spilled and marked. The number and the
+# marker text live in jack-context (one definition), so this crate reads them rather than
+# restating them. Dep-light leaf (jack-provider + serde_json).
+jack-context = { path = "../jack-context" }
+jack-perm.workspace = true
+# Jack's compiled-in **bundled** skills (#176): `--dump-skills` accounts the `bundled` layer.
+jack-skills.workspace = true
+# The peer transport (#85): a held session binds its unix-socket inbox and publishes the
+# `sessions/<pid>.json` registry entry (the M6 gate, #82). Dep-light (serde only), so it is an
+# unconditional dependency — the gate's `--features live-transport` build needs no extra flag.
+jack-peer.workspace = true
+# The `Ui` seam + renderer: the interactive path constructs `TuiUi` (behind `tui`).
+jack-tui.workspace = true
+# The SAGE client seam (#93), wired into the CLI as the observed `remember_fact` record
+# tool and the recall surface (#103). Dep-light (serde/thiserror/jack-hooks), so it needs no
+# feature gate and stays on the fleet's rustc-1.87 default build.
+jack-sage = { path = "../jack-sage" }
+# The pane registration envelope (#178): `jack herdr register` advertises this pane's merged
+# scheme-A/scheme-B tokens. Dep-light (serde only), so unconditional like jack-peer/jack-tasks:
+# the default rustc-1.87 build needs no extra feature flag.
+jack-herdr = { path = "../jack-herdr" }
+# The hook-event set (#314): the generated self-map reads the event names from the one place
+# they are declared, never a hand-copied list. Dep-light (serde/serde_json), so unconditional.
+jack-hooks = { path = "../jack-hooks" }
+# The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
+jack-mcp = { workspace = true, optional = true }
+# Terminal key input for the interactive runner, behind `tui`.
+crossterm = { workspace = true, optional = true }
+# Unix signal/handle access. The `tui` build restores the terminal's line settings on the signal
+# path (#132) with `tcsetattr`. UNCONDITIONAL since #218: `sage_node`'s teardown sends SIGTERM/
+# SIGKILL to the node it started, and that path must exist on the default (no-`tui`) build too —
+# the `-p` turn and the `--invoke-tool`/`--dump-*` surfaces attach a node there as well.
+libc = "0.2"
+clap.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+# #561: the sampling host drives a provider `EventStream` to its end with a no-op waker. The
+# decoders answer `Poll::Ready` from an already-open reader, so the trait must be in scope but no
+# executor is involved — and `block_on` is forbidden here (the MCP transport owns its own runtime
+# by design, #392, and nesting one inside it would panic). Same pin jack-provider itself uses.
+futures-core.workspace = true
+# The takeover merge's live resolver drives a provider `EventStream` to its end inside its own
+# current-thread runtime (`takeover/merge.rs`), which needs `StreamExt::next`. jack-provider uses
+# the same qualified trait for exactly this.
+futures-util.workspace = true
+# `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
+# the observed exit behavior (the M6 gate teardown asserts the socket is gone).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+
+# Windows process management (#365): `/proc` has no Windows equivalent, so node liveness is
+# `OpenProcess` + `GetExitCodeProcess`, the recycled-pid discriminator is `GetProcessTimes`, and a
+# stop is `TerminateProcess`. Console Ctrl+C/Break/Close arrive through `SetConsoleCtrlHandler`.
+# Target-scoped: none of this is compiled on unix.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# #691: the throwaway TLS identity the remote-node tests handshake against. Its own crate, as a
+# DEV-dependency ONLY: `cargo build` never resolves a dev-dep, so no release can carry it. It is
+# not a feature of `jack-sage` because release builds use `--all-features`, which turns such a
+# feature ON in every shipped artifact.
+jack-sage-testkit = { path = "../jack-sage-testkit" }
+# The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe
+# takes a different code path and would prove nothing about what the operator sees. Test-only.
+libc = "0.2"

@@ -1,0 +1,1739 @@
+//! #612 Stage 3 (RFC #609 §8) — N workers over one persisted graph.
+//!
+//! Stage 1 made the claim a **compare-and-swap** rather than a mutex: `claim` is an exclusive
+//! create, so the kernel decides which worker wins a row and no lock manager, daemon or extra
+//! dependency is needed. That is what makes N workers possible with no redesign, and this module is
+//! the loop that turns it on. §8 states the constraint the loop has to keep: the graph is the
+//! single universal substrate, so there is no second "mode" behind a flag — one worker and many
+//! workers run the *same* code, and one worker is simply that loop with nothing to contend with.
+//!
+//! ## Why no worker ever retries a claim
+//!
+//! A lost CAS is ordinary, not an error: every worker but one is told `AlreadyClaimed` on each row
+//! it attempts, and the loop moves on. A retry loop here would be worse than wasteful — it would
+//! turn a fair race into a spin, and (the reason it is avoided outright) it would let a broken CAS
+//! hide, because two workers "retrying" would each eventually win and the second execution would
+//! read as ordinary scheduling instead of as a defect. One attempt per row per worker, so the
+//! attempt arithmetic is itself the evidence that the store decided who ran.
+//!
+//! ## Why the store clock is injected
+//!
+//! `claims.rs` never reads a system clock: expiry is decided by the `now_ms` the caller passes, so
+//! a worker whose clock runs fast cannot expire a live peer's lease. The same discipline continues
+//! here — [`Pace`] is the *only* place this module asks what time it is, and a test hands in a
+//! virtual clock so the heartbeat and the expiry boundary are exercised at exact millisecond
+//! resolution with no `sleep` deciding the verdict.
+//!
+//! ## The lease that is lost mid-execution
+//!
+//! A lease can be swept while its holder is still working: the holder stops heartbeating (a
+//! stalled thread, a slow tool) and [`Claims::sweep`] reclaims the row for someone else. Detecting
+//! that is possible — the next heartbeat is refused with `NotHolder` — but *undoing* the work is
+//! not: an execution is an opaque closure, and there is no cancellation in safe Rust. So this
+//! module takes the only honest option: on the first refused heartbeat it stops renewing, throws
+//! the result away rather than recording it, and reports the row as [`Outcome::Lost`]. It never
+//! writes the row's new state — that would overwrite the new holder's record, which is exactly the
+//! double execution the whole design exists to prevent.
+//!
+//! ## The §9 measurement
+//!
+//! §9 compares the engine at N > 1 workers against one worker on **steps / tokens / cost per
+//! task**, and that comparison is worth nothing unless both sides are the same instrument. So
+//! nothing here asks how many workers it has: the executor returns what one subtask spent, and
+//! [`Pool::run`] sums those rows wherever the workers produced them. The single-worker figure is
+//! therefore the *same* arithmetic over a one-thread pool rather than a second path that could
+//! drift from it, and a report whose per-task rows do not add up to its own totals is a defect the
+//! caller can see instead of one it has to trust.
+//!
+//! Steps and tokens are what the executor reports, because only it sees the model calls. Cost is
+//! carried the same way and is never derived here: this tree has no pricing table (the same gap
+//! `jack-tui`'s `total_cost_usd` records), so a price computed from tokens would be a fabrication
+//! in a cost column rather than a measurement of one.
+//!
+//! ## Resuming an interrupted run
+//!
+//! A killed pool leaves two things behind. In the claim directory, one file per subtask that was
+//! in flight, carrying its holder's token, pid and expiry. In the journal, a `running` record for
+//! every row a worker won and a `done`/`open`/`exhausted` record for every row it finished — so
+//! the rows carrying a `running` record and nothing after it are exactly the work the kill cut
+//! short.
+//!
+//! A resumed run sweeps once, on the store clock, before any worker starts, and the two cases part
+//! there. A lease that has **expired** belongs to a worker that is gone: the sweep drops the file
+//! and the row is recorded `open`, so a worker in this run claims it and executes it — once, under
+//! a new token. A lease that has **not** expired may still belong to a live worker in another
+//! process: the sweep leaves it, every worker here is refused `AlreadyClaimed` and moves on, and
+//! the row is not executed a second time. Either way the row ends the resume with exactly one
+//! holder — reclaimed by this run, or still held by the run that owns it.
+//!
+//! What this loop deliberately does not do is decide *which* rows to offer a resumed run. The
+//! planner replays the journal, drops what is already `done`, and passes the rest; a completed row
+//! leaves no claim file, so the CAS would hand it out again quite happily. That filter is the
+//! planner's, exactly as choosing the rows in the first place is.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::claims::{
+    retry_state_for, ClaimError, Claims, Failure, Lease, DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_MS,
+};
+use crate::{GraphError, GraphEvent, Journal, NodeState};
+
+/// The size a pool gets when nothing asks for more: one worker.
+///
+/// One, and the default is load-bearing rather than a placeholder: at one worker there is nothing
+/// to contend with, so the loop behaves exactly as today's single-worker path and asking for more
+/// is the only thing that changes it.
+///
+/// Since #609 there is **no on/off switch behind this**. Whether the graph pilot runs is decided
+/// once in `jack-core`'s `planner::GraphSwitch` (from `JACK_GRAPH`); this constant is only the size
+/// a pool gets when nothing asks for more. A pool constructed directly may set any size up to
+/// [`MAX_WORKERS`] with [`Pool::with_workers`]; a pool the frontier drives is sized per round by
+/// `jack-core`'s `graph_workers::planned_width`, capped by [`max_width_from_env`].
+pub const DEFAULT_WORKERS: usize = 1;
+
+/// The **hard ceiling** on a pool this tree will ever stand up (#609): eight.
+///
+/// A pool larger than this on a single machine spends the host before anyone notices, and the
+/// measured work does not reward it — the width that matters is "how many subtasks are genuinely
+/// independent", which is a small number on any real plan. So the cap is both the default and the
+/// ceiling: `JACK_GRAPH_MAX_WORKERS` may lower it and may never raise it. Clamped rather than
+/// rejected, so a typo falls back to the default instead of taking the session down.
+pub const MAX_WORKERS: usize = 8;
+
+/// The default cap on a pool's width (#609): [`MAX_WORKERS`].
+pub const DEFAULT_MAX_WORKERS: usize = MAX_WORKERS;
+
+/// Read the cap on a pool's **width** from `JACK_GRAPH_MAX_WORKERS`, clamped to `1..=MAX_WORKERS`.
+///
+/// This is a **cap, not a size** (#609). The pool size is computed per frontier from how many
+/// ready subtasks are mutually independent (see `jack-core`'s `graph_workers::planned_width`); this
+/// setting can only lower the ceiling that computation is bounded by. It is the one knob an
+/// operator has for "run fewer workers", and there is no way to ask for more than
+/// [`MAX_WORKERS`].
+///
+/// It replaces the pre-#609 `JACK_GRAPH_WORKERS` **size** parse, which is gone: a fixed size is a
+/// preference the frontier cannot honour, so it is no longer a product knob. That name survives
+/// only as the graph pilot's deprecated off-alias in `jack-core`'s `planner::GraphSwitch`, where it
+/// can turn the pilot OFF and nothing else.
+///
+/// Read the way this tree's other knobs are read — trim, parse, default, clamp.
+#[must_use]
+pub fn max_width_from_env() -> usize {
+    max_width_from(std::env::var("JACK_GRAPH_MAX_WORKERS").ok().as_deref())
+}
+
+/// The parse behind [`max_width_from_env`], split out so it is testable without touching the
+/// process environment (which every test in the binary shares).
+#[must_use]
+pub fn max_width_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_WORKERS)
+        .min(MAX_WORKERS)
+}
+
+/// Where this module gets the time and how it waits.
+///
+/// The two are one trait because they are one question: a heartbeat paced by a clock that is not
+/// the clock deciding expiry would renew a lease on a different timeline than the sweep reads it
+/// on. Keeping them together lets a test advance both at once.
+pub trait Pace: Sync {
+    /// The store's current time, in milliseconds.
+    fn now_ms(&self) -> u64;
+
+    /// Wait approximately `ms` milliseconds.
+    fn wait(&self, ms: u64);
+
+    /// Wait out one cadence, and report whether the subtask finished before the cadence did.
+    ///
+    /// This is separate from [`Self::wait`] for the one reason #666 measured: a worker that has
+    /// finished its subtask must not keep the row open for the rest of a cadence. A bare `wait`
+    /// meant the heartbeat loop slept a whole [`DEFAULT_HEARTBEAT_MS`] after the executor had
+    /// already returned, so every graph subtask cost up to 15 s of dead time and a turn running
+    /// several subtasks paid it once each.
+    ///
+    /// The default is the honest one for a clock that cannot be interrupted: look at `finished`
+    /// first, then pay the wait in full. A virtual clock inherits exactly that, so its cadence
+    /// arithmetic and its wait count still describe one beat per call and the lease tests keep
+    /// their meaning without being rewritten around the new seam. [`RealTime`] overrides it with a
+    /// wait that returns the moment the executor finishes.
+    fn wait_for(&self, ms: u64, finished: &Finished) -> bool {
+        if finished.is_done() {
+            return true;
+        }
+        self.wait(ms);
+        finished.is_done()
+    }
+}
+
+/// The one piece of state the executor and the heartbeat share: whether the subtask has finished.
+///
+/// A condvar rather than a flag the heartbeat polls (#666). The heartbeat asks exactly one question
+/// of this value — may I stop sleeping early — and a condvar answers it the instant the executor
+/// marks the work done, instead of on the next tick of a poll interval. It also keeps the module's
+/// contract intact: the mutex is taken to read or set one `bool` and is never held across the work.
+pub struct Finished {
+    done: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl Finished {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            woke: Condvar::new(),
+        }
+    }
+
+    /// Mark the subtask finished and wake any heartbeat waiting on it. Idempotent.
+    ///
+    /// Called from a drop guard, so it runs on the panic path too; marking twice would only wake
+    /// the same waiter for a second look at a value that has not changed.
+    fn mark(&self) {
+        *self.done.lock().expect("finished lock") = true;
+        self.woke.notify_all();
+    }
+
+    /// Whether the subtask has finished.
+    ///
+    /// Public because [`Pace::wait_for`] is: a clock implemented outside this crate receives a
+    /// `&Finished` and must be able to ask it something, or the trait could not be implemented at
+    /// all outside `jack-graph`.
+    pub fn is_done(&self) -> bool {
+        *self.done.lock().expect("finished lock")
+    }
+
+    /// Sleep up to `timeout`, returning `true` early if the subtask finishes meanwhile.
+    ///
+    /// `wait_timeout_while` is the whole point: it cannot miss the wake-up, because the predicate
+    /// is re-checked against the locked value both before sleeping and after waking. A bare
+    /// `notify` racing ahead of the wait would leave this thread asleep for the full cadence, which
+    /// is the #666 defect in miniature.
+    pub fn wait_until(&self, timeout: Duration) -> bool {
+        let guard = self.done.lock().expect("finished lock");
+        // Bound in its own statement so the chain below is one link long: rustfmt has no decision
+        // to make about it, and the line stays well inside the width on its own.
+        let waited = self.woke.wait_timeout_while(guard, timeout, |done| !*done);
+        let (guard, _) = waited.expect("finished lock");
+        *guard
+    }
+}
+
+/// The real clock, for a real session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealTime;
+
+impl Pace for RealTime {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn wait(&self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// Sleep the cadence, waking the moment the subtask finishes.
+    ///
+    /// This is the #666 fix in one line: the worker that returns in milliseconds no longer makes
+    /// the pool wait out the remaining fourteen seconds of a cadence it has no use for.
+    fn wait_for(&self, ms: u64, finished: &Finished) -> bool {
+        finished.wait_until(Duration::from_millis(ms))
+    }
+}
+
+static REAL_TIME: RealTime = RealTime;
+
+/// What one subtask's execution used — §9's per-task row, in the units the executor can actually
+/// observe.
+///
+/// Returned by the executor rather than counted by the pool: only the closure sees the model calls
+/// whose steps and tokens these are, and a pool that estimated them would be reporting its own
+/// guess in a measurement column. `cost_micros` is carried, never computed — a price derived from
+/// tokens would be fabricated, because this tree ships no pricing table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+    /// Model calls the subtask took.
+    pub steps: u64,
+    /// Prompt tokens across those calls.
+    pub input_tokens: u64,
+    /// Completion tokens across those calls.
+    pub output_tokens: u64,
+    /// What the executor was charged, in millionths of a currency unit — so the column stays
+    /// integer arithmetic like the token counts beside it.
+    pub cost_micros: u64,
+    /// Wall time the subtask took, in milliseconds.
+    ///
+    /// #612 §9 asks for tokens **and** wall time per row, and only the second half is reachable
+    /// from every executor: a sub-agent dispatch returns a `ToolOutput`, which carries no usage,
+    /// so an executor built on it can report time but not tokens. A field the caller always fills
+    /// is worth more than an honest `0`, and this one makes the §9 duration column real today.
+    pub wall_ms: u64,
+}
+
+impl Spent {
+    /// Add another row's usage, saturating so a pathological provider cannot wrap the total.
+    fn add(&mut self, other: Self) {
+        self.steps = self.steps.saturating_add(other.steps);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.wall_ms = self.wall_ms.saturating_add(other.wall_ms);
+    }
+}
+
+/// How one subtask ended, so a caller can account for every row it offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The execution succeeded and the claim was retired.
+    Done,
+    /// A transient failure: the subtask is back to `Open` and may be handed out again.
+    Retried,
+    /// A hard failure: the subtask is `Exhausted` and must not be handed out again.
+    Exhausted,
+    /// The lease was swept mid-execution, so the result was discarded rather than recorded.
+    Lost,
+}
+
+/// One subtask's line in a [`RunReport`]: how it ended and what it spent getting there.
+///
+/// A `Lost` row's usage is still recorded. The work really did happen — the pool just may not
+/// claim it — and dropping the number would make a pool that loses leases look cheaper than one
+/// that does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskReport {
+    /// The subtask.
+    pub id: String,
+    /// How it ended, or `None` when another worker held it and this run never executed it.
+    pub outcome: Option<Outcome>,
+    /// What its execution used; zero for a row this run did not execute.
+    pub spent: Spent,
+}
+
+/// Everything one run did.
+///
+/// A tally rather than a log: a caller explaining a run can add these up and see that every row it
+/// offered was accounted for. `tasks` is the per-row detail behind the totals — §9's measurement
+/// is read from those rows, so the same run yields the N>1 and the single-worker figures with no
+/// second code path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunReport {
+    /// Rows this run's workers won.
+    pub claimed: usize,
+    /// Rows that finished successfully.
+    pub done: usize,
+    /// Rows returned to `Open` after a transient failure.
+    pub retried: usize,
+    /// Rows moved to `Exhausted` after a hard failure.
+    pub exhausted: usize,
+    /// Attempts refused because someone else held the row.
+    pub already_claimed: usize,
+    /// Rows whose lease was reclaimed while they were executing.
+    pub lost: usize,
+    /// Expired leases reclaimed by the sweep before any worker claimed.
+    pub swept: usize,
+    /// The **widest number of subtasks this run executed at the same instant** — measured, never
+    /// the requested worker count (#609).
+    ///
+    /// This is deliberately not `workers`: a pool can be asked for eight and still run one at a
+    /// time because only one row was ready, or because every execution failed fast. Reporting the
+    /// request would make a linear run look parallel. So each execution brackets itself with an
+    /// in-flight counter, and the peak of that counter is what lands here.
+    ///
+    /// `1` is the single-executor path; `0` means nothing ran. On a linear plan this is `1` in
+    /// every trial, which is the invariant the #609 A/B predicts.
+    pub max_width_used: usize,
+    /// Every subtask this run was offered, one row each, sorted by id — including the ones it
+    /// never executed, so a caller can see a refusal as a row rather than as a missing one.
+    pub tasks: Vec<TaskReport>,
+    /// Why each failed row failed, as `(subtask id, the executor's own words)` (#723 a).
+    ///
+    /// The tally says *that* a row ended `Exhausted`; this says **why**, which is what the issue
+    /// asks the parent to see ("failed, reason: read budget"). It cannot ride [`Spent`] — that is a
+    /// cost, not a cause — and it must not be written as an `Observation`, which is the opposite
+    /// defect: a successor deriving findings from a task that produced none.
+    pub reasons: Vec<(String, String)>,
+    /// Ready subtasks still open when this call returned (#723 d).
+    ///
+    /// A frontier can need more than one round, and the caller runs the pool once per turn, so a
+    /// non-zero value here is the exact number the parent is still **waiting on** — the fact that
+    /// lets a renderer say "parent waiting on N subtasks" instead of showing the parent as if it
+    /// were doing the work. It is read from the graph after the last round rather than assumed, so
+    /// a row another writer holds is counted like any other open one.
+    pub pending: usize,
+}
+
+impl RunReport {
+    /// What the run's executions used in total — the sum of [`Self::tasks`].
+    ///
+    /// Summed from the rows rather than accumulated beside them: a separate running total is a
+    /// second place for the same number to live, and the two could disagree.
+    #[must_use]
+    pub fn spent(&self) -> Spent {
+        let mut total = Spent::default();
+        for task in &self.tasks {
+            total.add(task.spent);
+        }
+        total
+    }
+}
+
+/// A run stopped for a reason outside the two retry classes — a store failure, not a task failure.
+#[derive(Debug)]
+pub enum PoolError {
+    /// The claim store failed while claiming, heartbeating or releasing.
+    Claim(ClaimError),
+    /// The journal could not record a state transition.
+    Journal(GraphError),
+}
+
+impl std::fmt::Display for PoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Claim(err) => write!(f, "claim store: {err}"),
+            Self::Journal(err) => write!(f, "graph journal: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {}
+
+impl From<ClaimError> for PoolError {
+    fn from(err: ClaimError) -> Self {
+        Self::Claim(err)
+    }
+}
+
+impl From<GraphError> for PoolError {
+    fn from(err: GraphError) -> Self {
+        Self::Journal(err)
+    }
+}
+
+/// One worker's share of a run: what it tallied, which rows it executed, and the leases it still
+/// holds when its pass over the board ends.
+struct WorkerOutcome {
+    tally: RunReport,
+    tasks: Vec<TaskReport>,
+    held: Vec<(String, Lease)>,
+}
+
+/// The N-worker run loop over one persisted graph.
+///
+/// Construct it, adjust a knob if the defaults are wrong, and call [`Self::run`] with the subtasks
+/// to work and the closure that performs one. Claiming, executing, heartbeating and retiring are
+/// all here; choosing *which* subtasks are worth handing out is the planner's job, not this loop's.
+pub struct Pool<'a> {
+    claims: &'a Claims,
+    journal: &'a Journal,
+    workers: usize,
+    lease_ms: u64,
+    heartbeat_ms: u64,
+    pace: &'a dyn Pace,
+}
+
+impl<'a> Pool<'a> {
+    /// A pool at this tree's defaults: [`DEFAULT_WORKERS`] worker, a 90 s lease refreshed every
+    /// 15 s, and the real clock.
+    ///
+    /// Deliberately **one**, not `max_width_from_env()`: a pool constructed directly has no
+    /// frontier to size it, and defaulting to the cap here would make every caller that forgot to
+    /// choose a width stand up eight threads. A caller that knows its width — the only production
+    /// one, `jack-core`'s `run_ready` — calls [`Self::with_workers`] with the frontier's answer.
+    #[must_use]
+    pub fn new(claims: &'a Claims, journal: &'a Journal) -> Self {
+        Self {
+            claims,
+            journal,
+            workers: DEFAULT_WORKERS,
+            lease_ms: DEFAULT_LEASE_MS,
+            heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+            pace: &REAL_TIME,
+        }
+    }
+
+    /// Run this many workers. Zero is not a pool, so it is treated as one, and the width is
+    /// clamped to [`MAX_WORKERS`] — the hard ceiling holds even for a caller that asks for more.
+    #[must_use]
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.clamp(1, MAX_WORKERS);
+        self
+    }
+
+    /// Use this lease length and heartbeat cadence.
+    #[must_use]
+    pub fn with_lease(mut self, lease_ms: u64, heartbeat_ms: u64) -> Self {
+        // A cadence at or past the lease length would renew only after the lease had already
+        // expired — a worker that loses its own row — so keep the cadence inside the lease.
+        self.lease_ms = lease_ms.max(1);
+        self.heartbeat_ms = heartbeat_ms.clamp(1, self.lease_ms);
+        self
+    }
+
+    /// Decide time and pacing elsewhere — a virtual clock in a test.
+    #[must_use]
+    pub fn with_pace(mut self, pace: &'a dyn Pace) -> Self {
+        self.pace = pace;
+        self
+    }
+
+    /// Work `subtasks` with this pool, calling `execute` for each row a worker wins.
+    ///
+    /// Each worker attempts every candidate once; the CAS decides the split, so workers never
+    /// coordinate and never need to agree on a partition. A transient failure is *not* retried
+    /// inside this run — it goes back to `Open` for a later round, which is what keeps a run
+    /// bounded.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] when the store or the journal fails. A failing *subtask* is not an error
+    /// here; it is an [`Outcome`], tallied in the report.
+    pub fn run<F>(&self, subtasks: &[String], execute: F) -> Result<RunReport, PoolError>
+    where
+        F: Fn(&str) -> Result<Spent, Failure> + Sync,
+    {
+        // ONE sweep, before any worker starts. Not one per worker: `sweep` lists the directory and
+        // then removes what is expired, so two concurrent sweeps can both list one file and the
+        // loser's `remove_file` fails — a concurrent run would report a store fault for what is
+        // just two workers seeing the same dead lease. One sweep also makes "expired leases are
+        // reclaimed before anything is claimed" true by construction rather than by timing.
+        let swept = self.claims.sweep(self.pace.now_ms())?;
+        // The sweep decides *which* leases are dead; the journal records it, so a resumed session
+        // replays a reclaimed row back to `Open` rather than to a claim nobody holds.
+        for id in &swept {
+            self.record_state(id, NodeState::Open)?;
+        }
+
+        // The journal is one append-only file, and `append` writes a line, flushes and syncs.
+        // Serialising the appends is what keeps two workers' records from landing inside each
+        // other. The lock is held for that one write and never across an execution.
+        let writes = Mutex::new(());
+
+        let mut total = RunReport {
+            swept: swept.len(),
+            ..RunReport::default()
+        };
+
+        // #609: how many subtasks are executing at this instant, and the highest value it ever
+        // took. Bracketing the execution (not the claim) is what makes this a measurement of
+        // concurrency rather than of the worker count: a worker that is refused a row, or that
+        // finishes in microseconds, never inflates it. The peak is read into the report at the end,
+        // so a caller sees what actually happened even when it asked for `self.workers`.
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        // #609: provider pressure. Set when a worker sees a `Transient` failure — the class that
+        // covers 429/503 and timeouts — and read before every claim. One refusal is enough to stop
+        // the rest of the pool widening the pressure: the guard has to be in code, because the
+        // model cannot see the provider's state and a prompt could not enforce it.
+        let backoff = AtomicBool::new(false);
+
+        // A scope, not detached threads: every worker is joined before the report returns, so a
+        // caller that sees `Ok` knows nothing is still running behind it.
+        thread::scope(|scope| -> Result<(), PoolError> {
+            let mut handles = Vec::with_capacity(self.workers);
+            for worker in 0..self.workers {
+                let claims = self.claims;
+                let journal = self.journal;
+                let writes = &writes;
+                let pace = self.pace;
+                let in_flight = &in_flight;
+                let peak = &peak;
+                let backoff = &backoff;
+                // Copied rather than read through `self` inside the closure: back-off is scoped to
+                // a pool with width to lose, and the closure must not borrow `self` to decide it.
+                let pool_width = self.workers;
+                let (lease_ms, heartbeat_ms) = (self.lease_ms, self.heartbeat_ms);
+                let execute = &execute;
+                handles.push(scope.spawn(move || -> Result<WorkerOutcome, PoolError> {
+                    let mut tally = RunReport::default();
+                    // Every offered subtask gets a row. A row this worker executed carries its
+                    // outcome and spend; a row it was refused gets a row with no outcome, so a
+                    // refusal shows up in the report instead of as a missing subtask.
+                    let mut tasks: BTreeMap<String, TaskReport> = BTreeMap::new();
+                    // Leases still held when this pass ends, released by the caller after every
+                    // worker has finished. A release here would put the row back on offer while a
+                    // peer is still making its own attempt, and that peer would win it and run the
+                    // work a second time.
+                    let mut held: Vec<(String, Lease)> = Vec::new();
+                    // A rotated start, so worker 0 begins at the first row and worker 1 at the
+                    // second: the workers meet on the same rows early instead of neatly
+                    // partitioning the board, which would be a split decided by iteration order
+                    // rather than by the CAS.
+                    let stride = worker % subtasks.len().max(1);
+                    let order = subtasks.iter().cycle().skip(stride).take(subtasks.len());
+                    for id in order {
+                        // #609: provider pressure must not be WIDENED. Once any worker sees a
+                        // `Transient` failure (429/503, timeout), the peers that have not claimed
+                        // yet stop taking new rows, so the pool does not push more concurrent
+                        // requests at a provider that is already refusing them.
+                        //
+                        // Scoped to `> 1` on purpose: backing off is a reduction in WIDTH, and a
+                        // pool of one has no width to reduce. Stopping there would not be a smaller
+                        // pool, it would be a pool that abandons the rest of its frontier — the rows
+                        // behind a retried one are still work to do, and a single executor is
+                        // exactly the case that must keep going.
+                        if pool_width > 1 && backoff.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match claims.claim(id, pace.now_ms(), lease_ms) {
+                            Ok(lease) => {
+                                tally.claimed += 1;
+                                // #782 (a): the CAS is the one moment a row is genuinely IN FLIGHT,
+                                // so it is the moment to say so in the graph. `Running` had no writer
+                                // on this path at all — `TodoWrite`'s `in_progress` was the only one
+                                // in the tree, and only for `todo-*` rows — so a planner-minted row
+                                // never read `Running`, `Frontier`'s ready count could not leave 0 on
+                                // a pool, and its `ready_total() > 1` branch arm was unreachable by
+                                // construction: `ready=0 stalled=1` was a fixed point, not a
+                                // transient.
+                                //
+                                // Written AFTER the CAS, never before: a row another worker won is
+                                // already `Running` and must not be described twice. Every settle arm
+                                // below overwrites it (`Done`, or `retry_state_for`'s `Open` /
+                                // `Exhausted`), so this record only ever describes a run that is
+                                // still going and never fights a settle write. `Lost` writes nothing,
+                                // correctly: the peer that took the row owns its state. The one way
+                                // it can outlive the run is a `?` return, and the next run's sweep
+                                // reclaims that to `Open`.
+                                record(journal, writes, id, NodeState::Running)?;
+                                // #609: bracket the EXECUTION, and take the peak before the `?`
+                                // so a failing run still releases its slot rather than leaving a
+                                // phantom worker counted.
+                                let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(concurrent, Ordering::SeqCst);
+                                let ran =
+                                    work(id, claims, pace, lease_ms, heartbeat_ms, &lease, execute);
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                let (outcome, spent) = ran?;
+                                // #609: a transient failure is provider pressure (429/503,
+                                // timeout). Record it for the WHOLE pool before continuing, so the
+                                // peers that have not claimed yet back off too.
+                                if outcome == Outcome::Retried {
+                                    backoff.store(true, Ordering::SeqCst);
+                                }
+                                tasks.insert(
+                                    id.clone(),
+                                    TaskReport {
+                                        id: id.clone(),
+                                        outcome: Some(outcome),
+                                        spent,
+                                    },
+                                );
+                                match outcome {
+                                    Outcome::Done => {
+                                        record(journal, writes, id, NodeState::Done)?;
+                                        held.push((id.clone(), lease));
+                                        tally.done += 1;
+                                    }
+                                    Outcome::Retried => {
+                                        // Back to `Open` AND held to the end: the state is what
+                                        // tells the planner it may hand the row out again, and
+                                        // holding the lease keeps it from being re-run inside this
+                                        // run, which the module's contract says it never is.
+                                        record(
+                                            journal,
+                                            writes,
+                                            id,
+                                            retry_state_for(&Failure::Transient),
+                                        )?;
+                                        held.push((id.clone(), lease));
+                                        tally.retried += 1;
+                                    }
+                                    Outcome::Exhausted => {
+                                        record(
+                                            journal,
+                                            writes,
+                                            id,
+                                            retry_state_for(&Failure::Hard),
+                                        )?;
+                                        held.push((id.clone(), lease));
+                                        tally.exhausted += 1;
+                                    }
+                                    Outcome::Lost => {
+                                        // The sweep gave the row to someone else. Record nothing —
+                                        // the row is no longer ours to describe — and do not
+                                        // release, since the token would be refused anyway.
+                                        tally.lost += 1;
+                                    }
+                                }
+                            }
+                            // Ordinary contention. Move on to the next row.
+                            Err(ClaimError::AlreadyClaimed { .. }) => {
+                                tally.already_claimed += 1;
+                                tasks.entry(id.clone()).or_insert_with(|| TaskReport {
+                                    id: id.clone(),
+                                    outcome: None,
+                                    spent: Spent::default(),
+                                });
+                            }
+                            Err(err) => return Err(PoolError::Claim(err)),
+                        }
+                    }
+                    Ok(WorkerOutcome {
+                        tally,
+                        tasks: tasks.into_values().collect(),
+                        held,
+                    })
+                }));
+            }
+            let mut merged: BTreeMap<String, TaskReport> = BTreeMap::new();
+            let mut all_held: Vec<(String, Lease)> = Vec::new();
+            for handle in handles {
+                let outcome = handle.join().expect("a worker thread panicked")?;
+                let tally = outcome.tally;
+                total.claimed += tally.claimed;
+                total.done += tally.done;
+                total.retried += tally.retried;
+                total.exhausted += tally.exhausted;
+                total.already_claimed += tally.already_claimed;
+                total.lost += tally.lost;
+                for task in outcome.tasks {
+                    // An execution outranks a refusal: the row really did run, so its row wins
+                    // over the "never executed" row a refusing worker contributed for the same id.
+                    let replace = match merged.get(&task.id) {
+                        None => true,
+                        Some(existing) => existing.outcome.is_none() && task.outcome.is_some(),
+                    };
+                    if replace {
+                        merged.insert(task.id.clone(), task);
+                    }
+                }
+                all_held.extend(outcome.held);
+            }
+            // Every worker has finished attempting every row, so no peer can re-offer a row
+            // released here — the exactly-once guarantee this loop exists to provide.
+            for (id, lease) in &all_held {
+                release_held(self.claims, id, lease)?;
+            }
+            total.tasks = merged.into_values().collect();
+            // #609: the measured peak, read only after every worker has been joined — so the
+            // number is final rather than a snapshot of a run that was still going.
+            total.max_width_used = peak.load(Ordering::SeqCst);
+            Ok(())
+        })?;
+
+        Ok(total)
+    }
+
+    /// Append one state record outside a worker (used for the sweep's reclamations).
+    fn record_state(&self, id: &str, state: NodeState) -> Result<(), PoolError> {
+        self.journal.append(&GraphEvent::State {
+            id: id.to_string(),
+            state,
+            ts: 0,
+        })?;
+        Ok(())
+    }
+}
+
+/// Release a lease this run still holds, after every worker has finished its pass.
+///
+/// A `NotHolder` here is not a fault: the sweep may have reclaimed the row between the last worker
+/// finishing and this release, in which case the row already belongs to someone else and there is
+/// nothing left to give back. Anything else is a real store failure.
+fn release_held(claims: &Claims, id: &str, lease: &Lease) -> Result<(), PoolError> {
+    match claims.release(id, &lease.token) {
+        Ok(()) | Err(ClaimError::NotHolder { .. }) | Err(ClaimError::NotClaimed(_)) => Ok(()),
+        Err(err) => Err(PoolError::Claim(err)),
+    }
+}
+
+/// Append one state transition, serialised against the other workers.
+fn record(
+    journal: &Journal,
+    writes: &Mutex<()>,
+    id: &str,
+    state: NodeState,
+) -> Result<(), PoolError> {
+    let _serialised = writes.lock().expect("journal write lock");
+    journal.append(&GraphEvent::State {
+        id: id.to_string(),
+        state,
+        ts: 0,
+    })?;
+    Ok(())
+}
+
+/// Run one claimed subtask with its lease kept alive, and classify how it ended.
+///
+/// The execution and the heartbeat run on two threads because they are two different clocks: the
+/// closure blocks for however long the work takes, while the heartbeat has to fire on a fixed
+/// cadence regardless. `thread::scope` guarantees the executor is joined before this returns, and
+/// the flag they share is atomic, so no lock is ever held across the work.
+fn work<F>(
+    id: &str,
+    claims: &Claims,
+    pace: &dyn Pace,
+    lease_ms: u64,
+    heartbeat_ms: u64,
+    lease: &Lease,
+    execute: &F,
+) -> Result<(Outcome, Spent), PoolError>
+where
+    F: Fn(&str) -> Result<Spent, Failure> + Sync,
+{
+    // The executor sets it once, on the way out, and the heartbeat only reads it — so the lock is
+    // never held across the work, and the condvar carries the one wake a cadence can be spared.
+    let finished = Finished::new();
+    let result: Mutex<Option<Result<Spent, Failure>>> = Mutex::new(None);
+    // Set when a heartbeat is refused, which means the sweep already gave the row away.
+    let lost = AtomicBool::new(false);
+
+    thread::scope(|scope| -> Result<(), PoolError> {
+        scope.spawn(|| {
+            // The signal must be set even when the work PANICS. Without this, a panicking
+            // executor leaves the heartbeat loop below waiting for a thread that has already died:
+            // the signal is never marked, every cadence finds the work unfinished, and the pool
+            // hangs instead of unwinding. The guard runs on the panic path too, so the loop always
+            // terminates; `thread::scope` then re-raises the panic once the loop has broken.
+            struct MarkDoneOnDrop<'a>(&'a Finished);
+            impl Drop for MarkDoneOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.mark();
+                }
+            }
+            let _finished = MarkDoneOnDrop(&finished);
+            let outcome = execute(id);
+            *result.lock().expect("result lock") = Some(outcome);
+        });
+
+        // Wait one cadence before the first heartbeat: the claim was just written, so the lease is
+        // brand new, and renewing immediately would only spend store writes.
+        //
+        // #666: the wait is abandoned as soon as the subtask finishes, and the pre-check below
+        // catches a subtask that finished before the loop was even reached. Before this, a worker
+        // that returned in milliseconds still slept a full cadence before noticing, and each such
+        // subtask added up to 15 s of dead time to the turn that dispatched it.
+        loop {
+            // Pre-check: a settled executor has nothing to renew, so do not start a cadence at
+            // all. This is what makes a subtask that returns in milliseconds cost nothing — it
+            // would otherwise pay a whole cadence just to discover it was already done.
+            if finished.is_done() {
+                break;
+            }
+            // The wait itself also returns early, so a subtask that finishes mid-cadence stops
+            // costing the rest of it. Either way a settled executor must not beat: that write
+            // would renew a row about to be retired.
+            if pace.wait_for(heartbeat_ms, &finished) {
+                break;
+            }
+            match claims.heartbeat(id, &lease.token, pace.now_ms(), lease_ms) {
+                // Renewed. Keep waiting for the work.
+                Ok(_) => {}
+                // The sweep took the row while we were still working it. Stop renewing at once:
+                // the row now belongs to someone else, and a renewal would be this worker
+                // resurrecting a lease it no longer holds.
+                Err(ClaimError::NotHolder { .. } | ClaimError::NotClaimed(_)) => {
+                    lost.store(true, Ordering::Release);
+                    break;
+                }
+                Err(err) => return Err(PoolError::Claim(err)),
+            }
+        }
+        Ok(())
+    })?;
+
+    // The executor has been joined by the scope above, so the result is settled. Taken out of the
+    // mutex first: a guard held across the `match` would still be borrowed when `result` drops.
+    let settled = result.lock().expect("result lock").take();
+    let spent = match &settled {
+        Some(Ok(spent)) => *spent,
+        // The work happened even when its result is discarded, so the spend is still reported.
+        Some(Err(_)) | None => Spent::default(),
+    };
+
+    // Lost is decided by the STORE, not by whether a heartbeat happened to observe the sweep.
+    //
+    // The heartbeat loop above can miss the loss entirely: it only looks once per cadence, and if
+    // the execution finishes between two beats it breaks on `done` without ever asking. A flag
+    // that only a refused heartbeat sets would therefore make `Lost` a race — and the wrong way
+    // round, because a subscription whose lease was reclaimed would be reported `Done` and its
+    // result written over the new holder's row. Asking the store here is the one check that is
+    // true regardless of timing, and it is cheap: one read of a file this worker just held.
+    let still_held = claims.holds(id, &lease.token).map_err(PoolError::Claim)?;
+    if lost.load(Ordering::Acquire) || !still_held {
+        return Ok((Outcome::Lost, spent));
+    }
+    let outcome = match settled {
+        Some(Ok(_)) => Outcome::Done,
+        // The two classes differ in the STATE they record, and `retry_state_for` is the one place
+        // that decides which — this function must not re-derive it, or the two would drift.
+        Some(Err(Failure::Transient)) => Outcome::Retried,
+        Some(Err(Failure::Hard)) => Outcome::Exhausted,
+        // No result without a panic, and a panic would already have propagated. Treat it as a hard
+        // failure rather than as success.
+        None => Outcome::Exhausted,
+    };
+    Ok((outcome, spent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeKind;
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// A clock that only moves when something waits on it.
+    ///
+    /// This is the whole reason [`Pace`] exists: the tests drive a claim to the exact millisecond
+    /// of its expiry without sleeping, so the verdict is arithmetic rather than however many
+    /// milliseconds the machine happened to take.
+    struct VirtualClock {
+        now: AtomicU64,
+        waits: AtomicU64,
+    }
+
+    impl VirtualClock {
+        fn new(start: u64) -> Self {
+            Self {
+                now: AtomicU64::new(start),
+                waits: AtomicU64::new(0),
+            }
+        }
+
+        fn waits(&self) -> u64 {
+            self.waits.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Pace for VirtualClock {
+        fn now_ms(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+
+        fn wait(&self, ms: u64) {
+            self.now.fetch_add(ms, Ordering::Relaxed);
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            // No sleep: waiting on this clock costs nothing and moves time deterministically.
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("jack-workers-{tag}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Journal a subtask so the state records the pool writes are accepted by the fold.
+    fn seed(journal: &Journal, ids: &[&str]) {
+        for id in ids {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 0,
+                    fields: Value::Null,
+                })
+                .expect("journal the subtask");
+        }
+    }
+
+    /// The width cap parse: it defaults to the ceiling, may only lower it, and never raises it.
+    ///
+    /// #609 replaced the fixed-size `JACK_GRAPH_WORKERS` parse with this one, so the invariant to
+    /// pin is the direction of the clamp: `9999` must land on [`MAX_WORKERS`], never above it, and
+    /// every unparseable value must fall back to the default rather than failing the session.
+    #[test]
+    fn the_width_cap_defaults_to_the_ceiling_and_clamps_what_it_accepts() {
+        assert_eq!(max_width_from(None), DEFAULT_MAX_WORKERS);
+        assert_eq!(max_width_from(Some("1")), 1);
+        assert_eq!(max_width_from(Some("4")), 4);
+        assert_eq!(
+            max_width_from(Some(" 8 ")),
+            8,
+            "surrounding space is trimmed"
+        );
+        // Zero is not a pool, and the cap may not be lower than one worker.
+        assert_eq!(max_width_from(Some("0")), DEFAULT_MAX_WORKERS, "zero");
+        assert_eq!(max_width_from(Some("-3")), DEFAULT_MAX_WORKERS, "negative");
+        assert_eq!(
+            max_width_from(Some("many")),
+            DEFAULT_MAX_WORKERS,
+            "not a number"
+        );
+        assert_eq!(max_width_from(Some("")), DEFAULT_MAX_WORKERS, "empty");
+        assert_eq!(
+            max_width_from(Some("9999")),
+            MAX_WORKERS,
+            "the ceiling holds — this knob can only lower it"
+        );
+        assert_eq!(
+            MAX_WORKERS, 8,
+            "the hard ceiling is eight; a larger pool is not a supported configuration"
+        );
+    }
+
+    /// A heartbeat keeps a lease alive past the instant it would otherwise have expired.
+    ///
+    /// The executor blocks until enough cadences have passed to carry the store clock beyond the
+    /// lease's FIRST expiry, so the renewal is proven to have happened *while* the work was still
+    /// running — the case that matters, because a worker that renews only after it finishes has
+    /// already lost the lease it was working under.
+    #[test]
+    fn a_heartbeat_keeps_a_lease_alive_past_its_original_expiry() {
+        let dir = scratch("alive");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["long"]);
+
+        const START_MS: u64 = 1_000;
+        // Enough cadences to carry the clock strictly past START + lease.
+        let cadences_past_expiry = DEFAULT_LEASE_MS / DEFAULT_HEARTBEAT_MS + 1;
+        let clock = Arc::new(VirtualClock::new(START_MS));
+
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_lease(DEFAULT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
+            .with_pace(clock.as_ref());
+
+        let watch = Arc::clone(&clock);
+        let report = pool
+            .run(&["long".to_string()], move |id| {
+                assert_eq!(id, "long");
+                // Bounded on WALL-CLOCK, not just on the cadence count. The count only advances
+                // while the heartbeat loop is running, so if the heartbeat stops early — precisely
+                // what this test exists to catch, e.g. a renewal that leaves the lease expired —
+                // an unbounded spin would never reach it and the run would HANG instead of
+                // failing. A broken heartbeat must produce a red assertion, not a stuck suite.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watch.waits() < cadences_past_expiry && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 1);
+        assert_eq!(
+            report.done, 1,
+            "the work finished after its lease was renewed"
+        );
+        assert_eq!(report.lost, 0, "a heartbeated lease is never swept");
+        // The store clock really did cross the original expiry while the row was held.
+        assert!(
+            clock.now_ms() > START_MS + DEFAULT_LEASE_MS,
+            "the run must outlive the original expiry to prove anything: reached {}",
+            clock.now_ms()
+        );
+        // Retired, so the claim file is gone.
+        assert_eq!(claims.holder("long").expect("read"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A worker whose lease is swept mid-execution discards its result instead of recording it.
+    ///
+    /// A tiny lease against an equally tiny cadence, so the store clock passes the expiry while the
+    /// work is still running — the case a `sweep` from another process creates. The assertion that
+    /// matters is the *negative* one: the pool must not write `Done` for a row it no longer holds,
+    /// because that record is what a resumed session would replay as a completed subtask.
+    #[test]
+    fn a_lease_swept_mid_execution_discards_the_result_rather_than_recording_it() {
+        let dir = scratch("swept");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["contended"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_lease(5, 5)
+            .with_pace(clock.as_ref());
+
+        let watch = Arc::clone(&clock);
+        let peer = claims.clone();
+        let report = pool
+            .run(&["contended".to_string()], move |_id| {
+                // Another process reclaims the row while this worker is still working it.
+                //
+                // The store time is well past the expiry, so the verdict is not a race: a lease
+                // that has lapsed cannot be renewed (`Claims::heartbeat` refuses it), so this
+                // sweep really is the one that decides the row is dead, at any instant the two
+                // threads reach it.
+                peer.sweep(watch.now_ms() + 1_000)
+                    .expect("the peer's sweep reclaims the expired lease");
+                // One cadence is guaranteed — the heartbeat loop waits before it does anything
+                // else — so waiting for exactly one always terminates. Waiting for two would not:
+                // the first heartbeat can be refused now that an expired lease is not renewable,
+                // and the loop would break without ever reaching a second cadence.
+                while watch.waits() < 1 {
+                    thread::yield_now();
+                }
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 1, "this worker did win the row");
+        assert_eq!(report.lost, 1, "…and then lost it to the sweep");
+        assert_eq!(report.done, 0, "a lost row must never be reported done");
+        // The journal must not claim the subtask finished: nothing was recorded for it, so the row
+        // is still whatever it was before the run.
+        let graph = journal.replay().expect("the journal still replays");
+        assert_ne!(
+            graph.state("contended"),
+            Some(NodeState::Done),
+            "a discarded execution must not be journalled as Done"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The two retry classes end in different states, and neither touches its neighbour's row.
+    #[test]
+    fn the_two_retry_classes_end_in_different_states() {
+        let dir = scratch("retry");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["flaky", "broken", "fine"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_lease(DEFAULT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
+            .with_pace(clock.as_ref());
+
+        let report = pool
+            .run(
+                &[
+                    "flaky".to_string(),
+                    "broken".to_string(),
+                    "fine".to_string(),
+                ],
+                |id| match id {
+                    "flaky" => Err(Failure::Transient),
+                    "broken" => Err(Failure::Hard),
+                    _ => Ok(Spent::default()),
+                },
+            )
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 3);
+        assert_eq!(report.done, 1, "the healthy subtask finished");
+        assert_eq!(report.retried, 1, "the transient failure is retryable");
+        assert_eq!(report.exhausted, 1, "the hard failure is not");
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(graph.state("fine"), Some(NodeState::Done));
+        assert_eq!(
+            graph.state("flaky"),
+            Some(NodeState::Open),
+            "transient → Open, via retry_state_for"
+        );
+        assert_eq!(
+            graph.state("broken"),
+            Some(NodeState::Exhausted),
+            "hard → Exhausted"
+        );
+        assert_ne!(
+            graph.state("flaky"),
+            graph.state("broken"),
+            "the two retry classes must not collapse into one state"
+        );
+
+        // Both slots were released — they differ by recorded state, not by a stranded claim file —
+        // so a later round can claim the retryable one, and the exhausted one stays out of
+        // circulation by its state alone.
+        assert_eq!(claims.holder("flaky").expect("read"), None);
+        assert_eq!(claims.holder("broken").expect("read"), None);
+        assert!(
+            claims.claim("flaky", 2_000, DEFAULT_LEASE_MS).is_ok(),
+            "an Open row is claimable again"
+        );
+        assert!(
+            claims.claim("broken", 2_000, DEFAULT_LEASE_MS).is_ok(),
+            "the claim slot is free on an exhausted row too; only the state refuses it"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #609: a single executor does NOT abandon its frontier when one row's provider refuses.
+    ///
+    /// Backing off is a reduction in width, so it is meaningless at width one — a pool of one has no
+    /// concurrency to shed. The rows behind a retried one are still work to do, and this is exactly
+    /// the case that must keep going: this test asserts the same contract as the pre-existing
+    /// `the_two_retry_classes_end_in_different_states`, which a pool-wide `break` used to break.
+    #[test]
+    fn a_single_executor_keeps_working_after_a_transient_failure() {
+        let dir = scratch("backoff-one");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["pressured", "behind", "behind2"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref());
+
+        let report = pool
+            .run(
+                &[
+                    "pressured".to_string(),
+                    "behind".to_string(),
+                    "behind2".to_string(),
+                ],
+                |id| match id {
+                    "pressured" => Err(Failure::Transient),
+                    _ => Ok(Spent::default()),
+                },
+            )
+            .expect("the pool must run");
+
+        assert_eq!(report.retried, 1, "the pressure was observed");
+        assert_eq!(
+            report.claimed, 3,
+            "one worker has no width to shed, so it keeps taking rows"
+        );
+        assert_eq!(report.done, 2, "and the rows behind it still ran");
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("pressured"),
+            Some(NodeState::Open),
+            "transient → Open, so a later round can retry it"
+        );
+        for id in ["behind", "behind2"] {
+            assert_eq!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "{id} was executed despite the refusal beside it"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #609: at a real width, pressure stops the peers that have not claimed yet.
+    ///
+    /// The exact `claimed` count is a race — a peer may win its row before the failing one reports —
+    /// so this asserts the INVARIANT that holds whatever the schedule: no row is lost. Every offered
+    /// row ends up either executed (`Done`) or back on offer (`Open`) with no lease still held, which
+    /// is what makes "back off this round" safe rather than "drop this work".
+    #[test]
+    fn pressure_at_a_real_width_loses_no_row() {
+        let dir = scratch("backoff-many");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["pressured", "peer", "peer2", "peer3"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(2)
+            .with_pace(clock.as_ref());
+
+        let report = pool
+            .run(
+                &[
+                    "pressured".to_string(),
+                    "peer".to_string(),
+                    "peer2".to_string(),
+                    "peer3".to_string(),
+                ],
+                |id| match id {
+                    "pressured" => Err(Failure::Transient),
+                    _ => Ok(Spent::default()),
+                },
+            )
+            .expect("the pool must run");
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("pressured"),
+            Some(NodeState::Open),
+            "the refusal is retryable, never exhausted"
+        );
+        for id in ["peer", "peer2", "peer3"] {
+            // `None` is the never-recorded state, and it reads as open — a row the back-off left
+            // alone was never written to, which is the "still offered" case, not a lost one.
+            let state = graph.state(id);
+            assert!(
+                matches!(state, None | Some(NodeState::Done) | Some(NodeState::Open)),
+                "{id} must be either finished or still offered, never lost: got {state:?}"
+            );
+            assert_eq!(
+                claims.holder(id).expect("read"),
+                None,
+                "{id} holds no lease once the pool has returned"
+            );
+        }
+        assert!(
+            (1..=4).contains(&report.claimed),
+            "every claim is one of the four rows: {}",
+            report.claimed
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One worker is the single-worker path: every offered row is claimed and finished, none is
+    /// refused — the CAS has nothing to refuse.
+    #[test]
+    fn with_one_worker_every_row_is_claimed_and_nothing_is_contended() {
+        let dir = scratch("single");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let subtasks: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+        let borrowed: Vec<&str> = subtasks.iter().map(String::as_str).collect();
+        seed(&journal, &borrowed);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref());
+        let report = pool
+            .run(&subtasks, |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, subtasks.len());
+        assert_eq!(report.done, subtasks.len());
+        assert_eq!(report.already_claimed, 0, "one worker contends with nobody");
+        assert_eq!(report.lost, 0);
+        assert_eq!(report.swept, 0, "nothing had expired");
+
+        let graph = journal.replay().expect("replay");
+        for id in &subtasks {
+            assert_eq!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "`{id}` must be Done"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Many workers split the board with exactly one winner per row.
+    ///
+    /// The refusal arithmetic is the check that the split was decided by the CAS and not by the
+    /// order the workers happened to start in: `workers × rows` attempts, exactly `rows` of which
+    /// can win.
+    #[test]
+    fn many_workers_split_the_board_with_exactly_one_winner_per_row() {
+        const WORKERS: usize = 4;
+        let dir = scratch("split");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let subtasks: Vec<String> = (0..12).map(|i| format!("s{i:02}")).collect();
+        let borrowed: Vec<&str> = subtasks.iter().map(String::as_str).collect();
+        seed(&journal, &borrowed);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(WORKERS)
+            .with_pace(clock.as_ref());
+        let report = pool
+            .run(&subtasks, |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+
+        assert_eq!(
+            report.claimed,
+            subtasks.len(),
+            "each row is won exactly once"
+        );
+        assert_eq!(report.done, subtasks.len());
+        assert_eq!(
+            report.already_claimed,
+            WORKERS * subtasks.len() - subtasks.len(),
+            "every attempt that did not win was refused — contention really happened"
+        );
+
+        let graph = journal.replay().expect("replay");
+        for id in &subtasks {
+            assert_eq!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "`{id}` must be Done"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Each row is executed **once**, counted by the executor itself.
+    ///
+    /// The receipts above are store-derived, and a store that recorded one winner while two workers
+    /// both ran the row would still show one `Done`. This counter is independent of the store and
+    /// bumped from inside the work, so it fails if the pool ever hands a row to a second worker —
+    /// including the case where a finished row is released early and re-claimed by a peer that has
+    /// not reached it yet.
+    #[test]
+    fn the_pool_executes_every_row_exactly_once_counted_by_the_executor() {
+        const WORKERS: usize = 4;
+        let dir = scratch("execcount");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let subtasks: Vec<String> = (0..12).map(|i| format!("s{i:02}")).collect();
+        let borrowed: Vec<&str> = subtasks.iter().map(String::as_str).collect();
+        seed(&journal, &borrowed);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(WORKERS)
+            .with_pace(clock.as_ref());
+
+        let calls: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        pool.run(&subtasks, |id| {
+            *calls
+                .lock()
+                .expect("calls lock")
+                .entry(id.to_string())
+                .or_insert(0) += 1;
+            Ok(Spent::default())
+        })
+        .expect("the pool must run");
+
+        let counts = calls.lock().expect("calls lock");
+        for id in &subtasks {
+            assert_eq!(
+                counts.get(id).copied().unwrap_or(0),
+                1,
+                "`{id}` must be executed exactly once by {WORKERS} racing workers"
+            );
+        }
+        drop(counts);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A panic in the work must END the wait, not hang it.
+    ///
+    /// The heartbeat loop waits for the work to set `done`; an executor that panics without setting
+    /// it would leave the loop waiting on a thread that has already died. This runs the pool on its
+    /// own thread and fails on a timeout, so a regression is a red test rather than a hung suite.
+    #[test]
+    fn a_panicking_executor_propagates_instead_of_hanging_the_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!(
+                "jack-workers-panic-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let claims = Claims::new(dir.join("claims"));
+            let journal = Journal::new(dir.join("graph.jsonl"));
+            seed(&journal, &["boom"]);
+
+            let clock = VirtualClock::new(1_000);
+            let pool = Pool::new(&claims, &journal)
+                .with_workers(1)
+                // A lease far longer than one cadence, so every heartbeat RENEWS. With the guard
+                // removed the loop then has no way out — it renews for ever and never sees `done`
+                // — which is the hang this test must catch. A short lease here would make the
+                // expiry check refuse the first heartbeat and end the loop by a different route,
+                // so the test would pass whether or not the guard existed.
+                .with_lease(1_000, 5)
+                .with_pace(&clock);
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // The return value is deliberately dropped: this test asks only whether the call
+                // UNWINDS. A hang is the failure, and it is caught by the timeout below.
+                let _ = pool.run(&["boom".to_string()], |_id| panic!("executor blew up"));
+            }))
+            .is_err();
+
+            let _ = tx.send(panicked);
+            std::fs::remove_dir_all(&dir).ok();
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(panicked) => assert!(panicked, "the executor's panic must propagate out of run"),
+            Err(_) => panic!("the pool hung waiting on a dead executor instead of unwinding"),
+        }
+    }
+
+    /// The pre-check half of #666: a subtask that has already finished pays NO cadence.
+    ///
+    /// This is the deterministic measure of the defect. Before the pre-check the loop slept first
+    /// and looked afterwards, so a subtask that returned in milliseconds still paid a whole
+    /// cadence — the dead time #666 measured, paid once per graph subtask and so once per subtask
+    /// in a turn that dispatched several.
+    #[test]
+    fn a_settled_subtask_pays_no_cadence_at_all() {
+        let clock = VirtualClock::new(1_000);
+        let finished = Finished::new();
+        finished.mark();
+        assert!(finished.is_done(), "a marked subtask reads as done");
+
+        assert!(
+            clock.wait_for(DEFAULT_HEARTBEAT_MS, &finished),
+            "a settled subtask is done before the wait even begins"
+        );
+        assert_eq!(clock.waits(), 0, "a settled subtask must not pay a cadence");
+        assert_eq!(
+            clock.now_ms(),
+            1_000,
+            "and must not advance the clock that renewal is judged on"
+        );
+    }
+
+    /// The other side of the same contract: an unfinished subtask pays exactly one cadence per
+    /// call.
+    ///
+    /// The count is what keeps every existing lease test honest. A virtual clock inherits the
+    /// uninterruptible default, so one loop pass is still one beat and the expiry arithmetic those
+    /// tests assert on is unchanged by the new seam.
+    #[test]
+    fn an_unfinished_subtask_pays_one_cadence_per_call() {
+        let clock = VirtualClock::new(1_000);
+        let finished = Finished::new();
+
+        assert!(
+            !clock.wait_for(DEFAULT_HEARTBEAT_MS, &finished),
+            "an unfinished subtask did not finish inside the cadence"
+        );
+        assert_eq!(clock.waits(), 1, "one call is exactly one cadence");
+        assert_eq!(clock.now_ms(), 1_000 + DEFAULT_HEARTBEAT_MS);
+    }
+
+    /// A settled subtask answers its waiter at once, and one that settles while the waiter is
+    /// already inside the wait wakes it early rather than at the end of the cadence.
+    ///
+    /// The zero timeout pins the predicate's short-circuit deterministically. The long timeout is
+    /// deliberately far larger than the bound asserted on it, so a condvar that never notified
+    /// shows up as a RED test after a bounded wait instead of a hung suite.
+    #[test]
+    fn a_marked_subtask_never_waits_out_the_cadence() {
+        let settled = Finished::new();
+        settled.mark();
+        assert!(
+            settled.wait_until(Duration::ZERO),
+            "an already-marked subtask answers before sleeping"
+        );
+
+        let waiters = Finished::new();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| waiters.wait_until(Duration::from_secs(30)));
+            // Let the waiter enter the wait so this exercises the wake path. If it has not entered
+            // yet the predicate still answers true, so the verdict is the same either way and the
+            // test is not a race.
+            thread::sleep(Duration::from_millis(50));
+            waiters.mark();
+            let woke = handle.join().expect("the waiter must not panic");
+            assert!(woke, "a marked subtask reports done to its waiter");
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the waiter must be woken early, not left to the full cadence: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #666's headline case through the real entry point: a run of rows that finish at once must
+    /// not cost a cadence each.
+    ///
+    /// A real clock rather than a virtual one, because the defect lives in WALL time: the old loop
+    /// slept a whole cadence before it looked at `done`, and a virtual clock would only record that
+    /// sleep as a number to be asserted against — it would not prove the run actually returns. The
+    /// cadence is seconds rather than the 15 s default so a regression fails the bound instead of
+    /// stalling the suite, and each executor takes a moment before it returns so the heartbeat
+    /// thread is genuinely inside its wait when the work settles.
+    ///
+    /// Two rows, deliberately: the cost was paid once per claimed subtask, so a one-row test would
+    /// catch it only at the margin while a two-row run exposes the per-row repetition. Without the
+    /// pre-check and the wakeable wait this takes one cadence per row (about 6 s here); with them
+    /// it takes the two moments the executors spend, well under a second.
+    #[test]
+    fn rows_that_finish_at_once_do_not_pay_a_cadence_each() {
+        const CADENCE_MS: u64 = 3_000;
+        let dir = scratch("fast-rows");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["quick", "quicker"]);
+
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            // A lease comfortably longer than the cadence, so no heartbeat is ever refused: the
+            // run must finish because the work is done, never because a lease lapsed.
+            .with_lease(CADENCE_MS * 2, CADENCE_MS);
+
+        let started = Instant::now();
+        let report = pool
+            .run(&["quick".to_string(), "quicker".to_string()], |_id| {
+                // Long enough that the heartbeat thread reaches its wait before the mark, which is
+                // the case worth testing; short enough that two of them are still far below one
+                // cadence, so a run that sleeps first cannot hide inside the bound.
+                thread::sleep(Duration::from_millis(100));
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.claimed, 2, "both rows ran");
+        assert_eq!(report.done, 2, "both rows finished");
+        assert_eq!(report.lost, 0, "no lease lapsed, so nothing was discarded");
+        assert!(
+            elapsed < Duration::from_millis(CADENCE_MS),
+            "a run of finished rows must return in well under one cadence, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "two 100 ms executors must not cost a second of pacing, took {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #666's other side, and the anti-papering check: a subtask that really outlives its lease
+    /// still beats every cadence, and the store's expiry really moves.
+    ///
+    /// A "fix" that ended the heartbeat early, or that quietly lengthened the lease so no renewal
+    /// was needed, would satisfy the fast case above while destroying the liveness signal this
+    /// loop exists for. So this pins both halves at once: the executor runs past the ORIGINAL
+    /// expiry, the store clock has really advanced beyond it, and the run still reports the row
+    /// `Done` — a heartbeat that stopped would have left it `Lost`.
+    #[test]
+    fn a_long_subtask_keeps_beating_past_its_original_expiry() {
+        const START_MS: u64 = 1_000;
+        const LEASE_MS: u64 = 4_000;
+        const HEARTBEAT_MS: u64 = 1_000;
+        // More cadences than the lease spans, so the run cannot finish before the first expiry
+        // would have arrived without a renewal.
+        const BEATS: u64 = 6;
+
+        let dir = scratch("beats");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["slow"]);
+
+        let clock = Arc::new(VirtualClock::new(START_MS));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_lease(LEASE_MS, HEARTBEAT_MS)
+            .with_pace(clock.as_ref());
+
+        let watch = Arc::clone(&clock);
+        let store = claims.clone();
+        let report = pool
+            .run(&["slow".to_string()], move |_id| {
+                // Bounded on wall clock as well as on the cadence count: the count only moves while
+                // the heartbeat loop is running, so a heartbeat that stopped would otherwise spin
+                // here for ever instead of failing. A broken lease must be a red test, not a hang.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watch.waits() < BEATS && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                // Read the store while the row is still held: this is what the renewal actually
+                // did, not what the loop intended to do.
+                assert!(
+                    store.holder("slow").expect("read the claim").is_some(),
+                    "the row must still be held at the end of the work"
+                );
+                assert!(
+                    watch.now_ms() > START_MS + LEASE_MS,
+                    "the work must outlive the original expiry to prove anything: reached {}",
+                    watch.now_ms()
+                );
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 1);
+        assert_eq!(
+            report.done, 1,
+            "the row finished, so its lease was renewed while it ran"
+        );
+        assert_eq!(
+            report.lost, 0,
+            "a lease heartbeated past its original expiry is never swept"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A worker that DIES mid-work leaves its claim behind, and that claim still expires.
+    ///
+    /// The third contract the issue names, and the one a wakeable wait could most easily break: if
+    /// the wait ended for a reason other than the work finishing, a dead worker's row might be
+    /// released early — or never — and either way the other workers would disagree with the store
+    /// about who may run it. So the executor here panics, and the pool unwinds without releasing
+    /// anything; the row is still held afterwards, the sweep leaves it alone before its expiry, and
+    /// reclaims it exactly at that instant, where a resumed run can take it.
+    ///
+    /// Run on its own thread and reported over a channel, so a pool that hung on the dead executor
+    /// is a RED test after a bounded wait rather than a stuck suite (the same reason the panic test
+    /// above is shaped this way).
+    #[test]
+    fn a_claim_held_by_a_dead_worker_still_expires() {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!(
+                "jack-workers-dead-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let claims = Claims::new(dir.join("claims"));
+            let journal = Journal::new(dir.join("graph.jsonl"));
+            seed(&journal, &["dead"]);
+
+            let clock = VirtualClock::new(1_000);
+            let pool = Pool::new(&claims, &journal)
+                .with_workers(1)
+                .with_lease(DEFAULT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
+                .with_pace(&clock);
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Only the unwind is asked about; a hang is caught by the timeout below.
+                let _ = pool.run(&["dead".to_string()], |_id| panic!("the worker died"));
+            }))
+            .is_err();
+
+            // The pool unwound without releasing, so the row is still held. Its expiry is read
+            // from the store rather than predicted, because the heartbeat may have renewed it
+            // between the claim and the panic.
+            let stranded = claims
+                .holder("dead")
+                .expect("read the claim")
+                .expect("a dead worker must leave its claim behind, not vanish it");
+            let expires_at = stranded.expires_at_ms;
+            let reclaimed_before = claims
+                .sweep(expires_at - 1)
+                .expect("a sweep before the expiry");
+            let reclaimed_at = claims.sweep(expires_at).expect("a sweep at the expiry");
+            let reclaimable = claims.claim("dead", expires_at, DEFAULT_LEASE_MS).is_ok();
+
+            tx.send((
+                panicked,
+                reclaimed_before,
+                reclaimed_at,
+                reclaimable,
+                expires_at,
+            ))
+            .expect("report the outcome");
+            std::fs::remove_dir_all(&dir).ok();
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok((panicked, before, at, reclaimable, expires_at)) => {
+                assert!(panicked, "the executor's panic must propagate out of run");
+                assert!(
+                    before.is_empty(),
+                    "a dead worker's claim must survive a sweep before its expiry: got {before:?}"
+                );
+                assert_eq!(
+                    at,
+                    vec!["dead".to_string()],
+                    "the claim must be reclaimed at its expiry {expires_at}"
+                );
+                assert!(
+                    reclaimable,
+                    "a reclaimed row must be claimable by a resumed run"
+                );
+            }
+            Err(_) => panic!("the pool hung waiting on a dead executor instead of unwinding"),
+        }
+    }
+}

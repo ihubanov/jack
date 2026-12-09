@@ -1,0 +1,1493 @@
+{
+  "server": "squire",
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Select the platform for LOCAL servers ONLY.\n      DO NOT use this tool if the user mentions a REMOTE Appium server URL (e.g., http://localhost:4723, http://192.168.1.100:4723, or any other server address).\n      WORKFLOW FOR LOCAL SERVERS:\n      1. First, ASK THE USER which platform they want to use (Android, iOS, or Web)\n      2. You MUST explicitly prompt the user to choose between Android, iOS, or Web\n      3. DO NOT assume or default to any platform\n      4. For Android/iOS: After platform selection, available devices will be listed\n      5. If multiple devices are available, use select_device to let the user choose\n      6. After device selection, proceed to create_session\n      7. For Web: No device selection needed, proceed directly to create_session\n      WORKFLOW FOR REMOTE SERVERS:\n      If user provides a remote server URL, SKIP this tool entirely. Instead, infer the platform and device type from the user's request (e.g., 'ios xcuitest driver with iphone 17 simulator' means platform='ios') and call create_session directly with the remoteServerUrl parameter.\n      ",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "ios",
+              "android",
+              "web"
+            ],
+            "description": "REQUIRED: The platform chosen by the user - 'android' for Android devices/emulators, 'ios' for iOS devices/simulators, or 'web' for browser automation with Playwright. This must be based on the user's explicit choice, NOT a default assumption."
+          },
+          "iosDeviceType": {
+            "description": "For iOS only: Specify whether to use 'simulator' (iOS Simulator on macOS) or 'real' (physical iOS device). REQUIRED when platform is 'ios'.",
+            "type": "string",
+            "enum": [
+              "simulator",
+              "real"
+            ]
+          }
+        },
+        "required": [
+          "platform"
+        ]
+      },
+      "name": "select_platform"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Create a new session with Android, iOS, Web (Playwright), or any device/driver Appium supports.\n      WORKFLOW FOR LOCAL SERVERS (no remoteServerUrl):\n      - Use select_platform tool FIRST to ask the user which platform they want\n      - Then optionally use select_device tool if multiple devices are available\n      - Finally call create_session with the selected platform and device\n      - DO NOT assume or default to any platform\n      WORKFLOW FOR WEB (Playwright):\n      - Use select_platform with platform='web' first\n      - Then call create_session with platform='web'\n      - Optionally specify browser (chromium, firefox, webkit), channel ('chrome' for installed Google Chrome stable), executablePath, and headless mode. Chromium defaults to installed Google Chrome and falls back to bundled Chromium (Chrome for Testing); pass channel: 'chrome' to require real Chrome instead of falling back.\n      - When AI_COLLEAGUE_CDP_ENDPOINT / APPIUM_MCP_CDP_ENDPOINT is set, this attaches to the user's already-running Chromium window (the one they can see); focus/protected-tab guards apply there. Otherwise Playwright launches a fresh browser fully detached from any Chrome/Chromium the user already has open (own process/profile/window class, own CDP debug port chosen to be free \u2014 APPIUM_MCP_CDP_PORT sets the preferred port, 0/none disables); no focus guards apply to a detached browser. Either way it's a real browser \u2014 full JavaScript, cookies, redirects, captchas all behave like for a human user.\n      WORKFLOW FOR REMOTE SERVERS (remoteServerUrl provided):\n      - SKIP select_platform tool entirely\n      - Infer the platform from the user's request (e.g., 'ios', 'android', or 'general')\n      - If platform is 'general', treat the provided capabilities as a pass-through W3C/Appium capability set (useful for non-Android/iOS drivers like Windows, macOS, or custom drivers)\n      - Infer device type from context when possible (e.g., 'simulator', 'real device')\n      - Call create_session directly with platform, remoteServerUrl, and any other capabilities from the user's request\n      - Example: User says 'start session with http://localhost:4723 for ios with iphone 17' \u2192 infer platform='ios' and call create_session with remoteServerUrl and platform parameters\n      ",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "ios",
+              "android",
+              "general",
+              "web"
+            ],
+            "description": "REQUIRED: Platform to use.\n          - For local servers, this must match the platform the user explicitly selected via the select_platform tool ('ios', 'android', or 'web').\n          - Use 'web' for browser automation using Playwright (supports chromium, firefox, webkit).\n          - Use 'general' when you want the tool to treat capabilities as a pass-through Appium/W3C capability set (recommended for non-Android/iOS drivers such as Windows, macOS, or other custom Appium servers). 'general' will not apply any platform-specific defaults.\n          - If remoteServerUrl is provided, the assistant should confirm or infer the platform from the conversation; do not assume a default."
+          },
+          "capabilities": {
+            "description": "Optional custom W3C format capabilities for the session. These are applied on top of defaults for ios/android or used as-is for platform=\"general\". For web sessions, use browser, headless, and url parameters instead. Custom capabilities override default and config file settings.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "remoteServerUrl": {
+            "description": "Remote Appium server URL (e.g., http://localhost:4723 or http://192.168.1.100:4723). If not provided, uses local Appium server. Not used for web/Playwright sessions.",
+            "type": "string"
+          },
+          "browser": {
+            "description": "For web platform only: Browser engine to use. Default is 'chromium'. Options: 'chromium', 'firefox', 'webkit' (Safari engine), 'patchright' (chromium family driven by the optional patchright engine, which avoids the automation-detectable CDP calls stock Playwright makes and never sets navigator.webdriver; requires npm install patchright and npx patchright install chromium). A DataDome hard-block on the initial url automatically retries once with patchright; set APPIUM_MCP_DATADOME_FALLBACK=0 to disable that.",
+            "type": "string",
+            "enum": [
+              "chromium",
+              "firefox",
+              "webkit",
+              "patchright"
+            ]
+          },
+          "channel": {
+            "description": "For web platform with chromium only: the installed browser channel to launch, e.g. 'chrome' (Google Chrome stable) or 'msedge'. Default when chromium: try installed Google Chrome and fall back to Playwright's bundled Chromium (Chrome for Testing). Pass 'chrome' to require real Chrome \u2014 if it is not installed the call fails instead of falling back. The session reply says which binary actually launched.",
+            "type": "string"
+          },
+          "executablePath": {
+            "description": "For web platform with chromium only: absolute path to the browser executable. Wins over 'channel'. A missing file is an error, never a fallback to bundled Chromium.",
+            "type": "string"
+          },
+          "headless": {
+            "description": "For web platform only: Whether to run the browser in headless mode. Default is true. Pass false when a person should watch, as for playwright_present.",
+            "type": "boolean"
+          },
+          "url": {
+            "description": "For web platform only: Initial URL to navigate to after launching the browser.",
+            "type": "string"
+          },
+          "cdpEndpoint": {
+            "description": "For web platform only: the Chrome to attach to for this session, as http://host:port, host:port or a ws://\u2026/devtools/browser/\u2026 URL. Overrides APPIUM_MCP_CDP_ENDPOINT. If the attach fails the call fails; it never opens a separate browser instead. Loopback hosts only unless the server's APPIUM_MCP_CDP_ALLOWED_HOSTS allows more.",
+            "type": "string"
+          },
+          "viewport": {
+            "description": "For web platform only: Browser viewport size. Default is 1280x720.",
+            "type": "object",
+            "properties": {
+              "width": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "Viewport width in pixels"
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "Viewport height in pixels"
+              }
+            },
+            "required": [
+              "width",
+              "height"
+            ]
+          },
+          "userDataDir": {
+            "description": "For web platform only: a persistent browser profile directory (e.g. ~/.local/share/squire/profile). Cookies, history and cache persist across sessions, which lets search engines and other sites build trust over time. The profile is flushed on delete_session; only one session can use a directory at a time. Ignored when attaching via cdpEndpoint, and storageState is ignored when this is set.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform"
+        ]
+      },
+      "name": "create_session"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "List all active Appium sessions managed by this MCP server, including active flag and current context.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "list_sessions"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Set an existing Appium session as the active session for subsequent tool calls.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "description": "The session ID to activate."
+          }
+        },
+        "required": [
+          "sessionId"
+        ]
+      },
+      "name": "select_session"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Delete a mobile session and clean up resources. If sessionId is omitted, deletes the active session.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "description": "Optional session ID to delete. If omitted, deletes active session.",
+            "type": "string"
+          }
+        }
+      },
+      "name": "delete_session"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Scrolls the current screen up or down",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "direction": {
+            "default": "down",
+            "description": "Scroll direction",
+            "type": "string",
+            "enum": [
+              "up",
+              "down"
+            ]
+          }
+        }
+      },
+      "name": "appium_scroll"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Scrolls the current screen till a certain element is visible",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "xpath",
+              "id",
+              "name",
+              "class name",
+              "accessibility id",
+              "css selector",
+              "-android uiautomator",
+              "-ios predicate string",
+              "-ios class chain"
+            ]
+          },
+          "selector": {
+            "type": "string",
+            "description": "The selector to find the element"
+          },
+          "direction": {
+            "default": "down",
+            "description": "Direction to scroll when searching for the element",
+            "type": "string",
+            "enum": [
+              "up",
+              "down"
+            ]
+          }
+        },
+        "required": [
+          "strategy",
+          "selector"
+        ]
+      },
+      "name": "appium_scroll_to_element"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Find a specific element by strategy and selector which will return a uuid that can be used for interactions. [PRIORITY 2: Use this to search for a target element by xpath, id, accessibility id, css selector, text, data-testid, etc.] Works with both Appium mobile sessions and Playwright web sessions.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "xpath",
+              "id",
+              "name",
+              "class name",
+              "accessibility id",
+              "css selector",
+              "-android uiautomator",
+              "-ios predicate string",
+              "-ios class chain",
+              "tag name",
+              "text",
+              "data-testid",
+              "test id",
+              "placeholder",
+              "role"
+            ]
+          },
+          "selector": {
+            "type": "string",
+            "description": "The selector to find the element"
+          }
+        },
+        "required": [
+          "strategy",
+          "selector"
+        ]
+      },
+      "name": "appium_find_element"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Click an element. In a Playwright web session this clicks like a human cursor \u2014 full mouse-down/up, JS click handlers fire, navigation/form submission happens normally. Use it on links, buttons, search-result entries, login submit buttons, etc. Element is identified by UUID from appium_find_element.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "appium_click"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Enter text into an element",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          },
+          "text": {
+            "type": "string",
+            "description": "The text to enter"
+          }
+        },
+        "required": [
+          "elementUUID",
+          "text"
+        ]
+      },
+      "name": "appium_set_value"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Get text from an element",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "appium_get_text"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Get the currently active/focused element and return its UUID for follow-up interactions. [PRIORITY 1: Use this first when you need to find what element currently has focus]",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "appium_get_active_element"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Get the page source of the current screen (XML for native apps, HTML for web/Playwright sessions). The full source is saved to a file and a capped preview is returned inline; read the file for the complete source.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "appium_get_page_source"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Handle system alerts or dialogs that do not belong to the app.\nUse this to dismiss or accept alerts programmatically instead of using autoDismissAlerts capability.\nSupports permission dialogs with buttons like:\n- Android: \"While using the app\", \"Only this time\", \"Don't allow\"\n- iOS: \"Always\", \"Allow Once\", \"Don't allow\"\nFor iOS: Uses mobile: alert execute command.\nFor Android: Uses mobile: acceptAlert/dismissAlert or searches the current page source for an element whose text or content-desc matches the label, then uses generated locators to find and click it (no hardcoded resource IDs or XPaths).\nIf no alert is present, the error is caught and returned gracefully.\nTo discover button labels and screen structure first, use appium_get_page_source (XML hierarchy) or generate_locators (interactable elements with text/content-desc).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "accept",
+              "dismiss"
+            ],
+            "description": "Action to perform on the alert: accept or dismiss"
+          },
+          "buttonLabel": {
+            "description": "Optional label of the button to click. Common permission dialog buttons:\nAndroid: \"While using the app\", \"Only this time\", \"Don't allow\"\niOS: \"Always\" or \"Allow Always\", \"Once\" or \"Allow Once\", \"Don't allow\"\nStandard: \"OK\", \"Cancel\", \"Allow\", \"Deny\"\nIf not provided, uses default button based on action.\nUse appium_get_page_source or generate_locators to inspect the screen and discover exact labels.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "name": "appium_handle_alert"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Take a screenshot of the current screen and return as PNG image",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "maxWidth": {
+            "description": "Optional maximum width in pixels to resize the screenshot. The aspect ratio is preserved. Useful for reducing token usage when sending screenshots to LLMs.",
+            "type": "number"
+          }
+        }
+      },
+      "name": "appium_screenshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Take a screenshot of the given element uuid and return as PNG image",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          },
+          "maxWidth": {
+            "description": "Optional maximum width in pixels to resize the screenshot. The aspect ratio is preserved. Useful for reducing token usage when sending screenshots to LLMs.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "appium_element_screenshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": true
+      },
+      "description": "Navigate the AI's currently active tab to a URL in the real Chromium browser the user is sitting in front of. The page loads, JavaScript runs, cookies/redirects/captchas behave exactly as they would for a human. Use this to follow a link from a previous result, change the URL of a tab you already opened, or move through a multi-page flow. Prefer playwright_new_tab when starting a fresh task so you don't clobber an existing tab. Refused if the target tab is the qwen-web TUI or the user is currently focused on it.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The URL to navigate to"
+          },
+          "waitUntil": {
+            "description": "When to consider navigation complete. Default is 'load'. Use 'networkidle' to wait until no network requests for 500ms.",
+            "type": "string",
+            "enum": [
+              "load",
+              "domcontentloaded",
+              "networkidle",
+              "commit"
+            ]
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "name": "playwright_navigate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Go back to the previous page in browser history. Only works with Playwright web sessions.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "playwright_go_back"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Go forward to the next page in browser history. Only works with Playwright web sessions.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "playwright_go_forward"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Reload the current page. Only works with Playwright web sessions.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "playwright_reload"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Run a JavaScript expression in the AI's active tab and get the result back. Use this to scrape structured data from a page (`document.querySelectorAll(...).map(e => e.textContent)`), call a page's own JS API, fetch a JSON endpoint via `fetch(...)` from the page's origin (useful for SearXNG's /search?format=json), or check page state. The page is real and live \u2014 DOM, cookies, network are all what a human would see. Strings come back verbatim (newlines and all); long values are trimmed in the middle with an explicit marker, so nothing is cut silently. Pass saveTo to write the result straight to a 0600 file and keep it out of the response \u2014 the way to capture a secret shown once.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "script": {
+            "type": "string",
+            "description": "JavaScript code to evaluate in the browser page context. The result will be serialized and returned."
+          },
+          "frame": {
+            "description": "Frame to run in. Default \"main\". Pass a frame index from playwright_frames, or a substring of the frame URL/name (e.g. \"recaptcha\", \"cloudflare\"). Needed to reach inside cross-origin captcha widgets, which page JS cannot see through the same-origin policy.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            ]
+          },
+          "format": {
+            "description": "How to render the result. \"auto\" (default) returns strings as-is and pretty-prints other values. \"raw\" always uses String(). \"json\" always pretty-prints. \"compact\" JSON-encodes with no whitespace \u2014 use it for large arrays of numbers, points or candidate boxes, where indentation is pure waste.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "raw",
+              "json",
+              "compact"
+            ]
+          },
+          "maxLength": {
+            "description": "Character cap for the returned value (default 20000). Above the cap the middle is cut and both ends are kept, with an explicit marker giving the total size \u2014 so a long result is trimmed visibly, never silently.",
+            "type": "integer",
+            "minimum": 200,
+            "maximum": 9007199254740991
+          },
+          "saveTo": {
+            "description": "Absolute path to write the result to instead of returning it. The file is created atomically with mode 0600 (parent directories as needed), and the value is never echoed in the response \u2014 only the path and a byte count. Use it for a secret shown once (an API key in a dialog) that must not enter model context.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "script"
+        ]
+      },
+      "name": "playwright_evaluate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "List the frames (iframes) of a page, including cross-origin ones that page JavaScript cannot see through the same-origin policy. Gives each frame an index and URL; pass the index or a URL substring as the `frame` argument of playwright_evaluate to run code inside it. Captcha widgets (reCAPTCHA, hCaptcha, Turnstile) live in such frames.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "tab": {
+            "description": "Stable tab id (defaults to the AI-active tab)",
+            "type": "string"
+          }
+        }
+      },
+      "name": "playwright_frames"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": true
+      },
+      "description": "Drive the AI's active tab through a sequence of steps in one call, like a human would. Survives page navigations (form submits no longer abort the rest of the script) and falls back to a humanised, hidden-element-revealing path only when the normal fast path fails \u2014 useful for modals/menus that a plain click cannot reach. Returns per-step results; on a failing step it stops and hands back a `continuationId` you can pass as `resume` to pick up where it left off after you adjust. Prefer this over chaining many single-action tools when a flow (login, multi-field form, open-menu-then-click) should run as one human-like unit. An upload step puts local files into a file input or the file picker a button opens.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "steps": {
+            "description": "Ordered steps to run in one go. Each is attempted the normal fast way first; if it hits a wall (hidden/not-actionable/intercepted) and humanize allows, it escalates to a human path that reveals the element (unhides ancestors, pierces shadow DOM, scrolls into view), paces input, and can dispatch the event in-page. Navigations mid-script are absorbed automatically \u2014 a form submit no longer aborts the remaining steps. Omit when using `resume`.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "fill",
+                    "click",
+                    "type",
+                    "press",
+                    "hover",
+                    "select",
+                    "scrollTo",
+                    "reveal",
+                    "wait",
+                    "eval",
+                    "upload"
+                  ]
+                },
+                "selector": {
+                  "description": "CSS selector; also accepts Playwright `xpath=\u2026` / `text=\u2026` prefixes.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text for fill/type.",
+                  "type": "string"
+                },
+                "key": {
+                  "description": "Key for press, e.g. \"Enter\", \"Tab\".",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Value(s) for select.",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                },
+                "ms": {
+                  "description": "Milliseconds for wait.",
+                  "type": "number"
+                },
+                "waitFor": {
+                  "description": "Page state / navigation to await for a wait step.",
+                  "type": "string",
+                  "enum": [
+                    "load",
+                    "domcontentloaded",
+                    "networkidle",
+                    "navigation"
+                  ]
+                },
+                "script": {
+                  "description": "JavaScript body for an eval step.",
+                  "type": "string"
+                },
+                "files": {
+                  "description": "Absolute paths of local files for an upload step. Its selector may be the <input type=file> (hidden is fine) or the button that opens the file picker; scope it to the open dialog, since some sites leave stale file inputs elsewhere.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "visual": {
+                  "description": "What the control LOOKS like, for when DOM selectors fail (canvas, WebGL, embedded viewers, images). Two forms: a visible text label (\"Sign in\") \u2014 grounded via OCR, and refined to the detected control region when an icon detector is configured; or, for icon-only controls with no readable text, a position hint (\"hamburger menu icon top left\", \"close X top right\", \"play button center\") \u2014 grounded via the icon detector within that screen zone. Works for click/fill/type steps only.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            }
+          },
+          "resume": {
+            "description": "Continuation id from a prior run that stopped early \u2014 resumes its remaining steps.",
+            "type": "string"
+          },
+          "humanize": {
+            "description": "auto (default): normal first, human fallback only on a wall. always: human path every step. never: normal only, fail instead of falling back.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "always",
+              "never"
+            ]
+          },
+          "stopOnError": {
+            "description": "Stop on the first failing step and return a continuation (default true).",
+            "type": "boolean"
+          },
+          "pauseAfter": {
+            "description": "Hand control back after this many successful steps, returning a continuation for the rest.",
+            "type": "number"
+          },
+          "stepTimeout": {
+            "description": "Per-step normal-attempt timeout in ms (default 5000).",
+            "type": "number"
+          },
+          "tab": {
+            "description": "Stable tab id (from playwright_list_tabs) to run this script against. Omit to use the AI-active tab. Targeting a tab id drives that tab DIRECTLY without changing the active-tab pointer or foregrounding it \u2014 so several tabs can be driven independently/concurrently without interfering.",
+            "type": "string"
+          }
+        }
+      },
+      "name": "playwright_run_script"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": true
+      },
+      "description": "Show a person how to do something on a website: an animated spotlight, a pointing arrow and a caption walk them through it step by step on the real page. Use when the user says \"show me how\u2026\", \"where do I\u2026\", \"walk me through\u2026\", \"guide me\". Default mode \"guided\" points and explains \u2014 the person clicks/types themselves, and the tour advances on their click, their input, or navigation; pressing Next does the step's action for them (never into password/payment/one-time-code fields), and Back undoes a step that navigated. Mode \"demo\" performs the steps itself, slowly, with a visible cursor. Guided calls return waiting:true with a tourId when the person is still busy; call again with `resume` to keep waiting, or `stop` to end it. Tours always run where the person can see them: a headless session is reopened in a visible browser first (same page, cookies and localStorage), and the call fails if no visible browser can open.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "steps": {
+            "description": "The tour, in order. Omit when using `resume` or `stop`.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "selector": {
+                  "description": "CSS selector of the element to spotlight (`xpath=\u2026` / `text=\u2026` prefixes also work). Omit for a caption-only step.",
+                  "type": "string"
+                },
+                "visual": {
+                  "description": "Visible label or position hint (\"Sign in\", \"close X top right\") to ground the spotlight via OCR/vision when the DOM has nothing (canvas, PDF viewers).",
+                  "type": "string"
+                },
+                "title": {
+                  "description": "Short heading for the caption.",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "What to tell the person at this step \u2014 one idea, plain words."
+                },
+                "action": {
+                  "description": "What this step does. Demo mode performs it; guided mode leaves it to the person and uses it to pick a default `advance`.",
+                  "type": "string",
+                  "enum": [
+                    "none",
+                    "click",
+                    "fill",
+                    "type",
+                    "hover",
+                    "select",
+                    "press"
+                  ]
+                },
+                "value": {
+                  "description": "Text for fill/type, option value for select (demo mode).",
+                  "type": "string"
+                },
+                "key": {
+                  "description": "Key for press, e.g. \"Enter\".",
+                  "type": "string"
+                },
+                "advance": {
+                  "description": "Guided: what moves on to the next step \u2014 the Next button (default), the person clicking the highlighted element, filling it in, or the page navigating. Defaults from `action`: click\u2192click, fill/type/select\u2192input.",
+                  "type": "string",
+                  "enum": [
+                    "next",
+                    "click",
+                    "input",
+                    "navigation"
+                  ]
+                },
+                "readMs": {
+                  "description": "Demo: ms to hold the step on screen before Squire performs it (default 5000).",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "text"
+              ]
+            }
+          },
+          "mode": {
+            "description": "guided (default): point and explain, the person does each step. demo: Squire does the steps itself, slowly, with a visible cursor. Demo never types into password/payment fields \u2014 those steps wait for the person.",
+            "type": "string",
+            "enum": [
+              "guided",
+              "demo"
+            ]
+          },
+          "tab": {
+            "description": "Stable tab id (from playwright_list_tabs) to present on. Omit for the active tab. The tab is brought to the front.",
+            "type": "string"
+          },
+          "resume": {
+            "description": "Tour id from a previous call that returned waiting:true \u2014 keep waiting for the person.",
+            "type": "string"
+          },
+          "stop": {
+            "description": "Tour id to end now; removes the overlay.",
+            "type": "string"
+          },
+          "waitSeconds": {
+            "description": "Guided: how long this call waits for the person before returning waiting:true (default 120). The overlay stays up meanwhile.",
+            "type": "number",
+            "minimum": 5,
+            "maximum": 600
+          },
+          "accent": {
+            "description": "CSS colour for the spotlight, arrow and buttons (default violet).",
+            "type": "string"
+          }
+        }
+      },
+      "name": "playwright_present"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Select an option from a <select> dropdown element. Provide value, label, or index. Only works with Playwright web sessions.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The UUID of the <select> element returned by appium_find_element"
+          },
+          "value": {
+            "description": "Select option by its value attribute",
+            "type": "string"
+          },
+          "label": {
+            "description": "Select option by its visible text label",
+            "type": "string"
+          },
+          "index": {
+            "description": "Select option by its zero-based index",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "playwright_select_option"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Hover the mouse over an element on the active tab, just like a human cursor would. Use this to reveal hover-only menus, tooltips, or dropdown previews before clicking through.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "playwright_hover"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Report an element\u2019s position and size: {x, y, width, height} in viewport pixels (what playwright_drag_arc and the mouse take), plus the same box in page pixels with the scroll offset (what screenshots and clips take). Use the centre for circular controls. Fails if the element is off-screen or hidden.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "type": "string",
+            "description": "The uuid of the element returned by appium_find_element to click"
+          }
+        },
+        "required": [
+          "elementUUID"
+        ]
+      },
+      "name": "playwright_element_box"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Move the real mouse cursor to a viewport coordinate in several small hops, without pressing. Use it to hover a control before pressing, or to park the cursor away before a drag.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number",
+            "description": "Viewport x in CSS pixels"
+          },
+          "y": {
+            "type": "number",
+            "description": "Viewport y in CSS pixels"
+          },
+          "steps": {
+            "description": "Intermediate hops (default 8)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "stepDelayMs": {
+            "description": "Pause between hops (default 12)",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ]
+      },
+      "name": "playwright_pointer_move"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Press the mouse on a circle and drag it round to another angle, releasing there. For rotation dials and radial controls that respond to absolute angle from their centre, not to a click. Drives the real pointer in small continuous moves, so the widget sees every intermediate angle (when the control re-checks on movement, the end angle alone is not enough). Angles: 0\u00b0 = 3 o\u2019clock, 90\u00b0 = 6 o\u2019clock, 180\u00b0 = 9 o\u2019clock, positive = clockwise.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "description": "Circular control to use as the centre (its box centre)",
+            "type": "string"
+          },
+          "handleUUID": {
+            "description": "Grab knob/handle element. The press starts at its box centre and its current angle from the centre becomes the start angle, so only endAngle is needed. Overrides radius for the grab point.",
+            "type": "string"
+          },
+          "centerX": {
+            "description": "Centre x (used when elementUUID is omitted)",
+            "type": "number"
+          },
+          "centerY": {
+            "description": "Centre y (used when elementUUID is omitted)",
+            "type": "number"
+          },
+          "radius": {
+            "description": "Distance from the centre to grab at, in px. Default: 75% of the control\u2019s half-size, so the grab lands on the rim.",
+            "type": "number",
+            "minimum": 1
+          },
+          "startAngle": {
+            "description": "Angle to press at, degrees. 0 = 3 o\u2019clock, 90 = 6 o\u2019clock, 180 = 9 o\u2019clock (clockwise). Default: the handle\u2019s current angle, or 0 without a handleUUID.",
+            "type": "number"
+          },
+          "endAngle": {
+            "type": "number",
+            "description": "Angle to release at, degrees, same convention."
+          },
+          "direction": {
+            "description": "Which way round to travel: shortest (default), or forced clockwise / counter-clockwise.",
+            "type": "string",
+            "enum": [
+              "shortest",
+              "cw",
+              "ccw"
+            ]
+          },
+          "steps": {
+            "description": "Intermediate moves (default \u2248 one per 2\u00b0 of travel, min 24, max 180)",
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 720
+          },
+          "stepDelayMs": {
+            "description": "Pause between moves, ms (default 16 \u2248 one frame)",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500
+          },
+          "holdAtEndMs": {
+            "description": "Pause with the button still down at the end angle before releasing (default 60)",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5000
+          }
+        },
+        "required": [
+          "endAngle"
+        ]
+      },
+      "name": "playwright_drag_arc"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Solve a captcha in the active web page. With `provider: \"auto\"` (default) it dispatches: a Google reCAPTCHA widget (v2 checkbox / image grid / audio, or v3 token) is solved by the reCAPTCHA solver; otherwise it solves a rotation-dial (rotate-the-disc / radial slider) captcha by dragging it round. Dial path: repeats reading the next angle from angleScript, dragging the knob there with real pointer moves, screenshotting the widget and scoring it with judgeScript (and/or checking successScript), re-showing and refreshing, then stopping when it passes. Each press is absolute (live start angle to target in one drag), so nothing has to accumulate between presses; a fit the script rates low can buy a new picture with minAngleConfidence instead of a hopeless drag. For reCAPTCHA the image grid is classified by the configured vision endpoint (APPIUM_MCP_CAPTCHA_VLM_URL, or Squire's own Hunch config) or, when none is configured, by the MCP client model through sampling, and re-solved each round. Selector- and script-driven, so it is not tied to any site. Use playwright_frames first to find the widget frame, and playwright_evaluate for one-off probes.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "provider": {
+            "description": "Which captcha to solve. \"auto\" (default) picks reCAPTCHA when its widget is on the page and the rotation dial otherwise (or whenever `dial` is given). \"recaptcha\" covers Google reCAPTCHA v2 (checkbox, image grid, audio) and v3 token capture; its dedicated tool playwright_captcha_recaptcha takes the same arguments directly. Cloudflare Turnstile has its own tool, playwright_captcha_turnstile.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "dial",
+              "recaptcha"
+            ]
+          },
+          "dial": {
+            "description": "CSS selector of the dial body of a rotate-the-disc captcha (rotation dial / radial slider): the disc or its rotation track, e.g. \"#dial\" or \".rotation-disc\". Required for the dial provider.",
+            "type": "string"
+          },
+          "handle": {
+            "description": "CSS selector of the knob riding the disc rim, e.g. \"#handle\". Its current bearing gives the start angle and its box centre the press point. Omit it when the knob is not an element (a range-input thumb, a canvas sprite) and let angleScript return startAngle/radius/grab instead. Its box alone is wrong for a range thumb: that box spans the whole track. Also drop it when a cursor-hotspot knob on screen has no computable cursor \u2014 a `<input type=range>` thumb with `cursor: auto` reports nothing, so derive the grab from the control value instead.",
+            "type": "string"
+          },
+          "angleScript": {
+            "description": "JS run in the widget frame before each attempt; returns the next end angle in degrees, or { angle, direction } (\"cw\" | \"ccw\" | \"shortest\"). It may also return { startAngle, radius, grab } to override the dial geometry: startAngle and radius in the same convention as playwright_drag_arc, grab as {x, y} px from the dial box top-left. Use those when the knob is not an element, and derive the grab from live state every call (a range input value mapped along its track) \u2014 the script is re-run when a drag has to be repeated, so a stale constant grab would press the wrong place. For a linear control add `track: { x1, y1, x2, y2 }` (px from the dial box top-left) with `min`/`max` (the control's value range, default 0\u2013360): the drag then runs straight along that line with startAngle and angle read as values, which is what a range input needs \u2014 an arc leaves the track and the value stops updating. Inset the line by half the thumb width at both ends so the extremes are reachable. Keep any search-window state in a window variable so it shrinks as attempts go on. Land the final precision in `angle`: a drag is absolute (startAngle from live state to `angle` in one press), so deltas do not have to accumulate across presses, and on widgets that re-fit or redraw themselves nothing set by an earlier press survives \u2014 a sequence of small corrections is a sequence of absolute drags, never wheel ticks that add up. Return `confidence` (0\u20131) when the fit is scored from evidence (spread and peak of candidate answers): the tool logs it, and with minAngleConfidence a low value asks for a new picture instead of spending a hopeless drag.",
+            "type": "string"
+          },
+          "successScript": {
+            "description": "JS run in the main frame after each attempt; truthy when the captcha passed. Prefer the token field (\"the hidden response field now has a value\") over the picture. Optional when judgeScript is given, but keep it when one exists \u2014 it is the reliable half of the verdict. Test a value that only exists after success (a now-revealed number or token), not a wrapper's innerText: dialogs keep their static strings (\"the code expired\") in that text at all times, so it never distinguishes a pass.",
+            "type": "string"
+          },
+          "judgeScript": {
+            "description": "JS run in the main frame after each attempt with one argument: { image, width, height, dial, handle, angle, attempt }. `image` is a data URL PNG of the capture region, so the script can draw it to a canvas and score it. Return truthy / a score / { ok, score, note }. Use it when the picture must be judged by code (a seam line, an alignment offset) rather than assumed passed.",
+            "type": "string"
+          },
+          "capture": {
+            "description": "CSS selector of the region to screenshot for judgeScript. Default: the dial box. Widen it with pad when the judgement needs the surround.",
+            "type": "string"
+          },
+          "pad": {
+            "description": "Padding around the capture box, px (default 32).",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 400
+          },
+          "passScore": {
+            "description": "When judgeScript returns a bare number, score at or above this counts as passed (default 0.9).",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "holdMs": {
+            "description": "Pause between releasing the drag and taking the screenshot (default 600). Drop it once settled; raise it for a slow widget.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "beforeNext": {
+            "description": "CSS selector clicked before every attempt after the first \u2014 a control the widget hides itself behind (re-show links, \"try again\" buttons).",
+            "type": "string"
+          },
+          "refresh": {
+            "description": "CSS selector of the widget\u2019s reload control, clicked between attempts. Without it the same challenge is retried.",
+            "type": "string"
+          },
+          "frame": {
+            "description": "Frame holding the widget, from playwright_frames. Default \"main\". Captcha widgets are normally cross-origin iframes and must be named here.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            ]
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          },
+          "settleMs": {
+            "description": "Wait after a drag (and after a refresh) before judging, default 900.",
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 9007199254740991
+          },
+          "maxMs": {
+            "description": "Wall-clock cap for the whole call (default 90000).",
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 9007199254740991
+          },
+          "maxAgeMs": {
+            "description": "Challenges that expire (a signed image URL, roughly a minute) get replaced when the current one is older than this: the refresh control is clicked and the clock resets. Default 55000. Cards that hand out a stable per-session token are safe to keep much longer (20 s is comfortable); a per-image URL is the case that needs a short value.",
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 9007199254740991
+          },
+          "settleScript": {
+            "description": "JS run in the widget frame, polled until truthy: the widget has finished moving and has accepted the drag. Use it wherever a load animation can overwrite a value set mid-flight, or the widget records a \"user moved it\" flag that submit refuses without. Polled after a refresh and after every drag; a drag that never settles is repeated (twice) before the attempt is judged, and counts as a miss unless successScript passes. Keep the check on live state (control value equals the target AND the widget's own touched flag), with the target stashed by angleScript in a window variable.",
+            "type": "string"
+          },
+          "settleTimeoutMs": {
+            "description": "How long settleScript may stay falsy before a drag counts as unrecorded (default 2500).",
+            "type": "integer",
+            "minimum": 200,
+            "maximum": 10000
+          },
+          "minAngleConfidence": {
+            "description": "Gate on the confidence angleScript reports. Below it, the challenge is refreshed rather than dragged: an adversarial puzzle whose fit is a coin toss is a burnt attempt, and a fresh picture is cheaper. Agreement between candidate answers should drive that number, not peak \u2014 on a live widget a genuine fit peaks lower than a hopeless one can, so a peak-only floor vetoes good drags. Around 0.35 is a sensible gate. Costs one attempt per refresh, and does nothing without `refresh` (the drag proceeds; only the log records the low value).",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "identityScript": {
+            "description": "JS run in the main frame; returns a stable string that names the current challenge (a session token in a hidden field, an image src). Read before the drag and again before judging: a picture replaced mid-attempt makes the screenshot meaningless, so the score is skipped and the attempt counts as a miss. Use a value that outlives image fetches \u2014 a per-image URL is replaced by the widget's own refresh, not by this.",
+            "type": "string"
+          }
+        }
+      },
+      "name": "playwright_captcha_solve"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Solve a Cloudflare Turnstile widget or a Cloudflare WAF interstitial. Discriminates the embedded widget (.cf-turnstile/[data-sitekey], challenge iframe, #challenge-stage) from an interstitial (#challenge-form, /cdn-cgi/challenge-platform/, no widget); widget mode presses the checkbox inside the widget frame's shadow root after a short silent managed-pass wait, interstitial mode waits for the challenge iframe and reloads the challenge traffic within a wall-clock cap. Writes the token into cf-turnstile-response (or data-response-field-name) before invoking the page callback, never double-invokes a callback that already fired, maps 110200/600010/timeout-or-duplicate/chl-missing/internal and 300x/600x to abort, retry or reload, caps retries at 5 and the call at 90s by default. Manual, deterministic gate: embed <div class=\"cf-turnstile\" data-sitekey=\"3x00000000000000000000FF\"></div> with https://challenges.cloudflare.com/turnstile/v0/api.js and call until the gate opens (1x00000000000000000000AA always passes; 3x00000000000000000000FF forces the click path).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "description": "Frame holding the Turnstile widget, from playwright_frames. Default: auto-resolve the challenge iframe from the host element, frame URL, or documented iframe classes.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            ]
+          },
+          "sitekey": {
+            "description": "Expected data-sitekey, checked when one is present so a wrong widget is reported instead of pressed. The documented test keys are 1x00000000000000000000AA (always passes, visible), 2x00000000000000000000AB (always passes, invisible), 2x00000000000000000000BB (always fails, visible) and 3x00000000000000000000FF (forces interaction).",
+            "type": "string"
+          },
+          "maxAttempts": {
+            "description": "Press/reset rounds before giving up (default and cap: 5). A token timeout, an interaction timeout, a challenge failure or an internal error retries; a domain mismatch aborts immediately.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "tokenTtlMs": {
+            "description": "How long a press may take to produce a non-empty cf-turnstile-response token (default 15000). Expiry is a retry, not a pass.",
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 30000
+          },
+          "maxMs": {
+            "description": "Wall-clock cap for the whole call (default 90000).",
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 9007199254740991
+          },
+          "submit": {
+            "description": "CSS selector of the host submit control, clicked after a token is captured. Off by default so the caller keeps control of submission.",
+            "type": "string"
+          },
+          "revealToken": {
+            "description": "Return the full token instead of a redacted head/tail. The page keeps the full value either way.",
+            "type": "boolean"
+          }
+        }
+      },
+      "name": "playwright_captcha_turnstile"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Solve a Google reCAPTCHA v2 (checkbox, then image grid or audio) and capture v3 tokens. Clicks the checkbox with real pointer moves; on an image grid it classifies the tiles with a configured vision endpoint (APPIUM_MCP_CAPTCHA_VLM_URL, or Squire's own Hunch config), or \u2014 when no endpoint is configured \u2014 by asking the MCP client model through sampling, then presses the matching tiles, verifies, and re-solves each new round until a token appears. Without either source it returns a PNG plus every tile box as `needs_answer`; `tiles`/`tilesScript` override it. Retries a rejected grid up to 5 times in 90 s and maps \"challenge expired\", \"Try again later\" and anchor alerts to typed failures. Audio is captured and handed to an external transcription hook. v3 is always reported \"unverified \u2014 no score assertion\". Live demo: https://recaptcha-demo.appspot.com/recaptcha-v2-checkbox.php; v3 demo: https://recaptcha-demo.appspot.com/recaptcha-v3-verify.php.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "mode": {
+            "description": "Challenge kind. \"auto\" (default) uses v2 when an anchor iframe exists and v3 when only grecaptcha is exposed. \"v2\" covers checkbox, image grid and the audio fallback. \"v3\" is passive: it executes and returns a token, never a pass.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "v2",
+              "v3"
+            ]
+          },
+          "sitekey": {
+            "description": "reCAPTCHA sitekey, needed only for v3/invisible where it cannot be read from the page. Google test keys: v2 always passes 6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI; v2 always challenges 6LeIxAcTAAAAAGG-vFI1TnRWxMZNFuojJ4WifJWe; v3 uses the first.",
+            "type": "string"
+          },
+          "action": {
+            "description": "v3 action name (default \"submit\").",
+            "type": "string"
+          },
+          "enterprise": {
+            "description": "Use grecaptcha.enterprise instead of grecaptcha (v3).",
+            "type": "boolean"
+          },
+          "frame": {
+            "description": "Frame override for the anchor when auto-discovery is ambiguous (index or URL substring, from playwright_frames).",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            ]
+          },
+          "tiles": {
+            "description": "Tile indices (0-based, row-major) to press for the current grid image. Usually taken from a previous call that returned the challenge and `needs_answer`.",
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "tilesScript": {
+            "description": "JS run inside the challenge frame with { image, width, height, tiles, prompt, attempt }. Understands the returned capture and presses the chosen tiles, and may return an array of tile indices instead (the tool then presses them). It should press #recaptcha-verify-button when it is done pressing; returning an array makes the tool press tiles and verify. The loop captures again after a rejected selection, up to 5 retries.",
+            "type": "string"
+          },
+          "audio": {
+            "description": "Prefer the audio challenge instead of the image grid. Without audioScript the clip URL is returned for the caller.",
+            "type": "boolean"
+          },
+          "audioScript": {
+            "description": "JS run inside the challenge frame with { url, attempt }; downloads/transcribes the audio clip and returns the text. The tool fills #audio-response and presses verify.",
+            "type": "string"
+          },
+          "maxAttempts": {
+            "description": "Challenge retry cap (default 5, as asked).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "maxMs": {
+            "description": "Wall-clock cap for the whole call (default 90000).",
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 9007199254740991
+          },
+          "verifyMs": {
+            "description": "How long to wait for a token after a press (default 8000).",
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 9007199254740991
+          },
+          "vision": {
+            "description": "Solve image grids with the configured vision endpoint (or MCP sampling when no endpoint is configured) instead of returning them as `needs_answer`. Default: on when APPIUM_MCP_CAPTCHA_VLM_URL, Squire's own Hunch config, or a sampling-capable MCP client is present; this option set to false disables them. With APPIUM_MCP_CAPTCHA_HUNCH=1 the hunch judge runs first and falls back to the vision path. A caller-supplied `tiles`/`tilesScript` still wins.",
+            "type": "boolean"
+          },
+          "visionMs": {
+            "description": "Timeout for one vision classification call (default 45000).",
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "name": "playwright_captcha_recaptcha"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": true
+      },
+      "description": "Open a new tab in the real Chromium window the user is in, optionally navigated to a URL. This is your primary tool for \"go look at a website\" \u2014 it does literally what a person does when they Cmd+T and type a URL. The page loads with full JavaScript, cookies, redirects, and captchas just like for a human. New tabs open in the background by default so the user's view doesn't get yanked; the AI's \"active tab\" follows the new one. Use this for: web search (always via http://localhost:8484/search?q=\u2026, never google.com directly), opening a specific site the user mentioned, opening a result link from a previous search.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "Optional URL to navigate to in the new tab",
+            "type": "string"
+          },
+          "bringToFront": {
+            "description": "Whether to bring the new tab to the foreground in the user's window. Default false \u2014 new tabs open in the background so the AI doesn't steal focus from the user. Set true only if the user explicitly asked you to show them the new tab.",
+            "type": "boolean"
+          },
+          "sameProfileAs": {
+            "description": "Attached to the user's Chrome only: open the tab in the same Chrome profile, with the same logins, as this tab (index or tab id from playwright_list_tabs). When Chrome has several profiles open the default is the profile of the AI-active tab.",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "evenIfOpen": {
+            "description": "Attached to the user's Chrome only: open a new tab even when one of the user's tabs already has this site open. By default no tab is opened and you are pointed at the existing one, because users prefer you work in the tab they already have (logged in, right profile).",
+            "type": "boolean"
+          }
+        }
+      },
+      "name": "playwright_new_tab"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Change which existing open tab the AI is acting on. By default this does NOT change what the user sees \u2014 the user's foreground tab stays put \u2014 it only retargets subsequent playwright_* calls. Pass bringToFront=true to also surface the tab in the user's window (only do this if the user explicitly asked to be shown that tab).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Zero-based index of the tab to switch to"
+          },
+          "bringToFront": {
+            "description": "Whether to also foreground the tab in the user's window. Default false \u2014 switches the AI's internal active tab without stealing focus from the user. Set true only if the user explicitly asked to be shown that tab.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "index"
+        ]
+      },
+      "name": "playwright_switch_tab"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "List every tab currently open in the real browser window with index, URL, title, and which is the AI-active tab. Use mcp__tabs__tabs_state instead when you can \u2014 it also reports user-focus and content previews, and doesn't require a session bootstrap.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "playwright_list_tabs"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "What the user did in their own browser (clicks, field changes, Enter, form submits, page loads, new tabs) since you last looked. Attached to the user's Chrome only. Use it to work together in one tab: ask the user to do a step (log in, pick something, approve a 2FA prompt), then call this with waitSeconds to see when and what they did. Every other tool result also starts with this report when there is something new. Password and card fields never show values.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "waitSeconds": {
+            "description": "Wait up to this long for the user to do something (returns as soon as they do). Default 0: just report.",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 600
+          }
+        }
+      },
+      "name": "playwright_user_activity"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Close a tab in the user's browser window by index, or the AI-active tab if no index is given. Use this to clean up after you're done with a research tab and don't need it anymore. Refused on the qwen-web TUI tab and on a tab the user is currently looking at.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "index": {
+            "description": "Zero-based index of the tab to close. Defaults to the current active tab.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "name": "playwright_close_tab"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Type text into a real input field, exactly the way a human types \u2014 character by character with optional inter-key delay. Use this for search boxes, sign-in forms, contenteditable elements, or anywhere `set_value` would skip JS-driven autocomplete/validation. Targets either a specific element (by UUID from appium_find_element) or whatever the active tab currently has focused.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "elementUUID": {
+            "description": "Optional UUID of the element to type into. If not provided, types into the currently focused element.",
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "description": "The text to type character by character"
+          },
+          "delay": {
+            "description": "Delay between keystrokes in milliseconds. Default is 0 (instant).",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "name": "playwright_type"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false,
+        "openWorldHint": false
+      },
+      "description": "Press a keyboard key or key combination on the AI's active tab \u2014 same as a human pressing it. Use Enter to submit a form after typing in a search box, Tab to advance focus, ArrowDown to scroll suggestions, etc. Supports modifiers (Control, Shift, Alt, Meta).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Key to press. Examples: \"Enter\", \"Tab\", \"Escape\", \"ArrowDown\", \"Control+a\", \"Meta+c\", \"Shift+Tab\""
+          }
+        },
+        "required": [
+          "key"
+        ]
+      },
+      "name": "playwright_press_key"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "description": "Get the URL and title of the AI's currently active tab in the real browser. Useful after a navigation or a click that may have triggered a redirect.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "name": "playwright_get_url"
+    }
+  ]
+}

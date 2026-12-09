@@ -1,0 +1,387 @@
+//! The `Write` tool (issue #41).
+//!
+//! Implements `docs/spec/tools/edit-write.md` §1, §3: writes (or creates) a file. A write to a
+//! **new** file needs no prior read; a write to an **existing** file is gated on the shared
+//! [`ReadLedger`](crate::ledger::ReadLedger) (the read-before-write precondition). The three
+//! success/error strings are **byte-exact** (spec §4).
+//!
+//! ## Not byte-pinned here
+//!
+//! `structuredPatch`'s exact `lines` and `originalFile` on large files are un-established
+//! (spec §5); a best-effort patch is emitted for the update case.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::file_history::SessionHistory;
+use crate::ledger::{self, CreatedPaths, ReadLedger};
+use crate::{Outcome, Tool, ToolContext};
+
+const NOT_READ: &str =
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
+
+/// Refused when the file changed on disk after it was read (#887). The same string as `Edit`'s,
+/// from the one definition, so the two tools cannot drift.
+const STALE: &str = crate::edit::STALE;
+
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Write.txt");
+
+/// The `Write` tool.
+pub struct Write {
+    ledger: ReadLedger,
+    /// The session's file-edit history, if this tool set is wired to one. When present, the file's
+    /// pre-write bytes are captured before the write so `/rewind` can restore it (#232).
+    history: Option<Arc<SessionHistory>>,
+    /// #680: the session's created-path set. A file this tool writes is one the session made, so
+    /// `Read`/`Grep` admit it back without the outside-read switch.
+    created: CreatedPaths,
+}
+
+impl Write {
+    /// A new `Write` tool sharing the session read-ledger.
+    #[must_use]
+    pub fn new(ledger: ReadLedger) -> Self {
+        Self {
+            ledger,
+            created: crate::ledger::new_created(),
+            history: None,
+        }
+    }
+
+    /// Share the session's created-path set (#680).
+    #[must_use]
+    pub fn with_created(mut self, created: CreatedPaths) -> Self {
+        self.created = created;
+        self
+    }
+
+    /// Attach the session file-edit history, so each write snapshots the file's pre-write bytes.
+    #[must_use]
+    pub fn with_history(mut self, history: Option<Arc<SessionHistory>>) -> Self {
+        self.history = history;
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for Write {
+    fn name(&self) -> &str {
+        "Write"
+    }
+
+    fn description(&self) -> &str {
+        DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path", "content"],
+            "properties": {
+                "file_path": { "type": "string", "description": "The absolute path to the file to write (must be absolute, not relative)" },
+                "content": { "type": "string", "description": "The content to write to the file" }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Outcome::error("Write: missing required `file_path`");
+        };
+        let Some(content) = input.get("content").and_then(Value::as_str) else {
+            return Outcome::error("Write: missing required `content`");
+        };
+        // #673: `~` is the running user's home for every file tool, this one included.
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
+        let existed = path.exists();
+
+        // §1: an existing file must have been Read; a new file needs no prior read.
+        if existed && !ledger::has(&self.ledger, &path) {
+            crate::edit::refuse_not_read(&self.ledger, &path);
+            return Outcome::error(NOT_READ);
+        }
+        // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
+        // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
+        if let Some(refusal) = crate::generated::refusal_for(&path, &ctx.workspace_root) {
+            return Outcome::error(refusal);
+        }
+        // #504: Jack's own `--debug` evidence log is not something a session may rewrite. Refused
+        // with a reason; READING it stays allowed (`Read` never consults this guard).
+        if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
+            return Outcome::error(refusal);
+        }
+        // #887: an existing file that changed on disk since the read. A `Write` replaces the whole
+        // file, so nothing here can "still match" — but the model's view of what it is overwriting
+        // is just as stale, and the re-read is the same. A NEW file has no prior state to be stale
+        // against, which is why this is inside the `existed` case.
+        if existed && !ledger::unchanged(&self.ledger, &path) {
+            crate::edit::refuse_stale(&path);
+            return Outcome::error(STALE);
+        }
+
+        let original = if existed {
+            std::fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            String::new()
+        };
+        // #232: capture the pre-write bytes for `/rewind` BEFORE the write. A pre-existing file
+        // snapshots its old contents; a newly created one records `None` ("did not exist"), so a
+        // rewind to before its creation deletes it.
+        if let Some(history) = &self.history {
+            let before = existed.then_some(original.as_bytes());
+            history.snapshot(&path, before);
+        }
+        if let Err(err) = std::fs::write(&path, content) {
+            return Outcome::error(format!("Write: {file_path}: {err}"));
+        }
+        ledger::record(&self.ledger, &path);
+        // #680: the session made this file, so reading it back is not a boundary crossing.
+        crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
+
+        if existed {
+            Outcome::Ok {
+                content: format!("The file {file_path} has been updated successfully."),
+                data: Some(json!({
+                    "type": "update",
+                    "filePath": file_path,
+                    "content": content,
+                    "originalFile": original,
+                    "structuredPatch": [{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                                          "lines": [format!("-{original}"), format!("+{content}")] }]
+                })),
+            }
+        } else {
+            Outcome::Ok {
+                content: format!("File created successfully at: {file_path}"),
+                data: Some(json!({
+                    "type": "create",
+                    "filePath": file_path,
+                    "content": content,
+                    "structuredPatch": [],
+                    "originalFile": Value::Null
+                })),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::new_ledger;
+    // Aliased: the bare name would shadow the `Write` tool this module tests.
+    use std::io::Write as _;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "write-test".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    fn path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jack-write-{}-{name}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn new_file_is_created_without_a_prior_read() {
+        let p = path("new");
+        std::fs::remove_file(&p).ok();
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "hello" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(
+                    content,
+                    format!("File created successfully at: {}", p.display())
+                );
+                assert_eq!(data.unwrap()["type"], "create");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn existing_unread_file_is_refused() {
+        let p = path("exists");
+        std::fs::write(&p, "old").unwrap();
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "new" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
+    }
+
+    /// #887: a `Write` OVER an existing file whose bytes changed since the read. A `Write` replaces
+    /// the whole file, so the model cannot "see" the change the way `Edit` fails to find its needle
+    /// — but what it believes it is overwriting is just as stale, and the remedy is the same.
+    #[tokio::test]
+    async fn a_write_over_a_file_changed_since_the_read_is_refused() {
+        let p = path("stale-over");
+        std::fs::write(&p, "old\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &p);
+        // An external append after the read.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"external\n").unwrap();
+        drop(f);
+
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "overwrite" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, STALE),
+            other => panic!("expected the stale refusal, got {other:?}"),
+        }
+        // Untouched: the external append survives.
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old\nexternal\n");
+    }
+
+    /// A NEW file has no prior state to be stale against, so the gate must not touch the create
+    /// path — a session writes a file it has never read constantly.
+    #[tokio::test]
+    async fn a_new_file_is_never_stale() {
+        let p = path("stale-new");
+        let _ = std::fs::remove_file(&p);
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "fresh" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn existing_read_file_is_updated() {
+        let p = path("update");
+        std::fs::write(&p, "old").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &p);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "overwrite" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(
+                    content,
+                    format!("The file {} has been updated successfully.", p.display())
+                );
+                assert_eq!(data.unwrap()["type"], "update");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "overwrite");
+    }
+
+    #[tokio::test]
+    async fn a_generated_artifact_is_refused_with_its_regenerator_named() {
+        // #460: a repo tree whose self-map has a regenerator script. Hand-editing the artifact is
+        // refused, and the refusal names the script instead of inviting a byte-copied diff.
+        let root = path("guarded-root");
+        std::fs::create_dir_all(root.join("ops")).unwrap();
+        std::fs::create_dir_all(root.join("crates/jack-cli/src/generated")).unwrap();
+        std::fs::write(root.join("ops/self-map-regen.sh"), "#!/bin/sh\n").unwrap();
+        let artifact = root.join("crates/jack-cli/src/generated/self-map.json");
+        std::fs::write(&artifact, "{}\n").unwrap();
+
+        let ledger = new_ledger();
+        ledger::record(&ledger, &artifact);
+        let guarded_ctx = ToolContext {
+            workspace_root: root.clone(),
+            ..ctx()
+        };
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": artifact.to_str().unwrap(), "content": "{\"x\":1}\n" }),
+                &guarded_ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("ops/self-map-regen.sh"), "{message}");
+                assert!(message.contains("#460"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "{}\n"); // untouched
+    }
+
+    /// #504: a `Write` into the session's own debug sink is refused with a reason, and the log is
+    /// left exactly as it was. `JACK_CONFIG_DIR` is pointed at a scratch tree (see
+    /// [`crate::debug_sink::test_config_dir`]) so the target is a file this test owns and the
+    /// operator's real `~/.jack/debug` is never touched.
+    #[tokio::test]
+    async fn a_debug_sink_file_is_refused_and_left_untouched() {
+        let sink = crate::debug_sink::test_config_dir().join("debug");
+        std::fs::create_dir_all(&sink).unwrap();
+        let log = sink.join(format!("jack-write-{}.txt", std::process::id()));
+        std::fs::write(&log, "[DEBUG] the record of what this session did\n").unwrap();
+
+        let ledger = new_ledger();
+        ledger::record(&ledger, &log);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": log.to_str().unwrap(), "content": "cleaned\n" }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("READING it is allowed"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "[DEBUG] the record of what this session did\n" // untouched
+        );
+        std::fs::remove_file(&log).ok();
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Write::new(new_ledger()).description().len(), 620);
+        assert!(Write::new(new_ledger())
+            .description()
+            .starts_with("Writes a file to the local filesystem."));
+    }
+}

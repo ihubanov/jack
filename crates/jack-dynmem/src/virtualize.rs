@@ -1,0 +1,3181 @@
+//! The **virtualization half** of the dynamic-memory tier (#220): fold the middle of the history
+//! away behind a stable recalled-memory attachment and keep a bounded verbatim tail, so the request
+//! stops growing monotonically as a session lengthens.
+//!
+//! The storage-and-ranking half it sits on already exists ([`crate::vector`] / [`crate::hybrid`] /
+//! [`crate::embed`]); this module is
+//! **additive**.
+//!
+//! # Fail-open, by construction
+//!
+//! Every function here is pure and network-free: callers pass vectors and recalled items in, so the
+//! module is fully unit-testable with fixture data. The three safety invariants of the live wiring
+//! (`virtualizeWiring.ts`) are expressed as policy here:
+//!
+//! 1. **Byte-identical below the budget** — [`should_virtualize`] is `false` until the history
+//!    exceeds [`DEFAULT_BUDGET`], so a short session is untouched.
+//! 2. **Fail-open** — [`recall_for_request`] returns an empty vector on any missing input; a caller
+//!    that gets nothing back keeps the full history rather than sending a crippled request.
+//! 3. **Never drop history without a replacement** — the live wiring must only replace `older` when
+//!    [`recall_for_request`] returned a non-empty list (see the caller's contract below).
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+/// The **context window** the in-turn limits are derived from when the caller does not declare one
+/// (#385). Nothing in Jack measures a model's window today, so this is a shipped **assumption**,
+/// not an observation: a deployment whose model is narrower sets `AgentConfig::context_window`
+/// (the CLI reads `JACK_CONTEXT_WINDOW`), and `0` — "unknown" — also lands here.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
+
+/// History-token budget above which the fold engages: **half the context window**
+/// ([`DEFAULT_CONTEXT_WINDOW`]/2), so a folded request still has room to regrow before the next
+/// fold and across a long session the request does not add up turn on turn.
+pub const DEFAULT_BUDGET: usize = DEFAULT_CONTEXT_WINDOW / 2;
+
+/// The **minimum** number of recent messages the verbatim tail keeps (#434). This is a floor, not
+/// the binding bound: the tail is sized by [`DEFAULT_TOKEN_CAP`], and only a burst of *tiny*
+/// messages (a tool loop that reads one line at a time) can hit this count before the token cap.
+/// Before #434 it was the ceiling, which fixed the tail at 16-17 messages and made every long turn
+/// forget its own recent rounds; the `#333`/`#339` protection had to fight it instead of extending
+/// past it.
+pub const DEFAULT_TAIL: usize = 16;
+
+/// Dense/sparse transcript recall depth (tier A).
+pub const DEFAULT_TRANSCRIPT_K: usize = 6;
+
+/// First-class decisions recall depth (tier B).
+pub const DEFAULT_DECISIONS_K: usize = 4;
+
+/// Size of the merged, de-duplicated recall list injected as the attachment.
+pub const DEFAULT_CAP: usize = 8;
+
+/// The verbatim tail's **token cap** (#220): **a quarter of the context window**
+/// ([`DEFAULT_CONTEXT_WINDOW`]/4), so the turn in flight keeps a working set the model can hold —
+/// the measured four-file, ~20k-token case (#385) — rather than evicting it and being re-read.
+/// **Not** the same quantity as [`DEFAULT_CAP`] (which caps the merged recall list at 8 *items*);
+/// the two are the issue's `CAP = 8000` and `combined cap 8` respectively and are deliberately
+/// kept distinct.
+pub const DEFAULT_TOKEN_CAP: usize = DEFAULT_CONTEXT_WINDOW / 4;
+
+/// A chunk shorter than this is not worth storing — the operator's `min-chunk 16 chars`.
+pub const MIN_CHUNK_CHARS: usize = 16;
+
+/// The fold's three knobs, so the trigger (`budget`), the count **floor** (`tail_count`) and the
+/// **hard token cap** (`tail_token_cap`) travel together. [`Default`] is the shipped policy
+/// ([`DEFAULT_BUDGET`]/[`DEFAULT_TAIL`]/[`DEFAULT_TOKEN_CAP`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldLimits {
+    /// History tokens above which the fold engages ([`DEFAULT_BUDGET`]).
+    pub budget: usize,
+    /// The verbatim tail's message-count **floor** ([`DEFAULT_TAIL`]): the tail keeps at least this
+    /// many recent messages. Not a ceiling — the tail may hold many more when the token cap allows
+    /// it, which is what makes the bound a token bound (#434). When `tail_token_cap` is `0` (the
+    /// token bound disabled) this count *is* the bound, as it was before #434.
+    pub tail_count: usize,
+    /// The verbatim tail's **token** ceiling (§220) — the hard cap the count alone cannot
+    /// enforce, because a handful of tool results can carry most of the window. Derived from the
+    /// context window by [`FoldLimits::for_window`] (`window / 4`). `0` disables the token trim.
+    pub tail_token_cap: usize,
+}
+
+impl FoldLimits {
+    /// The **in-turn limits for a model whose context window is `window` tokens** (#385): the
+    /// verbatim tail is trimmed at **a quarter** of the window and the fold engages at **half**, so
+    /// a wide-window model keeps a working turn coherent instead of folding its own recent reads
+    /// away, while a narrow-window model still folds tightly. `0` means "unknown" and uses
+    /// [`DEFAULT_CONTEXT_WINDOW`].
+    ///
+    /// The cross-turn bound is unchanged: whatever the window, the request after a fold is the
+    /// recalled attachment plus at most a quarter-window tail, so a long session does not add up
+    /// turn on turn. The count ([`DEFAULT_TAIL`]) is a message **floor**, not a token bound, and
+    /// the token cap is the bound that binds (#434) — so a tail of many small rounds grows to the
+    /// cap instead of being cut at 16 messages.
+    #[must_use]
+    pub fn for_window(window: usize) -> Self {
+        let window = if window == 0 {
+            DEFAULT_CONTEXT_WINDOW
+        } else {
+            window
+        };
+        Self {
+            budget: window / 2,
+            tail_count: DEFAULT_TAIL,
+            tail_token_cap: window / 4,
+        }
+    }
+}
+
+impl Default for FoldLimits {
+    fn default() -> Self {
+        Self::for_window(DEFAULT_CONTEXT_WINDOW)
+    }
+}
+
+/// Which tier a recalled item came from. Ordering matters: decisions outrank transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallSource {
+    /// Tier B — a promoted decision (`sage://decisions`), highest salience.
+    Decision,
+    /// Tier A — a transcript slice (`vec://transcript`).
+    Transcript,
+    /// The **active-thread tier's standing slots** (#221, ledger #228 row `3ccec48`) — the session's
+    /// identity and standing-rules slots. Injected **first of all**, ahead of the live pins, and
+    /// never superseded, retired or evicted: they are the durable frame the rest of the thread is
+    /// read against.
+    Standing,
+    /// The **active-thread tier** (#221) — the user's own objective-defining turns, injected
+    /// **first**, ahead of every recall tier, so the live thread is never diluted by stale memory.
+    Pin,
+    /// The active-thread tier's **done ledger** (#221) — the asks the reply already resolved,
+    /// injected **after** the live pins as one item (`thread://done`), framed as delivered so it is
+    /// neither re-chased as pending nor denied.
+    Resolved,
+}
+
+/// Where a recalled item came from (#407) — the origin a producer actually **stored**, so the
+/// injection boundary can say which session/workspace/agent the text belongs to instead of
+/// implying it is the reader's own.
+///
+/// Every field is the recorded value, never an inference: `None` means "this producer does not
+/// record that", not "it is the current session". A transcript chunk carries the `sessionId` it was
+/// written under and, once the write seam records one, the workspace folder; a SAGE memory carries
+/// the submitting agent and no session or workspace (the wire has no such field).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecallProvenance {
+    /// The session id the text was written under (transcript chunks carry `sessionId`).
+    pub session: Option<String>,
+    /// The workspace (folder) the text was written in, when the write seam recorded one.
+    pub workspace: Option<String>,
+    /// The agent that submitted the record (a SAGE memory carries `submitting_agent`).
+    pub agent: Option<String>,
+}
+
+impl RecallProvenance {
+    /// Nothing recorded: the renderer appends no origin tag, so a hand-built item renders
+    /// byte-identically to the pre-#407 shape.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.session.is_none() && self.workspace.is_none() && self.agent.is_none()
+    }
+}
+
+/// One piece of recalled memory to inject as a synthetic attachment before the tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecalledItem {
+    /// Stable id — the dedupe key that stops a decision re-appearing as its own transcript chunk.
+    pub id: String,
+    /// The recalled text.
+    pub text: String,
+    /// Which tier produced it.
+    pub source: RecallSource,
+    /// Whether this item's `text` is a **stored user prompt** — a historical ask, carried verbatim
+    /// from a user turn — rather than a decision/fact, a standing rule, or a derived ledger (#407).
+    ///
+    /// The producers set this from what they actually stored, so the renderer never has to infer it
+    /// from the text. Prompt text may still be recalled, but the injection boundary labels it as
+    /// **history**, never as the current instruction or as guidance.
+    pub is_prompt: bool,
+    /// Where the text came from — the session/workspace/agent the producer recorded (#407). Empty
+    /// when the producer records no origin; the renderer then appends no origin tag.
+    pub provenance: RecallProvenance,
+    /// Typed-link annotations derived from stored edges (#303 S4, §13.7, note 15730 item 2); empty
+    /// when the chunk has no row whose **both** endpoints were recalled. A stored row is written on
+    /// the newer chunk only, so the reader contributes the reverse side itself: a carried row is
+    /// `incoming == false`, a row another recalled member carries toward this item is
+    /// `incoming == true` (see [`crate::edges::Link`]).
+    pub links: Vec<crate::edges::Link>,
+}
+
+/// Virtualize only once the history is big enough to be worth it, so short sessions stay
+/// byte-identical to today. A non-positive budget disables the fold entirely.
+#[must_use]
+pub fn should_virtualize(history_tokens: usize, budget_tokens: usize) -> bool {
+    budget_tokens > 0 && history_tokens > budget_tokens
+}
+
+/// Split a message list into `{older, tail}`, keeping the last `keep_tail` items verbatim (the count
+/// is clamped to `[0, len]`). `older` is what the fold may replace; `tail` is always sent as-is.
+#[must_use]
+pub fn split_tail<T: Clone>(messages: &[T], keep_tail: usize) -> (Vec<T>, Vec<T>) {
+    let n = messages.len();
+    let keep = keep_tail.min(n);
+    let cut = n - keep;
+    (messages[..cut].to_vec(), messages[cut..].to_vec())
+}
+
+/// Merge the two recall tiers into one ordered, de-duplicated, capped list. Decisions come **first**
+/// (highest salience), then transcript slices; dedupe by id so a decision promoted from a turn does
+/// not also appear as a transcript chunk. The output stops at `cap` items.
+#[must_use]
+pub fn combine_recall(
+    decisions: &[RecalledItem],
+    transcript: &[RecalledItem],
+    cap: usize,
+) -> Vec<RecalledItem> {
+    let mut out: Vec<RecalledItem> =
+        Vec::with_capacity(cap.min(decisions.len() + transcript.len()));
+    let mut seen: Vec<&str> = Vec::new();
+    for it in decisions.iter().chain(transcript.iter()) {
+        if seen.contains(&it.id.as_str()) {
+            continue;
+        }
+        seen.push(it.id.as_str());
+        out.push(it.clone());
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolve the **both-sides** rule and the **superseded-last** order over a recalled set (#303 S4
+/// acceptance item 2, note 15730). A stored row is written on the newer chunk only; [`RecalledItem`]
+/// already carries the derived reverse annotation (`incoming`), and this pass applies the two
+/// consequences that only make sense over the whole set:
+///
+/// 1. **A conflict badge never points at a silently demoted partner.** Note 15730: "⚠ … on both
+///    sides (unless one side is itself superseded: then that side is demoted silently, no conflict
+///    badge)". When one side of a contradicted pair is superseded the conflict annotation is
+///    dropped on **both** members and the superseded member keeps only its `↓` — there is no
+///    half-conflict state.
+/// 2. **A superseded item is kept and ranked last.** The partition is stable, so the surviving
+///    order (decisions first, then transcript rank) is otherwise unchanged.
+///
+/// A set with no superseded member is returned untouched: the common path allocates nothing and
+/// cannot reorder. Ordering is applied *after* the cap, so a superseded item is demoted within the
+/// injected list rather than dropped from it.
+#[must_use]
+pub fn annotate_and_rank(items: Vec<RecalledItem>) -> Vec<RecalledItem> {
+    let superseded: HashSet<String> = items
+        .iter()
+        .filter(|item| {
+            item.links
+                .iter()
+                .any(|link| link.incoming && link.rel == crate::edges::Relation::Supersedes)
+        })
+        .map(|item| item.id.clone())
+        .collect();
+    if superseded.is_empty() {
+        return items;
+    }
+    let mut items = items;
+    for item in &mut items {
+        let self_superseded = superseded.contains(item.id.as_str());
+        item.links.retain(|link| {
+            !(link.rel == crate::edges::Relation::Contradicts
+                && (self_superseded || superseded.contains(link.to.as_str())))
+        });
+    }
+    let mut kept = Vec::with_capacity(items.len());
+    let mut demoted = Vec::new();
+    for item in items {
+        if superseded.contains(item.id.as_str()) {
+            demoted.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    kept.extend(demoted);
+    kept
+}
+
+/// Recall depths and result cap. `Default` yields the operator's shipped values
+/// ([`DEFAULT_TRANSCRIPT_K`] / [`DEFAULT_DECISIONS_K`] / [`DEFAULT_CAP`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RecallOptions {
+    /// Tier-A transcript depth.
+    pub transcript_k: usize,
+    /// Tier-B decisions depth.
+    pub decisions_k: usize,
+    /// Cap on the merged list.
+    pub cap: usize,
+    /// **Query expansion** (#222). When on, the transcript tier is
+    /// searched once per query — the live cue **plus each pinned objective** ([`recall_for_request_anchored`]'s
+    /// `anchors`) — and the hits are unioned, de-duped by id, best-first. Strictly **additive**: it
+    /// can only add transcript hits; decisions recall stays on the live cue. Off is byte-identical to
+    /// the pre-#222 path.
+    pub expansion: bool,
+}
+
+impl RecallOptions {
+    /// Set the query-expansion switch ([`RecallOptions::expansion`]).
+    #[must_use]
+    pub fn with_expansion(mut self, expansion: bool) -> Self {
+        self.expansion = expansion;
+        self
+    }
+}
+
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            transcript_k: DEFAULT_TRANSCRIPT_K,
+            decisions_k: DEFAULT_DECISIONS_K,
+            cap: DEFAULT_CAP,
+            // The shipped default is ON (the operator's flag is default ON); the wiring site reads
+            // the env switch ([`qexpand_enabled`]) so a deployment can opt out.
+            expansion: true,
+        }
+    }
+}
+
+/// Resolve the **query-expansion** switch (#222) through a caller-supplied key getter — the pure
+/// core of [`qexpand_enabled`]. **Default ON**, mirroring the operator's default:
+/// absent/empty enables expansion, only an explicit falsy value opts out.
+#[must_use]
+pub fn qexpand_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_QEXPAND_KEYS) {
+        Some(v) if !v.trim().is_empty() => !crate::thread::falsy(Some(v.as_str())),
+        _ => true,
+    }
+}
+
+/// Resolve the query-expansion switch from the process environment (default ON).
+#[must_use]
+pub fn qexpand_enabled() -> bool {
+    qexpand_enabled_from(jack_config::env_first_set)
+}
+
+/// Resolve the **cue-less bound** switch (#707) through a caller-supplied key getter — the pure core
+/// of [`cuelless_bound_enabled`]. **Default OFF**, and the truthiness rule is the strict one every
+/// opt-in switch uses: only `1`/`true`/`yes`/`on` arm it, and unset, empty and every malformed value
+/// leave it off. It has to be the strict rule because arming it changes **what the model is shown**
+/// — the oldest turns leave the request and nothing is recalled to replace them — so absent must
+/// mean today's behaviour exactly.
+#[must_use]
+pub fn cuelless_bound_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    get(jack_config::DYN_MEM_CUELESS_BOUND_KEYS)
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Resolve the cue-less bound switch from the process environment (default OFF).
+#[must_use]
+pub fn cuelless_bound_enabled() -> bool {
+    cuelless_bound_enabled_from(jack_config::env_first_set)
+}
+
+/// The injected dependencies of a recall — a trait so the pure policy is testable with no network,
+/// mirroring `VirtualizeDeps` in the operator's module. Each method is **fail-open**: an
+/// unavailable endpoint / unreadable store / absent SAGE must yield `None` or an empty vector, never
+/// an error, so a miss degrades recall rather than failing the turn.
+pub trait RecallDeps {
+    /// Embed the cue text for the dense transcript search. `None` when the embedding is unavailable
+    /// (the caller then ranks by the sparse signal alone — the documented degradation path).
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>>;
+    /// Warm the dense tier for the cue a request is **about to** use (#706) — the seam an async
+    /// caller uses to move the embed off the request-assembly path entirely.
+    ///
+    /// Where [`RecallDeps::embed_one`] is a *look* that may miss on a cold tier, this is the
+    /// *prepare*: the caller knows the cue before it assembles the request, so it can start the
+    /// embed now and let the later look hit. It returns nothing because there is nothing useful to
+    /// return yet — the answer arrives in the cache, or it does not, and either way the look that
+    /// follows degrades exactly as it always did.
+    ///
+    /// **Default: a no-op.** A recall source with no dense tier (every source before #706, and every
+    /// one with the switch off) has nothing to warm, so adding this seam changes no existing impl and
+    /// no existing behaviour. It is fail-open by construction: no return value, nothing to fail.
+    fn prepare_cue(&self, _cue: &str) {}
+    /// Tier A: hybrid search the on-disk transcript store. `query_vec = None` degrades to
+    /// token-overlap; an empty store yields an empty vector.
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem>;
+    /// Tier B: recall the first-class decisions tier (`sage://decisions`).
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem>;
+}
+
+/// A shared recall source is itself a recall source (#699 stage 1).
+///
+/// The memory prefetch hands the deps to a worker thread that **outlives the call that spawned it**
+/// (the handle is dropped, never joined), so the worker must own a handle rather than borrow one.
+/// `Arc` is the cheapest way to say "the same source", and this impl keeps it a *delegation*: the
+/// prefetch runs the identical methods against the identical object the sync path uses, which is
+/// what makes its answer admissible at all.
+impl<T: RecallDeps + ?Sized> RecallDeps for std::sync::Arc<T> {
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
+        (**self).embed_one(text)
+    }
+
+    /// Forwarded, **not** left to the default: the prefetch hands out `Arc<dyn RecallDeps>`, so a
+    /// default here would silently drop every prepare on the one path that exists to use it.
+    fn prepare_cue(&self, cue: &str) {
+        (**self).prepare_cue(cue);
+    }
+
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem> {
+        (**self).search_transcript(query_vec, query_text, k)
+    }
+
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem> {
+        (**self).recall_decisions(cues, k)
+    }
+}
+
+/// A recall source with **nothing** in either tier.
+///
+/// The neutral base for [`WithDecisions`] when no transcript store is armed: a session can still
+/// inject cross-session decisions while the warm store is empty (#201).
+pub struct NoRecall;
+
+impl RecallDeps for NoRecall {
+    fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn search_transcript(
+        &self,
+        _query_vec: Option<&[f32]>,
+        _query_text: &str,
+        _k: usize,
+    ) -> Vec<RecalledItem> {
+        Vec::new()
+    }
+
+    fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+        Vec::new()
+    }
+}
+
+/// A **composite** recall source (#201): the transcript tiers are answered by `base`, the
+/// decisions tier by `decisions`.
+///
+/// `jack-core` must not depend on `jack-sage`, so the cross-session decisions producer (the CLI's
+/// `SageSurface`) arrives as an opaque [`RecallDeps`] and is spliced in here. The split is strict:
+/// `decisions` never sees the transcript path and cannot remove a `base` hit.
+pub struct WithDecisions {
+    base: Box<dyn RecallDeps + Send + Sync>,
+    decisions: Box<dyn RecallDeps + Send + Sync>,
+}
+
+impl WithDecisions {
+    /// Wrap `base`'s transcript tiers with `decisions`' tier B.
+    #[must_use]
+    pub fn new(
+        base: Box<dyn RecallDeps + Send + Sync>,
+        decisions: Box<dyn RecallDeps + Send + Sync>,
+    ) -> Self {
+        Self { base, decisions }
+    }
+}
+
+impl RecallDeps for WithDecisions {
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
+        self.base.embed_one(text)
+    }
+
+    /// The prepare belongs to the **transcript** half, like [`Self::embed_one`] and
+    /// [`Self::search_transcript`]: `decisions` cannot warm a transcript tier, and the split here is
+    /// strict so a decisions source can never shape the transcript path.
+    fn prepare_cue(&self, cue: &str) {
+        self.base.prepare_cue(cue);
+    }
+
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem> {
+        self.base.search_transcript(query_vec, query_text, k)
+    }
+
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem> {
+        self.decisions.recall_decisions(cues, k)
+    }
+}
+
+/// Which recall path a request actually took (#675) — whether the memory block was produced by the
+/// dense+sparse hybrid or by the sparse fallback alone.
+///
+/// Recorded because "recall ran" and "recall ran with a working embedding endpoint" are different
+/// claims, and only the second is evidence about the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallPath {
+    /// At least one transcript query embedded, so the dense ranking contributed.
+    Hybrid,
+    /// Recall ran and every query fell back to the sparse signal.
+    KeywordOnly,
+    /// Recall was attempted but raised.
+    ///
+    /// **Reserved:** [`RecallDeps`] is fail-open by construction (no method returns a `Result`), so
+    /// nothing produces this today. It stays in the vocabulary so a future error channel does not
+    /// have to renumber the values.
+    Failed,
+    /// Recall was not attempted — an empty cue.
+    None,
+}
+
+impl RecallPath {
+    /// The stable wire name recorded in the ledger.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::KeywordOnly => "keyword_only",
+            Self::Failed => "failed",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Recall the memory to inject for this request: tier B (decisions) + tier A (transcript), merged.
+///
+/// **Fail-open:** an empty/blank cue, or an empty result from either tier, yields a list that may be
+/// empty — in which case the caller MUST keep the full history (invariant 3), never send a crippled
+/// request. This function itself never panics and never errors.
+#[must_use]
+pub fn recall_for_request(
+    cues: &str,
+    deps: &dyn RecallDeps,
+    opts: RecallOptions,
+) -> Vec<RecalledItem> {
+    recall_for_request_anchored(cues, &[], deps, opts)
+}
+
+/// Recall the memory to inject, **anchored** on the resolved thread (#222): the live cue, plus —
+/// when [`RecallOptions::expansion`] is on — each `anchors` entry (the active-thread tier's pinned
+/// objectives, the *resolved* objective, not just the literal last user text).
+///
+/// The transcript tier is searched once per query (the cue first, then each non-blank anchor that is
+/// not a duplicate of the cue), and the per-query hits are **unioned best-first and de-duped by id**
+/// — the live cue's own hits keep their ranking, and an anchor may only **add** a hit the cue would
+/// not have surfaced. Strictly additive: an empty `anchors` (or expansion off) is byte-identical to
+/// [`recall_for_request`], and decisions recall stays on the live cue. Still fail-open on every path.
+#[must_use]
+pub fn recall_for_request_anchored(
+    cues: &str,
+    anchors: &[String],
+    deps: &dyn RecallDeps,
+    opts: RecallOptions,
+) -> Vec<RecalledItem> {
+    recall_for_request_anchored_traced(cues, anchors, deps, opts).0
+}
+
+/// The same recall as [`recall_for_request_anchored`], also reporting **which path it took**
+/// (#675).
+///
+/// The ledger records `hybrid` versus `keyword_only` per request, because "recall ran" and "recall
+/// ran with a working embedding endpoint" are different claims and only the second is evidence
+/// about the endpoint. Reporting it from here, rather than inferring it later, is what makes the
+/// distinction a measurement: this is the only place that sees whether `embed_one` answered.
+#[must_use]
+pub fn recall_for_request_anchored_traced(
+    cues: &str,
+    anchors: &[String],
+    deps: &dyn RecallDeps,
+    opts: RecallOptions,
+) -> (Vec<RecalledItem>, RecallPath) {
+    let q = cues.trim();
+    if q.is_empty() {
+        return (Vec::new(), RecallPath::None);
+    }
+    // Decisions stay on the live cue — expansion is a transcript-tier concern only (#222).
+    let decisions = deps.recall_decisions(q, opts.decisions_k);
+
+    // The query set: the live cue first, then each anchor (deduped, and never re-adding the cue).
+    let mut queries: Vec<&str> = vec![q];
+    if opts.expansion {
+        for a in anchors {
+            let a = a.trim();
+            if !a.is_empty() && !queries.contains(&a) {
+                queries.push(a);
+            }
+        }
+    }
+
+    // One transcript search per query; union the hits, de-duped by id, preserving first-seen order
+    // so the live cue's own ranking leads and anchors can only append.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut transcript: Vec<RecalledItem> = Vec::new();
+    // The dense half contributed if ANY query embedded. One embedded query is enough to call the
+    // path hybrid, because the ranking it produced is present in the merged result.
+    let mut embedded = false;
+    for query in queries {
+        let qv = deps.embed_one(query);
+        embedded |= qv.is_some();
+        for it in deps.search_transcript(qv.as_deref(), query, opts.transcript_k) {
+            if !seen.insert(it.id.clone()) {
+                continue;
+            }
+            transcript.push(it);
+        }
+    }
+    let path = if embedded {
+        RecallPath::Hybrid
+    } else {
+        RecallPath::KeywordOnly
+    };
+    (
+        annotate_and_rank(combine_recall(&decisions, &transcript, opts.cap)),
+        path,
+    )
+}
+
+/// Chunk a message's text for the transcript store: `id` keyed, and only when the text clears
+/// [`MIN_CHUNK_CHARS`] (the operator's min-chunk guard). Returns `None` for an id-less or too-short
+/// message. Pairs with [`crate::vector::add_chunk`] at the WRITE seam.
+#[must_use]
+pub fn chunk_candidate<'a>(id: &'a str, text: &'a str) -> Option<(&'a str, &'a str)> {
+    let t = text.trim();
+    if id.is_empty() || t.len() < MIN_CHUNK_CHARS {
+        return None;
+    }
+    Some((id, t))
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The fold core (#220): thread attribution, tool-pair safety, the stable prefix, and cue survival.
+// ---------------------------------------------------------------------------------------------------
+
+/// The **thread** a fold or a store write is attributable to.
+///
+/// Keying by session id alone is WRONG: Agent-tool sub-agents and agent-type hooks run in the same
+/// process under the **same session id** (found live in the operator's fleet, !187). Every
+/// cache entry and every store write must be attributable to the thread that produced it. A
+/// [`ThreadKey`] therefore carries the session id *and* the agent id: [`ThreadKey::main`] is the
+/// user-facing thread, and [`ThreadKey::sub_agent`] is a child that shares the session id but has
+/// its **own** cache entries.
+///
+/// #346: a sub-agent thread folds and caches under its own key — a long sub-agent run must not
+/// outgrow the provider's window. What stays main-only is every seam that would write the user's
+/// **store**, the **pins/done ledger**, or the shared mid-turn memo: those are session-scoped
+/// state, not per-thread request shaping.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadKey {
+    session_id: String,
+    agent_id: Option<String>,
+}
+
+impl ThreadKey {
+    /// The main (user-facing) thread of a session.
+    #[must_use]
+    pub fn main(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: None,
+        }
+    }
+
+    /// A sub-agent (or agent-type hook) thread that shares the session id but carries its own agent
+    /// id. Its fold caches are namespaced under this key, so it can never see or clobber the main
+    /// thread's; its pins, store rows and mid-turn memo stay main-only by the wiring above this.
+    #[must_use]
+    pub fn sub_agent(session_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: Some(agent_id.into()),
+        }
+    }
+
+    /// Whether this is the main (user-facing) thread — the thread the session-scoped seams act on:
+    /// store writes, the pin/done tier, and the shared mid-turn memo. Request **shaping** (the fold)
+    /// runs for every thread, under that thread's own key (#346).
+    #[must_use]
+    pub fn is_main(&self) -> bool {
+        self.agent_id.is_none()
+    }
+
+    /// The session id (shared by the main thread and all its sub-agents).
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The agent id, or `None` for the main thread.
+    #[must_use]
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent_id.as_deref()
+    }
+}
+
+/// The minimal view the fold needs of one history item, so `jack-dynmem` stays independent of the
+/// provider's concrete `Message` type (the real `Message` lives in `jack-provider`; the adapter impl
+/// is behind the `provider-msg` feature). The id accessors are what make **tool-pair safety** exact
+/// — a `tool_use` and the `tool_result` that answers it are matched by id, not merely by adjacency —
+/// and [`HistoryItem::user_text`] supplies the recall cue. The three boolean predicates the design
+/// named are provided here in terms of the id accessors.
+pub trait HistoryItem {
+    /// Ids of any `tool_use` blocks in this item (empty for a plain message).
+    fn tool_use_ids(&self) -> Vec<&str>;
+    /// Ids of any `tool_result` blocks in this item (empty for a plain message).
+    fn tool_result_ids(&self) -> Vec<&str>;
+    /// Whether this item is a user turn.
+    fn is_user_turn(&self) -> bool;
+    /// Best-effort readable text of a user turn; empty (`Cow::Borrowed("")`) when the turn carries
+    /// no text (e.g. a tool-result-only user message). A single text block is borrowed, several are
+    /// joined with a space.
+    fn user_text(&self) -> Cow<'_, str>;
+
+    /// Whether this item is a **synthetic/meta** user message rather than the user's own words
+    /// (ledger #228 row `a93727b`): a folded background report, a resume note, the report-back
+    /// nudge, or the recalled-memory attachment itself. A meta message is still sent to the model,
+    /// but it is **never** a recall cue and never a pin candidate — otherwise Jack's own meta
+    /// feedback would define (and later recall) the user's objective.
+    fn is_meta(&self) -> bool {
+        false
+    }
+
+    /// Whether this item contains a `tool_use` block.
+    fn is_tool_use(&self) -> bool {
+        !self.tool_use_ids().is_empty()
+    }
+    /// Whether this item contains a `tool_result` block.
+    fn is_tool_result(&self) -> bool {
+        !self.tool_result_ids().is_empty()
+    }
+}
+
+/// The per-session caches the fold reuses between folds, **keyed by thread** (never by session id
+/// alone), so a sub-agent cannot see or clobber the main thread's state.
+///
+/// - `prefixes` holds the one attachment built at the last fold, reused *verbatim* so the request
+///   prefix stays prompt-cache-hot.
+/// - `cues` holds the last resolved cue, the fallback that survives a fold which leaves no
+///   text-bearing user message in the tail.
+///
+/// #346: isolation is by **namespacing**, not by refusing. Every entry is keyed by the full
+/// [`ThreadKey`], so a sub-agent's prefix, cue, fold counter and rendered pin ids live under its
+/// own agent id and can be neither read nor clobbered by another thread. Every accessor therefore
+/// accepts any key; a missing entry is `None` / `0` / empty, exactly as for a fresh thread.
+#[derive(Debug, Clone)]
+pub struct FoldCache<T> {
+    prefixes: HashMap<ThreadKey, T>,
+    cues: HashMap<ThreadKey, String>,
+    /// How many folds this thread has performed — the `#<n>` in the debug FOLD line (#225).
+    folds: HashMap<ThreadKey, usize>,
+    /// The **fold boundary** this thread is anchored to (#434): the index in the live transcript
+    /// where the verbatim tail starts, and the transcript length when it was set. The boundary is
+    /// reused while the tail it defines stays under the fold budget, so a long tool loop folds far
+    /// rarer than it steps and consecutive requests share one prefix. A transcript that shrank
+    /// below the recorded length (a rewrite, never an append) invalidates the anchor.
+    tail_anchors: HashMap<ThreadKey, (usize, usize)>,
+    /// The ids of the pin-sourced items rendered into `prefixes` (#303 S4). The same-turn pin
+    /// delta is `current pins − this set`, so the delta is derived from the same prefix build.
+    pin_ids: HashMap<ThreadKey, Vec<String>>,
+    /// #807: the thread's correction ledger — the live self-corrections, newest subject last. Kept
+    /// in the cache rather than re-derived from the folded transcript, which is exactly the thing
+    /// that loses them: a correction inside a folded range is gone by the next fold. Bounded by
+    /// [`crate::corrections::MAX_SUBJECTS`], so it cannot grow with the session.
+    corrections: HashMap<ThreadKey, crate::corrections::CorrectionLedger>,
+}
+
+impl<T> Default for FoldCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> FoldCache<T> {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prefixes: HashMap::new(),
+            cues: HashMap::new(),
+            folds: HashMap::new(),
+            tail_anchors: HashMap::new(),
+            pin_ids: HashMap::new(),
+            corrections: HashMap::new(),
+        }
+    }
+
+    /// How many folds `thread` has performed so far (`0` for a thread that never folded).
+    #[must_use]
+    pub fn folds(&self, thread: &ThreadKey) -> usize {
+        self.folds.get(thread).copied().unwrap_or(0)
+    }
+
+    /// Record one performed fold for `thread`. Returns `true` once the entry is stored.
+    pub fn note_fold(&mut self, thread: &ThreadKey) -> bool {
+        *self.folds.entry(thread.clone()).or_insert(0) += 1;
+        true
+    }
+
+    /// The fold boundary anchored for `thread` (#434): `(cut, history_len)`, where `cut` is the
+    /// index in the live transcript where the verbatim tail starts. `None` for a thread that has
+    /// not folded.
+    #[must_use]
+    pub fn tail_anchor(&self, thread: &ThreadKey) -> Option<(usize, usize)> {
+        self.tail_anchors.get(thread).copied()
+    }
+
+    /// Anchor `thread`'s fold boundary at `cut` in a transcript of `history_len` messages (#434).
+    /// Returns `true` once the entry is stored.
+    pub fn set_tail_anchor(&mut self, thread: &ThreadKey, cut: usize, history_len: usize) -> bool {
+        self.tail_anchors.insert(thread.clone(), (cut, history_len));
+        true
+    }
+
+    /// The stable prefix stored for `thread`, or `None` when that thread has none.
+    #[must_use]
+    pub fn stable_prefix(&self, thread: &ThreadKey) -> Option<&T> {
+        self.prefixes.get(thread)
+    }
+
+    /// Store the stable prefix for `thread`. Returns `true` once the entry is stored.
+    pub fn set_stable_prefix(&mut self, thread: &ThreadKey, prefix: T) -> bool {
+        self.prefixes.insert(thread.clone(), prefix);
+        true
+    }
+
+    /// The pin-item ids rendered into the stable prefix for `thread`, or `None` when no prefix was
+    /// built.
+    #[must_use]
+    pub fn rendered_pin_ids(&self, thread: &ThreadKey) -> Option<&[String]> {
+        self.pin_ids.get(thread).map(Vec::as_slice)
+    }
+
+    /// Record the pin-item ids rendered into the stable prefix for `thread` (#303 S4). Returns
+    /// `true` once the entry is stored.
+    pub fn set_rendered_pin_ids(&mut self, thread: &ThreadKey, ids: Vec<String>) -> bool {
+        self.pin_ids.insert(thread.clone(), ids);
+        true
+    }
+
+    /// #807: the thread's correction ledger, or `None` when it has recorded no correction.
+    #[must_use]
+    pub fn corrections(&self, thread: &ThreadKey) -> Option<&crate::corrections::CorrectionLedger> {
+        self.corrections.get(thread)
+    }
+
+    /// #807: the thread's correction ledger, created empty on first use.
+    pub fn corrections_mut(
+        &mut self,
+        thread: &ThreadKey,
+    ) -> &mut crate::corrections::CorrectionLedger {
+        self.corrections.entry(thread.clone()).or_default()
+    }
+
+    /// The cached cue for `thread`, or `None` when that thread has none.
+    #[must_use]
+    pub fn cue(&self, thread: &ThreadKey) -> Option<&str> {
+        self.cues.get(thread).map(String::as_str)
+    }
+
+    /// Store the cue for `thread`. Returns `true` once the entry is stored.
+    pub fn set_cue(&mut self, thread: &ThreadKey, cue: impl Into<String>) -> bool {
+        self.cues.insert(thread.clone(), cue.into());
+        true
+    }
+
+    /// Drop all cached state for `thread` (e.g. on `/clear`) — and only that thread's.
+    pub fn clear(&mut self, thread: &ThreadKey) {
+        self.prefixes.remove(thread);
+        self.cues.remove(thread);
+        self.folds.remove(thread);
+        self.tail_anchors.remove(thread);
+        self.pin_ids.remove(thread);
+        self.corrections.remove(thread);
+    }
+}
+
+/// The index of the **live ask** — the message that opened the turn in flight: the newest user item
+/// that carries text and is not meta. Scans from the end, skipping text-less user turns (a
+/// tool-result-only user message is a user turn with no text) **and meta turns** (ledger #228 row
+/// `a93727b`): a folded report or a reminder is not the user's ask, so it can never become the
+/// recall cue or an objective pin.
+///
+/// #337: this is also the item [`fold_history`] re-inserts into the folded tail, so the ask whose
+/// text becomes the cue is exactly the ask the request carries verbatim — one predicate, never two
+/// that can disagree.
+#[must_use]
+pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    items
+        .iter()
+        .rposition(|m| m.is_user_turn() && !m.is_meta() && !m.user_text().trim().is_empty())
+}
+
+/// The most recent user turn's text ([`live_ask_index`]), or the empty string when no user turn
+/// carries any.
+#[must_use]
+pub fn last_user_text<T: HistoryItem>(history: &[T]) -> String {
+    live_ask_index(history).map_or_else(String::new, |i| history[i].user_text().trim().to_string())
+}
+
+/// Resolve this request's cue: the last text-bearing user turn's text **first**; only when no such
+/// turn remains (the fold evicted it into `older` and the tail is pure tool traffic) does it fall
+/// back to the per-thread cue cache. A fresh cue refreshes the cache; a cache miss yields `""`.
+///
+/// This is the fix for the fold destroying its own cue: without it the sequence is FOLD, FOLD, then
+/// `FAILOPEN no-cue` forever, with history climbing monotonically.
+pub fn resolve_cue<T: HistoryItem>(
+    history: &[T],
+    thread: &ThreadKey,
+    cache: &mut FoldCache<T>,
+) -> String {
+    let fresh = last_user_text(history);
+    if !fresh.is_empty() {
+        cache.set_cue(thread, fresh.clone());
+        return fresh;
+    }
+    match cache.cue(thread) {
+        Some(c) => c.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Where the **step in flight** starts: the newest assistant-authored item (the `tool_use` request)
+/// and everything after it — the results that next request is about to consume.
+///
+/// #333: this is the boundary a fold may never move history across. A result after this index is
+/// evidence the model has just produced and has not yet acted on; evicting it makes the next request
+/// look as if the read never happened, so the model re-reads the same file — and with a tail cap
+/// smaller than one file read, that loop never converges (the live repro grew a transcript from
+/// 18 MB to 27 MB in 30 minutes and never wrote an answer).
+///
+/// The floor is the **step**, not the whole user turn, and the difference is load. Once a result has
+/// been answered by a newer assistant item, it is settled: the model has seen it, and folding it
+/// into the summary is the fold's job. Pinning the whole turn instead starves the fold on exactly
+/// the workload it exists for — one ask driving a long tool loop — so `older` stays empty, no fold
+/// happens, and the request grows unsummarised until the context window overflows. The re-read loop
+/// needs only the *unanswered* result protected.
+///
+/// Returns `None` when no assistant item exists yet (nothing has been acted on, so nothing needs
+/// protecting).
+#[must_use]
+pub fn live_step_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    items.iter().rposition(|m| !m.is_user_turn())
+}
+
+/// #339: how many of the most recent **tool rounds** a fold keeps verbatim, the round in flight
+/// included. The number matches the micro-compaction policy in `docs/AGENTIC_HARNESS_SPEC.md` §5 —
+/// "replace all but the most-recent N (5) bulky results" — so Jack keeps that working set.
+///
+/// #333 protected only the round in flight: the result the *next* request consumes. That is not
+/// enough for the read-then-write turn the live repro ran. Each new read settles the previous one,
+/// so a two-file batch — the live prompt's own "write after every two files" — never has both
+/// files in view: reading file 2 evicts file 1, the model re-reads file 1, which evicts file 2, and
+/// the turn cycles through the same files (7 report files, 21 reads, no write in ~25 minutes).
+/// A **bounded window** of recent rounds keeps the working set both files belong to. It stays
+/// bounded: five rounds is not the whole turn, and older settled rounds still fold.
+pub const TOOL_ROUND_WINDOW: usize = 5;
+
+/// Where the verbatim **tool-round window** starts: the newest [`TOOL_ROUND_WINDOW`] rounds, or the
+/// earliest round when fewer exist. `None` when the tail carries no `tool_use` at all.
+///
+/// A "round" starts at an assistant item that requests tool calls; its result(s) follow. Only
+/// `tool_use` items are counted — plain assistant text and meta turns cannot be a read the model
+/// needs back.
+#[must_use]
+pub fn tool_round_window_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
+    let starts: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].is_user_turn() && !items[i].tool_use_ids().is_empty())
+        .collect();
+    let keep_from = starts.len().saturating_sub(TOOL_ROUND_WINDOW);
+    starts.get(keep_from).copied()
+}
+
+/// Split a message list into `{older, tail}` with **tool-pair safety** and **turn retention**,
+/// keeping the last `keep_tail` items verbatim as a starting point.
+///
+/// Three corrections are applied to the naive count cut:
+///
+/// 1. **Never evict the final user turn.** The last user-role item (the newest user-side input —
+///    the current request, or the current turn's tool result) must stay in `tail`; if the count cut
+///    would move it into `older`, the cut moves back so it stays.
+/// 2. **Never separate a `tool_use` from its `tool_result`.** Pull the cut left until every
+///    `tool_result` in the tail has the `tool_use` that answers it also in the tail.
+/// 3. **Never split the step in flight** (#333). The cut also moves left to [`live_step_start`], so
+///    the newest `tool_use` and the results that answer it stay in the tail even when they land more
+///    than `keep_tail` messages behind the end (a burst of reads followed by an injected meta turn).
+///    The count ceiling is a steady-state bound, not a licence to forget the step in flight. Settled
+///    rounds are *not* protected here — they fold normally, so a long tool loop still folds.
+///
+/// All corrections only move the cut **left** (more into the tail), so they compose; the result is
+/// a superset of the count tail and satisfies every invariant.
+#[must_use]
+pub fn split_tail_safe<T: HistoryItem + Clone>(
+    messages: &[T],
+    keep_tail: usize,
+) -> (Vec<T>, Vec<T>) {
+    let n = messages.len();
+    let keep = keep_tail.min(n);
+    split_at_safe(messages, n - keep)
+}
+
+/// [`split_tail_safe`] from an explicit **cut index** instead of a kept count — the shape #434
+/// needs, because the tail's start is now chosen by the token cap (it may hold hundreds of small
+/// rounds, so a count cannot name it). The three corrections are identical: they only ever move
+/// the cut **left**, so `messages[..cut]` and `messages[cut..]` are always a superset-safe split
+/// of the count cut, and every invariant holds for whatever boundary the caller passes.
+#[must_use]
+pub fn split_at_safe<T: HistoryItem + Clone>(messages: &[T], cut: usize) -> (Vec<T>, Vec<T>) {
+    let mut cut = cut.min(messages.len());
+
+    // (1) Keep the final user turn (the newest user-side input) in the tail.
+    if let Some(last_user) = messages.iter().rposition(|m| m.is_user_turn()) {
+        cut = cut.min(last_user);
+    }
+
+    // (3) Keep the step in flight whole (#333) — see `live_step_start`.
+    if let Some(start) = live_step_start(messages) {
+        cut = cut.min(start);
+    }
+
+    // (2) Tool-pair safety: no `tool_result` may sit in the tail without its `tool_use`.
+    loop {
+        let tail_use_ids: Vec<&str> = messages[cut..]
+            .iter()
+            .flat_map(|m| m.tool_use_ids())
+            .collect();
+        let mut move_to: Option<usize> = None;
+        for (idx, m) in messages.iter().enumerate().skip(cut) {
+            for rid in m.tool_result_ids() {
+                if tail_use_ids.contains(&rid) {
+                    continue;
+                }
+                if let Some(uidx) = messages[..idx]
+                    .iter()
+                    .rposition(|x| x.tool_use_ids().contains(&rid))
+                {
+                    move_to = Some(move_to.map_or(uidx, |c: usize| c.min(uidx)));
+                }
+            }
+        }
+        match move_to {
+            Some(uidx) if uidx < cut => cut = uidx,
+            _ => break,
+        }
+    }
+
+    (messages[..cut].to_vec(), messages[cut..].to_vec())
+}
+
+/// The index where a **token-bounded** verbatim tail starts: walking from the end, the earliest
+/// boundary whose suffix sums to at most `cap` ([`FoldLimits::tail_token_cap`]). Always keeps the
+/// final item, even when it alone exceeds the cap — a later trim has the real floor
+/// ([`trim_tail_to_cap`]'s `#333`/`#339` protection), and an empty tail is never a request.
+///
+/// `0` when the whole history fits in the cap (nothing to trim) and when `cap == 0` (the token
+/// bound is disabled).
+#[must_use]
+pub fn tail_cut_for_tokens<T>(messages: &[T], cap: usize, estimate: impl Fn(&T) -> usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cut = messages.len();
+    let mut total = 0usize;
+    while cut > 0 {
+        let next = total.saturating_add(estimate(&messages[cut - 1]));
+        if next > cap {
+            break;
+        }
+        total = next;
+        cut -= 1;
+    }
+    cut
+}
+
+/// The **natural** fold boundary (#434): the largest suffix within the token cap, but never fewer
+/// than `limits.tail_count` messages. Taking the `min` of the two indices picks the *earlier* start
+/// — the larger tail — so the token cap decides the size and the message count is only a floor.
+/// With the token cap disabled (`0`) the count is the bound, exactly as before #434, which is what
+/// the fixtures that dial `tail_count` explicitly rely on.
+fn natural_cut<T: HistoryItem>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    let floor = history.len().saturating_sub(limits.tail_count);
+    if limits.tail_token_cap == 0 {
+        return floor;
+    }
+    tail_cut_for_tokens(history, limits.tail_token_cap, estimate).min(floor)
+}
+
+/// Enforce the tail's **hard token cap** (#220; `window / 4` by [`FoldLimits::for_window`]) by
+/// moving the oldest tail items into `older`. Returns how many items were trimmed.
+///
+/// The trim is monotone and pair-safe: a leading item carrying a `tool_use` is evicted **together
+/// with the tail items that answer it**, as one unit (a pair never straddles the trim boundary, so
+/// no `tool_result` is left behind without its `tool_use`), and the last item is never dropped (the
+/// final user turn stays — [`split_tail_safe`] already kept it, and a tail of `1` is the floor).
+/// The pair is ONE eviction on purpose: an alternating tool loop's tail always *starts* on the
+/// `tool_use`, so a per-item refusal would leave the cap unenforced (`trimmed == 0`) on every
+/// tool-heavy request. `estimate` is the caller's token ruler, so `jack-dynmem` stays free of a
+/// tokenizer dependency.
+///
+/// #333: the cap is a **target, not a licence**. Nothing at or after [`live_step_start`] is ever
+/// evicted — the newest `tool_use` unit and the results that answer it. #339: the same protection
+/// extends back over the [`TOOL_ROUND_WINDOW`] most recent tool rounds, so a read-then-write batch
+/// keeps the file it just read *and* the one before it (the two-file working set); beyond that
+/// window settled rounds are evicted normally, so the cap still bounds a long tool loop. The tail
+/// may end a call above the cap by the window held verbatim, and [`kept_tail_tokens`] reports that
+/// overtake so the wiring can name it in `--debug`. Keeping a recent read verbatim is always
+/// cheaper than dropping it and having the model read the same file again.
+pub fn trim_tail_to_cap<T: HistoryItem>(
+    tail: &mut Vec<T>,
+    tail_token_cap: usize,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    if tail_token_cap == 0 {
+        return 0;
+    }
+    let mut total: usize = tail.iter().map(&estimate).sum();
+    let mut trimmed = 0;
+    while total > tail_token_cap && tail.len() > 1 {
+        // The floor the cap may not cross: the step in flight (#333) and the recent read window
+        // around it (#339), whichever starts earlier.
+        let protect_from = live_step_start(&tail[..])
+            .unwrap_or(tail.len())
+            .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
+        let use_ids = tail[0].tool_use_ids();
+        // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
+        // contiguous run of following items that answer it.
+        let unit = if use_ids.is_empty() {
+            1
+        } else {
+            let mut end = 1;
+            while end < tail.len()
+                && tail[end]
+                    .tool_result_ids()
+                    .iter()
+                    .any(|id| use_ids.contains(id))
+            {
+                end += 1;
+            }
+            // An answer further down (non-contiguous) cannot be evicted as one unit without also
+            // dropping unrelated history, so keep the pair-safe refusal for that shape.
+            let answered_below = tail[end..]
+                .iter()
+                .any(|m| m.tool_result_ids().iter().any(|id| use_ids.contains(id)));
+            if answered_below {
+                break;
+            }
+            end
+        };
+        // Never consume the whole tail: the final item (the user's turn) always survives, and
+        // never consume anything the step in flight still needs.
+        if unit >= tail.len() || unit > protect_from {
+            break;
+        }
+        for _ in 0..unit {
+            total = total.saturating_sub(estimate(&tail[0]));
+            tail.remove(0);
+            trimmed += 1;
+        }
+    }
+    trimmed
+}
+
+/// The token count of the verbatim tail a fold would keep — measured with the caller's ruler, on
+/// the same [`natural_cut`] boundary [`fold_history`] uses. Diagnostic input for the re-fold
+/// witness line; never a trigger by itself.
+#[must_use]
+pub fn tail_token_count<T: HistoryItem + Clone>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    let (_, tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
+    tail.iter().map(&estimate).sum()
+}
+
+/// Whether the verbatim tail has to lose items to the **token cap** — the sole trigger for
+/// re-running recall on a later fold (#303 S4, note 15730). Uses the same cut and trim as
+/// [`fold_history`], so the predicate cannot drift from the fold it predicts. A new cue alone
+/// never rebuilds the prefix.
+#[must_use]
+pub fn tail_overflows<T: HistoryItem + Clone>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> bool {
+    let (_, mut tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
+    trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate) > 0
+}
+
+/// The token count of the tail a fold will **actually keep** — the same cut and trim
+/// [`fold_history`] performs, measured after them.
+///
+/// #333: when this exceeds `limits.tail_token_cap`, the overtake is the live turn being held
+/// verbatim — a fold that would otherwise drop a result the model has not yet acted on. The wiring
+/// names that condition in `--debug`; it is never treated as a trigger to trim harder.
+#[must_use]
+pub fn kept_tail_tokens<T: HistoryItem + Clone>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    let (_, mut tail) = split_at_safe(history, natural_cut(history, limits, &estimate));
+    let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+    tail.iter().map(estimate).sum()
+}
+
+/// The **cue-less bound** (#707): the tail for an over-budget request whose cue resolved empty.
+///
+/// A fold needs a recalled attachment to put where `older` was, and a recall needs a cue, so with an
+/// empty cue the request is exactly the history and grows to the window — the one growth path no
+/// branch bounds. This caps that tail to the **same** token cap a fold uses and drops the rest,
+/// keeping the fold's floors intact: [`split_at_safe`] keeps the live ask and the step in flight
+/// whole, and [`trim_tail_to_cap`] never evicts past them (#333/#339), so the model loses old settled
+/// history and nothing it is currently acting on.
+///
+/// Returns `None` when nothing would be released — the natural cut is already the whole history, or
+/// the cap could trim nothing — so the caller can send the history unchanged and say so. When it
+/// returns `Some`, the request is genuinely shorter and the caller owns the decision to send it.
+///
+/// This is `[.., tail]` and not `[prefix, ..tail]`: there is no attachment to be had, and inventing
+/// an empty one would spend a message saying nothing. The live ask is deliberately not re-inserted
+/// above the tail ([`pin_live_ask`]) — it is already in it, and nothing is being put in front of it.
+#[must_use]
+pub fn bound_without_cue<T: HistoryItem + Clone>(
+    history: &[T],
+    history_tokens: usize,
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> Option<Vec<T>> {
+    if !should_virtualize(history_tokens, limits.budget) {
+        return None;
+    }
+    let cut = natural_cut(history, limits, &estimate);
+    let (_, mut tail) = split_at_safe(history, cut);
+    let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+    // Either bound releasing something is a shorter request. Both being 0 means the whole history
+    // already fits the tail — the bound would bound nothing, so it is not a fold.
+    (cut > 0 || trimmed > 0).then_some(tail)
+}
+
+/// The outcome of a fold attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoldOutcome<T> {
+    /// The history is returned **unchanged**: below the budget (byte-identical to today), recall
+    /// returned nothing to replace `older` with (invariant 3), or the tail already holds everything.
+    Unchanged(Vec<T>),
+    /// A **continuing** fold (#434): the thread already has a boundary and a prefix, and the tail
+    /// it defines is still within the fold budget, so nothing was re-cut and recall was not re-run.
+    /// The request is `[prefix, ...tail]` exactly like [`FoldOutcome::Folded`], but this is not a
+    /// new fold: the caller must not count it, log it, or judge it — folds stay far rarer than
+    /// steps, and the stable prefix keeps the provider's prompt cache hot.
+    Continued {
+        /// The stable attachment (the cache's own bytes).
+        prefix: T,
+        /// The recent turns kept verbatim, growing with each step.
+        tail: Vec<T>,
+    },
+    /// The history is folded to `[prefix, ...tail]`, where `prefix` is the stable recalled-memory
+    /// attachment (reused verbatim between folds).
+    Folded {
+        /// The stable attachment to prepend.
+        prefix: T,
+        /// The recent turns kept verbatim, led by the live ask (#337).
+        tail: Vec<T>,
+    },
+}
+
+/// The fold decision a caller can take **before** rebuilding recall (#434): the boundary this
+/// request will fold at and whether that is a new fold. [`fold_history`] takes the same decision,
+/// so the recall the caller builds and the fold that consumes it cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldPlan {
+    /// Index in the live transcript where the verbatim tail starts.
+    pub cut: usize,
+    /// A **new** fold: the caller must rebuild recall, and the fold is counted, logged and judged.
+    pub engage: bool,
+    /// This plan **continues** the thread's existing fold (same boundary, same cached prefix).
+    pub continued: bool,
+    /// Tokens in the tail this plan keeps, measured with the caller's ruler — before any cap trim.
+    pub tail_tokens: usize,
+}
+
+/// The shared fold decision: reuse the anchored boundary while the tail it defines stays within the
+/// fold budget; otherwise cut afresh. Requires the anchored boundary to be valid for this transcript
+/// (never past its end, never recorded for a longer transcript than this one) and a cached prefix to
+/// continue against.
+fn compute_plan<T: HistoryItem>(
+    history: &[T],
+    limits: FoldLimits,
+    cache: &FoldCache<T>,
+    thread: &ThreadKey,
+    estimate: impl Fn(&T) -> usize,
+) -> FoldPlan {
+    let n = history.len();
+    // The anchored tail may regrow to **three quarters** of the budget before the next fold. The
+    // last quarter is headroom for what `request_messages` appends after the fold — the recalled
+    // prefix, the read ledger and the memory blocks — so the emitted request stays under the budget
+    // while the fold still runs far rarer than the steps do.
+    let regrow_limit = limits.budget - limits.budget / 4;
+    if let Some((cut, len)) = cache.tail_anchor(thread) {
+        if len <= n && cut <= n && cache.stable_prefix(thread).is_some() {
+            let tail_tokens: usize = history[cut..].iter().map(&estimate).sum();
+            if tail_tokens <= regrow_limit {
+                return FoldPlan {
+                    cut,
+                    engage: false,
+                    continued: true,
+                    tail_tokens,
+                };
+            }
+        }
+    }
+    let cut = natural_cut(history, limits, &estimate);
+    FoldPlan {
+        cut,
+        engage: true,
+        continued: false,
+        tail_tokens: history[cut..].iter().map(&estimate).sum(),
+    }
+}
+
+/// [`compute_plan`], public (#434): the caller consults it to decide whether this request must
+/// rebuild recall. It reports a plan even below the fold budget (the caller gates on that first).
+#[must_use]
+pub fn plan_fold<T: HistoryItem>(
+    thread: &ThreadKey,
+    history: &[T],
+    limits: FoldLimits,
+    cache: &FoldCache<T>,
+    estimate: impl Fn(&T) -> usize,
+) -> FoldPlan {
+    compute_plan(history, limits, cache, thread, estimate)
+}
+
+/// #337/#417: put the live ask at the head of the folded tail, verbatim and once — see the long
+/// rationale in [`fold_history`]. A **results-bearing** ask is left where it is, because hoisting
+/// it would carry its `tool_result` blocks above the `tool_use` that answers them.
+fn pin_live_ask<T: HistoryItem + Clone>(history: &[T], mut tail: Vec<T>) -> Vec<T> {
+    let pinned_ask = live_ask_index(history)
+        .map(|idx| history[idx].clone())
+        .filter(|ask| ask.tool_result_ids().is_empty());
+    if let Some(ask) = pinned_ask {
+        let ask_text = ask.user_text().trim().to_string();
+        tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
+        tail.insert(0, ask);
+    }
+    tail
+}
+
+/// Compose the fold: given the history, its token count, the budget/tail knobs, an optional freshly
+/// built attachment (`prefix`), and the per-thread [`FoldCache`], return either the history
+/// unchanged or `[stable_prefix, ...tail]`.
+///
+/// The contract:
+///
+/// - **Every thread folds under its own key** (#346). A sub-agent shares the session id but has its
+///   own caches, cue and fold counter, so its request is bounded by the same rule as the lead's.
+/// - **Byte-identical below the budget** — [`should_virtualize`] gates the fold.
+/// - **Cue survival** — [`resolve_cue`] runs first (fresh user text, else the cache), so a second
+///   fold over a tool-only tail still resolves its cue.
+/// - **Stable prefix** — once set, the cached prefix is reused **verbatim**, ignoring a freshly
+///   built `prefix`; only the first fold adopts (and stores) the passed `prefix`.
+/// - **Invariant 3** — with no cached prefix and no `prefix` supplied (recall returned nothing),
+///   the history is returned unchanged rather than crippled.
+/// - **The live ask is never folded (#337)** — the message that opened the turn is re-inserted
+///   verbatim at the head of the folded tail (`live_ask_index`), once, after the cap trim. It is a
+///   floor **outside** the token cap, not overflow the cap failed to trim: the cap bounds in-flight
+///   tool results, and pinning the ask may leave the request above the nominal budget by one
+///   message. That is intended.
+pub fn fold_history<T: HistoryItem + Clone>(
+    thread: &ThreadKey,
+    history: &[T],
+    history_tokens: usize,
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+    prefix: Option<T>,
+    cache: &mut FoldCache<T>,
+) -> FoldOutcome<T> {
+    if !should_virtualize(history_tokens, limits.budget) {
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    if resolve_cue(history, thread, cache).is_empty() {
+        // No cue → no recall → nothing to fold against.
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    let plan = compute_plan(history, limits, cache, thread, &estimate);
+    if plan.continued {
+        // #434: a continuing fold — the boundary and the prefix are unchanged, the tail has only
+        // grown with the last steps. No re-cut, no cap trim, no recall. This is the arm that makes
+        // folds far rarer than steps: the request is `[prefix, ...tail]` and stays under the fold
+        // budget until the tail outgrows it, then the next request re-cuts.
+        let Some(chosen) = cache.stable_prefix(thread).cloned() else {
+            return FoldOutcome::Unchanged(history.to_vec());
+        };
+        let tail = pin_live_ask(history, history[plan.cut..].to_vec());
+        return FoldOutcome::Continued {
+            prefix: chosen,
+            tail,
+        };
+    }
+    let (older, mut tail) = split_at_safe(history, plan.cut);
+    // #220's hard cap: the count floor alone lets a few large tool results carry most of the
+    // window, so the verbatim tail is also bounded by tokens.
+    let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+    // #434: with a token-bounded cut `older` is empty whenever the whole history fits the cap, but
+    // the trim may still have released rounds — fold whenever *either* removed something. The old
+    // `older.is_empty()` test refused exactly the shape the token cut now produces.
+    if older.is_empty() && trimmed == 0 {
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    let cached = cache.stable_prefix(thread).cloned();
+    let chosen = match cached {
+        Some(p) => p,
+        None => match prefix {
+            Some(p) => {
+                cache.set_stable_prefix(thread, p.clone());
+                p
+            }
+            // INVARIANT 3: never drop `older` without a replacement.
+            None => return FoldOutcome::Unchanged(history.to_vec()),
+        },
+    };
+    // #337: the live ask is pinned verbatim and never folded. Everything above is what lets a long
+    // tool loop fold at all — the turn's **settled** rounds move into `older`, and the cap may trim
+    // them — but the message that OPENED the turn must survive that, because once it is gone the
+    // only instruction-shaped content left in the request is an older prompt carried by recall, and
+    // the model answers that instead (the live symptom).
+    //
+    // The pin is a **re-insertion**, not a floor on the cut: moving `split_tail_safe`'s floor down
+    // to the ask would empty `older` for a long first turn and stop the fold entirely (the
+    // starvation the #333 rationale warns about), leaving the request to grow unsummarised until
+    // the window overflows. Re-inserting keeps the fold's cut untouched and puts the ask back at the
+    // head of the folded tail — so the request carries it above the recalled block that replaced
+    // `older`, exactly once (a copy the cut left in the tail is removed first), and below the cap's
+    // reach (`trim_tail_to_cap` has already run). The tail may therefore exceed `tail_token_cap` by
+    // this one message; that is the contract, not an overtake to trim.
+    //
+    // #417: a **results-bearing** ask is not movable. The queued-prompt seam
+    // (`peek_queued_prompts`) appends the operator's new prompt to the newest user message, which
+    // in a tool loop is the message carrying the last round's `tool_result` blocks. That message
+    // then IS the live ask (it carries text), so hoisting it to the head — or letting
+    // `trim_tail_to_cap` evict its `tool_use` pair while the re-insert keeps the results — sends a
+    // `tool_result` above the call that answers it: the request reads as an answer to a call the
+    // model never made. The message is the tail's final item and keeps its text, so leaving it in
+    // place keeps the ask visible with the pair whole.
+    let tail = pin_live_ask(history, tail);
+    // #434: anchor the boundary this fold established at its **post-trim** position (`older.len()`
+    // after `split_at_safe`'s corrections, plus the items the cap released). A transcript that only
+    // appends keeps this boundary valid; the next request continues from it until the tail outgrows
+    // the budget.
+    cache.set_tail_anchor(thread, older.len() + trimmed, history.len());
+    // #225: count the fold so the debug FOLD line can number it.
+    cache.note_fold(thread);
+    FoldOutcome::Folded {
+        prefix: chosen,
+        tail,
+    }
+}
+
+/// The provider-`Message` adapter for [`HistoryItem`], behind the default-off `provider-msg`
+/// feature so `jack-dynmem` stays independent of the concrete message type by default. `jack-core`
+/// enables the feature when it wires the fold (slice 2).
+#[cfg(feature = "provider-msg")]
+impl HistoryItem for jack_provider::Message {
+    fn tool_use_ids(&self) -> Vec<&str> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_result_ids(&self) -> Vec<&str> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::ToolResult { tool_use_id, .. } => {
+                    Some(tool_use_id.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_user_turn(&self) -> bool {
+        self.role == jack_provider::Role::User
+    }
+
+    fn is_meta(&self) -> bool {
+        self.is_meta
+    }
+
+    fn user_text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|b| match b {
+            jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        match (texts.next(), texts.next()) {
+            (None, _) => Cow::Borrowed(""),
+            (Some(one), None) => Cow::Borrowed(one),
+            (Some(first), Some(second)) => {
+                let mut s = String::from(first);
+                for t in std::iter::once(second).chain(texts) {
+                    s.push(' ');
+                    s.push_str(t);
+                }
+                Cow::Owned(s)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, src: RecallSource) -> RecalledItem {
+        RecalledItem {
+            id: id.into(),
+            text: format!("text-{id}"),
+            source: src,
+            is_prompt: matches!(src, RecallSource::Pin | RecallSource::Transcript),
+            provenance: RecallProvenance::default(),
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn short_sessions_are_byte_identical() {
+        assert!(!should_virtualize(100, DEFAULT_BUDGET));
+        assert!(!should_virtualize(DEFAULT_BUDGET, DEFAULT_BUDGET));
+        assert!(should_virtualize(DEFAULT_BUDGET + 1, DEFAULT_BUDGET));
+        // a non-positive budget disables the fold
+        assert!(!should_virtualize(1_000_000, 0));
+    }
+
+    #[test]
+    fn split_tail_keeps_the_last_n_verbatim_and_clamps() {
+        let msgs: Vec<u32> = (0..20).collect();
+        let (older, tail) = split_tail(&msgs, 16);
+        assert_eq!(tail, (4..20).collect::<Vec<_>>());
+        assert_eq!(older, (0..4).collect::<Vec<_>>());
+        // clamp: asking for more than exist keeps everything as tail
+        let (o2, t2) = split_tail(&msgs, 999);
+        assert!(o2.is_empty());
+        assert_eq!(t2.len(), 20);
+        // asking for zero keeps everything as older
+        let (o3, t3) = split_tail(&msgs, 0);
+        assert_eq!(o3.len(), 20);
+        assert!(t3.is_empty());
+    }
+
+    #[test]
+    fn combine_puts_decisions_first_and_dedupes_by_id() {
+        let d = [
+            item("a", RecallSource::Decision),
+            item("b", RecallSource::Decision),
+        ];
+        let t = [
+            item("b", RecallSource::Transcript),
+            item("c", RecallSource::Transcript),
+        ];
+        let out = combine_recall(&d, &t, 8);
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"],
+            "decisions first; the 'b' transcript chunk is deduped against the decision"
+        );
+        assert_eq!(out[0].source, RecallSource::Decision);
+        assert_eq!(out[2].source, RecallSource::Transcript);
+    }
+
+    #[test]
+    fn combine_caps_the_merged_list() {
+        let d = [item("a", RecallSource::Decision)];
+        let t = [
+            item("b", RecallSource::Transcript),
+            item("c", RecallSource::Transcript),
+            item("d", RecallSource::Transcript),
+        ];
+        let out = combine_recall(&d, &t, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, "a");
+        assert_eq!(out[1].id, "b");
+    }
+
+    struct StubDeps {
+        decisions: Vec<RecalledItem>,
+        transcript: Vec<RecalledItem>,
+        embed_ok: bool,
+    }
+    impl RecallDeps for StubDeps {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            self.embed_ok.then(|| vec![1.0, 0.0])
+        }
+        fn search_transcript(&self, _qv: Option<&[f32]>, _q: &str, k: usize) -> Vec<RecalledItem> {
+            self.transcript.iter().take(k).cloned().collect()
+        }
+        fn recall_decisions(&self, _cues: &str, k: usize) -> Vec<RecalledItem> {
+            self.decisions.iter().take(k).cloned().collect()
+        }
+    }
+
+    #[test]
+    fn recall_for_request_merges_both_tiers() {
+        let deps = StubDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            transcript: vec![item("t1", RecallSource::Transcript)],
+            embed_ok: true,
+        };
+        let out = recall_for_request("what did we decide", &deps, RecallOptions::default());
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"]
+        );
+    }
+
+    #[test]
+    fn recall_for_request_is_empty_on_a_blank_cue() {
+        let deps = StubDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            transcript: vec![],
+            embed_ok: true,
+        };
+        assert!(recall_for_request("   ", &deps, RecallOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn recall_for_request_still_returns_decisions_when_embedding_is_unavailable() {
+        // The dense tier fails open (embed = None); decisions must still surface.
+        let deps = StubDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            transcript: vec![item("t1", RecallSource::Transcript)],
+            embed_ok: false,
+        };
+        let out = recall_for_request("cue", &deps, RecallOptions::default());
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"]
+        );
+    }
+
+    /// A deps implementation that **records** every prepare, so a test can tell a forwarded prepare
+    /// from one a default silently swallowed. `tag` names which half saw the cue.
+    struct CountingDeps {
+        tag: &'static str,
+        prepared: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        transcript: Vec<RecalledItem>,
+        decisions: Vec<RecalledItem>,
+    }
+    impl CountingDeps {
+        fn new(
+            tag: &'static str,
+            prepared: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            transcript: Vec<RecalledItem>,
+            decisions: Vec<RecalledItem>,
+        ) -> Self {
+            Self {
+                tag,
+                prepared,
+                transcript,
+                decisions,
+            }
+        }
+    }
+    impl RecallDeps for CountingDeps {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            Some(vec![1.0, 0.0])
+        }
+        fn prepare_cue(&self, cue: &str) {
+            self.prepared
+                .lock()
+                .unwrap()
+                .push(format!("{}:{cue}", self.tag));
+        }
+        fn search_transcript(&self, _qv: Option<&[f32]>, _q: &str, k: usize) -> Vec<RecalledItem> {
+            self.transcript.iter().take(k).cloned().collect()
+        }
+        fn recall_decisions(&self, _cues: &str, k: usize) -> Vec<RecalledItem> {
+            self.decisions.iter().take(k).cloned().collect()
+        }
+    }
+
+    /// #706: `prepare_cue`'s **default is a no-op** — the arm every recall source that has no dense
+    /// tier inherits, including every source written before the seam existed. A source that does
+    /// not override it must still be callable and must not have its recall result changed.
+    #[test]
+    fn prepare_cue_defaults_to_a_noop() {
+        // `StubDeps` deliberately does NOT override `prepare_cue`, so these calls exercise the
+        // trait's default arm.
+        let deps = StubDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            transcript: vec![item("t1", RecallSource::Transcript)],
+            embed_ok: true,
+        };
+        let before = recall_for_request("cue", &deps, RecallOptions::default());
+        // Legal, silent, and idempotent: preparing is not a look and returns nothing to act on.
+        deps.prepare_cue("cue");
+        deps.prepare_cue("cue");
+        let after = recall_for_request("cue", &deps, RecallOptions::default());
+        assert_eq!(
+            before.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"],
+            "the baseline recall must merge both tiers"
+        );
+        assert_eq!(
+            after.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            before.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            "a prepared cue must not alter the recall result on a source with no dense tier"
+        );
+    }
+
+    /// #706: `Arc<T>` **forwards** the prepare rather than falling to the default. This is the
+    /// load-bearing arm: the memory prefetch hands out `Arc<dyn RecallDeps>`, so a default here
+    /// would silently drop every prepare on the one path that exists to use it.
+    #[test]
+    fn arc_forwards_prepare_cue() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps: std::sync::Arc<dyn RecallDeps> = std::sync::Arc::new(CountingDeps::new(
+            "inner",
+            std::sync::Arc::clone(&seen),
+            vec![],
+            vec![],
+        ));
+        deps.prepare_cue("warm me");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["inner:warm me"],
+            "the prepare must reach the wrapped source, not vanish at the Arc"
+        );
+    }
+
+    /// #706: the composite sends the prepare to the **transcript** half only. A decisions source
+    /// cannot warm a transcript tier, and the split is strict so it can never shape that path.
+    #[test]
+    fn with_decisions_prepares_the_transcript_half_only() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deps = WithDecisions::new(
+            Box::new(CountingDeps::new(
+                "base",
+                std::sync::Arc::clone(&seen),
+                vec![item("t1", RecallSource::Transcript)],
+                vec![],
+            )),
+            Box::new(CountingDeps::new(
+                "decisions",
+                std::sync::Arc::clone(&seen),
+                vec![],
+                vec![item("d1", RecallSource::Decision)],
+            )),
+        );
+        deps.prepare_cue("warm me");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["base:warm me"],
+            "only the transcript half may warm, and it must actually warm"
+        );
+        // The split is a prepare-time rule only: recall still draws both tiers.
+        let out = recall_for_request("cue", &deps, RecallOptions::default());
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"],
+            "forwarding the prepare must not disturb the composite's recall"
+        );
+    }
+
+    /// The transcript tier answers per **query text** — so an expansion test can prove a pinned
+    /// objective surfaced a hit the live cue alone would not have.
+    struct PerQueryDeps {
+        decisions: Vec<RecalledItem>,
+        by_query: Vec<(&'static str, Vec<RecalledItem>)>,
+        embed_ok: bool,
+    }
+    impl RecallDeps for PerQueryDeps {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            self.embed_ok.then(|| vec![1.0, 0.0])
+        }
+        fn search_transcript(&self, _qv: Option<&[f32]>, q: &str, k: usize) -> Vec<RecalledItem> {
+            self.by_query
+                .iter()
+                .find(|(key, _)| *key == q)
+                .map(|(_, v)| v.iter().take(k).cloned().collect())
+                .unwrap_or_default()
+        }
+        fn recall_decisions(&self, _cues: &str, k: usize) -> Vec<RecalledItem> {
+            self.decisions.iter().take(k).cloned().collect()
+        }
+    }
+
+    /// #222: an anchor (a pinned objective) surfaces a transcript hit the live cue alone misses, and
+    /// the live cue's own hit still leads (best-first). Strictly additive over the plain cue.
+    #[test]
+    fn query_expansion_adds_a_pin_hit_the_live_cue_misses() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("do that too", vec![item("t_cue", RecallSource::Transcript)]),
+                (
+                    "ship the widget",
+                    vec![item("t_pin", RecallSource::Transcript)],
+                ),
+            ],
+            embed_ok: true,
+        };
+        // The plain cue (no anchors) sees only its own hit — the pin's slice is unreachable.
+        let plain = recall_for_request("do that too", &deps, RecallOptions::default());
+        assert_eq!(
+            plain.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue"],
+            "the live cue alone must not surface the pin's hit"
+        );
+        // Anchored on the pin, the same cue now ALSO recalls the pin's slice, cue-first.
+        let anchored = recall_for_request_anchored(
+            "do that too",
+            &["ship the widget".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            anchored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue", "t_pin"],
+            "expansion must be additive and best-first (cue first, then the pin hit)"
+        );
+    }
+
+    /// #222: the union is de-duped by id — a hit both the cue and a pin return appears once.
+    #[test]
+    fn query_expansion_dedupes_by_id_across_queries() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("cue", vec![item("shared", RecallSource::Transcript)]),
+                (
+                    "pin",
+                    vec![
+                        item("shared", RecallSource::Transcript),
+                        item("only_pin", RecallSource::Transcript),
+                    ],
+                ),
+            ],
+            embed_ok: true,
+        };
+        let out = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["shared", "only_pin"],
+            "a hit returned by both queries must appear exactly once"
+        );
+    }
+
+    /// #222: with the switch OFF the anchors are ignored — byte-identical to the plain cue path.
+    #[test]
+    fn query_expansion_off_is_the_plain_cue() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("cue", vec![item("t_cue", RecallSource::Transcript)]),
+                ("pin", vec![item("t_pin", RecallSource::Transcript)]),
+            ],
+            embed_ok: true,
+        };
+        let plain = recall_for_request("cue", &deps, RecallOptions::default());
+        let off = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default().with_expansion(false),
+        );
+        assert_eq!(plain, off, "expansion off must equal the plain cue path");
+        assert_eq!(
+            off.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue"]
+        );
+    }
+
+    /// #222: decisions recall stays on the live cue even when expansion adds transcript hits.
+    #[test]
+    fn query_expansion_leaves_decisions_on_the_live_cue() {
+        let deps = PerQueryDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            by_query: vec![
+                ("cue", vec![item("t_cue", RecallSource::Transcript)]),
+                ("pin", vec![item("t_pin", RecallSource::Transcript)]),
+            ],
+            embed_ok: true,
+        };
+        let out = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t_cue", "t_pin"],
+            "decisions lead (highest salience); transcript expansion is additive behind them"
+        );
+    }
+
+    /// #222: the switch is default ON and only an explicit falsy value opts out.
+    #[test]
+    fn qexpand_switch_is_default_on_and_opts_out_on_a_falsy_value() {
+        assert!(qexpand_enabled_from(|_| None), "absent ⇒ on");
+        assert!(qexpand_enabled_from(|_| Some("".into())), "empty ⇒ on");
+        assert!(qexpand_enabled_from(|_| Some("1".into())), "truthy ⇒ on");
+        for v in ["0", "false", "no", "off", " OFF "] {
+            assert!(
+                !qexpand_enabled_from(|_| Some(v.into())),
+                "{v:?} must opt out"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_candidate_enforces_min_length_and_nonempty_id() {
+        assert_eq!(chunk_candidate("id", "short"), None);
+        assert_eq!(chunk_candidate("", "long enough text here"), None);
+        assert_eq!(
+            chunk_candidate("id", "  a long enough message  "),
+            Some(("id", "a long enough message"))
+        );
+    }
+
+    // ---- the fold core (#220) ------------------------------------------------------------------
+
+    /// A stand-in history item exercising the [`HistoryItem`] contract without the provider crate.
+    #[derive(Clone, Debug, PartialEq)]
+    enum TItem {
+        UserText(&'static str),
+        MetaUserText(&'static str),
+        AssistantText(&'static str),
+        ToolUse(&'static str),
+        ToolResult(&'static str),
+    }
+
+    impl HistoryItem for TItem {
+        fn tool_use_ids(&self) -> Vec<&str> {
+            match self {
+                TItem::ToolUse(id) => vec![*id],
+                _ => vec![],
+            }
+        }
+        fn tool_result_ids(&self) -> Vec<&str> {
+            match self {
+                TItem::ToolResult(id) => vec![*id],
+                _ => vec![],
+            }
+        }
+        fn is_user_turn(&self) -> bool {
+            matches!(
+                self,
+                TItem::UserText(_) | TItem::MetaUserText(_) | TItem::ToolResult(_)
+            )
+        }
+        fn user_text(&self) -> Cow<'_, str> {
+            match self {
+                TItem::UserText(t) | TItem::MetaUserText(t) => Cow::Borrowed(*t),
+                _ => Cow::Borrowed(""),
+            }
+        }
+        fn is_meta(&self) -> bool {
+            matches!(self, TItem::MetaUserText(_))
+        }
+    }
+
+    fn main_thread() -> ThreadKey {
+        ThreadKey::main("sess-1")
+    }
+
+    /// 200 unique `'static` tool ids for the long-loop fixtures (`HistoryItem` borrows `&'static
+    /// str`; a test may leak 200 tiny strings).
+    fn ids() -> Vec<&'static str> {
+        (0..200)
+            .map(|i| &*Box::leak(format!("r{i}").into_boxed_str()))
+            .collect()
+    }
+
+    /// #434: the tail is bounded by **tokens**, not by a message count. Forty 1,000-token reads
+    /// with a 20,000-token cap keep ~20 rounds (~40 messages) — the count floor of 16 messages,
+    /// which used to be the ceiling and the live defect (`tail=17` at every fold), is nowhere near
+    /// what the token cap allows, and the kept tail lands near the cap.
+    #[test]
+    fn the_tail_is_bounded_by_tokens_not_a_message_count() {
+        let ids = ids();
+        let mut history = vec![TItem::UserText("read every report and write one summary")];
+        for &id in ids.iter().take(40) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        history.push(TItem::UserText("write the summary now"));
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 1_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 20_000,
+            tail_count: 16,
+            tail_token_cap: 20_000,
+        };
+        // A count cut would keep 16 messages (~8k tokens); the token cut keeps twice the cap's
+        // worth of rounds, and the kept tail sits near the cap.
+        let (_, tail) = split_at_safe(&history, natural_cut(&history, limits, estimate));
+        assert!(
+            tail.len() > 16,
+            "the token cap must keep more than the old 16-message ceiling (got {})",
+            tail.len()
+        );
+        let kept = kept_tail_tokens(&history, limits, estimate);
+        assert!(
+            kept >= 16_000,
+            "the kept tail must sit near the 20k cap (got {kept})"
+        );
+        assert!(
+            kept <= 20_000 + 5 * 1_000,
+            "and never exceed the cap plus the five-round read window (got {kept})"
+        );
+    }
+
+    /// #434: once past the budget a long tool loop folds **far rarer than it steps** — the anchored
+    /// boundary is reused while the tail it defines regrows to three-quarters of the budget, so
+    /// consecutive requests share one prefix and the provider's prompt cache holds.
+    #[test]
+    fn a_long_tool_loop_folds_far_rarer_than_it_steps() {
+        let ids = ids();
+        let limits = FoldLimits {
+            budget: 20_000,
+            tail_count: 16,
+            tail_token_cap: 8_000,
+        };
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 1_000,
+            _ => 1,
+        };
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let mut history = vec![TItem::UserText("keep working the reports")];
+        let (mut folded, mut continued, mut unchanged) = (0, 0, 0);
+        for &id in ids.iter().take(30) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+            let tokens = history.iter().map(&estimate).sum::<usize>();
+            match fold_history(
+                &main_thread(),
+                &history,
+                tokens,
+                limits,
+                estimate,
+                Some(TItem::AssistantText("recalled")),
+                &mut cache,
+            ) {
+                FoldOutcome::Folded { .. } => folded += 1,
+                FoldOutcome::Continued { .. } => continued += 1,
+                FoldOutcome::Unchanged(_) => unchanged += 1,
+            }
+        }
+        let steps = folded + continued + unchanged;
+        assert_eq!(steps, 30);
+        assert!(
+            folded >= 1,
+            "the loop must fold at least once (folded={folded}, continued={continued})"
+        );
+        assert!(
+            folded * 3 < steps,
+            "folds must be far rarer than steps (folded={folded}, steps={steps})"
+        );
+        assert!(
+            continued > folded,
+            "most steps continue the same fold (folded={folded}, continued={continued})"
+        );
+        assert_eq!(
+            cache.folds(&main_thread()),
+            folded,
+            "the counter counts real folds only"
+        );
+    }
+
+    /// A fold at `budget`/`tail_count` with the token trim off — the behaviour the policy tests
+    /// below assert independently of the #220 hard cap.
+    fn limits(budget: usize, tail_count: usize) -> FoldLimits {
+        FoldLimits {
+            budget,
+            tail_count,
+            tail_token_cap: 0,
+        }
+    }
+
+    /// The test ruler: every item costs one token, so a token cap reads as an item count.
+    fn unit_estimate(_: &TItem) -> usize {
+        1
+    }
+
+    #[test]
+    fn tail_overflows_is_the_same_trim_the_fold_performs() {
+        // #303 S4: the re-fold predicate must agree with `fold_history`'s own tail trim — it is
+        // built on the same split/trim, not a second copy of the rule.
+        let history = [
+            TItem::UserText("u1"),
+            TItem::AssistantText("a1"),
+            TItem::UserText("u2"),
+            TItem::AssistantText("a2"),
+            TItem::UserText("u3"),
+            TItem::AssistantText("a3"),
+            TItem::UserText("u4"),
+        ];
+        let tight = FoldLimits {
+            budget: 1,
+            tail_count: 4,
+            tail_token_cap: 3,
+        };
+        assert!(
+            tail_overflows(&history, tight, unit_estimate),
+            "a 4-item tail under a 3-token cap must report overflow"
+        );
+        assert_eq!(tail_token_count(&history, tight, unit_estimate), 4);
+        let roomy = FoldLimits {
+            budget: 1,
+            tail_count: 4,
+            tail_token_cap: 8,
+        };
+        assert!(!tail_overflows(&history, roomy, unit_estimate));
+        // The shape the real loop produces: an alternating tool history. Pair-unit eviction must
+        // make the cap reachable once rounds fall outside the read window — with per-item refusal
+        // this arm would report no overflow forever.
+        let mut tool_history = vec![TItem::UserText("u1")];
+        for id in ["t0", "t1", "t2", "t3", "t4", "t5", "t6"] {
+            tool_history.push(TItem::ToolUse(id));
+            tool_history.push(TItem::ToolResult(id));
+        }
+        tool_history.push(TItem::UserText("the ask"));
+        let tool_limits = FoldLimits {
+            budget: 1,
+            tail_count: 16,
+            tail_token_cap: 2,
+        };
+        assert!(
+            tail_overflows(&tool_history, tool_limits, unit_estimate),
+            "a tool-pair tail above the cap must report overflow"
+        );
+        let (_, mut tail) = split_tail_safe(&tool_history, tool_limits.tail_count);
+        // #333/#339: settled pairs are released whole, never orphaning a result; the five-round
+        // read window (the newest rounds, `t2`..`t6`) outranks the cap.
+        assert_eq!(
+            trim_tail_to_cap(&mut tail, tool_limits.tail_token_cap, unit_estimate),
+            5,
+            "the oldest text item and the settled pairs leave; the read window stays"
+        );
+        assert_eq!(tail.first(), Some(&TItem::ToolUse("t2")));
+        assert_eq!(tail.len(), 11, "five tool rounds plus the ask");
+    }
+
+    /// #333/#339: the tail cap may not evict the result of the round **in flight** (#333) nor the
+    /// few rounds before it that form the read-then-write working set (#339). A turn that reads
+    /// several files larger than the cap must keep the newest rounds verbatim — dropping the file
+    /// it just read, or the one it was told to combine with it ("write after every two files"), is
+    /// the re-read loop the live repro measured (7 files, 21 reads, no write). Beyond the window,
+    /// settled rounds are released normally: pinning the whole turn would leave `older` empty and
+    /// stop the fold from engaging at all.
+    #[test]
+    fn a_fold_keeps_the_recent_read_window_and_releases_older_rounds() {
+        const READS: [&str; 7] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6"];
+        let mut history = vec![
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+            TItem::UserText("read the seven reports and write one summary"),
+        ];
+        for id in READS {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        // Each read costs 5,000 tokens: one alone is over half the cap, and two are over it —
+        // exactly the field shape (a 20k-char file read against an 8k-token cap).
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 5_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 1,
+            tail_count: 16,
+            tail_token_cap: 8_000,
+        };
+        // The count cut keeps the whole burst; the token trim then releases the rounds outside the
+        // five-round window and refuses to cross into it.
+        let (older, mut tail) = split_tail_safe(&history, limits.tail_count);
+        assert_eq!(
+            older.len(),
+            1,
+            "only the earlier ask folds on the count cut"
+        );
+        assert_eq!(
+            trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
+            6,
+            "the two text items and the two rounds outside the window leave; the read window stays"
+        );
+        assert_eq!(
+            tail.iter()
+                .flat_map(|m| m.tool_use_ids())
+                .collect::<Vec<_>>(),
+            vec!["r2", "r3", "r4", "r5", "r6"],
+            "the five newest reads — the working set — reach the model verbatim"
+        );
+        // The overtake is the window itself, not the whole turn: named here so the `--debug` line
+        // and this arm cannot disagree about what an over-cap request means.
+        assert!(
+            kept_tail_tokens(&history, limits, estimate) > limits.tail_token_cap,
+            "the read window outranks the cap (that is the point)"
+        );
+        // The kept tail is the window's rounds (plus at most one restored one-token ask, #337):
+        // a range, not an equality, so the two arms cannot disagree about a single item.
+        let kept = kept_tail_tokens(&history, limits, estimate);
+        assert!(
+            (TOOL_ROUND_WINDOW * 5_000..=TOOL_ROUND_WINDOW * 5_000 + TOOL_ROUND_WINDOW + 1)
+                .contains(&kept),
+            "the kept tail is the window's rounds, got {kept}"
+        );
+        // And the fold the agent actually performs keeps both of the last two reads.
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            limits,
+            estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert!(tail.contains(&TItem::ToolResult("r5")));
+                assert_eq!(
+                    tail.last(),
+                    Some(&TItem::ToolResult("r6")),
+                    "fold_history must keep the round in flight"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+    }
+
+    /// #339: the case that made the loop unbreakable — a **two-file batch**. The live prompt says
+    /// "write after every two files", so the working set is the last two reads. #333 kept only the
+    /// round in flight, which for two reads is the second one: reading file 2 evicted file 1, and
+    /// re-reading file 1 evicted file 2. Both must survive even though they alone exceed the cap.
+    #[test]
+    fn a_two_file_batch_keeps_both_reads_above_the_cap() {
+        let history = [
+            TItem::UserText("read two reports, then write"),
+            TItem::ToolUse("f1"),
+            TItem::ToolResult("f1"),
+            TItem::ToolUse("f2"),
+            TItem::ToolResult("f2"),
+        ];
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 5_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 1,
+            tail_count: 16,
+            tail_token_cap: 8_000,
+        };
+        let (_, mut tail) = split_tail_safe(&history, limits.tail_count);
+        assert_eq!(
+            trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate),
+            1,
+            "the leading ask may fold; both reads are the working set and neither may be evicted"
+        );
+        assert!(tail.contains(&TItem::ToolResult("f1")));
+        assert!(tail.contains(&TItem::ToolResult("f2")));
+    }
+
+    /// #385: the in-turn limits scale with the model's **context window** — the verbatim tail is
+    /// trimmed at **a quarter** of it and the fold engages at **half**. The old shipped pair
+    /// (16k budget / 8k cap) is this rule at a 32k window, so the fix generalises the constants
+    /// instead of replacing one guess with another.
+    #[test]
+    fn fold_limits_scale_with_the_context_window() {
+        let wide = FoldLimits::for_window(200_000);
+        assert_eq!(wide.budget, 100_000, "the fold engages at half the window");
+        assert_eq!(
+            wide.tail_token_cap, 50_000,
+            "the tail is trimmed at a quarter"
+        );
+        assert_eq!(
+            wide.tail_count, DEFAULT_TAIL,
+            "the message bound does not scale"
+        );
+
+        let reference = FoldLimits::for_window(32_000);
+        assert_eq!(
+            reference.budget, 16_000,
+            "the old fixed budget is the 32k case"
+        );
+        assert_eq!(
+            reference.tail_token_cap, 8_000,
+            "the old fixed cap is the 32k case"
+        );
+
+        assert_eq!(
+            FoldLimits::for_window(0),
+            FoldLimits::default(),
+            "an unknown window falls back to the shipped one"
+        );
+        assert_eq!(
+            FoldLimits::default(),
+            FoldLimits::for_window(DEFAULT_CONTEXT_WINDOW)
+        );
+    }
+
+    /// #385: a turn holding a ~20k-token working set keeps it **verbatim** under the window-scaled
+    /// cap; the same turn under the old 8k cap releases its oldest settled rounds. The live repro
+    /// (`sid e8ab8dc8`) held four files — 1,925 unique lines ≈ 20k tokens — in a tail measured at
+    /// 8,010–22,553 tokens against the 8,000 cap, so every new result evicted the oldest protected
+    /// one and the same reads were re-read 5.7×.
+    #[test]
+    fn a_twenty_k_working_set_survives_the_window_scaled_cap() {
+        const READS: [&str; 8] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+        let mut history = vec![
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+        ];
+        for _ in 0..20 {
+            history.push(TItem::AssistantText("settled work"));
+        }
+        history.push(TItem::UserText(
+            "read the eight reports and write one summary",
+        ));
+        for id in READS {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        // 2,500 tokens per read: the eight-round turn is ~20k, the working set the live turn held.
+        // The twenty settled rounds before it carry 25k each under the same ruler, so the
+        // transcript genuinely stands past the budget once the fold measures it — #434 sizes the
+        // cut by tokens, and a history that fits the cap in full is kept whole by design.
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 2_500,
+            TItem::AssistantText("settled work") => 25_000,
+            _ => 1,
+        };
+        let history_tokens: usize = history.iter().map(estimate).sum();
+        let window_limits = FoldLimits::default();
+        assert!(
+            !tail_overflows(&history, window_limits, estimate),
+            "a 20k tail is below a quarter of the shipped window and must not be trimmed"
+        );
+        let kept = kept_tail_tokens(&history, window_limits, estimate);
+        assert!(kept >= 20_000, "the whole working set is kept, got {kept}");
+
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            history_tokens,
+            window_limits,
+            estimate,
+            Some(TItem::AssistantText("attachment")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                for id in READS {
+                    assert!(
+                        tail.contains(&TItem::ToolResult(id)),
+                        "read {id} must reach the model verbatim"
+                    );
+                }
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+
+        // The control: the same turn under the old fixed pair (cap 8k) still trims its oldest
+        // rounds — the defect #385 measured, reproducible on demand.
+        let old_pair = FoldLimits::for_window(32_000);
+        assert!(
+            tail_overflows(&history, old_pair, estimate),
+            "the 8k cap trims a 20k working set (the control must stay red)"
+        );
+        assert!(
+            kept_tail_tokens(&history, old_pair, estimate) < 20_000,
+            "the old cap cannot hold the working set"
+        );
+    }
+
+    /// #385: whatever the window, the request must not add up turn on turn. Twenty turns of a long
+    /// session — each carrying a 4k-token tool round — fold to a request bounded by the fold
+    /// budget, not by the transcript: once the fold engages, the size is periodic and shows no
+    /// upward drift with the turn number (#434 lets the tail regrow between cuts so folds stay
+    /// rare). This is the operator's standing bound, and it is the arm a "pin the whole turn" fix
+    /// would red.
+    #[test]
+    fn a_twenty_turn_session_does_not_grow_turn_on_turn() {
+        const IDS: [&str; 20] = [
+            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13",
+            "t14", "t15", "t16", "t17", "t18", "t19",
+        ];
+        let limits = FoldLimits::for_window(80_000); // budget 40k, tail cap 20k
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 4_000,
+            _ => 100,
+        };
+        let thread = main_thread();
+        let mut cache = FoldCache::default();
+        let mut transcript: Vec<TItem> = Vec::new();
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut first_folded = None;
+        for (turn, id) in IDS.iter().enumerate() {
+            transcript.push(TItem::UserText("keep going"));
+            transcript.push(TItem::AssistantText("working"));
+            transcript.push(TItem::ToolUse(id));
+            transcript.push(TItem::ToolResult(id));
+            let tokens: usize = transcript.iter().map(estimate).sum();
+            let (request_tokens, folded) = match fold_history(
+                &thread,
+                &transcript,
+                tokens,
+                limits,
+                estimate,
+                Some(TItem::AssistantText("attachment")),
+                &mut cache,
+            ) {
+                FoldOutcome::Folded { prefix, tail } => (
+                    estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
+                    true,
+                ),
+                // A continuing fold (#434) is the same `[prefix, ...tail]` request but is not a
+                // new fold: it must not count toward `first_folded`.
+                FoldOutcome::Continued { prefix, tail } => (
+                    estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
+                    false,
+                ),
+                FoldOutcome::Unchanged(items) => (items.iter().map(estimate).sum(), false),
+            };
+            if folded && first_folded.is_none() {
+                first_folded = Some(turn);
+            }
+            sizes.push(request_tokens);
+        }
+        let first_folded =
+            first_folded.expect("a 20-turn session must fold once history passes the budget");
+        let folded_sizes = &sizes[first_folded..];
+        let max = *folded_sizes.iter().max().unwrap();
+        // #434: after the first fold the request is bounded by the budget and **periodic**. A
+        // continued fold deliberately lets the tail regrow (that is what makes folds rare and the
+        // provider cache hot) and the next cut returns it to the tail cap, so "does not add up turn
+        // on turn" is a bound plus no drift across the cycles — not the flat line the pre-#434
+        // per-step fold bought by throwing the turn's own progress away.
+        assert!(
+            max <= limits.budget,
+            "the folded request stays under the budget: {max} > {}",
+            limits.budget
+        );
+        let half = folded_sizes.len() / 2;
+        let early_max = *folded_sizes[..half].iter().max().unwrap();
+        let late_max = *folded_sizes[half..].iter().max().unwrap();
+        assert!(
+            late_max <= early_max,
+            "the request must not grow turn on turn: sizes {sizes:?}"
+        );
+        let transcript_tokens: usize = transcript.iter().map(estimate).sum();
+        assert!(
+            sizes.last().copied().unwrap() < transcript_tokens,
+            "the folded request must be smaller than the full transcript"
+        );
+    }
+
+    /// #337 — **inverts** `split_tail_safe_never_splits_the_round_in_flight` (the `:1551` test whose
+    /// contract was "the settled rounds of the turn, ask included, may fold"): the cut still folds
+    /// the turn, because pinning the whole turn would leave `older` empty and stop a long loop from
+    /// folding at all (see `live_step_start`), but the **fold** must put the message that opened the
+    /// turn back at the head of the tail, verbatim and exactly once. Before #337 the ask left with
+    /// the settled rounds and the request carried only recalled copies of older prompts — which is
+    /// the reported defect.
+    #[test]
+    fn fold_reinserts_the_live_ask_when_the_cut_folds_it() {
+        const READS: [&str; 12] = [
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
+        ];
+        let mut history = vec![
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+            TItem::UserText("the live ask"),
+        ];
+        for id in READS {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id));
+        }
+        // Precondition, unchanged by #337: the cut lands on a round boundary and the opened turn
+        // moves into `older`. A fix that moved this floor would starve the fold.
+        let (older, tail) = split_tail_safe(&history, 4);
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("r10"),
+                TItem::ToolResult("r10"),
+                TItem::ToolUse("r11"),
+                TItem::ToolResult("r11"),
+            ],
+            "the cut lands on a round boundary; the pair in flight is whole"
+        );
+        assert!(
+            older.contains(&TItem::UserText("the live ask")),
+            "the settled rounds of the turn fold — the pin is a re-insertion, not a floor on the cut"
+        );
+        // ...and the fold the agent performs puts the ask back, first and once.
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            limits(1, 4),
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.first(),
+                    Some(&TItem::UserText("the live ask")),
+                    "the live ask must lead the folded tail, above the recalled block"
+                );
+                assert_eq!(
+                    tail.iter()
+                        .filter(|m| **m == TItem::UserText("the live ask"))
+                        .count(),
+                    1,
+                    "exactly one copy of the ask in the folded tail"
+                );
+                assert_eq!(
+                    tail.last(),
+                    Some(&TItem::ToolResult("r11")),
+                    "the round in flight still closes the tail"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+        // The other side of the same rule: a cut that leaves the ask IN the tail must not duplicate
+        // it. `tail_count` 25 cuts at index 2 — `older` is the two earlier turns, and the ask is the
+        // tail's own first item.
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            limits(1, 25),
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.iter()
+                        .filter(|m| **m == TItem::UserText("the live ask"))
+                        .count(),
+                    1,
+                    "a cut that already kept the ask must not add a second copy"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+    }
+
+    /// #333: the protected floor is the newest assistant item — an injected meta turn (a folded
+    /// report, or a #332 steering note) sits *after* it and must not move that floor.
+    ///
+    /// #337 keeps this floor where it is **on purpose** and names the second predicate instead: the
+    /// ask is protected by re-insertion at the fold seam ([`fold_history`]), not by pulling this
+    /// floor down to it. Pulling it down would put the whole opened turn after the cut, `older`
+    /// would be empty on a long first turn, and the fold would stop engaging — starving exactly the
+    /// workload it exists for. The two indices are asserted side by side so a later change cannot
+    /// quietly conflate them.
+    #[test]
+    fn live_step_start_names_the_newest_request() {
+        let h = [
+            TItem::UserText("the ask"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::MetaUserText("a folded report"),
+        ];
+        assert_eq!(live_step_start(&h), Some(1));
+        assert_eq!(
+            live_ask_index(&h),
+            Some(0),
+            "the live ask is named by its own predicate, not by the in-flight floor"
+        );
+        let only_tool_traffic = [TItem::ToolUse("t1"), TItem::ToolResult("t1")];
+        assert_eq!(live_step_start(&only_tool_traffic), Some(0));
+        assert_eq!(live_ask_index(&only_tool_traffic), None);
+        let no_request_yet = [TItem::UserText("a"), TItem::UserText("b")];
+        assert_eq!(live_step_start(&no_request_yet), None);
+        assert_eq!(live_ask_index(&no_request_yet), Some(1), "the newest ask");
+    }
+
+    #[test]
+    fn last_user_text_skips_textless_user_turns() {
+        let h = [
+            TItem::UserText("the intent"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(last_user_text(&h), "the intent");
+        let no_text = [TItem::AssistantText("x"), TItem::ToolResult("t1")];
+        assert_eq!(last_user_text(&no_text), "");
+        let multiple = [TItem::UserText("old"), TItem::UserText("new")];
+        assert_eq!(last_user_text(&multiple), "new", "the most recent wins");
+    }
+
+    #[test]
+    fn split_tail_safe_moves_a_cut_landing_between_tool_use_and_result() {
+        let h = [
+            TItem::AssistantText("a0"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("a3"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        // The naive count cut (keep 4) lands at index 2: the tail would start on the `t1` result,
+        // orphaned from its `t1` use in `older`.
+        let (older, tail) = split_tail_safe(&h, 4);
+        assert_eq!(
+            tail[0],
+            TItem::ToolUse("t1"),
+            "the cut moved left so the tool_use joins its tool_result in the tail"
+        );
+        assert_eq!(older, vec![TItem::AssistantText("a0")]);
+        // Every tool_result in the tail has its tool_use in the tail.
+        let use_ids: Vec<&str> = tail.iter().flat_map(|m| m.tool_use_ids()).collect();
+        for r in tail.iter().flat_map(|m| m.tool_result_ids()) {
+            assert!(use_ids.contains(&r), "orphaned tool_result {r}");
+        }
+    }
+
+    #[test]
+    fn split_tail_safe_retains_the_final_user_turn() {
+        let h = [
+            TItem::AssistantText("old1"),
+            TItem::AssistantText("old2"),
+            TItem::AssistantText("old3"),
+            TItem::UserText("the request"),
+            TItem::AssistantText("working"),
+            TItem::AssistantText("working2"),
+        ];
+        // keep 2 → the naive cut at index 4 would evict the final user turn ("the request" at
+        // index 3).
+        let (older, tail) = split_tail_safe(&h, 2);
+        assert!(
+            tail.contains(&TItem::UserText("the request")),
+            "the final user turn must stay in the tail"
+        );
+        assert!(!older.contains(&TItem::UserText("the request")));
+        assert_eq!(tail[0], TItem::UserText("the request"));
+    }
+
+    #[test]
+    fn resolve_cue_prefers_fresh_user_text_then_the_cache() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h1 = [
+            TItem::UserText("hello"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(resolve_cue(&h1, &thread, &mut cache), "hello");
+        assert_eq!(
+            cache.cue(&thread),
+            Some("hello"),
+            "fresh cue refreshes the cache"
+        );
+        // After a fold the tail is pure tool traffic: no text-bearing user turn remains.
+        let h2 = [
+            TItem::AssistantText("attachment-prefix"),
+            TItem::ToolUse("t9"),
+            TItem::ToolResult("t9"),
+        ];
+        assert_eq!(last_user_text(&h2), "");
+        assert_eq!(
+            resolve_cue(&h2, &thread, &mut cache),
+            "hello",
+            "falls back to the per-thread cue cache"
+        );
+    }
+
+    /// #337: on the live path the cue is the ask, so the cache fallback is a **restore** path, not
+    /// the path that answers a turn. A stale cached cue from an earlier turn must never win over a
+    /// text-bearing ask that is present in the history. (Fail-capable: making `resolve_cue` prefer
+    /// the cache would return the "older" text here.)
+    #[test]
+    fn the_live_ask_wins_over_a_stale_cached_cue() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        assert!(cache.set_cue(&thread, "an older ask from the cache"));
+        let h = [
+            TItem::UserText("the live ask"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(resolve_cue(&h, &thread, &mut cache), "the live ask");
+        assert_eq!(
+            cache.cue(&thread),
+            Some("the live ask"),
+            "the fresh cue replaces the stale one"
+        );
+    }
+
+    #[test]
+    fn fold_twice_keeps_the_cue_alive_zero_failopen() {
+        // The exact sequence from the issue: FOLD, then the tail has no text → the fold must NOT
+        // fail open, because resolve_cue falls back to the cache. Before the fix: FOLD, FOLD, then
+        // 10x FAILOPEN no-cue.
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let budget = DEFAULT_BUDGET;
+
+        // One earlier turn gives the fold something to replace; the newest ROUND stays whole
+        // (#333). The turn's ask is re-inserted by #337, but the second fold below is a synthetic
+        // tool-only history on purpose — that is the restore/no-cue shape the cache must survive.
+        let h1 = [
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+            TItem::UserText("build the thing"),
+            TItem::AssistantText("ok"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("more"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        let prefix1 = TItem::AssistantText("attachment-1");
+        let out1 = fold_history(
+            &thread,
+            &h1,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(prefix1.clone()),
+            &mut cache,
+        );
+        let (folded_prefix, _folded_tail) = match out1 {
+            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            other => panic!("first fold should fold, got {other:?}"),
+        };
+        assert_eq!(folded_prefix, prefix1);
+        assert_eq!(cache.folds(&thread), 1, "#225 numbers the FOLD line");
+
+        // A synthetic tool-only history (a restored transcript whose turn text is gone) — the
+        // no-cue shape the cache fallback must survive. It is deliberately NOT what
+        // `fold_history` emits: since #337 a folded request always carries its ask, so the cache
+        // arm is reachable only from this restore shape, never as the path that answers a turn.
+        let mut h2 = vec![folded_prefix.clone()];
+        h2.push(TItem::ToolUse("t9"));
+        h2.push(TItem::ToolResult("t9"));
+        assert_eq!(
+            last_user_text(&h2),
+            "",
+            "reproduces the no-cue precondition"
+        );
+
+        let prefix2 = TItem::AssistantText("attachment-2");
+        let out2 = fold_history(
+            &thread,
+            &h2,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(prefix2),
+            &mut cache,
+        );
+        match out2 {
+            FoldOutcome::Folded { prefix, .. } => {
+                assert_eq!(
+                    prefix, prefix1,
+                    "the stable prefix is reused VERBATIM between folds (cache-hot), ignoring the freshly built one"
+                );
+            }
+            other => panic!("second fold must not fail open, got {other:?}"),
+        }
+    }
+
+    /// #201 stable-prefix seam — the fail-capable witness that replaced the tautological
+    /// `assert_eq!` in `jack-core`'s `shape_request`. A second fold must return the **cached**
+    /// prefix byte-for-byte and ignore the freshly built attachment; `fold_history` sets the cache
+    /// before returning on the build arm, so an equality check at the caller can never fire.
+    ///
+    /// **Perturbation that makes this red:** in `fold_history`, change the `Some(p) => p` arm to
+    /// prefer the passed `prefix` (a plausible "a re-fold rebuilds the attachment" regression).
+    /// `emitted2` then equals `ATTACHMENT-FRESH` and the first assert fails. No production code
+    /// change is needed to make it red — that is the difference from the assert it replaces.
+    #[test]
+    fn stable_prefix_witness_reds_when_the_fresh_attachment_wins() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let budget = DEFAULT_BUDGET;
+        // A prior turn supplies `older`; the live turn is never split (#333), so it stays verbatim
+        // in the tail.
+        let h1 = [
+            TItem::UserText("an earlier ask"),
+            TItem::AssistantText("an earlier answer"),
+            TItem::UserText("build the thing"),
+            TItem::AssistantText("ok"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("more"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        let cached = TItem::AssistantText("ATTACHMENT-CACHED");
+        let out1 = fold_history(
+            &thread,
+            &h1,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(cached.clone()),
+            &mut cache,
+        );
+        let (emitted1, tail) = match out1 {
+            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            other => panic!("first fold should fold, got {other:?}"),
+        };
+        assert_eq!(emitted1, cached);
+
+        // The next request sees [prefix, ...tail] plus new tool traffic (no text-bearing user
+        // turn), and a freshly built attachment is passed in. It must not reach the wire.
+        let mut h2 = vec![emitted1.clone()];
+        h2.extend(tail.iter().cloned());
+        h2.push(TItem::ToolUse("t9"));
+        h2.push(TItem::ToolResult("t9"));
+        let fresh = TItem::AssistantText("ATTACHMENT-FRESH");
+        let out2 = fold_history(
+            &thread,
+            &h2,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(fresh.clone()),
+            &mut cache,
+        );
+        let emitted2 = match out2 {
+            FoldOutcome::Folded { prefix, .. } => prefix,
+            other => panic!("second fold must reuse the cached prefix, got {other:?}"),
+        };
+        assert_eq!(
+            emitted2, cached,
+            "the cached prefix must be emitted verbatim; a freshly built attachment must never win"
+        );
+        assert_eq!(
+            cache.stable_prefix(&thread),
+            Some(&cached),
+            "the cache still holds its own bytes"
+        );
+        assert_ne!(emitted2, fresh, "sanity: the two attachments are distinct");
+        eprintln!("WITNESS #201 stable-prefix cached-bytes=reused fresh-attachment=ignored");
+    }
+
+    #[test]
+    fn tail_token_cap_trims_the_oldest_items_and_keeps_the_final_user_turn() {
+        // Six one-token items, cap four: the two oldest move into `older` and the newest user turn
+        // survives. (#220's CAP = 8000 — the count ceiling alone cannot enforce it.)
+        let mut tail = vec![
+            TItem::AssistantText("a"),
+            TItem::AssistantText("b"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("c"),
+            TItem::UserText("the ask"),
+        ];
+        let trimmed = trim_tail_to_cap(&mut tail, 4, unit_estimate);
+        assert_eq!(trimmed, 2, "two oldest items are evicted to `older`");
+        assert_eq!(tail.last(), Some(&TItem::UserText("the ask")));
+        assert_eq!(tail.len(), 4);
+    }
+
+    #[test]
+    fn tail_token_cap_never_orphans_a_tool_result() {
+        // A SETTLED pair — one a newer `tool_use` has followed — is evicted TOGETHER: the pair
+        // leaves as one unit and no `tool_result` is ever left behind without the `tool_use`
+        // that produced it. Rounds inside the read window stay (#339); the ones pushed out leave.
+        let mut tail = vec![TItem::UserText("the ask")];
+        for id in ["t0", "t1", "t2", "t3", "t4", "t5"] {
+            tail.push(TItem::ToolUse(id));
+            tail.push(TItem::ToolResult(id));
+        }
+        tail.push(TItem::UserText("a later ask"));
+        let trimmed = trim_tail_to_cap(&mut tail, 2, unit_estimate);
+        assert_eq!(
+            trimmed, 3,
+            "the oldest text item and the settled pair leave whole"
+        );
+        assert_eq!(tail.first(), Some(&TItem::ToolUse("t1")));
+        assert!(
+            tail.iter().any(|m| m.tool_result_ids().contains(&"t1")),
+            "a surviving `tool_use` keeps its result"
+        );
+        assert!(!tail.iter().any(|m| m.tool_result_ids().contains(&"t0")));
+        // #333: the newest pair is the step in flight — the result the model has not acted on yet.
+        // The cap may not evict it even when it alone exceeds the cap: re-reading the file costs a
+        // whole round, more than the overflow does.
+        let mut in_flight = vec![
+            TItem::ToolUse("t3"),
+            TItem::ToolResult("t3"),
+            TItem::UserText("the ask"),
+        ];
+        assert_eq!(
+            trim_tail_to_cap(&mut in_flight, 1, unit_estimate),
+            0,
+            "the round in flight outranks the cap"
+        );
+        assert_eq!(in_flight.len(), 3, "and it is kept intact");
+        // The floor wins over the cap: a pair that IS the whole tail is never consumed down to
+        // nothing, so the final item always survives even when it is the result.
+        let mut pair = vec![TItem::ToolUse("t2"), TItem::ToolResult("t2")];
+        assert_eq!(
+            trim_tail_to_cap(&mut pair, 1, unit_estimate),
+            0,
+            "dropping the pair would leave no tail at all"
+        );
+        // #337 — inverts the rationale this test used to carry ("keeping one large read verbatim is
+        // always cheaper than dropping it"): the cap may keep a 40k-token read, but it must not
+        // cost the two-line ask that says what to do with it. The fold now keeps BOTH — the ask at
+        // the head of the tail, the in-flight read at the end — and the ask is outside the cap, not
+        // overflow the cap is failing to trim.
+        let history = vec![
+            TItem::UserText("the two-line ask"),
+            TItem::AssistantText("working"),
+            TItem::ToolUse("big"),
+            TItem::ToolResult("big"),
+        ];
+        let big_estimate = |m: &TItem| match m {
+            TItem::ToolResult(_) => 40_000,
+            _ => 1,
+        };
+        let field_limits = FoldLimits {
+            budget: 1,
+            tail_count: 2,
+            tail_token_cap: 8_000,
+        };
+        let mut cache = FoldCache::default();
+        match fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            field_limits,
+            big_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ) {
+            FoldOutcome::Folded { tail, .. } => {
+                assert_eq!(
+                    tail.first(),
+                    Some(&TItem::UserText("the two-line ask")),
+                    "the ask survives the cap that keeps the read"
+                );
+                assert!(
+                    tail.contains(&TItem::ToolResult("big")),
+                    "the in-flight read stays verbatim"
+                );
+            }
+            other => panic!("expected a fold, got {other:?}"),
+        }
+        assert_eq!(pair.len(), 2);
+        // A cap of zero disables the trim entirely.
+        let mut all = vec![TItem::UserText("x"), TItem::UserText("y")];
+        assert_eq!(trim_tail_to_cap(&mut all, 0, unit_estimate), 0);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn a_meta_turn_is_never_the_cue() {
+        // Ledger #228 row a93727b: Jack's own meta feedback (a folded report or reminder) is not
+        // the user's ask, so it must not become the recall cue.
+        let h = [
+            TItem::UserText("the real ask"),
+            TItem::MetaUserText("A background teammate finished: the bug is on line 7."),
+        ];
+        assert_eq!(last_user_text(&h), "the real ask");
+        // With no real user text left, the cue is empty — the meta turn is not a substitute.
+        let only_meta = [TItem::MetaUserText("reminder: keep going")];
+        assert_eq!(last_user_text(&only_meta), "");
+    }
+
+    #[test]
+    fn fold_is_byte_identical_below_budget() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h = [TItem::UserText("hi"), TItem::AssistantText("hello")];
+        let out = fold_history(
+            &thread,
+            &h,
+            DEFAULT_BUDGET,
+            limits(DEFAULT_BUDGET, 2),
+            unit_estimate,
+            None,
+            &mut cache,
+        );
+        assert_eq!(out, FoldOutcome::Unchanged(h.to_vec()));
+    }
+
+    #[test]
+    fn fold_keeps_full_history_when_recall_is_empty_invariant_3() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        // `older` is non-empty here (the assistant text is evictable); the cue resolves.
+        let h = [TItem::AssistantText("a"), TItem::UserText("hi")];
+        // Above budget and cue resolvable, but NO attachment to replace `older` with.
+        let out = fold_history(
+            &thread,
+            &h,
+            DEFAULT_BUDGET + 1,
+            limits(DEFAULT_BUDGET, 1),
+            unit_estimate,
+            None,
+            &mut cache,
+        );
+        assert_eq!(out, FoldOutcome::Unchanged(h.to_vec()));
+    }
+
+    #[test]
+    fn fold_folds_a_non_main_thread_under_its_own_key() {
+        let sub = ThreadKey::sub_agent("sess-1", "agent-7");
+        assert!(!sub.is_main());
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h = [
+            TItem::UserText("hi"),
+            TItem::AssistantText("hello"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        let out = fold_history(
+            &sub,
+            &h,
+            DEFAULT_BUDGET + 1,
+            limits(DEFAULT_BUDGET, 1),
+            unit_estimate,
+            Some(TItem::AssistantText("attach")),
+            &mut cache,
+        );
+        // #346: the sub-agent thread folds, exactly as the lead would on the same history —
+        // `older` replaced by the attachment, the in-flight step kept whole, the ask pinned.
+        assert_eq!(
+            out,
+            FoldOutcome::Folded {
+                prefix: TItem::AssistantText("attach"),
+                tail: vec![
+                    TItem::UserText("hi"),
+                    TItem::ToolUse("t1"),
+                    TItem::ToolResult("t1"),
+                ],
+            }
+        );
+        // The caches were written — under the SUB key, and nowhere else.
+        assert_eq!(
+            cache.stable_prefix(&sub),
+            Some(&TItem::AssistantText("attach"))
+        );
+        assert_eq!(cache.folds(&sub), 1);
+        assert!(cache.stable_prefix(&main_thread()).is_none());
+        assert_eq!(cache.folds(&main_thread()), 0);
+    }
+
+    #[test]
+    fn fold_cache_namespaces_a_non_main_thread() {
+        let main = main_thread();
+        let sub = ThreadKey::sub_agent("sess-1", "agent-7");
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        assert!(cache.set_stable_prefix(&main, TItem::AssistantText("m")));
+        assert!(cache.set_cue(&main, "m-cue"));
+        assert!(
+            cache.set_stable_prefix(&sub, TItem::AssistantText("s")),
+            "a sub-agent write is accepted, namespaced under its own key"
+        );
+        assert!(cache.set_cue(&sub, "s-cue"));
+        // Each thread reads its own entry, never the other's.
+        assert_eq!(cache.stable_prefix(&sub), Some(&TItem::AssistantText("s")));
+        assert_eq!(cache.cue(&sub), Some("s-cue"));
+        assert_eq!(cache.stable_prefix(&main), Some(&TItem::AssistantText("m")));
+        assert_eq!(cache.cue(&main), Some("m-cue"));
+        // Clearing the sub-agent's entries leaves the main thread's untouched.
+        cache.clear(&sub);
+        assert!(cache.stable_prefix(&sub).is_none());
+        assert_eq!(cache.stable_prefix(&main), Some(&TItem::AssistantText("m")));
+    }
+
+    #[test]
+    fn thread_key_carries_the_agent_id_and_shares_the_session_id() {
+        let main = main_thread();
+        let a = ThreadKey::sub_agent("sess-1", "agent-a");
+        let b = ThreadKey::sub_agent("sess-1", "agent-b");
+        assert_ne!(main, a);
+        assert_ne!(a, b, "two sub-agents of one session are distinct threads");
+        assert_eq!(a.session_id(), "sess-1");
+        assert_eq!(a.agent_id(), Some("agent-a"));
+        assert_eq!(main.session_id(), "sess-1");
+        assert_eq!(main.agent_id(), None);
+    }
+
+    #[cfg(feature = "provider-msg")]
+    mod provider_msg {
+        use super::*;
+        use jack_provider::{ContentBlock, Message, Role};
+
+        fn user_text(text: &str) -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }
+        }
+        fn assistant_tool_use(id: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+            }
+        }
+        fn user_tool_result(id: &str) -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: serde_json::json!("ok"),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            }
+        }
+
+        #[test]
+        fn real_message_adapts_to_history_item() {
+            let u = user_text("hi there");
+            assert!(u.is_user_turn());
+            assert_eq!(u.user_text(), "hi there");
+            assert!(!u.is_tool_use() && !u.is_tool_result());
+
+            let t = assistant_tool_use("t1");
+            assert!(!t.is_user_turn());
+            assert_eq!(t.tool_use_ids(), vec!["t1"]);
+
+            let r = user_tool_result("t1");
+            assert!(r.is_user_turn());
+            assert_eq!(r.user_text(), "");
+            assert_eq!(r.tool_result_ids(), vec!["t1"]);
+        }
+
+        #[test]
+        fn split_tail_safe_is_exact_on_real_messages() {
+            let h = vec![
+                user_text("intent"),
+                assistant_tool_use("t1"),
+                user_tool_result("t1"),
+                assistant_tool_use("t2"),
+                user_tool_result("t2"),
+            ];
+            // keep 3 → the naive cut at index 2 starts the tail on the `t1` result; the cut moves
+            // left so the `t1` use joins it.
+            let (older, tail) = split_tail_safe(&h, 3);
+            assert_eq!(older, vec![user_text("intent")]);
+            assert_eq!(tail[0], assistant_tool_use("t1"));
+            let tail_uses: Vec<&str> = tail.iter().flat_map(|m| m.tool_use_ids()).collect();
+            for r in tail.iter().flat_map(|m| m.tool_result_ids()) {
+                assert!(tail_uses.contains(&r), "orphaned tool_result {r}");
+            }
+        }
+    }
+}

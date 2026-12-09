@@ -1,0 +1,15 @@
+# jack-herdr — deliberately NO [workspace] key here. jack-core owns the root workspace
+# Cargo.toml (members = ["crates/*"]), so this is picked up as a member automatically.
+
+[package]
+name = "jack-herdr"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack serves the `herdr-agent-stream/1` pane protocol: a newline-JSON AF_UNIX stream of a session's messages (plan §5/§7-M6, crown jewel)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

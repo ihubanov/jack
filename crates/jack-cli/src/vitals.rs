@@ -1,0 +1,4490 @@
+//! `jack vitals` — Jack's built-in self-check, **layer 1** of #708.
+//!
+//! One check registry, one declared expectation per check, each tied to the issue or design
+//! section that established it. A check is a *declared expectation*, so "wired per the latest
+//! design" becomes testable instead of something a human notices days late. The fortnight this
+//! exists to prevent (#708): transcript recall BM25-only since Oct 18 (#705), SAGE recall silently
+//! degraded to `keyword_only` after the node was OOM-killed (#603), the judge running on the
+//! laptop CPU, the memory node unreachable inside bench containers (#697), and a lane running a
+//! stale binary.
+//!
+//! Layer 1 is the CLI verb (also `/vitals` in the TUI). The startup fast-subset and the
+//! event-driven in-session watch are layers 2 and 3; they share this registry, so a check added
+//! here is available to all three.
+//!
+//! # Four outcomes, deliberately
+//!
+//! `PASS`, `WARN`, `FAIL`, and `SKIP`. The last one exists because of the rule this repo already
+//! states (#217): **a skipped gate and a passing gate must not read identically.** An install with
+//! no SAGE node configured has not passed a node-reachability check — it has not run one. Printing
+//! `PASS` there would be the volunteered false assurance that rule forbids.
+//!
+//! The exit code is non-zero iff some check **FAILs** (not on `WARN` or `SKIP`), so CI, the bench
+//! gates and fleet scripts can gate on it.
+//!
+//! # Naming (operator, 2026-11-27)
+//!
+//! This is `vitals`, not `doctor`. `jack doctor` already exists in [`crate::TopSubcommand`] as a
+//! #155 bucket-D **refusal** (it health-checks an auto-updater Jack does not have) and must keep
+//! refusing; `vitals` is a separate, acting subcommand. Diagnostics read `vitals: <what is
+//! broken>`.
+//!
+//! # No new dependencies and no feature gate
+//!
+//! Every probe here must work in the **default** build — the one a user and the fleet actually
+//! run. `jack-dynmem`'s embedding client and `jack-sage`'s HTTP client are behind `live-transport`
+//! and `pub(crate)` respectively, so this module carries a small blocking HTTP/1.1 client of its
+//! own ([`http_call`]), in the same `std::net` style as `jack-sage`'s. It speaks `http://` only
+//! and refuses `https://` rather than half-supporting it.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use jack_sage::judge_server;
+use serde_json::{json, Value};
+
+/// The connect/read timeout for one probe. A vitals run must not hang on a wedged endpoint — the
+/// whole point is to *report* breakage, and a probe that blocks for a minute is itself breakage.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the managed-judge probe may take. Longer than [`PROBE_TIMEOUT`] because a healthy but
+/// cold engine LOADS the model on the first call, which is seconds even on a GPU box and tens of
+/// seconds on a CPU one. Bounded well under `sage_node`'s 60 s startup health budget: a request that
+/// is still unanswered after this has stopped being "warming up" and become something to report.
+///
+/// #798: 25 s, up from 20, so it clears the `judge_latency_line` warning threshold (70 % of the
+/// gate's own 30 s deadline = 21 s). At 20 s the probe could never return slowly enough to WARN and
+/// the latency half of this check was unreachable.
+const JUDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The canary query for the recall-path check. Deliberately a fixed, memorable string: the check
+/// is about *which recall mode the path reports*, not about what is recalled, so the query content
+/// only needs to be stable across runs.
+const CANARY_QUERY: &str = "jack vitals canary";
+
+/// The declared expectation each check holds Jack to.
+///
+/// A new design decision adds one row here in the same MR (#708's design rule), which is what keeps
+/// "wired per the current design" checkable rather than aspirational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expectation {
+    /// The SAGE node answers at `JACK_SAGE_URL` — #697 (node unreachable inside bench containers).
+    NodeReachable,
+    /// The embedding endpoint answers, and its width agrees with the vectors already in the store —
+    /// the dim-blindness behind the Oct 18 regression (#705).
+    EmbedderAnswers,
+    /// With an embedder configured, recall does **not** report `keyword_only` — #603 (silent
+    /// degradation after the node was OOM-killed).
+    RecallNotDegraded,
+    /// When an embedder is configured, the transcript store actually holds vectors — #705.
+    TranscriptVectors,
+    /// The judge answers, and is not co-located on Jack's own host — the "judge on the laptop CPU"
+    /// miss.
+    JudgeOffHost,
+    /// The managed judge Jack's own node runs answers — the engine the node provisions and records
+    /// in `sage/jack-node.json` (#708).
+    ///
+    /// Deliberately a separate expectation from [`Expectation::JudgeOffHost`]: a managed engine is
+    /// loopback **by design** (it runs inside the node's own scope, #603), so co-location is not a
+    /// fault to warn about here — there is no "move it to the GPU box" advice to give for an engine
+    /// Jack itself provisioned. The only observable fact is that it answers.
+    ManagedJudgeAnswers,
+    /// The memory gate's held backlog actually drains — #607 (609 memories sat in `proposed` for
+    /// 14 days with 96 votes ever, and no surface put a number on it).
+    ///
+    /// The gate holds a write when its judge cannot answer, or when the judge scores it below the
+    /// accept threshold. Either way the row stays `proposed` until an **operator** decides it: SAGE
+    /// never re-judges a held row on its own, so a hold is permanent unless it is read. That is a
+    /// design choice, not a break — but an undrained backlog is unbounded, because the voter
+    /// re-scans every `proposed` row each tick (#603's idle CPU). This row is the count and the age
+    /// that make the growth visible before a fortnight has passed.
+    HeldBacklog,
+    /// The gate's verdict is settled by the arm that is allowed to settle it — #831.
+    ///
+    /// The miss: the gate's own local judge (a laptop-CPU model) scored lasting memories at
+    /// `p=0.03–0.25` where the main route kept 30 of 31, so writes that belonged in the store were
+    /// held instead. The fix routes the verdict through the main route, with the local judge
+    /// allowed at most to ACCEPT fast. A build or an environment where no main route is configured
+    /// is therefore back on the local judge alone — and nothing about that is visible on any other
+    /// surface, so it is its own row.
+    ///
+    /// Read from the state the gate itself records, never a second derivation: the node's
+    /// `memory_gate` block says whether a gate is even built, and the main route is the one
+    /// [`crate::resolve_model`] resolves — the same resolver the second-opinion seam uses.
+    GateVerdictSource,
+    /// The gate's accept/held/reject **rates** are visible over a recent window of writes — #831.
+    ///
+    /// The miss this exists for is a ratio nobody could see: held at 1,514 rows and the oldest 32
+    /// days old, while every surface reported only that holds were happening. A count alone cannot
+    /// say whether the gate is losing lasting memories or occasionally abstaining, so the row
+    /// names both sides and their ratio.
+    GateVerdictRate,
+    /// The running binary still matches the one on disk — the stale-binary miss.
+    BinaryNotReplaced,
+    /// With the reasoning agent armed, its lesson store actually **loads** — #640 (an agent-on arm
+    /// spent a whole batch against a store that never loaded, and nothing said so).
+    LessonStoreLoads,
+    /// The reasoning agent's ceilings clear the route they are measured against — #825.
+    ///
+    /// The miss this exists for is a ceiling **below the route's own floor**: the agent stays armed,
+    /// every call is abandoned at the ceiling, and the arm then measures the parser fallback instead
+    /// of the model. That reads as a null result rather than as a broken arm, and it ran for a whole
+    /// lane — 78 of 78 directive calls abandoned, 1 107 across eight lanes.
+    ///
+    /// Unlike [`Self::DenseTierEngaged`] this needs no live session: the ceilings are resolved from
+    /// the environment and the route's slow tail is a published constant, so a fresh `jack vitals`
+    /// can answer it. It SKIPs when the agent is off, because an install not running the agent has
+    /// not asked (#217).
+    CeilingsClearRoute,
+    /// The dense transcript tier, when armed, actually **engages** — it looks, it hits its cache,
+    /// and it fuses a vector into at least one ranking (#714).
+    ///
+    /// The defect this exists for is a tier armed and inert: the counters were written but had no
+    /// reader, so a session could run its whole life with the switch on and nothing said the tier
+    /// had done nothing. The evidence is the tier's own counters at the moment of asking, so this
+    /// row speaks INSIDE a run — under a fresh `jack vitals` process there is no live tier and it
+    /// SKIPs.
+    DenseTierEngaged,
+    /// The reply-language guard's drift rate — #710 (a lane answered in Chinese for the rest of a
+    /// six-hour session and nothing put a number on it).
+    ///
+    /// The guard has counted its verdicts since #515, but only a `--debug` line ever read them, so
+    /// an operator who does not run with the log on could not see that answers were arriving in a
+    /// language they do not read. Like [`Self::DenseTierEngaged`], the evidence is the session's own
+    /// live counters; a fresh `jack vitals` process has none and SKIPs.
+    LanguageDrift,
+    /// Every configured hook command resolves to a runnable file — #715.
+    ///
+    /// The miss this exists for is a plugin hook whose script is not on disk: the shell exits
+    /// `127`, and until #715 that was an ordinary `Failed` — a notice, which reads like a guard
+    /// that ran and had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so
+    /// the state is reported at startup rather than discovered on the first refused tool call.
+    HookCommandsResolve,
+    /// The empty-stream rung's counters — #725 (a lane's turn ended on a stream carrying no content
+    /// and no stop reason, several times in one night, and nothing put a number on it).
+    ///
+    /// The loop already discarded such a stream and asked once more (#543's §4.4 rung, #686's empty
+    /// reply); what was missing was the COUNT, so a stall could recur unnoticed. Like
+    /// [`Self::DenseTierEngaged`] and [`Self::LanguageDrift`], the evidence is the session's own live
+    /// counters: a fresh `jack vitals` process has no session and SKIPs.
+    EmptyStream,
+    /// The end-of-turn consent test's counters — #863 (a turn that asked the operator for the
+    /// go-ahead was nudged to "do it now" and acted without the answer).
+    ///
+    /// The test answers a valid stop; what needs a number is the RATIO. A session that suppresses
+    /// every nudge is a classifier that has stopped answering, while a normal one suppresses some
+    /// and continues some. A large `classifier-failed` share in the debug line is the outage form.
+    /// Its evidence is the session's own live counters, so a fresh `jack vitals` process SKIPs.
+    ForwardIntentConsent,
+    /// The memory switch is the one the operator set — #726.
+    ///
+    /// The miss this exists for is an absence read as a fault: a sandbox that forbids Jack's SAGE
+    /// node had no supported way to say so, so every node-dependent check FAILed and the report
+    /// described a broken install instead of a stated choice. This row names the arm, so `off` and
+    /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
+    /// has a row that explains why.
+    MemoryMode,
+    /// On the sqlite backend, the index exists, holds the store, and is not stale — #861.
+    ///
+    /// The index is derived, so it can be wrong in ways the flat store cannot: it can be missing
+    /// after the switch was set, or it can lag the JSONL that is still the source of truth. Both
+    /// read as recall simply being thinner, which is the Oct 18 shape this branch's other row
+    /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
+    /// backend because an install that has not switched has nothing to have built.
+    IndexFresh,
+}
+
+impl Expectation {
+    /// The stable machine id (JSON key and log field) for this expectation.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NodeReachable => "node-reachable",
+            Self::EmbedderAnswers => "embedder-dim",
+            Self::RecallNotDegraded => "recall-path",
+            Self::TranscriptVectors => "transcript-vectors",
+            Self::JudgeOffHost => "judge-off-host",
+            Self::ManagedJudgeAnswers => "managed-judge",
+            Self::HeldBacklog => "held-backlog",
+            Self::GateVerdictSource => "gate-verdict-source",
+            Self::GateVerdictRate => "gate-verdict-rate",
+            Self::BinaryNotReplaced => "binary-not-replaced",
+            Self::LessonStoreLoads => "lesson-store-loads",
+            Self::CeilingsClearRoute => "ceilings-clear-route",
+            Self::DenseTierEngaged => "dense-tier-engaged",
+            Self::LanguageDrift => "language-drift",
+            Self::HookCommandsResolve => "hook-commands-resolve",
+            Self::EmptyStream => "empty-stream",
+            Self::ForwardIntentConsent => "forward-intent-consent",
+            Self::MemoryMode => "memory-mode",
+            Self::IndexFresh => "dynmem-index",
+        }
+    }
+
+    /// The one-line expectation, phrased as the thing that must be true, with the issue that
+    /// established it. This is what `vitals --json` publishes and what a FAIL is measured against.
+    #[must_use]
+    pub fn expectation(self) -> &'static str {
+        match self {
+            Self::NodeReachable => "the SAGE node answers at JACK_SAGE_URL (#697)",
+            Self::EmbedderAnswers => {
+                "the embedder answers and its width matches the store's vectors (#705)"
+            }
+            Self::RecallNotDegraded => {
+                "recall is not keyword_only while an embedder is configured (#603)"
+            }
+            Self::TranscriptVectors => {
+                "the transcript store holds vectors when an embedder is configured (#705)"
+            }
+            Self::JudgeOffHost => "the judge answers and does not share Jack's host",
+            Self::ManagedJudgeAnswers => {
+                "the managed judge Jack's own node runs answers when asked (#708)"
+            }
+            Self::HeldBacklog => {
+                "the memory gate's held backlog is drained, not growing unseen (#607)"
+            }
+            Self::GateVerdictSource => {
+                "the gate's verdict is settled by the arm that may settle it — the main route \
+                 (#831)"
+            }
+            Self::GateVerdictRate => {
+                "the gate accepts more than it holds, and both rates are visible (#831)"
+            }
+            Self::BinaryNotReplaced => "the running binary still matches the one on disk",
+            Self::LessonStoreLoads => {
+                "the reasoning agent's lesson store loads when the agent is on (#640)"
+            }
+            Self::CeilingsClearRoute => {
+                "the reasoning agent's ceilings clear the route's measured slow tail (#825)"
+            }
+            Self::DenseTierEngaged => {
+                "the dense transcript tier, when armed, looks and fuses a vector (#714)"
+            }
+            Self::LanguageDrift => {
+                "the reply-language guard's drift rate is visible while the session runs (#710)"
+            }
+            Self::HookCommandsResolve => {
+                "every configured hook command resolves to a runnable file (#715)"
+            }
+            Self::EmptyStream => {
+                "an empty stream is discarded and retried, and the counts are visible (#725)"
+            }
+            Self::ForwardIntentConsent => {
+                "a turn that asks the user to decide is not nudged to act, and both counts are \
+                 visible (#863)"
+            }
+            Self::MemoryMode => {
+                "the memory tier is the one JACK_MEMORY selects, and an absent tier is by \
+                 request (#726)"
+            }
+            Self::IndexFresh => {
+                "on the sqlite backend the index exists and is not behind the store it is built \
+                 from (#861)"
+            }
+        }
+    }
+
+    /// The fix line shown with a WARN or FAIL. `None` when there is nothing to say beyond the
+    /// expectation (the binary check's fix is the evidence itself).
+    #[must_use]
+    pub fn fix(self) -> Option<&'static str> {
+        match self {
+            // #854: the opt-out is named here because a host with no user session bus is the case
+            // where starting the node keeps failing and no other surface suggests the switch.
+            Self::NodeReachable => Some(
+                "start or repoint the node with JACK_SAGE_URL; on a host with no user systemd bus \
+                 (WSL2 with systemd off, a container) set JACK_SAGE_NODE_NO_SCOPE=1",
+            ),
+            Self::EmbedderAnswers => Some(
+                "point JACK_EMBED_URL/JACK_EMBED_MODEL at the embedder the store was built with",
+            ),
+            Self::RecallNotDegraded => {
+                Some("check the node's embedding service, then re-run `jack vitals`")
+            }
+            Self::TranscriptVectors => {
+                Some("re-run a turn with the embedder reachable to backfill transcript vectors")
+            }
+            Self::JudgeOffHost => {
+                Some("point JACK_JUDGE_URL at the GPU host rather than the loopback default")
+            }
+            Self::ManagedJudgeAnswers => Some(
+                "start the managed judge through the node's own start-ollama route (an armed \
+                 `jack vitals` does this once)",
+            ),
+            Self::HeldBacklog => Some(
+                "the backlog drains only when a person decides it (SAGE never re-judges a held \
+                 row): settle what can be settled with `/review-queue list`, then `accept <id>` or \
+                 `reject <id>` — or, if the rows should never have been held, fix the gate reason \
+                 each row names",
+            ),
+            Self::GateVerdictSource => Some(
+                "the gate's verdict is being settled by the local judge alone: name a main route \
+                 (JACK_MODEL plus the provider settings a turn uses) so a lasting memory the \
+                 local judge scores low is not held, and so nothing is ever rejected on the local \
+                 judge's word alone",
+            ),
+            Self::GateVerdictRate => Some(
+                "the gate is abstaining more than it accepts: read the held rows with \
+                 `/review-queue list` and settle the lasting ones (`accept <id>`), then check the \
+                 judge the verdict row names is the one deciding",
+            ),
+            Self::BinaryNotReplaced => {
+                Some("restart Jack so the process matches the binary on disk")
+            }            Self::LessonStoreLoads => {
+                Some("fix the seed under jack-lessons/<project>/<role>/recovery, or re-seed it")
+            }
+            Self::CeilingsClearRoute => Some(
+                "raise JACK_REASONING_DIRECTIVE_MS/JACK_REASONING_DECISION_MS above the route's \
+                 measured tail, or unset them if a stale value is overriding the derived default",
+            ),
+            Self::DenseTierEngaged => Some(
+                "confirm JACK_TRANSCRIPT_DENSE is set in this process's environment, then point \
+                 JACK_EMBED_URL/JACK_EMBED_MODEL at an embedder that answers",
+            ),
+            Self::LanguageDrift => Some(
+                "check the #515 directive reaches the model (system prompt and request tail) and \
+                 that the judge is reachable; a rate here means replies are arriving in the wrong \
+                 language",
+            ),
+            Self::HookCommandsResolve => Some(
+                "install the plugin payload that ships the missing script, or correct the \
+                 plugin-root path in the hook command",
+            ),
+            Self::EmptyStream => Some(
+                "a stranded count means a turn ended with no answer: check the model routing \
+                 (JACK_MODEL / the gateway) and re-read the `empty-turn … action=end` debug line for \
+                 the cause it named",
+            ),
+            Self::MemoryMode => Some(
+                "set JACK_MEMORY to managed, remote or off — an unreadable value keeps memory \
+                 MANAGED and is reported here",
+            ),
+            Self::ForwardIntentConsent => Some(
+                "a continued count with no suppressions means replies are being nudged even when \
+                 they ask: check JACK_FORWARD_INTENT_CONTINUE is not off and re-read the \
+                 `forward-intent-tool-free-turn … reason=` debug line",
+            ),
+            Self::IndexFresh => Some(
+                "run `jack dynmem reindex` — the index is derived and is rebuilt from \
+                 chunks.jsonl, which the rebuild never touches",
+            ),
+        }
+    }
+}
+
+/// The outcome of running one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// The expectation holds.
+    Pass,
+    /// The expectation holds but something is off enough to name.
+    Warn,
+    /// The expectation does not hold.
+    Fail,
+    /// The check could not run because its subsystem is not configured (#217: never reported as a
+    /// pass).
+    Skip,
+}
+
+impl Level {
+    /// The uppercase label, as printed.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
+        }
+    }
+}
+
+/// One check's result: which expectation it holds, what happened, and the evidence.
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// The expectation this result is measured against.
+    pub expectation: Expectation,
+    /// What happened.
+    pub level: Level,
+    /// The observed evidence — the concrete thing that makes this PASS/FAIL rather than a claim.
+    pub evidence: String,
+    /// A fix line that reflects what was OBSERVED, overriding [`Expectation::fix`] (#708).
+    ///
+    /// The static fix is a good default because it needs no context, but some faults have a cause
+    /// the check can see and the expectation cannot — a store with no vectors because the tier that
+    /// writes them is switched off needs that switch named, not generic advice to re-run a turn.
+    /// `None` keeps the static line, which is the common case.
+    pub fix: Option<String>,
+}
+
+impl Check {
+    pub(crate) fn pass(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Pass,
+            evidence: evidence.into(),
+            fix: None,
+        }
+    }
+
+    fn warn(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Warn,
+            evidence: evidence.into(),
+            fix: None,
+        }
+    }
+
+    pub(crate) fn fail(expectation: Expectation, evidence: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Fail,
+            evidence: evidence.into(),
+            fix: None,
+        }
+    }
+
+    pub(crate) fn skip(expectation: Expectation, why: impl Into<String>) -> Self {
+        Self {
+            expectation,
+            level: Level::Skip,
+            evidence: why.into(),
+            fix: None,
+        }
+    }
+
+    /// Attach a fix line that names the cause this run actually observed (#708).
+    #[must_use]
+    fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    /// The fix line to show: the observed one when set, else the expectation's static default.
+    #[must_use]
+    pub fn fix_line(&self) -> Option<&str> {
+        self.fix.as_deref().or_else(|| self.expectation.fix())
+    }
+}
+
+/// #726: is the memory tier the one the operator asked for — and is an absent tier stated as a
+/// choice rather than reported as breakage?
+///
+/// This is the row that makes the rest of the report readable on a no-memory install. Without it,
+/// `off` shows up only as a pile of SKIPs and FAILs from the node-dependent checks, which is
+/// exactly the "absence read as a fault" shape the issue was filed for. A readable switch value is
+/// a PASS naming the arm; an unreadable one is a WARN naming the value, because the resolution keeps
+/// memory MANAGED — a typo must never be able to remove a backend silently.
+#[must_use]
+fn check_memory_mode() -> Check {
+    let expectation = Expectation::MemoryMode;
+    let raw = jack_config::env_first_set(jack_config::MEMORY_KEYS);
+    let (mode, notice) = jack_config::resolve_memory_mode(raw.as_deref());
+    match mode {
+        jack_config::MemoryMode::Managed => match notice {
+            // Unset or explicitly `managed`: today's behaviour, nothing to report.
+            None => Check::pass(expectation, "memory is MANAGED (the default)"),
+            // Set but unreadable: the arm above is why this is a WARN and not a FAIL — the
+            // backend is intact, and what is wrong is that the operator's word was not understood.
+            Some(warning) => Check::warn(expectation, warning),
+        },
+        jack_config::MemoryMode::Off => Check::pass(
+            expectation,
+            "memory is OFF by request — no SAGE node, no local judge, no SAGE recall or write; \
+             this is the operator's choice, not a fault",
+        ),
+        jack_config::MemoryMode::Remote => Check::pass(
+            expectation,
+            match raw.as_deref().map(str::trim) {
+                Some(_) if jack_config::env_first_set(jack_config::SAGE_URL_KEYS).is_some() => {
+                    "memory is REMOTE by request — using JACK_SAGE_URL, and never starting or \
+                     provisioning a local node or judge"
+                }
+                _ => {
+                    "memory is REMOTE by request but JACK_SAGE_URL is unset — no node is in use \
+                     and none will be started"
+                }
+            },
+        ),
+    }
+}
+
+/// Run every check against the live environment and return the results in registry order.
+///
+/// This is the whole of layer 1: the registry is a plain list, so layer 2 can run a named fast
+/// subset of it and layer 3 can re-run one check on an event, without a second implementation.
+#[must_use]
+pub fn run_all() -> Vec<Check> {
+    let config_home = config_home();
+    vec![
+        check_node_reachable(config_home.as_deref()),
+        check_embedder(config_home.as_deref()),
+        check_recall_path(config_home.as_deref()),
+        check_transcript_vectors(config_home.as_deref()),
+        check_judge(),
+        check_managed_judge(config_home.as_deref()),
+        check_held_backlog(config_home.as_deref()),
+        check_gate_verdict_source(config_home.as_deref()),
+        check_gate_verdict_rate(config_home.as_deref()),
+        check_binary(config_home.as_deref()),
+        check_lesson_store(config_home.as_deref()),
+        check_ceilings_clear_route(),
+        check_dense_tier_engaged(),
+        check_language_drift(),
+        check_hooks(config_home.as_deref()),
+        check_empty_stream(),
+        check_forward_intent_consent(),
+        check_memory_mode(),
+        check_index_fresh(config_home.as_deref()),
+    ]
+}
+
+/// Render one result as the `vitals: …` line the operator sees (#708's naming).
+///
+/// PASS lines carry no `vitals:` prefix — only the things that need attention do, so a healthy run
+/// stays quiet and a warning is findable with a single grep.
+#[must_use]
+pub fn render_line(check: &Check) -> String {
+    let label = check.level.label();
+    match check.level {
+        Level::Pass => format!("{label}  {}", check.expectation.id()),
+        Level::Skip => format!(
+            "{label}  {}  not checked: {}",
+            check.expectation.id(),
+            check.evidence
+        ),
+        Level::Warn | Level::Fail => {
+            let mut line = format!("vitals: {}: {}", check.expectation.id(), check.evidence);
+            if let Some(fix) = check.fix_line() {
+                line.push_str(&format!("\n       fix: {fix}"));
+            }
+            // Keep the machine-greppable level on the same line as the cause.
+            format!("{label}  {line}")
+        }
+    }
+}
+
+/// The whole report as one line per check — what `jack vitals` prints, and the exact lines the TUI's
+/// `/vitals` shows.
+///
+/// [`render_line`] may itself carry an embedded newline (the `fix:` line under a WARN/FAIL), and a
+/// TUI `Notice` event is ONE row (#186: an embedded `\n` gets welded into that row), so the split
+/// happens here rather than at each call site — the CLI and the TUI cannot drift.
+#[must_use]
+pub fn render_lines(checks: &[Check]) -> Vec<String> {
+    checks
+        .iter()
+        .flat_map(|check| {
+            render_line(check)
+                .split('\n')
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The widest the CHECK column may grow. An expectation id is a short slug; a longer one is
+/// truncated rather than pushing the detail column off the row.
+const CHECK_COLUMN_MAX: usize = 30;
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The width of the LEVEL column: the longest label (`FAIL`/`SKIP`/`WARN`/`PASS`, four) plus two
+/// spaces of separator, so neither a label nor the `LEVEL` heading can weld onto the CHECK column.
+const LEVEL_COLUMN: usize = 6;
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// The order the summary count line lists its levels in: the things needing attention first.
+const SUMMARY_COUNTS: [Level; 4] = [Level::Fail, Level::Warn, Level::Skip, Level::Pass];
+
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+/// `text` padded on the right to `width`, so the column after it starts at a fixed offset.
+fn pad_to(text: &str, width: usize) -> String {
+    let mut out = text.to_string();
+    out.push_str(&" ".repeat(width.saturating_sub(text.chars().count())));
+    out
+}
+
+/// The report as a **table**: a count line, a column-heading row, then one row per check.
+///
+/// #796: `/vitals` was emitted as a one-row `Notice`, which welds every `\n` into a space
+/// (#186/#685), so the report arrived as a single wrapped paragraph with the levels jumbled in
+/// among the evidence. A block notice keeps the newlines, but a block alone is not enough — these
+/// rows are COLUMNS, so they are laid out against `width` and a long evidence string is cut with
+/// an ellipsis instead of wrapping back over the row above it.
+///
+/// The columns are named for a reader meeting the report cold: `LEVEL` says how much to care,
+/// `CHECK` names the expectation, `DETAIL` is what actually happened.
+#[must_use]
+#[cfg_attr(
+    not(any(feature = "tui", feature = "live-transport")),
+    allow(dead_code)
+)]
+pub fn render_table(checks: &[Check], width: usize) -> String {
+    let mut out = format!("vitals: {} check(s)", checks.len());
+    let counts: Vec<String> = SUMMARY_COUNTS
+        .iter()
+        .filter_map(|level| {
+            let n = checks.iter().filter(|c| c.level == *level).count();
+            (n > 0).then(|| format!("{} {n}", level.label()))
+        })
+        .collect();
+    if !counts.is_empty() {
+        out.push_str(&format!(" ({})", counts.join(" \u{00b7} ")));
+    }
+    out.push('\n');
+
+    if checks.is_empty() {
+        out.push_str("\nno checks ran\n");
+        return out;
+    }
+
+    // One width for the whole CHECK column so the detail column lines up; at least one cell, so a
+    // one-letter id still gets its separator.
+    let check_col = checks
+        .iter()
+        .map(|check| check.expectation.id().chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(1, CHECK_COLUMN_MAX);
+    // `width` is the budget for a ROW, and every row is indented by two.
+    let budget = width.saturating_sub(2);
+    // The fixed left columns: the level (4-wide labels plus its separator), the check cell, and
+    // the separator before the detail.
+    let left = LEVEL_COLUMN + check_col + 2;
+
+    let mut heading = "  ".to_string();
+    heading.push_str(&pad_to("LEVEL", LEVEL_COLUMN));
+    heading.push_str(&pad_to("CHECK", check_col));
+    heading.push_str("  DETAIL");
+    out.push_str(heading.trim_end());
+    out.push('\n');
+
+    for check in checks {
+        let level = check.level;
+        let id = check.expectation.id();
+        let mut row = format!("  {:<width$}", level.label(), width = LEVEL_COLUMN);
+        row.push_str(&crate::assets::truncate(id, check_col));
+        row.push_str(&" ".repeat(check_col.saturating_sub(id.chars().count().min(check_col))));
+        row.push_str("  ");
+        // A PASS carries no evidence worth a column — the id IS the finding — so the cell stays
+        // empty rather than repeating the id back.
+        let detail = match level {
+            Level::Pass => String::new(),
+            Level::Skip => format!("not checked: {}", check.evidence),
+            Level::Warn | Level::Fail => check.evidence.clone(),
+        };
+        let detail_budget = budget.saturating_sub(left);
+        if detail_budget > 0 {
+            row.push_str(&crate::assets::truncate(&detail, detail_budget));
+        }
+        out.push_str(row.trim_end());
+        out.push('\n');
+        // A fix is a second row under its check, aligned past the columns: a remedy is longer than
+        // the DETAIL cell can hold, so it must not share that cell's remaining width.
+        if matches!(level, Level::Warn | Level::Fail) {
+            if let Some(fix) = check.fix_line() {
+                let fix_budget = budget.saturating_sub(left);
+                if fix_budget > 0 {
+                    out.push_str(&" ".repeat(2 + left));
+                    out.push_str(&crate::assets::truncate(&format!("fix: {fix}"), fix_budget));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The exit code for a set of results: non-zero iff something FAILed.
+#[must_use]
+pub fn exit_code(checks: &[Check]) -> u8 {
+    if checks.iter().any(|c| c.level == Level::Fail) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The whole report as JSON — the machine-readable half for CI, the bench gates and fleet scripts.
+#[must_use]
+pub fn report_json(checks: &[Check]) -> Value {
+    let rows: Vec<Value> = checks
+        .iter()
+        .map(|c| {
+            json!({
+                "check": c.expectation.id(),
+                "expectation": c.expectation.expectation(),
+                "level": c.level.label(),
+                "evidence": c.evidence,
+                "fix": c.fix_line(),
+            })
+        })
+        .collect();
+    json!({
+        "checks": rows,
+        "failed": checks.iter().filter(|c| c.level == Level::Fail).count(),
+        "warned": checks.iter().filter(|c| c.level == Level::Warn).count(),
+        "skipped": checks.iter().filter(|c| c.level == Level::Skip).count(),
+    })
+}
+
+// ---- layer 2: the startup pass ---------------------------------------------------------------
+
+/// The checks that need no network and no node: they read local state only.
+///
+/// Layer 2 runs **before the first prompt**, so it may not spend [`PROBE_TIMEOUT`] on a dead
+/// endpoint once, let alone once per check. The split is therefore by COST, not by importance: the
+/// two misses that are purely local — a lane running a replaced binary, and a store whose vectors
+/// never got written — are caught here in microseconds, while the network misses (node, embedder,
+/// recall lane, judge) are exactly the STATES layer 3 watches as they change mid-session. A
+/// startup pass that blocked on the network would trade the operator's first prompt for a report
+/// the in-session watch can deliver anyway.
+///
+/// `hook-commands-resolve` belongs here for the same reason (#715): it stats the probe paths a
+/// plugin merge already recorded, which is a local filesystem read, and a guard whose script is
+/// absent protects nothing from the first tool call onwards.
+///
+/// `ceilings-clear-route` joins them for the same reason (#825): it reads two resolved numbers out
+/// of the process environment, so it costs nothing, and a lane whose ceilings sit below the route's
+/// floor is inert for the whole session — the operator should hear it at startup rather than infer
+/// it from a reply that never arrived.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn run_fast() -> Vec<Check> {
+    let config_home = config_home();
+    vec![
+        check_transcript_vectors(config_home.as_deref()),
+        check_index_fresh(config_home.as_deref()),
+        check_binary(config_home.as_deref()),
+        check_lesson_store(config_home.as_deref()),
+        check_ceilings_clear_route(),
+        check_hooks(config_home.as_deref()),
+    ]
+}
+
+/// The single line a startup pass prints (#708 layer 2).
+///
+/// **Exactly one line, by contract.** The pass runs while the operator is still typing their first
+/// prompt, so it may not push a wall of rows into the transcript. When everything holds it says so
+/// quietly; when something does not, the line NAMES the broken piece — a startup check that failed
+/// silently would be the very miss (#708) this feature exists to stop.
+///
+/// A `FAIL` outranks a `WARN` because a breakage matters more than a degradation, and the first
+/// offender in registry order is the one named. `None` when nothing ran at all: an install with no
+/// embedder has not passed these checks, and reporting "pass" there is the false assurance #217
+/// forbids.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn startup_line(checks: &[Check]) -> Option<String> {
+    if let Some(check) = checks
+        .iter()
+        .find(|c| matches!(c.level, Level::Fail | Level::Warn))
+    {
+        return Some(format!(
+            "vitals: {}: {} (run `jack vitals` for the full report)",
+            check.expectation.id(),
+            check.evidence
+        ));
+    }
+    let ran = checks.iter().filter(|c| c.level != Level::Skip).count();
+    if ran == 0 {
+        return None;
+    }
+    Some(format!("vitals: {ran} local check(s) pass"))
+}
+
+/// #798 item 3: the session-start **judge health** fact for the banner — the one thing a startup
+/// pass cannot measure itself (it is a network probe) and the one failure that silently costs
+/// every write of the session.
+///
+/// Derived from the reconciliation the node start already performed, not from a second probe, so
+/// this costs no round-trip and can never disagree with the notice the same verdict produced.
+///
+/// `None` when the judge is healthy, so a good session's banner is byte-identical without it.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn memory_health_line() -> Option<String> {
+    // The gate's own record first: this is the exact reason the reconcile pass stored, so it is a
+    // cause rather than a paraphrased sentence. Jack-cli's `tui` implies `live-transport`, which is
+    // the only feature that writes the slot, so it is always available where this is called.
+    let reason = crate::sage_node::judge_unavailable();
+    if let Some(reason) = reason.or_else(|| {
+        // Both slots are written by the same reconcile pass, so the fallback only fires if the
+        // notice survived one and the reason did not. Its first parenthesised clause is the same
+        // reason (`… UNAVAILABLE (<reason>). The gate …`). Scoped to the UNAVAILABLE notice: the
+        // gate-OFF one has its own parentheses around a COMMAND (`(`jack sage stop``), and taking
+        // those would put a command in the reason slot.
+        let notice = crate::sage_node::judge_notice()?;
+        if !notice.contains("UNAVAILABLE") {
+            return None;
+        }
+        let (_, rest) = notice.split_once('(')?;
+        let (cause, _) = rest.split_once(')')?;
+        Some(cause.to_string())
+    }) {
+        return Some(format!(
+            "memory: judge DOWN — writes will be HELD ({reason})"
+        ));
+    }
+    // No judge fault, but the gate is still not doing its job. It must not reuse the sentence
+    // above: with the gate OFF nothing is HELD, the writes are stored UNJUDGED, and saying "held"
+    // would send the operator looking for a review queue that will never fill.
+    crate::sage_node::judge_notice().map(|notice| {
+        // The notices are whole sentences with a fix in them; the banner is a fact row, so the
+        // three conditions are reduced to a phrase each rather than pasted in full.
+        let cause = if notice.contains("gate is OFF") {
+            "the gate is off, so writes are stored without judging"
+        } else if notice.contains("no memory_gate block") {
+            "the node does not report its gate (an older build?)"
+        } else {
+            "the node's health could not be read, so the gate is unverified"
+        };
+        format!("memory: gate NOT judging — {cause}")
+    })
+}
+
+/// Run the fast subset and print its one line, if there is one to print.
+///
+/// Inline rather than threaded: [`run_fast`] touches only local files, so this cannot delay the
+/// first prompt the way a network probe would — which is the whole requirement of layer 2. The
+/// stderr write is skipped once the TUI owns the screen, for the measured reason
+/// `announce_recall_degraded` documents: a line written after the grab lands on the composer row
+/// and overwrites what the user is typing.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn print_startup_line() {
+    let Some(line) = startup_line_once() else {
+        return;
+    };
+    if !crate::sage_node::screen_owned() {
+        eprintln!("{line}");
+    }
+}
+
+/// The layer-2 line for this process, if the fast pass has one — run at most once.
+///
+/// Split out of [`print_startup_line`] by #870: the interactive host no longer prints at the point
+/// it computes, because that point is before the screen is taken and an `eprintln!` there is a raw
+/// terminal line above the TUI. It takes the value here and paints it as a transcript notice once
+/// the frame exists. The headless drivers keep the plain print — stderr IS their surface.
+///
+/// Once per process, so wiring this into several startup paths (the interactive host and the two
+/// non-interactive drivers) cannot report the same line twice in a run that reaches two.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn startup_line_once() -> Option<String> {
+    static LINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LINE.get_or_init(|| startup_line(&run_fast()))
+        .clone()
+        .inspect(|line| jack_provider::debug::log(line))
+}
+
+// ---- layer 3: the in-session watch -----------------------------------------------------------
+
+/// The four in-session causes layer 3 watches (#708).
+///
+/// Each maps to the registry row that declares the same expectation, so a warning always names a
+/// check the operator can run to see the full story — layer 3 does not invent its own vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Recall dropped to the `keyword_only` lane — #603.
+    RecallDegraded,
+    /// The embedder stopped answering — #705.
+    EmbedderError,
+    /// The managed node was reaped or respawned — #697.
+    NodeRestart,
+    /// The judge timed out, or could not be asked at all — #448/#503.
+    ///
+    /// Gated with its only constructor: the judge read-back lives in `sage.rs`'s
+    /// `live-transport`-gated sink, so a default build has no judge at all and this cause could
+    /// never be raised — `-D warnings` rejects an unconstructed variant, which is the correct
+    /// signal rather than a lint to silence.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    JudgeTimeout,
+}
+
+impl Cause {
+    /// The registry id this cause reports under — the string in the `vitals: …` line.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::RecallDegraded => Expectation::RecallNotDegraded.id(),
+            Self::EmbedderError => Expectation::EmbedderAnswers.id(),
+            Self::NodeRestart => Expectation::NodeReachable.id(),
+            #[cfg(any(feature = "tui", feature = "live-transport"))]
+            Self::JudgeTimeout => Expectation::JudgeOffHost.id(),
+        }
+    }
+}
+
+/// Every cause already warned about in this process.
+///
+/// A `Vec` of at most four entries, so the linear `contains` is the whole of the cost and the lock
+/// is never held across anything but that check.
+static WARNED: std::sync::Mutex<Vec<Cause>> = std::sync::Mutex::new(Vec::new());
+
+/// Raise a `vitals: …` warning for `cause`, **at most once per process** (#708 layer 3).
+///
+/// Returns the line to show the first time this cause is seen, and `None` on every later call.
+/// That "once per cause, never per event" rule is the supervisor's, and the reason is mechanical: a
+/// degraded recall or a timing-out judge is a **state** of the session, while `recall` runs on
+/// every turn and the judge on every held write — a per-event line would write one row per turn and
+/// bury the transcript it exists to warn.
+#[must_use]
+pub fn warn_once(cause: Cause, evidence: &str) -> Option<String> {
+    {
+        let mut warned = WARNED.lock().unwrap_or_else(|poison| poison.into_inner());
+        if warned.contains(&cause) {
+            return None;
+        }
+        warned.push(cause);
+    }
+    Some(format!(
+        "vitals: {}: {evidence} (run `jack vitals` for the full report)",
+        cause.id()
+    ))
+}
+
+/// Raise and print a warning for `cause` on the channels a normal run actually shows, honouring
+/// the once-per-cause rule. Returns whether a line was shown, so a caller can gate further work.
+pub fn warn_cause(cause: Cause, evidence: &str) -> bool {
+    let Some(line) = warn_once(cause, evidence) else {
+        return false;
+    };
+    if crate::sage_node::screen_owned() {
+        jack_provider::debug::log(&line);
+    } else {
+        eprintln!("{line}");
+    }
+    true
+}
+
+/// Re-arm the watch. Test-only: a unit test runs several cases inside one process, whereas the
+/// binary's own lifetime is the scope the real [`WARNED`] set describes.
+#[cfg(test)]
+fn reset_watch() {
+    WARNED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
+// ---- resolving which node to check (#708) -----------------------------------------------------
+
+/// Where `jack vitals` should look for the SAGE node, and what to say when there is nowhere.
+///
+/// `JACK_SAGE_URL` is unset on every lane and on every default install: Jack runs a node it
+/// MANAGES, whose address it records in its own sentinel (`sage/jack-node.json`, written by the
+/// node's lifecycle in `sage_node`). A check that read only the environment variable therefore
+/// SKIPped on exactly the installs it was written for — the first real run on the lanes reported
+/// two SKIPs and told nobody anything.
+#[derive(Debug, Clone)]
+enum NodeTarget {
+    /// An explicitly configured endpoint (`JACK_SAGE_URL`).
+    Configured(String),
+    /// The node Jack manages, at the address its own sentinel records.
+    Managed { url: String, home: PathBuf },
+    /// Nothing to check: no env and no sentinel naming an address.
+    Unset,
+}
+
+impl NodeTarget {
+    /// The endpoint to probe, or `None` when there is no node to probe.
+    fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Configured(url) | Self::Managed { url, .. } => Some(url.as_str()),
+            Self::Unset => None,
+        }
+    }
+
+    /// The SKIP text. It names BOTH facts, so an operator can tell "unconfigured" from "configured
+    /// but broken" — the distinction a bare "unset" was erasing.
+    fn skip_reason(&self) -> String {
+        // #726: name the SWITCH when it is the reason there is no node. A bare "unset" would again
+        // read as an install that lost its node, which is the shape the issue was filed for.
+        let mode = jack_config::memory_mode();
+        if mode == jack_config::MemoryMode::Off {
+            return format!(
+                "memory is OFF by request ({}=off), so this session has no SAGE node to check",
+                jack_config::MEMORY_KEYS[0]
+            );
+        }
+        if mode == jack_config::MemoryMode::Remote {
+            return format!(
+                "memory is REMOTE by request ({}=remote) and JACK_SAGE_URL is unset, so there is \
+                 no node to check and none will be started",
+                jack_config::MEMORY_KEYS[0]
+            );
+        }
+        "no node to check: JACK_SAGE_URL is unset and no managed node address is recorded in \
+         sage/jack-node.json"
+            .to_string()
+    }
+
+    /// A short label for the evidence line, so a PASS says WHICH node answered.
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Configured(_) => "JACK_SAGE_URL",
+            Self::Managed { .. } => "managed node",
+            Self::Unset => "none",
+        }
+    }
+}
+
+/// Resolve the node to probe: the explicit env endpoint first, else the managed node's sentinel.
+///
+/// #726: the memory switch decides whether a node is even this session's to probe. `off` has no
+/// node — not even one that is listening — and `remote` may only look at the configured endpoint,
+/// so a managed sentinel on this device is not reported as this session's tier. Both arms return
+/// [`NodeTarget::Unset`] here, whose SKIP text is paired with the `memory-mode` row that explains
+/// the absence is a stated choice — this is what keeps an `off` install from reading as broken.
+fn node_target(config_home: Option<&Path>) -> NodeTarget {
+    let mode = jack_config::memory_mode();
+    if mode == jack_config::MemoryMode::Off {
+        return NodeTarget::Unset;
+    }
+    if let Some(url) = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return NodeTarget::Configured(url.trim_end_matches('/').to_string());
+    }
+    // `remote` never falls back to the managed sentinel: the arm authorises one node, the one the
+    // operator named, and starting or adopting a local one is the thing it forbids.
+    if mode == jack_config::MemoryMode::Remote {
+        return NodeTarget::Unset;
+    }
+    let Some(home) = config_home else {
+        return NodeTarget::Unset;
+    };
+    let sage = home.join("sage");
+    match managed_node_addr(&sage) {
+        Some(addr) => NodeTarget::Managed {
+            url: format!("http://{addr}"),
+            home: sage,
+        },
+        None => NodeTarget::Unset,
+    }
+}
+
+/// The address the managed node recorded in its sentinel, if it names a usable one.
+///
+/// Read-only by design: `vitals` looks at the record, it never starts, reaps or repairs a node
+/// (that is layer 4, and only behind `JACK_SELF_HEAL`).
+pub(crate) fn managed_node_addr(sage_home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sage_home.join("jack-node.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("addr")
+        .and_then(Value::as_str)
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+}
+
+/// Point `SAGE_AGENT_KEY` at this install's companion key when nothing named one (#708).
+///
+/// The wire refuses to sign without a 32-byte seed, so a managed node with no key set reads as
+/// "configured but unusable" — a real breakage, but not the one we are measuring. On a default
+/// install the variable is unset and Jack points it at its own key before building the transport
+/// (`sage::Session::ensure_key`); `jack vitals` runs as its own process, so it has to do the same.
+///
+/// Only a MISSING variable is filled. An inherited one is the operator's explicit choice and is
+/// never overwritten here.
+fn publish_managed_agent_key(sage_home: &Path) {
+    let already = std::env::var("SAGE_AGENT_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if already {
+        return;
+    }
+    let key = sage_home.join("agents").join("jack").join("agent.key");
+    if key.is_file() {
+        std::env::set_var("SAGE_AGENT_KEY", &key);
+    }
+}
+
+/// Build the transport the checks probe with, for a resolved target.
+///
+/// `Err` is a failure to report (the node is named but unusable); `Ok(None)` means nothing is
+/// configured after all and the caller should SKIP.
+fn transport_for(target: &NodeTarget) -> Result<Option<jack_sage::HttpSageTransport>, String> {
+    let Some(endpoint) = target.endpoint() else {
+        return Ok(None);
+    };
+    if let NodeTarget::Managed { home, .. } = target {
+        publish_managed_agent_key(home);
+    }
+    jack_sage::HttpSageTransport::from_env_with_endpoint(Some(endpoint.to_string()))
+        .map_err(|err| err.to_string())
+}
+
+// ---- the checks ------------------------------------------------------------------------------
+
+/// #697: does the SAGE node answer at all?
+///
+/// Uses the real typed client and a real recall over the transport Jack would actually use, so a
+/// PASS means the signed request path works — not merely that a socket accepted a connection. An
+/// unconfigured node is a `SKIP`: Jack ships without one by default.
+pub(crate) fn check_node_reachable(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::NodeReachable;
+    let target = node_target(config_home);
+    if target.endpoint().is_none() {
+        return Check::skip(expectation, target.skip_reason());
+    }
+    let node_url = target.endpoint().unwrap_or_default().to_string();
+    match transport_for(&target) {
+        Ok(None) => Check::skip(expectation, target.skip_reason()),
+        // The transport needs a 32-byte agent key. Its absence is a real, named breakage: the node
+        // is configured but cannot be asked, which is exactly the "unreachable" class of miss.
+        Err(err) => Check::fail(expectation, format!("node configured but unusable: {err}")),
+        Ok(Some(transport)) => {
+            let client = jack_sage::SageClient::new(transport);
+            let via = target.describe();
+            match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+                // #345: a recall whose QUERY never ran comes back as an Ok envelope carrying
+                // `query_failed`, not as an Err — the degrade path exists so a failed query does
+                // not abort the caller's tool call. For a reachability probe that signal is the
+                // failure: reporting PASS here would call a dead node healthy, which is precisely
+                // the class of miss this check exists to catch.
+                Ok(envelope) if envelope.query_failed => Check::fail(
+                    expectation,
+                    format!(
+                        "node configured at {node_url} ({via}) but the query did not run: {}",
+                        envelope
+                            .filter_note
+                            .as_deref()
+                            .unwrap_or("recall degraded with no reason given")
+                    ),
+                ),
+                Ok(envelope) => Check::pass(
+                    expectation,
+                    format!(
+                        "answered at {node_url} ({via}); {} result(s), recall_mode={}",
+                        envelope.memories.len(),
+                        envelope.recall_mode
+                    ),
+                ),
+                Err(err) if err.is_transport() => Check::fail(
+                    expectation,
+                    format!("node unreachable at {node_url} ({via}): {err}"),
+                ),
+                Err(err) => Check::fail(expectation, format!("node answered with an error: {err}")),
+            }
+        }
+    }
+}
+
+/// #705: does the embedder answer, and does its width agree with the vectors already stored?
+///
+/// The width is checked against the **store's** existing vectors rather than a hard-coded
+/// dimension, because the store is the thing that would be corrupted by a silent model swap. When
+/// the store has no vectors yet there is nothing to disagree with, so the observed width is
+/// reported as evidence and the check passes.
+fn check_embedder(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::EmbedderAnswers;
+    let Some(cfg) = jack_dynmem::embed_config() else {
+        return Check::skip(
+            expectation,
+            "no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)",
+        );
+    };
+    let body = json!({ "model": cfg.model, "input": [CANARY_QUERY] });
+    let response = match http_call(&cfg.url, "POST", &[], body.to_string().as_bytes()) {
+        Ok(response) => response,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("embedder unreachable at {}: {err}", cfg.url),
+            )
+        }
+    };
+    if !(200..300).contains(&response.status) {
+        return Check::fail(
+            expectation,
+            format!(
+                "embedder at {} answered HTTP {}: {}",
+                cfg.url,
+                response.status,
+                first_line(&response.body)
+            ),
+        );
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&response.body) else {
+        return Check::fail(
+            expectation,
+            format!("embedder at {} returned a non-JSON body", cfg.url),
+        );
+    };
+    let Some(width) =
+        jack_dynmem::embed::decode_embeddings(&parsed).and_then(|v| v.first().map(Vec::len))
+    else {
+        return Check::fail(
+            expectation,
+            format!("embedder at {} returned no usable vector", cfg.url),
+        );
+    };
+    if width == 0 {
+        return Check::fail(expectation, "embedder returned a zero-width vector");
+    }
+    match config_home.and_then(store_width) {
+        Some(store) if store != width => Check::fail(
+            expectation,
+            format!(
+                "embedder returns {width}-dim vectors but the store holds {store}-dim vectors \
+                 (model {})",
+                cfg.model
+            ),
+        ),
+        Some(_store) => Check::pass(
+            expectation,
+            format!(
+                "{width}-dim vectors from model {}, matching the store",
+                cfg.model
+            ),
+        ),
+        None => Check::pass(
+            expectation,
+            format!(
+                "{width}-dim vectors from model {} (store holds no vectors yet)",
+                cfg.model
+            ),
+        ),
+    }
+}
+
+/// #603: with an embedder configured, does the recall path still report a degraded mode?
+///
+/// This is the check for the miss that prompted #708 — SAGE recall silently falling back to
+/// `keyword_only` after the node was OOM-killed. `semantic_degraded` is derived by the transport
+/// from whether an embedder is genuinely wired, so it cannot be faked on this side.
+fn check_recall_path(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::RecallNotDegraded;
+    let embedder_configured = jack_dynmem::embed_config().is_some();
+    if !embedder_configured {
+        return Check::skip(
+            expectation,
+            "no embedder configured, so keyword-only recall is the honest report",
+        );
+    }
+    let target = node_target(config_home);
+    if target.endpoint().is_none() {
+        return Check::skip(expectation, target.skip_reason());
+    }
+    let via = target.describe();
+    let transport = match transport_for(&target) {
+        Ok(Some(transport)) => transport,
+        Ok(None) => return Check::skip(expectation, target.skip_reason()),
+        Err(err) => return Check::fail(expectation, format!("node unusable: {err}")),
+    };
+    let client = jack_sage::SageClient::new(transport);
+    match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+        // The #345 degraded arm: the query never reached the index, so this is not a lane
+        // property to report but a read failure to name. Checked BEFORE `semantic_degraded`
+        // because the degrade envelope sets both flags, and "could not be read" is the more
+        // actionable of the two.
+        Ok(envelope) if envelope.query_failed => Check::fail(
+            expectation,
+            format!(
+                "recall could not be read: {}",
+                envelope
+                    .filter_note
+                    .as_deref()
+                    .unwrap_or("the node returned a degraded, empty result")
+            ),
+        ),
+        Ok(envelope) if envelope.semantic_degraded => Check::fail(
+            expectation,
+            format!(
+                "recall_mode={} while an embedder is configured — recall has silently degraded",
+                envelope.recall_mode
+            ),
+        ),
+        Ok(envelope) => Check::pass(
+            expectation,
+            format!("recall_mode={} via {via}", envelope.recall_mode),
+        ),
+        Err(err) => Check::fail(expectation, format!("recall could not be read: {err}")),
+    }
+}
+
+/// #705: when an embedder is configured, does the transcript store actually hold vectors?
+///
+/// The Oct 18 regression was transcript recall running BM25-only: chunks on disk, no vectors in
+/// them, nothing reporting it. A store full of vector-less chunks is exactly that state.
+pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::TranscriptVectors;
+    if jack_dynmem::embed_config().is_none() {
+        return Check::skip(
+            expectation,
+            "no embedder configured, so vector-less chunks are expected",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let store = home.join("dynmem").join("chunks.jsonl");
+    let contents = match std::fs::read_to_string(&store) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A fresh install has no store yet. That is not evidence of the regression, but it is
+            // also not a pass — there is nothing to have vectors.
+            return Check::skip(
+                expectation,
+                format!("no transcript store yet at {}", store.display()),
+            );
+        }
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("transcript store unreadable at {}: {err}", store.display()),
+            )
+        }
+    };
+    let (chunks, with_vectors) = count_chunks(&contents);
+    if chunks == 0 {
+        return Check::skip(
+            expectation,
+            format!("transcript store at {} is empty", store.display()),
+        );
+    }
+    if with_vectors == 0 {
+        // #708: name the REAL cause. The shipped fix ("re-run a turn with the embedder
+        // reachable") is wrong advice on the lane where the dense tier is the thing that writes
+        // vectors at all: the embedder can be perfectly reachable and no vector will ever appear,
+        // because `JACK_TRANSCRIPT_DENSE` is off and every write stays sparse. Advice that sends
+        // an operator to check a working subsystem is worse than no advice, so the observed state
+        // picks the line.
+        // #801: this is the 0/N signature the issue was filed on, and the arm an operator actually
+        // sees, so it carries the cursor too. Without it the worst state on the whole check — every
+        // row sparse — reports the fewest observables, and a sweep that has stalled or is still
+        // running is indistinguishable from one that was never armed.
+        let check = Check::fail(
+            expectation,
+            format!(
+                "{chunks} chunk(s) in the store, none carrying a vector — recall is BM25-only; {}",
+                cursor_line(store.parent())
+            ),
+        );
+        return if jack_core::transcript_dense::dense_enabled() {
+            // #801 follow-up: the tier being on is exactly the state in which the backlog is
+            // drainable in bulk, so name the command that does it. "Re-run a turn and let the
+            // worker path it" is still true, but at ~16 rows per 3 turns it is weeks of work on a
+            // store this size, and the operator seeing 0 of 4733 needs the weeks-long answer only
+            // as the fallback.
+            check.with_fix(
+                "the dense transcript tier is on, so these vectors are backfillable: run \
+                 `jack transcript backfill` to drain them in bulk (resumable, and `--dry-run` \
+                 reports without spending a request)",
+            )
+        } else {
+            check.with_fix(
+                "set JACK_TRANSCRIPT_DENSE=1 so the transcript store writes a vector per chunk, \
+                 then re-run a turn to backfill; with the tier off every write stays sparse \
+                 (BM25-only) however healthy the embedder is",
+            )
+        };
+    }
+    if with_vectors < chunks {
+        // #801: a shortfall that reports only N/M cannot say whether the backfill is getting
+        // anywhere — which is precisely how a store stuck at 0 of 4733 stayed invisible. The
+        // persisted resume cursor says which row the next pass picks up, so a cursor that stands
+        // still between two runs is the signature of a sweep that is not reaching disk. Vitals
+        // opens the store itself rather than holding a handle, so the cursor is read the same way.
+        let behind = chunks - with_vectors;
+        return Check::warn(
+            expectation,
+            format!(
+                "{with_vectors} of {chunks} chunk(s) carry a vector ({behind} still sparse); \
+                 {}",
+                cursor_line(store.parent())
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!("{with_vectors} of {chunks} chunk(s) carry a vector"),
+    )
+}
+
+/// #861: on the sqlite backend, is the index there, populated, and not behind its source?
+///
+/// The index is DERIVED, which is what makes it wrong in ways the flat store cannot be: it may be
+/// absent after the switch was set, and it may lag the JSONL that is still the source of truth.
+/// Both read as recall being quietly thinner — the Oct 18 shape the sibling `transcript-vectors`
+/// row exists for — so this row carries the index's own version of it.
+///
+/// The staleness test is a count, not a clock: the rebuild is the only writer of a timestamp, so a
+/// marker older than an append would be arithmetic on a number nothing else records. A row count
+/// actually moves when the transcripts move, and an index behind its source is exactly a count that
+/// is short.
+pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
+    index_fresh(
+        crate::dynmem_backend() == jack_dynmem::sqlite::Backend::Sqlite,
+        config_home,
+    )
+}
+
+/// The pure core of [`check_index_fresh`]: the backend arrives as a bool, so a test does not have to
+/// race the process environment to reach either arm.
+fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::IndexFresh;
+    if !on_sqlite {
+        return Check::skip(
+            expectation,
+            "JACK_DYNMEM_STORE is not sqlite, so there is no index to be fresh",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let dir = home.join("dynmem");
+    let index = dir.join(jack_dynmem::sqlite::INDEX_FILE);
+    if !index.is_file() {
+        return Check::fail(
+            expectation,
+            format!(
+                "the switch says sqlite but there is no index at {} — every recall is falling                  back to chunks.jsonl",
+                index.display()
+            ),
+        );
+    }
+    let db = match jack_dynmem::sqlite::open(&dir) {
+        jack_dynmem::sqlite::Open::Ok(db) => db,
+        jack_dynmem::sqlite::Open::FellBack(notice) => return Check::fail(expectation, notice),
+    };
+    let rows = match db.len() {
+        Ok(rows) => rows,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!(
+                    "the index at {} could not be counted: {err}",
+                    index.display()
+                ),
+            )
+        }
+    };
+    if rows == 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "the index at {} is empty while the switch says sqlite — recall cannot see the \
+                 transcripts",
+                index.display()
+            ),
+        );
+    }
+    // The flat store is the source of truth; an index with fewer rows than it is behind it.
+    let (chunks, with_vectors) =
+        count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default());
+    if rows < chunks {
+        return Check::fail(
+            expectation,
+            format!(
+                "{rows} row(s) indexed against {chunks} in the store — the index is {} behind; \
+                 {}",
+                chunks - rows,
+                reindex_line(db.last_reindex().ok().flatten())
+            ),
+        );
+    }
+    // Row parity is not enough: a rebuild that restored the text and not the VECTORS leaves every
+    // row in place and the dense index empty, so recall silently drops to BM25 alone while a
+    // row-only count reads level. `vec0` rows are the dense side, so they are counted too.
+    let dense = match db.dense_len() {
+        Ok(dense) => dense,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!(
+                    "the vectors in the index at {} could not be counted: {err}",
+                    index.display()
+                ),
+            )
+        }
+    };
+    if dense < with_vectors {
+        return Check::fail(
+            expectation,
+            format!(
+                "{dense} vector(s) indexed against {with_vectors} in the store — the dense index is \
+                 {} short, so those rows rank on text alone; {}",
+                with_vectors - dense,
+                reindex_line(db.last_reindex().ok().flatten())
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{rows} row(s) and {dense} vector(s) indexed, level with the {chunks}/{with_vectors} \
+             in the store; {}",
+            reindex_line(db.last_reindex().ok().flatten())
+        ),
+    )
+}
+
+/// The last rebuild in operator words. Never a pass — a rebuild that never ran is the state an
+/// install migrates out of, and naming it is the point.
+#[must_use]
+fn reindex_line(last: Option<u64>) -> String {
+    match last {
+        Some(secs) => format!("last reindex {secs} (unix seconds)"),
+        None => "never reindexed".to_string(),
+    }
+}
+
+/// The persisted backfill resume cursor in operator words, e.g. `idle backfill resume cursor at row 412`.
+///
+/// A cursor at 0 is the honest "nothing swept yet" rather than an error: the file only exists once a
+/// pass has written its first batch, and a fresh install legitimately has none. A live pass marker is
+/// checked first, because a running sweep is the thing an operator can least afford to misread as
+/// stalled — and the marker names a pid, so a crashed run is not mistaken for a live one.
+#[must_use]
+fn cursor_line(dir: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return "backfill has not run".to_string();
+    };
+    let running = jack_core::dynmem::sweep_active(dir);
+    match std::fs::read_to_string(dir.join(jack_core::dynmem::BACKFILL_CURSOR_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+    {
+        Some(cursor) if running => {
+            format!("idle backfill is running, resume cursor at row {cursor}")
+        }
+        Some(cursor) if cursor > 0 => format!("idle backfill resume cursor at row {cursor}"),
+        _ if running => "an idle backfill pass is running".to_string(),
+        _ => "no backfill pass has covered a row yet".to_string(),
+    }
+}
+
+/// The judge answers, and is not on Jack's own host.
+///
+/// The observed miss was the judge running on the laptop's CPU. Whether a *remote* judge is on a
+/// GPU is not knowable from here — the service exposes no such field — so this check asserts the
+/// two things it can observe: the judge answers, and its address is not loopback (which is what
+/// "co-located with Jack" means). Claiming more would be the volunteered assurance the repo's #217
+/// rule forbids.
+fn check_judge() -> Check {
+    let expectation = Expectation::JudgeOffHost;
+    let cfg = jack_dynmem::judge_config();
+    // #679: unlike the embedding tier there is ALWAYS a judge config — `url` falls back to
+    // `DEFAULT_JUDGE_URL` (loopback). Without this gate a fresh install that configured no judge
+    // probed that loopback default, got nothing, and reported FAIL — so `jack vitals` exited 1 on
+    // a healthy install, which is the "refuse to start over a cosmetic fault" failure this check
+    // must not have. `configured` separates "the operator named a judge" from "the default address
+    // was assumed", and an assumed default is a SKIP, exactly as an unset node or embedder is.
+    if !cfg.configured {
+        return Check::skip(
+            expectation,
+            "no judge configured (JACK_JUDGE_URL is unset, so the loopback default is assumed \
+             rather than a chosen judge)",
+        );
+    }
+    let url = format!("{}/v1/judge", cfg.url);
+    let mut checks = BTreeMap::new();
+    checks.insert(
+        "vitals-canary".to_string(),
+        jack_dynmem::YesNoCheck::new("Is this a health probe?", "yes", "no"),
+    );
+    let body = jack_dynmem::judge_request_body(&json!({}), &checks, None, None);
+    let response = match http_call(&url, "POST", &[], body.to_string().as_bytes()) {
+        Ok(response) => response,
+        Err(err) => return Check::fail(expectation, format!("judge unreachable at {url}: {err}")),
+    };
+    if !(200..300).contains(&response.status) {
+        return Check::fail(
+            expectation,
+            format!(
+                "judge at {url} answered HTTP {}: {}",
+                response.status,
+                first_line(&response.body)
+            ),
+        );
+    }
+    if is_loopback(&cfg.url) {
+        return Check::warn(
+            expectation,
+            format!(
+                "judge answers at {} but that is Jack's own host — it is competing for the local \
+                 CPU rather than running on the GPU box",
+                cfg.url
+            ),
+        );
+    }
+    Check::pass(expectation, format!("judge answers at {}", cfg.url))
+}
+
+/// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
+/// reported it (#708 layer 4).
+///
+/// Consulted before the sentinel's recorded `judge.url`, for the reason #509 gives on the node side:
+/// a route answer is evidence about the engine running NOW, while the sentinel records what the node
+/// measured at BOOT. After a self-heal restart the two differ by construction — the sentinel still
+/// names the endpoint that died — so reading only the sentinel would report a judge this process
+/// just brought back as still dead, and the repair could never be confirmed.
+///
+/// It is keyed by node address rather than held as one bare value so a restarted judge can only ever
+/// be consulted for the node that restarted it: a second managed node's sentinel must not inherit
+/// another node's endpoint, which would report one node's engine as proof about another's.
+static MANAGED_JUDGE_URL: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// The endpoint a restart reported **for this node**, when one has run in this process.
+fn managed_judge_url_override(node_addr: &str) -> Option<String> {
+    MANAGED_JUDGE_URL
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .filter(|(addr, url)| addr.as_str() == node_addr && !url.trim().is_empty())
+        .map(|(_, url)| url)
+}
+
+/// Record the endpoint the node's own restart route reported, so the confirming re-run probes the
+/// engine that is running rather than the one that died.
+pub(crate) fn record_managed_judge_url(node_addr: &str, url: &str) {
+    if let Ok(mut slot) = MANAGED_JUDGE_URL.lock() {
+        *slot = Some((node_addr.trim().to_string(), url.trim().to_string()));
+    }
+}
+
+/// Does the judge Jack's own node runs answer? (#708 layer 4)
+///
+/// The sibling of [`check_judge`], and a separate check for one reason: a managed engine is reached
+/// through the address the **node** recorded (`sage/jack-node.json`), while `check_judge` only ever
+/// looks at `JACK_JUDGE_URL`. Every default install and every fleet lane leaves that variable unset
+/// and runs a node Jack started, so before this check the managed judge was never probed at all —
+/// it read SKIP, and a dead judge was invisible.
+///
+/// The probe is the engine's own chat route ([`judge_server::probe_judge`]), not `/v1/judge`: the
+/// managed engine is Ollama's OpenAI-compatible server, and asking it for the hunch route would
+/// report a perfectly healthy engine as broken (it answers 404 there).
+///
+/// SKIP, never FAIL, for every state where there is no managed judge to ask: no config home, no
+/// sentinel, a node that recorded no judge, a gate the node reports off, or an operator-named judge
+/// that `check_judge` already owns. #217 is the rule — a check that could not run is not a check
+/// that passed, and it is not a failure either.
+pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::ManagedJudgeAnswers;
+    // An operator who took the local judge away (`JACK_GATE_LOCAL_JUDGE=off`, #831/#864) does not
+    // want this probe to start one: probing has to load the model to answer, and on a host with no
+    // GPU that is a CPU load the operator has already said they do not want. SKIP rather than PASS,
+    // because nothing was measured — #217's rule again.
+    if crate::sage::GateLocalJudge::from_env() == crate::sage::GateLocalJudge::Off {
+        return Check::skip(
+            expectation,
+            "the local judge is off for this install (JACK_GATE_LOCAL_JUDGE=off), so it was not              probed and nothing was loaded",
+        );
+    }
+    // An operator-named judge is `check_judge`'s to measure. Measuring it here too would report the
+    // same fault twice under a name that promises an engine it is not.
+    if jack_dynmem::judge_config().configured {
+        return Check::skip(
+            expectation,
+            "JACK_JUDGE_URL names a judge, so the managed engine is not the judge in use",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let sentinel_path = home.join("sage").join("jack-node.json");
+    let Some(sentinel) = std::fs::read_to_string(&sentinel_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Check::skip(
+            expectation,
+            format!(
+                "no managed node is recorded at {} — there is no managed judge to ask",
+                sentinel_path.display()
+            ),
+        );
+    };
+
+    let judge = sentinel.get("judge");
+    // `enabled: false` is the node SAYING it runs no judge (the memory gate is off). That is a
+    // policy, not a fault, so it is a SKIP with the node's own answer as the evidence.
+    if judge
+        .and_then(|j| j.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Check::skip(
+            expectation,
+            "the managed node reports its judge is off (the memory gate is not enabled)",
+        );
+    }
+    // The address the sentinel was written for: the override is consulted only for that node, so a
+    // restarted engine can never be reported as proof about a different node's judge.
+    let node_addr = sentinel
+        .get("addr")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let Some(url) = managed_judge_url_override(&node_addr).or_else(|| {
+        judge
+            .and_then(|j| j.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }) else {
+        // An enabled judge with no recorded endpoint means the engine never got as far as being
+        // started for this boot. Absence of a start is not evidence of a break, so this is the
+        // not-yet-configured arm — the fix line tells the operator how to make it exist.
+        return Check::skip(
+            expectation,
+            "the managed node recorded no judge endpoint, so no managed judge was started for \
+             this boot",
+        );
+    };
+    // The tag the node was ACTUALLY booted with (#505), so the probe asks for the model being
+    // served rather than a hard-coded stock tag that this build may no longer ship.
+    let model = judge
+        .and_then(|j| j.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(judge_server::JUDGE_MODEL);
+
+    // #798: timed, not just answered. A judge that replies in 28 s of the gate's 30 s budget is a
+    // judged write away from being held, and `Ready` alone cannot tell that from 1 s. The timing is
+    // the same call the gate pays, so the number is real.
+    let call = judge_server::probe_judge_timed(&url, model, JUDGE_PROBE_TIMEOUT);
+    match call.health {
+        judge_server::JudgeHealth::Ready => {
+            match judge_server::judge_latency_line(
+                call.elapsed,
+                judge_server::JUDGE_GATE_DEADLINE,
+                model,
+            ) {
+                // Slow but answering: a WARN, because the gate will hold writes at this pace.
+                Some(slow) => Check::warn(expectation, format!("{slow} (at {url})")),
+                None => Check::pass(
+                    expectation,
+                    format!(
+                        "the managed judge {model} answered at {url} in {:.1} s",
+                        call.elapsed.as_secs_f64()
+                    ),
+                ),
+            }
+        }
+        judge_server::JudgeHealth::Unavailable(reason) => Check::fail(
+            expectation,
+            format!("the managed judge {model} at {url} did not answer: {reason}"),
+        ),
+    }
+}
+
+/// How old the oldest held row may get before `held-backlog` stops being quiet (#607).
+///
+/// Seven days, not one: a hold is meant to be read by a person, and a person is not always at the
+/// desk the day a write is held. What the row exists to catch is the shape #607 found — rows that
+/// had sat for **14.4 days** while nobody was told a number — so the line is drawn well inside
+/// that, where an operator still has time to act on the cause rather than on a fortnight of drift.
+const HELD_BACKLOG_MAX_AGE_SECS: f64 = 7.0 * 86_400.0;
+
+/// The memory gate's held backlog, as `GET /ready` reports it (#607).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeldBacklog {
+    /// Rows the voter still has in `proposed`.
+    pending: u64,
+    /// The age of the oldest of them, in seconds.
+    oldest_age_secs: f64,
+}
+
+/// Read the `voter` block's backlog fields out of a `/ready` body.
+///
+/// `None` when the body carries no `voter` block or no `pending_proposed`: a node that does not
+/// report its voter says NOTHING about its backlog, and `sage_node::parse_voter_block` records the
+/// same trap for the same reason ("voter=absent" was once printed for a node that was not
+/// answering at all). An absent field must therefore SKIP, never read as an empty queue.
+fn parse_held_backlog(body: &Value) -> Option<HeldBacklog> {
+    let voter = body.get("voter")?.as_object()?;
+    Some(HeldBacklog {
+        pending: voter.get("pending_proposed").and_then(Value::as_u64)?,
+        // A node that reports a backlog but no age is treated as having none, so the count still
+        // speaks and only the age-based WARN is withheld.
+        oldest_age_secs: voter
+            .get("oldest_proposed_age_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    })
+}
+
+/// Seconds as the `3d 4h` shape an operator reads; under a day it is bare hours (`5h`).
+fn humanise_age(secs: f64) -> String {
+    let total = if secs.is_finite() {
+        secs.max(0.0).round() as u64
+    } else {
+        0
+    };
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else {
+        format!("{hours}h")
+    }
+}
+
+/// The pure core of [`check_held_backlog`]: no socket, so every arm is a test.
+///
+/// `Err` is the SKIP evidence — the reason this row could not measure (no node, no answer, no voter
+/// block). A SKIP is not a PASS (#217): a backlog that was never read has not been shown to be
+/// drained, and this is exactly the surface whose absence let #607 run for a fortnight.
+fn held_backlog_row(read: Result<HeldBacklog, String>) -> Check {
+    let expectation = Expectation::HeldBacklog;
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return Check::skip(expectation, why),
+    };
+    if read.pending == 0 {
+        return Check::pass(
+            expectation,
+            "the memory gate holds no rows awaiting review, so the backlog is drained",
+        );
+    }
+    let age = humanise_age(read.oldest_age_secs);
+    if read.oldest_age_secs >= HELD_BACKLOG_MAX_AGE_SECS {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} memories are held awaiting review and the oldest has waited {age} — past \
+                 the {}d expectation; SAGE never re-judges a held row on its own",
+                read.pending,
+                (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{} memories are held awaiting review, oldest {age} — inside the {}d expectation",
+            read.pending,
+            (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
+        ),
+    )
+}
+
+/// Is the memory gate's held backlog draining — and is its size and age visible (#607)?
+///
+/// The gate holds a write when its judge cannot answer or scores it below the accept threshold, and
+/// the row then stays `proposed` until an operator decides it. That is a design choice, so this row
+/// does not report holding as a fault; what it reports is a backlog nobody has been told about. Six
+/// hundred-odd rows sat for a fortnight while every surface stayed silent, and the voter re-scans
+/// every one of them each tick (#603's idle CPU), so the silence is what makes the cost unbounded.
+fn check_held_backlog(config_home: Option<&Path>) -> Check {
+    let target = node_target(config_home);
+    let Some(endpoint) = target.endpoint() else {
+        return held_backlog_row(Err(target.skip_reason()));
+    };
+    let url = format!("{}/ready", endpoint.trim_end_matches('/'));
+    let response = match http_call(&url, "GET", &[], b"") {
+        Ok(response) => response,
+        Err(err) => {
+            return held_backlog_row(Err(format!(
+                "the node's {url} could not be read ({}): {err}",
+                target.describe()
+            )))
+        }
+    };
+    if response.status != 200 {
+        return held_backlog_row(Err(format!(
+            "the node answered {url} with status {}",
+            response.status
+        )));
+    }
+    let body: Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(err) => return held_backlog_row(Err(format!("the {url} body did not parse: {err}"))),
+    };
+    match parse_held_backlog(&body) {
+        Some(read) => held_backlog_row(Ok(read)),
+        None => held_backlog_row(Err(format!(
+            "the node at {url} ({}) reported no voter block, so it says nothing about its held \
+             backlog",
+            target.describe()
+        ))),
+    }
+}
+
+/// Which arm is allowed to settle one of the gate's verdicts (#831).
+///
+/// The arms are the ones the turn-end sink actually has, not a taxonomy invented here: the node's
+/// local judge always scores a write, and Jack's sink then settles what it held through the main
+/// route ([`crate::SageSurface::settle_holds`]). So the local judge is never absent — what varies
+/// is whether anything is allowed to override it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictSource {
+    /// The main route is configured, so it decides every row the local judge does not accept
+    /// outright. This is #831's fixed shape: the local judge may at most accept, and it is the
+    /// only arm that may reject.
+    MainRoute,
+    /// No main route: the local judge both accepts and rejects, alone. #831's defect.
+    LocalJudgeAlone,
+    /// Nothing that can decide is configured — no local judge on the node and no main route. A
+    /// write here is stored unjudged.
+    Neither,
+}
+
+/// What the gate and the main route look like from this process (#831).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerdictSourceRead {
+    /// Whether the node says its gate is built at all.
+    gate_on: bool,
+    /// The node's own verdict-cache namespace for its local judge, when it reports one.
+    local_judge: String,
+    /// Whether the local judge is allowed to decide a write. `false` is
+    /// `JACK_GATE_LOCAL_JUDGE=off`: the pre-filter never fires and the main route sees every row.
+    local_judge_on: bool,
+    /// The model the main route resolves, or empty when none is configured.
+    main_route_model: String,
+    /// Why the main route cannot be used, when a model is named but the adapter is refused.
+    main_route_problem: Option<String>,
+}
+
+impl VerdictSourceRead {
+    /// The arm that would settle a verdict right now.
+    fn source(&self) -> VerdictSource {
+        if !self.main_route_model.is_empty() && self.main_route_problem.is_none() {
+            // The main route decides every row it is asked, and with the pre-filter off it is
+            // asked about every row: `MainRoute` is the shape either way.
+            VerdictSource::MainRoute
+        } else if !self.local_judge_on {
+            // Nothing may accept and nothing may reject, so a write is stored unjudged. Reported as
+            // `Neither` rather than `LocalJudgeAlone`: the configured judge cannot fire.
+            VerdictSource::Neither
+        } else if self.local_judge.is_empty() {
+            VerdictSource::Neither
+        } else {
+            VerdictSource::LocalJudgeAlone
+        }
+    }
+}
+
+/// The pure core of [`check_gate_verdict_source`]: a read in, a verdict out.
+///
+/// WARN on [`VerdictSource::LocalJudgeAlone`], never FAIL, and deliberately: the gate still works
+/// — it holds what it is unsure of, and a hold is recoverable. What the WARN says is that a reject
+/// is now irreversible on the local judge's word, which is exactly the calibration #831 found
+/// wrong (p=0.03–0.25 on memories the main route kept 30 of 31 times). A FAIL would claim the
+/// gate is broken; it is not, it is mistuned.
+fn verdict_source_row(read: Result<VerdictSourceRead, String>) -> Check {
+    let expectation = Expectation::GateVerdictSource;
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return Check::skip(expectation, why),
+    };
+    if !read.gate_on {
+        return Check::skip(
+            expectation,
+            "the node reports its memory gate is not built, so no verdict is settled",
+        );
+    }
+    let local = if read.local_judge.is_empty() {
+        "no local judge".to_string()
+    } else {
+        format!("local judge {}", read.local_judge)
+    };
+    // The mode is named on every line: the same source reads very differently depending on whether
+    // the pre-filter is armed, and a bare "the route decides" would hide a 5 GB CPU load.
+    let mode = if read.local_judge_on {
+        "the local judge is ON and may accept outright".to_string()
+    } else {
+        format!(
+            "the local judge is OFF ({}), so the pre-filter never fires and the local model is not \
+             loaded",
+            crate::sage::GATE_LOCAL_JUDGE_ENV
+        )
+    };
+    match read.source() {
+        VerdictSource::MainRoute => Check::pass(
+            expectation,
+            format!(
+                "{mode}: the main route ({}) settles every verdict, and only it may reject (#831)",
+                read.main_route_model
+            ),
+        ),
+        VerdictSource::LocalJudgeAlone => {
+            let mut evidence = format!(
+                "no main route is configured, so the {local} decides alone — it both accepts and \
+                 rejects, and a reject is irreversible"
+            );
+            if let Some(problem) = read.main_route_problem {
+                evidence.push_str(&format!("; the main route refuses to resolve: {problem}"));
+            }
+            Check::warn(expectation, evidence)
+        }
+        // Two ways to reach `Neither`, and they need different words: a switched-off judge with no
+        // route is a config the operator chose, an absent one is a node that cannot judge.
+        VerdictSource::Neither if !read.local_judge_on => Check::skip(
+            expectation,
+            format!(
+                "{mode}; no main route is configured either, so nothing settles a verdict and a \
+                 write is stored unjudged"
+            ),
+        ),
+        VerdictSource::Neither => Check::skip(
+            expectation,
+            "neither a local judge nor a main route is configured, so nothing settles a verdict",
+        ),
+    }
+}
+
+/// Is the gate's verdict settled by the arm that is allowed to settle it (#831)?
+///
+/// The two halves are read from where each actually lives, never re-derived:
+///
+/// * the gate and its local judge come from the node's own `memory_gate` block
+///   (`GET /v1/dashboard/health`), the identical witness [`check_managed_judge`] and
+///   [`jack_sage::judge_server::gate_report`] use — so a node whose gate is off is not reported as
+///   a mistuned one;
+/// * the main route is the pair a turn resolves ([`crate::resolve_model`] and
+///   [`crate::resolve_provider`]). Those two are gated to the features that run a turn, while this
+///   registry is unconditional, so this reads the same keys they do
+///   (`JACK_MODEL` / `JACK_PROVIDER`) directly and mirrors their resolution — a documented mirror,
+///   because the alternative is a row that cannot run in the build `jack vitals` ships in.
+fn check_gate_verdict_source(config_home: Option<&Path>) -> Check {
+    let read_gate = || -> Result<(bool, String), String> {
+        let target = node_target(config_home);
+        let Some(endpoint) = target.endpoint() else {
+            return Err(target.skip_reason());
+        };
+        let url = format!("{}/v1/dashboard/health", endpoint.trim_end_matches('/'));
+        let response = http_call(&url, "GET", &operator_headers(&url), b"").map_err(|err| {
+            format!(
+                "the node's {url} could not be read ({}): {err}",
+                target.describe()
+            )
+        })?;
+        if response.status != 200 {
+            return Err(format!(
+                "the node answered {url} with status {}",
+                response.status
+            ));
+        }
+        let body: Value = serde_json::from_slice(&response.body)
+            .map_err(|err| format!("the {url} body did not parse: {err}"))?;
+        match judge_server::gate_report(&body) {
+            // `Absent` is NOT `Off`: an older node cannot answer, so it must not read as off.
+            judge_server::GateReport::Absent => Err(format!(
+                "the node at {url} ({}) reports no memory_gate block (an older build?)",
+                target.describe()
+            )),
+            judge_server::GateReport::On => Ok((true, local_judge_of(&body))),
+            judge_server::GateReport::Off => Ok((false, String::new())),
+        }
+    };
+
+    let (gate_on, local_judge) = match read_gate() {
+        Ok(read) => read,
+        Err(why) => return verdict_source_row(Err(why)),
+    };
+    // The main route, resolved the same way the turn does. A model with a refused adapter is a
+    // route that exists on paper and not in practice, so it is carried as the problem, not as an
+    // empty result.
+    let main_route_model = jack_config::env_first_set(jack_config::MODEL_KEYS).unwrap_or_default();
+    let main_route_problem = if main_route_model.is_empty() {
+        None
+    } else {
+        let name = jack_config::env_first_set(jack_config::PROVIDER_KEYS)
+            .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());
+        (!jack_provider::ADAPTER_NAMES.contains(&name.as_str()))
+            .then(|| format!("unknown provider `{name}`"))
+    };
+    verdict_source_row(Ok(VerdictSourceRead {
+        gate_on,
+        local_judge,
+        local_judge_on: crate::sage::GateLocalJudge::from_env() == crate::sage::GateLocalJudge::On,
+        main_route_model,
+        main_route_problem,
+    }))
+}
+
+/// The node's verdict-cache namespace for its local judge, from a `memory_gate` block.
+///
+/// Empty when the block carries none: an unreadable namespace is reported as "no local judge"
+/// rather than invented, so the source row cannot claim a judge the node never named.
+fn local_judge_of(body: &Value) -> String {
+    body.get("memory_gate")
+        .and_then(|gate| gate.get("judge_version"))
+        .and_then(Value::as_str)
+        .map_or("", str::trim)
+        .to_string()
+}
+
+/// How many of the newest writes the rate row measures (#831).
+///
+/// 50: a rate is a claim about the gate's CURRENT calibration, and 50 is recent enough to still be
+/// describing it while large enough that one abstention does not read as a trend. It is also under
+/// the node's own 200-row page clamp, so one read covers the whole window and no cursor follow is
+/// needed.
+const GATE_RATE_WINDOW: usize = 50;
+
+/// The statuses a rate is counted from. `committed` is an accept, `proposed` a hold.
+///
+/// A reject has no status of its own — the node realises it as `deprecated`, which is why the
+/// evidence says "rejected (deprecated)" rather than "rejected": a superseded REPLACES row is
+/// deprecated too, so this OVERSTATES rejects and never understates them. That is the safe
+/// direction for a row whose job is to show the gate is holding too much.
+const ACCEPTED_STATUS: &str = "committed";
+const REJECTED_STATUS: &str = "deprecated";
+
+/// The gate's rate over a recent window of writes (#831).
+///
+/// `PartialEq` only, no `Eq`: the oldest age is an `f64`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct GateRate {
+    /// Rows in the window the store committed.
+    accepted: u64,
+    /// Rows in the window still `proposed` (held by the gate).
+    held: u64,
+    /// Rows in the window deprecated.
+    rejected: u64,
+    /// Rows in the window in any other status.
+    other: u64,
+    /// The age of the oldest held row anywhere, when the voter reports one.
+    oldest_held_age_secs: Option<f64>,
+}
+
+impl GateRate {
+    /// How many writes the window actually held.
+    fn window(&self) -> u64 {
+        self.accepted + self.held + self.rejected + self.other
+    }
+}
+
+/// Count a `GET /v1/dashboard/memory/list?limit=N` body into a [`GateRate`].
+///
+/// `None` when the body carries no `memories` array: the same trap
+/// [`parse_held_backlog`] records — a body that does not answer must not read as an empty window.
+fn parse_gate_rate(body: &Value, oldest_held_age_secs: Option<f64>) -> Option<GateRate> {
+    let rows = body.get("memories")?.as_array()?;
+    let mut rate = GateRate {
+        oldest_held_age_secs,
+        ..GateRate::default()
+    };
+    for row in rows {
+        match row.get("status").and_then(Value::as_str).map(str::trim) {
+            Some(ACCEPTED_STATUS) => rate.accepted += 1,
+            Some("proposed") => rate.held += 1,
+            Some(REJECTED_STATUS) => rate.rejected += 1,
+            _ => rate.other += 1,
+        }
+    }
+    Some(rate)
+}
+
+/// The pure core of [`check_gate_verdict_rate`]: no socket, so every arm is a test.
+///
+/// WARN, not FAIL, when held outnumber accepted — and deliberately so. The gate holding a write is
+/// its designed behaviour; what #831 found was a RATIO (held far above accepted) that no surface
+/// named, not a broken gate. The counts on both sides are always shown, so the reading is
+/// actionable: "23 held against 5 accepted" says calibrate, while a bare "holds happening" does
+/// not. The age of the oldest held row rides along, because a ratio over 50 writes and a
+/// 32-day-old backlog are the same defect seen at two distances.
+fn gate_rate_row(read: Result<GateRate, String>) -> Check {
+    let expectation = Expectation::GateVerdictRate;
+    let Ok(rate) = &read else {
+        return Check::skip(expectation, read.unwrap_err());
+    };
+    let rate = *rate;
+    if rate.window() == 0 {
+        return Check::skip(
+            expectation,
+            "the store returned no writes in the window, so no rate was measured",
+        );
+    }
+    let age = rate.oldest_held_age_secs.map(humanise_age);
+    let backlog = match (&rate.oldest_held_age_secs, &age) {
+        (Some(_), Some(age)) if rate.held > 0 => {
+            format!("; the oldest held row anywhere is {age} old")
+        }
+        _ => String::new(),
+    };
+    let evidence = format!(
+        "over the last {} writes: {} accepted, {} held, {} rejected{backlog}",
+        rate.window(),
+        rate.accepted,
+        rate.held,
+        rate.rejected,
+    );
+    if rate.held > rate.accepted {
+        return Check::warn(
+            expectation,
+            format!(
+                "{evidence} — the gate is holding more than it accepts, so lasting memories are \
+                 landing in the backlog instead of the store (#831)"
+            ),
+        );
+    }
+    Check::pass(expectation, evidence)
+}
+
+/// Is the gate accepting more than it holds, and are both rates visible (#831)?
+///
+/// Two reads, both of the surfaces the backlog row already trusts: the newest
+/// [`GATE_RATE_WINDOW`] writes from the dashboard memory list, and the oldest held age from the
+/// node's own `voter` block on `/ready`. The counts come from the rows themselves, so they are
+/// per-window; the age comes from the voter, so it is about the whole store.
+fn check_gate_verdict_rate(config_home: Option<&Path>) -> Check {
+    let target = node_target(config_home);
+    let Some(endpoint) = target.endpoint() else {
+        return gate_rate_row(Err(target.skip_reason()));
+    };
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+
+    // The age first: a held count with no age still speaks, so an unreadable `/ready` withholds
+    // only the age and never the rate.
+    let ready_url = format!("{endpoint}/ready");
+    let oldest_held_age_secs = http_call(&ready_url, "GET", &[], b"")
+        .ok()
+        .filter(|response| response.status == 200)
+        .and_then(|response| serde_json::from_slice::<Value>(&response.body).ok())
+        .and_then(|body| parse_held_backlog(&body))
+        .map(|backlog| backlog.oldest_age_secs);
+
+    let list_url = format!("{endpoint}/v1/dashboard/memory/list?limit={GATE_RATE_WINDOW}");
+    let response = match http_call(&list_url, "GET", &operator_headers(&list_url), b"") {
+        Ok(response) => response,
+        Err(err) => {
+            return gate_rate_row(Err(format!(
+                "the store's {list_url} could not be read ({}): {err}",
+                target.describe()
+            )))
+        }
+    };
+    if response.status != 200 {
+        return gate_rate_row(Err(format!(
+            "the node answered {list_url} with status {}",
+            response.status
+        )));
+    }
+    let body: Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(err) => return gate_rate_row(Err(format!("the {list_url} body did not parse: {err}"))),
+    };
+    match parse_gate_rate(&body, oldest_held_age_secs) {
+        Some(rate) => gate_rate_row(Ok(rate)),
+        None => gate_rate_row(Err(format!(
+            "the node at {list_url} ({}) returned no memories array, so no rate could be counted",
+            target.describe()
+        ))),
+    }
+}
+
+/// The operator headers the dashboard memory routes need (#436).
+///
+/// The routes are operator-only: an unsigned request is a 403 (observed on this node), while the
+/// same-machine browser shape is admitted. This is the same trio `ReviewClient::operator_headers`
+/// sends, built here because that client is `pub(crate)` to `jack-sage` and this module carries
+/// its own HTTP.
+fn operator_headers(url: &str) -> Vec<(String, String)> {
+    let origin = parse_url(url)
+        .map(|parsed| match parsed.port {
+            80 => format!("http://{}", parsed.host),
+            port => format!("http://{}:{port}", parsed.host),
+        })
+        .unwrap_or_else(|_| url.to_string());
+    vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Origin".to_string(), origin),
+        ("Sec-Fetch-Site".to_string(), "same-origin".to_string()),
+    ]
+}
+
+/// Is the running binary the one on disk?
+///
+/// A lane ran a stale binary and nothing said so. This compares the binary's `dev`+`ino` against
+/// the identity recorded by the previous `vitals` run: if they differ, the file on disk was
+/// replaced after that run, and this process is no longer what a fresh `jack` would start. The
+/// first run records the identity and passes.
+fn check_binary(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::BinaryNotReplaced;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            return Check::fail(
+                expectation,
+                format!("cannot resolve the running binary: {err}"),
+            )
+        }
+    };
+    let Some((dev, ino)) = identity_of(&exe) else {
+        return Check::fail(
+            expectation,
+            format!("cannot stat the running binary at {}", exe.display()),
+        );
+    };
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let record_path = home.join("vitals").join("binary.json");
+    let previous = std::fs::read_to_string(&record_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let record = json!({ "dev": dev, "ino": ino, "version": env!("CARGO_PKG_VERSION") });
+    // Record this run's identity regardless of the verdict, so the NEXT run compares against the
+    // binary that was actually exercised here.
+    if let Some(dir) = record_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&record_path, record.to_string());
+
+    let Some(previous) = previous else {
+        return Check::pass(
+            expectation,
+            format!(
+                "jack {} (dev {dev}, ino {ino}); identity recorded for the next run",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+    };
+    let same = previous.get("dev").and_then(Value::as_u64) == Some(dev)
+        && previous.get("ino").and_then(Value::as_u64) == Some(ino);
+    if same {
+        return Check::pass(
+            expectation,
+            format!("jack {} (dev {dev}, ino {ino})", env!("CARGO_PKG_VERSION")),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "the binary was replaced since the last vitals run (was dev {}, ino {}; now dev {dev}, \
+             ino {ino})",
+            previous.get("dev").and_then(Value::as_u64).unwrap_or(0),
+            previous.get("ino").and_then(Value::as_u64).unwrap_or(0),
+        ),
+    )
+}
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+/// Does the reasoning agent's lesson store actually load? — #640.
+///
+/// The miss this exists to catch: an agent-on arm scored a whole batch, failed every task, and
+/// taught its store nothing, while the store it was meant to read had never loaded. Nothing said
+/// so — the consult path is silent by design (lessons are an optimisation), so the run read as a
+/// null result rather than as a broken arm.
+///
+/// It resolves the scope and the store root through **the run's own helpers**
+/// ([`crate::turn::reasoning_scope`], [`crate::turn::run_lessons_root`]) rather than re-deriving
+/// them. That is deliberate: a second derivation is how a check comes to inspect a different
+/// directory than the run reads, which would make it report PASS while the arm starved.
+///
+/// `SKIP` when the agent is off — an install that is not running the agent has not passed this
+/// expectation, it has not asked (the repo's #217 rule). A cold scope with no pointer and no
+/// generations is the ordinary starting state, not a fault, and it too is a `SKIP`.
+///
+/// Gated with the module it reads: the scope and store-root helpers live in `crate::turn`, which
+/// only exists behind `live-transport`, while this registry is unconditional so `jack vitals` works
+/// in the default build a user and the fleet run. Without that build the window is never armed in
+/// production at all, so there is genuinely nothing to check — and saying so is honest, where a
+/// PASS would be the volunteered assurance #217 forbids.
+#[cfg(feature = "live-transport")]
+fn check_lesson_store(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonStoreLoads;
+    let settings = jack_core::reasoning::ReasoningSettings::from_env();
+    if !settings.is_on() {
+        return Check::skip(
+            expectation,
+            "the reasoning agent is off, so it reads no lesson store",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let scope = crate::turn::reasoning_scope(&cwd, home);
+    let store =
+        jack_core::reasoning::LessonFileStore::open(crate::turn::run_lessons_root(&cwd, home));
+    match jack_core::reasoning::LessonSet::load_seeded(&store, scope.clone()) {
+        // A store that LOADS but holds nothing is not a pass: it is the silent cold start this
+        // check exists to expose. `#640`'s batch mounted a seeded directory and still recorded no
+        // choices, and an empty set here is exactly what that looks like from inside -- the run
+        // and its "agent on, zero lessons, no effect" verdict are indistinguishable from a null
+        // result. It stays WARN rather than FAIL because a genuinely fresh install has no lessons
+        // and that is legitimate; the evidence names the scope AND the root, so a scope or mount
+        // mismatch is visible rather than inferred.
+        Ok(lessons) if lessons.lessons().is_empty() => Check::warn(
+            expectation,
+            format!(
+                "the store loads but holds no lessons for {} at {} -- a run here would read as \
+                 'the agent is on and had nothing to say'; check the seed, the arm scope, and \
+                 JACK_LESSONS_DIR",
+                scope.lesson_domain(),
+                store.root().display()
+            ),
+        ),
+        Ok(lessons) => Check::pass(
+            expectation,
+            format!(
+                "{} lesson(s) loaded for {} at {}",
+                lessons.lessons().len(),
+                scope.lesson_domain(),
+                store.root().display()
+            ),
+        ),
+        // The loader refuses a generation with no pointer rather than guessing which one is live,
+        // and this is the check that makes that refusal visible instead of a silent cold start.
+        Err(err) => Check::fail(
+            expectation,
+            format!(
+                "the lesson store failed to load for {}: {err}",
+                scope.lesson_domain()
+            ),
+        ),
+    }
+}
+
+/// Without `live-transport` there is no `crate::turn`, so neither the helpers this check reads nor
+/// the production window exist — and nothing to report.
+///
+/// `SKIP`, never `PASS`: a check that could not run has not been passed (#217). This arm exists so
+/// the unconditional registry above still compiles in the default build, which is the one `jack
+/// vitals` is meant to serve.
+#[cfg(not(feature = "live-transport"))]
+fn check_lesson_store(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::LessonStoreLoads,
+        "built without `live-transport`, so no reasoning window is armed to check",
+    )
+}
+
+/// The reasoning agent's ceilings clear the route they are measured against (#825).
+///
+/// The defect: both ceilings were fitted to a container answering in 565–600 ms, while the route
+/// Jack actually runs on answers in **seconds**. A ceiling below the route's own floor is inert by
+/// construction — every call is abandoned at the timer, the arm measures the parser fallback instead
+/// of the model, and the run reads as a null result rather than as a broken arm. On 0.2.2657 the
+/// operator lane abandoned 78 of 78 directive calls and applied none; eight lanes logged 1 107
+/// "abandoned at its 800 ms" between them.
+///
+/// The ceilings are **derived** from
+/// [`MEASURED_MAIN_ROUTE_ANSWER_MS`](jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS) now, so
+/// the shipped pair clears the route and this check's PASS is the ordinary case. What it exists to
+/// catch is an **override**: `JACK_REASONING_DIRECTIVE_MS` / `JACK_REASONING_DECISION_MS` in an
+/// operator's environment, or an old shell profile, can put the pair back below the floor — and the
+/// same silent ablation returns. The row compares the resolved pair against the measured tail and so
+/// names it.
+///
+/// It reads the settings through `from_env`, the same resolver the window uses, rather than
+/// re-implementing the parse: a second parse is how a check comes to judge a number the run is not
+/// using. `SKIP` when the agent is off, because an install not running the agent has not asked.
+fn check_ceilings_clear_route() -> Check {
+    ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::from_env())
+}
+
+/// The pure core of [`check_ceilings_clear_route`]: no environment and no process handle, so both
+/// sides of the floor are directly testable.
+fn ceilings_clear_route(settings: &jack_core::reasoning::ReasoningSettings) -> Check {
+    let expectation = Expectation::CeilingsClearRoute;
+    if !settings.is_on() {
+        return Check::skip(
+            expectation,
+            "the reasoning agent is off, so no ceiling is in play",
+        );
+    }
+    let measured = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+    let evidence = format!(
+        "directive {} ms and decision {} ms against a measured route tail of {measured} ms",
+        settings.directive_ms, settings.decision_ms,
+    );
+    // The FLOOR is the measured tail itself, not the derived default: a ceiling at the tail still
+    // abandons the slowest answer, so a pair at or below it is the same inert the issue reports.
+    // Above the tail is the shipped derivation (tail x headroom) and passes.
+    //
+    // BOTH ceilings are judged, not just the directive one: the decision call follows the directive
+    // join, so a raised directive ceiling over a floor-level decision ceiling would still abandon
+    // every decision — half a fix, and the quiet half.
+    if settings.directive_ms > measured && settings.decision_ms > measured {
+        return Check::pass(expectation, evidence);
+    }
+    Check::fail(
+        expectation,
+        format!(
+            "{evidence} -- a ceiling at or below the tail abandons the calls it should be timing, \
+             so every pick falls back to the parser"
+        ),
+    )
+}
+
+/// The dense transcript tier engages, when the switch arms it (#714).
+///
+/// The defect: `StoreRecall::dense_summary()` had no caller, so an armed tier could run a whole
+/// session inert and nothing said so. This row is what makes the tier's own counters visible while
+/// the session runs, so "is the tier engaging?" is answerable in-session instead of by inference.
+///
+/// **Pull, not push**, and deliberately so: the counters only mean anything to a caller that can
+/// read them at the moment of asking, and the raise site a layer-3 `Cause` would need lives in
+/// `dynmem`'s search path — a file a sibling split owns. The row therefore hangs off the registry,
+/// which the in-session `/vitals` already runs (`interactive.rs`), and the counters it names are the
+/// session's own live ones (`transcript_dense::live_stats`).
+///
+/// Three things this must NOT do:
+///
+/// * **Speak when the switch is off.** With `JACK_TRANSCRIPT_DENSE` unset no tier exists and the
+///   counters would be a row of zeroes describing nothing, so the row SKIPs and names the switch.
+/// * **Claim a verdict it did not measure.** A fresh `jack vitals` process has no live tier even
+///   with the switch on — the counters are per-session — so that is a SKIP ("nothing measured"),
+///   never a PASS, per #217.
+/// * **Send an operator to a working subsystem.** `backfills` is the WRITE half: when it is
+///   non-zero the embedder is demonstrably answering, so a read-side stall must not be advised as
+///   "check the embedder". Observed state picks the line, exactly as the #708 `transcript-vectors`
+///   branch above does.
+fn check_dense_tier_engaged() -> Check {
+    dense_tier_engaged(
+        jack_core::transcript_dense::dense_enabled(),
+        jack_dynmem::embed_config().is_some(),
+        jack_core::transcript_dense::live_stats(),
+    )
+}
+
+/// The pure core of [`check_dense_tier_engaged`]: no environment and no process handle, so the
+/// whole state machine — including the arms that are hard to provoke in a live process — is
+/// directly testable.
+fn dense_tier_engaged(
+    armed: bool,
+    embed_configured: bool,
+    stats: Option<jack_core::transcript_dense::DenseSnapshot>,
+) -> Check {
+    let expectation = Expectation::DenseTierEngaged;
+    if !armed {
+        return Check::skip(
+            expectation,
+            "JACK_TRANSCRIPT_DENSE is off, so no dense tier is armed",
+        );
+    }
+    let Some(stats) = stats else {
+        // No live tier. Two very different causes, and the armed-but-unbuildable one is a
+        // misconfiguration this row exists to name: with the switch on and no embedder knobs
+        // `TranscriptDense::from_env` returns `None`, so no turn will ever arm the tier however
+        // long the session runs. Reported as a FAIL, not the "not yet" SKIP, because it will not
+        // resolve on its own.
+        if !embed_configured {
+            return Check::fail(
+                expectation,
+                "JACK_TRANSCRIPT_DENSE is on, but no embedder is configured, so no tier can be \
+                 built at all",
+            );
+        }
+        // Armed and buildable, but no store has been opened in this process yet. That is the
+        // ordinary fresh-`jack vitals` case — the counters are per-session — so it is a SKIP
+        // ("nothing measured") and never a PASS (#217).
+        return Check::skip(
+            expectation,
+            "the switch is on, but no session in this process has built a tier yet, so there are \
+             no counters to read; the row speaks inside a run",
+        );
+    };
+    // The counters, in the tier's own line shape, so this row and the session-exit line are greppable
+    // with ONE pattern and cannot describe the same tier two different ways. Every MEASURED arm below
+    // carries it; only the SKIP arms omit it, because a skip has nothing measured to report.
+    let counters = dense_line(&stats);
+    if stats.hybrid_recalls > 0 {
+        return Check::pass(
+            expectation,
+            format!(
+                "{} fused ranking(s) from {} look(s), {} cache hit(s), {} refresh failure(s), \
+                 {} backfilled chunk(s); {counters}",
+                stats.hybrid_recalls, stats.looks, stats.hits, stats.failures, stats.backfills
+            ),
+        );
+    }
+
+    // Nothing fused. The tier is inert so far, and the counters say WHY — which is the whole point
+    // of surfacing them. `failures` first: refreshes that produced no vector mean the endpoint is
+    // the suspect, and that is a real breakage rather than merely "no turn has run yet".
+    if stats.failures > 0 {
+        let check = Check::fail(expectation, format!("armed and inert: {counters}"));
+        return if stats.backfills > 0 {
+            // The write half is landing vectors, so the embedder answers and only the READ half is
+            // failing. Sending the operator to re-check the embedder here would be the wrong advice.
+            check.with_fix(
+                "the embedder is answering (backfills are landing), so the read half is the \
+                 suspect: look at the refresh failures for this cue, and confirm the fused search \
+                 is the path being taken rather than a spare one",
+            )
+        } else {
+            check.with_fix(
+                "every refresh so far produced no vector: point JACK_EMBED_URL/JACK_EMBED_MODEL at \
+                 an embedder that answers, and note that `jack vitals` reports embedder-dim for the \
+                 endpoint itself",
+            )
+        };
+    }
+    if stats.looks == 0 && stats.backfills == 0 {
+        // Armed, registered, untouched: no turn has reached a cue yet. A WARN would be crying
+        // wolf on the first prompt, so this SKIPs.
+        return Check::skip(
+            expectation,
+            format!("armed but not yet exercised: {counters}"),
+        );
+    }
+    // It looked (or backfilled) and still fused nothing, with no failure to blame: the narrowest
+    // and most suspicious state — work happening, no vector reaching the ranking.
+    Check::warn(expectation, format!("no fused ranking yet: {counters}")).with_fix(
+        "the tier is active but nothing has been fused into a ranking; confirm recall is reaching \
+         the transcript store and that `hybrid_recalls` moves on a turn with a repeated cue",
+    )
+}
+
+/// The reply-language guard's drift, read from the session's live counters (#710).
+///
+/// The defect: a lane answered in Chinese for the rest of a six-hour session and only a `--debug`
+/// line ever said so. The counters have existed since #515, but an operator who does not run with
+/// the log on could not see that answers were arriving in a language they do not read.
+///
+/// The severity ladder is the guard's own outcome, not a rate threshold:
+///
+/// * a `marked` turn is a reply that was STILL wrong after its one redo, so it reached the user in
+///   the wrong language — a FAIL;
+/// * a `redo` with no `marked` is drift that was caught and corrected — a WARN, because it costs a
+///   model call and is worth knowing about even though the output was right;
+/// * otherwise there is no drift, and the counters still ride the line so "no drift" is measured
+///   rather than assumed.
+///
+/// Same raise site and same reason as [`check_dense_tier_engaged`]: a fresh `jack vitals` process
+/// has no session and SKIPs.
+fn check_language_drift() -> Check {
+    language_drift(jack_core::language_guard::live_stats())
+}
+
+/// #725: the empty-stream row — retries spent, and turns stranded by an equally empty retry.
+fn check_empty_stream() -> Check {
+    empty_stream_row(jack_core::empty_stream::live_stats())
+}
+
+/// #863: the consent row — turns a question stopped, versus turns that continued.
+fn check_forward_intent_consent() -> Check {
+    forward_intent_consent_row(jack_core::narration::live_stats())
+}
+
+/// The pure core of [`check_forward_intent_consent`]: no process handle, so every arm is testable.
+///
+/// The row reports the RATIO rather than one count, because neither number means anything alone: a
+/// session with suppressions is the fix working, while suppressions with NO continues is a
+/// classifier stuck on "stop". The reverse — continues and no suppression — is possible too (a run
+/// where every reply really did owe its next step) and is only worth a WARN, since it costs the
+/// user a message at most.
+fn forward_intent_consent_row(stats: Option<jack_core::narration::ConsentStats>) -> Check {
+    let expectation = Expectation::ForwardIntentConsent;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed an agent, so there are no counters to read; the \
+             row speaks inside a run",
+        );
+    };
+    // The counters in the module's own `--debug` line shape, so this row and the trace log are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if !stats.decided_anything() {
+        return Check::skip(
+            expectation,
+            format!("armed but no tool-free turn reached the test yet: {counters}"),
+        );
+    }
+    if stats.suppressed > 0 {
+        // A suppression is the correct answer to an ask, so this PASSES; the counters still ride
+        // the line so "the fix fired" is measured rather than assumed.
+        return Check::pass(
+            expectation,
+            format!(
+                "{} turn(s) asked the user and were left to wait: {counters}",
+                stats.suppressed
+            ),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!("every tool-free turn continued — none asked the user: {counters}"),
+    )
+}
+
+/// The pure core of [`check_empty_stream`]: no process handle, so every arm is testable.
+fn empty_stream_row(stats: Option<jack_core::empty_stream::EmptyStreamStats>) -> Check {
+    let expectation = Expectation::EmptyStream;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed an agent, so there are no counters to read; the \
+             row speaks inside a run",
+        );
+    };
+    // The counters in the module's own `--debug` line shape, so this row and the exit line are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if stats.stranded > 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "{} turn(s) ended on an empty stream — no content and no usable answer: {counters}",
+                stats.stranded
+            ),
+        );
+    }
+    if stats.retries > 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} empty stream(s) were discarded and retried, and the retry answered: {counters}",
+                stats.retries
+            ),
+        );
+    }
+    // No retry at all is a measured pass: the rung never had to fire.
+    Check::pass(
+        expectation,
+        format!("no empty stream this session: {counters}"),
+    )
+}
+
+/// The pure core of [`check_language_drift`]: no process handle, so every arm is testable.
+fn language_drift(stats: Option<jack_core::language_guard::GuardStats>) -> Check {
+    let expectation = Expectation::LanguageDrift;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no session in this process has armed the language guard, so there are no counters to \
+             read; the row speaks inside a run",
+        );
+    };
+    // The counters in the guard's own `--debug` line shape, so this row and the trace log are
+    // greppable with ONE pattern and cannot describe the same session two different ways.
+    let counters = stats.debug_line();
+    if stats.checked == 0 {
+        return Check::skip(
+            expectation,
+            format!("armed but no turn inspected yet: {counters}"),
+        );
+    }
+    if stats.marked > 0 {
+        return Check::fail(
+            expectation,
+            format!(
+                "{} reply(ies) were still in the wrong language after the one redo, so they \
+                 reached the user that way: {counters}",
+                stats.marked
+            ),
+        );
+    }
+    if stats.redos > 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} drifted reply(ies) were caught and regenerated: {counters}",
+                stats.redos
+            ),
+        );
+    }
+    // Nothing judged is not a drift: the same-script skip is the guard saying the reply WAS in the
+    // user's script, so this is a measured pass rather than an empty one.
+    if stats.judged() == 0 {
+        return Check::pass(
+            expectation,
+            format!("no drift: every inspected reply was in the user's own script; {counters}"),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!("no drift in {} judged turn(s): {counters}", stats.judged()),
+    )
+}
+
+/// The tier's counters as one `jack-transcript-dense:` line — the same prefix and field order the
+/// session-exit summary uses (#714), so one grep and one parser cover both surfaces.
+///
+/// Spelled from the snapshot's fields rather than reusing `DenseStats::summary()`, because the live
+/// handle hands out a [`jack_core::transcript_dense::DenseSnapshot`], not the stats themselves.
+fn dense_line(stats: &jack_core::transcript_dense::DenseSnapshot) -> String {
+    format!(
+        "jack-transcript-dense: looks={} hits={} refreshes={} failures={} backfills={} \
+         hybrid_recalls={} bm25_fallbacks={} embeds={}",
+        stats.looks,
+        stats.hits,
+        stats.refreshes,
+        stats.failures,
+        stats.backfills,
+        stats.hybrid_recalls,
+        stats.bm25_fallbacks,
+        stats.embeds
+    )
+}
+
+/// Every configured hook command resolves to a runnable file (#715).
+///
+/// The miss this exists for: a plugin hook whose script is not on disk exits `127`, and before
+/// #715 that was an ordinary `Failed` — a notice, which reads exactly like a guard that ran and
+/// had nothing to say. A `PreToolUse` guard that cannot run protects nothing, so the state is
+/// reported before the first tool call rather than discovered by the turn it failed to refuse.
+///
+/// It reads the SAME config a session runs ([`jack_core::hooks::session_hooks`]), reached through
+/// the same merge the launch uses, so a second resolver cannot drift from the real one. What a
+/// fresh `jack vitals` process cannot see is `--plugin-dir`: those roots are session-scoped and
+/// exist only on the launch that named them. The installed payloads it CAN see are the ones that
+/// outlive a launch, which is also where a stale script goes missing.
+fn check_hooks(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::HookCommandsResolve;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let roots = crate::plugin_install::installed_roots(&crate::plugin_install::Store::at(home));
+    hooks_resolve(
+        expectation,
+        &jack_core::hooks::session_hooks(home, &cwd, &roots),
+    )
+}
+
+/// The pure core of [`check_hooks`]: a config in, a verdict out, so every arm — including the two
+/// that are awkward to provoke in a live process — is directly testable.
+fn hooks_resolve(expectation: Expectation, config: &jack_hooks::HooksConfig) -> Check {
+    let total: usize = config
+        .0
+        .values()
+        .flatten()
+        .map(|container| container.hooks.len())
+        .sum();
+    // No hook configured is not a pass (#217): nothing was checked. A machine that runs no guards
+    // has not shown that its guards resolve.
+    if total == 0 {
+        return Check::skip(
+            expectation,
+            "no hook is configured, so there is no hook command to resolve",
+        );
+    }
+    let offending = jack_hooks::unrunnable_hooks(config);
+    if offending.is_empty() {
+        return Check::pass(
+            expectation,
+            format!("{total} configured hook command(s) resolve to a file on disk"),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "{} of {total} configured hook command(s) cannot run: {}",
+            offending.len(),
+            offending.join("; ")
+        ),
+    )
+    .with_fix(
+        "install the payload that ships the missing script, or correct the plugin-root path in \
+         the hook command",
+    )
+}
+
+/// Resolve Jack's config home (`JACK_CONFIG_DIR`, else `$HOME/.jack`) — the same rule the rest of
+/// the CLI uses, so `vitals` inspects the store the session would actually write.
+pub(crate) fn config_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
+    Some(jack_config::resolve_config_home(
+        config_dir.as_deref(),
+        Path::new(&home),
+    ))
+}
+
+/// The vector width already present in the transcript store, if any chunk carries a vector.
+fn store_width(config_home: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(config_home.join("dynmem").join("chunks.jsonl")).ok()?;
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter_map(|chunk| chunk.get("vec").and_then(Value::as_array).map(Vec::len))
+        .find(|width| *width > 0)
+}
+
+/// Count the store's rows as the **loader** sees them: `(chunks, chunks carrying a vector)`.
+///
+/// Last-wins by `id`, mirroring [`jack_dynmem::open_vector_store`]. That is not a detail: the write
+/// path a backfill uses (`set_vector`) does not rewrite a row in place, it **appends a superseding
+/// line** and lets the loader's dedupe collapse the two. A raw line tally would therefore count one
+/// backfilled chunk as two chunks with one vector — reporting WARN for a store that is now fully
+/// dense, and never PASS. Counting the way the loader counts is what makes this check's verdict mean
+/// what recall actually does.
+///
+/// A line with no readable `id` cannot be deduped against anything, so it counts as its own row.
+fn count_chunks(contents: &str) -> (usize, usize) {
+    // id -> does it carry a vector. Insertion order is irrelevant to the counts, so a map is enough.
+    let mut rows: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut anonymous: Vec<bool> = Vec::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let carries = chunk
+            .get("vec")
+            .and_then(Value::as_array)
+            .is_some_and(|vec| !vec.is_empty());
+        match chunk.get("id").and_then(Value::as_str) {
+            Some(id) => {
+                rows.insert(id.to_string(), carries);
+            }
+            None => anonymous.push(carries),
+        }
+    }
+    let with_vectors = rows.values().filter(|carries| **carries).count()
+        + anonymous.iter().filter(|carries| **carries).count();
+    (rows.len() + anonymous.len(), with_vectors)
+}
+
+/// The `dev`+`ino` identity of a file, for staleness comparison. `None` when the metadata cannot be
+/// read.
+fn identity_of(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Whether a URL's host is the local machine (loopback).
+fn is_loopback(url: &str) -> bool {
+    match parse_url(url) {
+        Ok(parsed) => {
+            let host = parsed.host.to_ascii_lowercase();
+            host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        }
+        Err(_) => false,
+    }
+}
+
+/// The first line of a body, trimmed — enough of an error page to name the cause.
+fn first_line(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// A parsed `http://host[:port]/path[?query]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    /// The request target, never empty.
+    path: String,
+    host_header: String,
+}
+
+/// Parse an `http://` URL. `https://` is refused explicitly rather than half-supported — the same
+/// choice `jack-sage`'s client makes, and for the same reason: a silent downgrade would report a
+/// healthy stack while reaching nothing.
+fn parse_url(url: &str) -> Result<ParsedUrl, String> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        if url.starts_with("https://") {
+            return Err(format!("https is not supported by this probe: {url}"));
+        }
+        return Err(format!("not an http url: {url}"));
+    };
+    let (authority, target) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("no host in url: {url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|e| format!("bad port in url {url}: {e}"))?;
+            (host.to_string(), port)
+        }
+        _ => (authority.to_string(), 80),
+    };
+    if host.is_empty() {
+        return Err(format!("no host in url: {url}"));
+    }
+    let host_header = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ParsedUrl {
+        host,
+        port,
+        path: if target.is_empty() {
+            "/".to_string()
+        } else {
+            target.to_string()
+        },
+        host_header,
+    })
+}
+
+/// One HTTP status code and body.
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Perform one blocking HTTP/1.1 round-trip over `std::net`.
+///
+/// Deliberately minimal and dependency-free: this must work in the default build, where
+/// `jack-dynmem`'s embedding client and `jack-sage`'s HTTP client are not reachable. Handles
+/// `Content-Length` and chunked bodies, because the observed node uses both.
+fn http_call(
+    url: &str,
+    method: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HttpResponse, String> {
+    let parsed = parse_url(url)?;
+    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .map_err(|e| format!("connect {}:{}: {e}", parsed.host, parsed.port))?;
+    stream
+        .set_read_timeout(Some(PROBE_TIMEOUT))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(PROBE_TIMEOUT))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        parsed.path, parsed.host_header
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write request: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    parse_response(&raw)
+}
+
+/// Split a raw HTTP response into its status code and decoded body.
+///
+/// #857: the head terminator is OPTIONAL. A node that answers with a status line and a refusal body
+/// and then closes unterminated still answered — those bytes are a report, and dropping them turned
+/// the node's own `403 …` into the reason-free `response has no header terminator`, which is exactly
+/// the client error the rerank save and this probe were both printing. An unterminated head has no
+/// body; a first line that is not a status line stays a named error.
+fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let (head, body) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(split) => (&raw[..split], raw[split + 4..].to_vec()),
+        None => (raw, Vec::new()),
+    };
+    let head = String::from_utf8_lossy(head);
+    let mut body = body;
+
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("no status line in response: {head}"))?;
+
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if chunked {
+        body = decode_chunked(&body);
+    }
+    Ok(HttpResponse { status, body })
+}
+
+/// Decode a `Transfer-Encoding: chunked` body. A malformed stream yields what was decoded so far —
+/// a probe must report the breakage, not fail to report it.
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(newline) = rest.windows(2).position(|w| w == b"\r\n") {
+        let Ok(size_text) = std::str::from_utf8(&rest[..newline]) else {
+            break;
+        };
+        let size_text = size_text.split(';').next().unwrap_or_default().trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let start = newline + 2;
+        let end = start.saturating_add(size);
+        if end > rest.len() {
+            out.extend_from_slice(&rest[start..]);
+            break;
+        }
+        out.extend_from_slice(&rest[start..end]);
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_pass(expectation: Expectation, evidence: impl Into<String>) -> Check {
+        Check::pass(expectation, evidence)
+    }
+
+    fn check_fail(expectation: Expectation, evidence: impl Into<String>) -> Check {
+        Check::fail(expectation, evidence)
+    }
+
+    fn check_skip(expectation: Expectation, why: impl Into<String>) -> Check {
+        Check::skip(expectation, why)
+    }
+
+    /// #864: with the local judge switched off this check must not probe. Probing loads the model
+    /// to answer, so on a GPU-less host it is a CPU load the operator has already declined.
+    ///
+    /// The proof it did not probe is that it returns BEFORE resolving a config home: the arm is
+    /// driven with `None` and still SKIPs with this reason, where the unswitched arm with the same
+    /// `None` skips about the missing home. SKIP in both cases, never PASS — nothing was measured.
+    #[test]
+    fn the_managed_judge_is_not_probed_when_the_local_judge_is_off() {
+        // The variable is process-wide, so arms that touch it serialise here.
+        static ENV_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _slot = ENV_SLOT.lock().unwrap_or_else(|poison| poison.into_inner());
+
+        std::env::set_var(crate::sage::GATE_LOCAL_JUDGE_ENV, "off");
+        let off = check_managed_judge(None);
+        std::env::remove_var(crate::sage::GATE_LOCAL_JUDGE_ENV);
+        let on = check_managed_judge(None);
+
+        // Off: a SKIP that says why, and says nothing was loaded.
+        assert_eq!(off.level, Level::Skip, "{}", off.evidence);
+        assert_eq!(off.expectation, Expectation::ManagedJudgeAnswers);
+        assert!(
+            off.evidence.contains("JACK_GATE_LOCAL_JUDGE=off"),
+            "{}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains("nothing was loaded"),
+            "{}",
+            off.evidence
+        );
+
+        // The control: switched back on, the same call gets past the switch and as far as the
+        // config home, so the arm above really short-circuited rather than both being SKIPs.
+        assert!(on.evidence.contains("no config home"), "{}", on.evidence);
+        assert!(
+            !on.evidence.contains("JACK_GATE_LOCAL_JUDGE"),
+            "{}",
+            on.evidence
+        );
+    }
+
+    #[test]
+    fn parse_url_reads_host_port_and_target() {
+        let parsed = parse_url("http://127.0.0.1:8791/v1/judge").expect("parse");
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8791);
+        assert_eq!(parsed.path, "/v1/judge");
+        // The default port is applied and dropped from the Host header.
+        let parsed = parse_url("http://node/v1/embed").expect("parse");
+        assert_eq!(parsed.port, 80);
+        assert_eq!(parsed.path, "/v1/embed");
+        assert_eq!(parsed.host_header, "node");
+    }
+
+    #[test]
+    fn parse_url_refuses_https_rather_than_downgrading() {
+        let err = parse_url("https://example.invalid/v1/embed").expect_err("must refuse");
+        assert!(err.contains("https"), "{err}");
+        assert!(parse_url("ftp://x/y").is_err());
+    }
+
+    #[test]
+    fn is_loopback_covers_the_observed_spellings() {
+        assert!(is_loopback("http://127.0.0.1:8791"));
+        assert!(is_loopback("http://localhost:8791"));
+        // A documentation-range address (RFC 5737 TEST-NET-3): non-loopback, and not an
+        // internal-class value — the publish gate reds on those, and it is right to.
+        assert!(!is_loopback("http://203.0.113.10:8791"));
+        assert!(!is_loopback("not a url"));
+    }
+
+    /// Off the sqlite backend there is no index to be fresh, and saying so beats a silent pass.
+    #[test]
+    fn the_index_row_skips_on_the_jsonl_backend() {
+        let check = index_fresh(false, None);
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("JACK_DYNMEM_STORE"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// The switch on with no index is the state that reads as "recall is fine, just thinner" — it
+    /// has to FAIL and name the fallback, not skip.
+    #[test]
+    fn the_switch_on_with_no_index_fails_and_names_the_fallback() {
+        let home = std::env::temp_dir().join(format!("jack-861-noindex-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("dynmem")).unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("chunks.jsonl"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// An index that exists but is SHORT of the store is behind it — the case a reindex answers.
+    #[test]
+    fn an_index_behind_the_store_fails_and_points_at_reindex() {
+        let home = std::env::temp_dir().join(format!("jack-861-behind-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            concat!(
+                r#"{"id":"a","text":"one","vec":[]}"#,
+                "\n",
+                r#"{"id":"b","text":"two","vec":[]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        match jack_dynmem::sqlite::open(&dir) {
+            jack_dynmem::sqlite::Open::Ok(db) => {
+                db.insert(&jack_dynmem::sqlite::Row {
+                    id: "a".to_string(),
+                    session_id: None,
+                    producer: None,
+                    model: None,
+                    created_at: 0,
+                    meta: None,
+                    text: "one".to_string(),
+                    vec: Vec::new(),
+                    vec_dim: None,
+                })
+                .unwrap();
+            }
+            jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
+        }
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.evidence.contains("behind"), "{}", check.evidence);
+        assert!(
+            Expectation::IndexFresh.fix().unwrap().contains("reindex"),
+            "the fix line is what an operator acts on"
+        );
+    }
+
+    /// An empty index with the switch on cannot see the transcripts either.
+    #[test]
+    fn an_empty_index_on_the_switch_fails() {
+        let home = std::env::temp_dir().join(format!("jack-861-empty-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chunks.jsonl"), "").unwrap();
+        assert!(matches!(
+            jack_dynmem::sqlite::open(&dir),
+            jack_dynmem::sqlite::Open::Ok(_)
+        ));
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.evidence.contains("empty"), "{}", check.evidence);
+    }
+
+    #[test]
+    fn count_chunks_separates_vectorless_chunks() {
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n",
+            r#"{"id":"b","text":"two","vec":[]}"#,
+            "\n",
+            "corrupt line\n",
+            r#"{"id":"c","text":"three","vec":[0.3]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(contents), (3, 2));
+        assert_eq!(count_chunks(""), (0, 0));
+    }
+
+    #[test]
+    fn a_store_with_no_vectors_is_what_the_check_fails_on() {
+        // The Oct 18 shape: chunks present, none carrying a vector.
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"id":"b","text":"two","vec":[]}"#,
+            "\n"
+        );
+        let (total, with_vectors) = count_chunks(contents);
+        assert_eq!((total, with_vectors), (2, 0));
+    }
+
+    #[test]
+    fn a_superseded_row_counts_once_the_way_the_loader_reads_it() {
+        // The shape a BACKFILL leaves behind (#708 layer 4): `set_vector` appends a superseding line
+        // rather than rewriting the row. Counting raw lines would report (2, 1) — a store that is
+        // fully dense read as still half-sparse — so the check could never flip to PASS after the
+        // repair that made it dense. The loader dedupes by id, last-wins, so this must count (1, 1).
+        let contents = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(contents), (1, 1));
+
+        // Last-wins in the other direction too: a newer sparse line supersedes a dense one.
+        let reverted = concat!(
+            r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+            "\n",
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(reverted), (1, 0));
+
+        // A line with no id cannot be deduped against anything, so it stays its own row.
+        let anonymous = concat!(
+            r#"{"id":"a","text":"one","vec":[]}"#,
+            "\n",
+            r#"{"text":"no id","vec":[0.4]}"#,
+            "\n"
+        );
+        assert_eq!(count_chunks(anonymous), (2, 1));
+    }
+
+    #[test]
+    fn decode_chunked_reassembles_and_stops_at_the_terminator() {
+        // Two chunks ("4" -> `{"a"`, "1" -> `:`) then the zero-length terminator. The earlier
+        // literal carried a stray `2\r\n` header just before the terminator, so the decoder
+        // correctly read two more bytes (`0\r`) into the body: CI caught it as
+        // left [.., 58, 48, 13] vs right [.., 58]. The test was wrong, not the decoder.
+        let raw = b"4\r\n{\"a\"\r\n1\r\n:\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw), b"{\"a\":".to_vec());
+    }
+
+    #[test]
+    fn decode_chunked_keeps_the_extension_and_the_truncated_stream_honest() {
+        // `;name=value` after the size is an extension, not hex.
+        assert_eq!(
+            decode_chunked(b"5;x=y\r\nhello\r\n0\r\n\r\n"),
+            b"hello".to_vec()
+        );
+        // A stream that stops before its terminator yields what was decoded: a probe reports the
+        // breakage rather than failing to report it.
+        assert_eq!(decode_chunked(b"4\r\n{\"a\"\r\n"), b"{\"a\"".to_vec());
+        // A non-hex size ends decoding instead of looping.
+        assert_eq!(decode_chunked(b"zz\r\nabc\r\n"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn exit_code_is_non_zero_only_on_fail() {
+        let pass = Check::pass(Expectation::NodeReachable, "ok");
+        let warn = Check::warn(Expectation::JudgeOffHost, "loopback");
+        let skip = Check::skip(Expectation::EmbedderAnswers, "unset");
+        assert_eq!(exit_code(&[pass.clone(), warn, skip]), 0);
+        let fail = Check::fail(Expectation::NodeReachable, "down");
+        assert_eq!(exit_code(&[pass, fail]), 1);
+    }
+
+    /// The startup pass is exactly ONE line, and a WARN/FAIL names the broken piece (#708 layer 2).
+    #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn the_startup_line_names_the_broken_piece_or_says_it_passed() {
+        let fail = Check::fail(
+            Expectation::TranscriptVectors,
+            "3 chunk(s), none carrying a vector",
+        );
+        let warn = Check::warn(Expectation::BinaryNotReplaced, "the binary was replaced");
+        let pass = Check::pass(Expectation::BinaryNotReplaced, "jack 0.2.0");
+        let skip = Check::skip(Expectation::TranscriptVectors, "no embedder configured");
+
+        // A FAIL is named, with the registry id an operator can grep and the evidence that makes it
+        // a fact rather than a claim — a startup check that failed SILENTLY is the #708 miss.
+        let line = startup_line(&[fail, pass.clone()]).expect("a FAIL must produce a line");
+        assert!(line.starts_with("vitals: transcript-vectors: "), "{line}");
+        assert!(line.contains("none carrying a vector"), "{line}");
+
+        // A WARN is named too, but a PASS never outranks it.
+        let line = startup_line(&[pass.clone(), warn]).expect("a WARN must produce a line");
+        assert!(line.starts_with("vitals: binary-not-replaced: "), "{line}");
+
+        // Everything holds, and the pass says so once — quietly.
+        let line = startup_line(&[pass]).expect("a clean pass says so");
+        assert_eq!(line, "vitals: 1 local check(s) pass");
+
+        // Nothing ran at all (every subsystem unconfigured): no line, because "0 checks pass" would
+        // be the #217 false assurance in its purest form.
+        assert_eq!(startup_line(&[skip]), None);
+        assert_eq!(startup_line(&[]), None);
+    }
+
+    /// A cause warns ONCE per process, never once per event (#708 layer 3).
+    #[test]
+    fn a_cause_warns_exactly_once_per_process() {
+        reset_watch();
+        let first = warn_once(Cause::RecallDegraded, "recall_mode=keyword_only")
+            .expect("the first sighting warns");
+        assert!(first.starts_with("vitals: recall-path: "), "{first}");
+        assert!(first.contains("recall_mode=keyword_only"), "{first}");
+        // The second and third sightings of the SAME cause are silent: `recall` runs every turn and
+        // a per-event line would be one row per turn.
+        assert_eq!(warn_once(Cause::RecallDegraded, "again"), None);
+        assert_eq!(warn_once(Cause::RecallDegraded, "and again"), None);
+
+        // A DIFFERENT cause is still its own first sighting — the latch is per cause, not global.
+        // `EmbedderError` rather than a layer-3-gated variant, so this test holds in the DEFAULT
+        // build: `JudgeTimeout` has no constructor outside `live-transport`, and gating a whole
+        // assertion out of the default build would leave the per-cause rule unproven there.
+        let other = warn_once(
+            Cause::EmbedderError,
+            "embedding step failed: connect refused",
+        )
+        .expect("a second cause warns independently");
+        assert!(other.starts_with("vitals: embedder-dim: "), "{other}");
+        assert_eq!(warn_once(Cause::EmbedderError, "again"), None);
+        reset_watch();
+    }
+
+    /// Every cause reports under a real registry row, so a warning always names a check that
+    /// `jack vitals` can run (#708: layer 3 does not invent its own vocabulary).
+    #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn every_cause_reports_under_a_registry_expectation() {
+        for cause in [
+            Cause::RecallDegraded,
+            Cause::EmbedderError,
+            Cause::NodeRestart,
+            Cause::JudgeTimeout,
+        ] {
+            let id = cause.id();
+            assert!(
+                [
+                    Expectation::NodeReachable.id(),
+                    Expectation::EmbedderAnswers.id(),
+                    Expectation::RecallNotDegraded.id(),
+                    Expectation::TranscriptVectors.id(),
+                    Expectation::JudgeOffHost.id(),
+                    Expectation::BinaryNotReplaced.id(),
+                ]
+                .contains(&id),
+                "{cause:?} reports under {id}, which no registry row declares"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_break_url_parsing() {
+        let parsed = parse_url("http://127.0.0.1:9501/v1/embeddings").expect("parse");
+        assert_eq!(parsed.path, "/v1/embeddings");
+        let parsed = parse_url("http://127.0.0.1:9501").expect("parse");
+        assert_eq!(parsed.path, "/");
+    }
+
+    // ---- #714: the dense tier's engagement row ----------------------------------------------
+    //
+    // The row's whole job is to tell three states apart that all look like "no vectors" from the
+    // outside: the switch is off, the switch is on but nothing can be built, and the tier exists
+    // and is inert. Each arm below is one of them, because a check that collapsed them would
+    // report the same thing for a switched-off install and a broken one.
+
+    /// A snapshot with the read side inert — the shape an armed tier has before it fuses anything.
+    fn inert_stats(backfills: u64) -> jack_core::transcript_dense::DenseSnapshot {
+        jack_core::transcript_dense::DenseSnapshot {
+            looks: 4,
+            hits: 1,
+            refreshes: 4,
+            failures: 0,
+            backfills,
+            hybrid_recalls: 0,
+            bm25_fallbacks: 4,
+            embeds: backfills,
+        }
+    }
+
+    /// Switch off ⇒ SKIP, and the reason names the switch rather than implying a fault.
+    #[test]
+    fn the_dense_row_skips_with_the_switch_off_even_if_a_tier_is_live() {
+        let check = dense_tier_engaged(false, true, Some(inert_stats(0)));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("JACK_TRANSCRIPT_DENSE"),
+            "{}",
+            check.evidence
+        );
+        // The counters are NOT repeated: with the switch off they describe a tier the operator
+        // never armed, so a row of zeroes here would read as a measured fault.
+        assert!(
+            !check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Switch on, embedder unset ⇒ FAIL: no tier can EVER be built, so the switch alone is a
+    /// half-configured state that will not resolve however long the session runs.
+    #[test]
+    fn armed_with_no_embedder_fails_because_no_tier_can_be_built() {
+        let check = dense_tier_engaged(true, false, None);
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("no embedder is configured"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Switch on, embedder set, no live tier yet (a fresh `jack vitals`) ⇒ SKIP, never PASS: the
+    /// counters are per-session, so a fresh process has measured nothing (#217).
+    #[test]
+    fn armed_and_buildable_but_unmeasured_skips_rather_than_passing() {
+        let check = dense_tier_engaged(true, true, None);
+        assert_eq!(check.level, Level::Skip);
+        assert!(check.evidence.contains("no session"), "{}", check.evidence);
+    }
+
+    /// A fused ranking ⇒ PASS, and the evidence carries the counters behind that verdict.
+    #[test]
+    fn a_fused_ranking_passes_and_names_the_counters() {
+        let mut stats = inert_stats(0);
+        stats.hybrid_recalls = 3;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Pass);
+        assert!(
+            check.evidence.contains("3 fused ranking"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Registered but untouched ⇒ SKIP, so the first prompt is not warned at.
+    #[test]
+    fn an_armed_tier_with_no_work_yet_skips() {
+        let stats = jack_core::transcript_dense::DenseSnapshot::default();
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("not yet exercised"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Refresh failures with NO backfills ⇒ FAIL, and the fix points at the embedder, because no
+    /// write has landed either so the endpoint really is the suspect.
+    #[test]
+    fn refresh_failures_without_backfills_fail_and_blame_the_embedder() {
+        let mut stats = inert_stats(0);
+        stats.failures = 4;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Fail);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("JACK_EMBED_URL"), "{fix}");
+    }
+
+    /// The #708 rule in its #714 form: with the write half landing vectors the embedder is
+    /// demonstrably working, so the fix must NOT send the operator back to it.
+    #[test]
+    fn refresh_failures_with_backfills_point_at_the_read_half_not_the_embedder() {
+        let mut stats = inert_stats(12);
+        stats.failures = 2;
+        let check = dense_tier_engaged(true, true, Some(stats));
+        assert_eq!(check.level, Level::Fail);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("read half is the suspect"), "{fix}");
+        assert!(!fix.contains("JACK_EMBED_URL"), "wrong advice: {fix}");
+    }
+
+    /// Active with nothing fused and no failure ⇒ WARN with the counters, the narrowest signal.
+    #[test]
+    fn looking_without_fusing_warns_and_shows_the_counters() {
+        let check = dense_tier_engaged(true, true, Some(inert_stats(0)));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("jack-transcript-dense:"),
+            "{}",
+            check.evidence
+        );
+        for field in [
+            "looks=",
+            "hybrid_recalls=0",
+            "bm25_fallbacks=",
+            "backfills=",
+        ] {
+            assert!(
+                check.evidence.contains(field),
+                "{field} missing: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// Every arm names the same registry row, so a layer-3-style reader never has to map ids.
+    #[test]
+    fn every_arm_reports_under_the_dense_expectation() {
+        for armed in [false, true] {
+            for embed in [false, true] {
+                for stats in [None, Some(inert_stats(0))] {
+                    let check = dense_tier_engaged(armed, embed, stats);
+                    assert_eq!(check.expectation, Expectation::DenseTierEngaged);
+                }
+            }
+        }
+    }
+
+    /// A guard tally with `checked` results and the given outcomes, so each arm is one literal.
+    fn drift(checked: u32, redos: u32, marked: u32) -> jack_core::language_guard::GuardStats {
+        jack_core::language_guard::GuardStats {
+            checked,
+            mismatches: redos + marked,
+            redos,
+            marked,
+            ..jack_core::language_guard::GuardStats::default()
+        }
+    }
+
+    /// No session ⇒ SKIP, naming the reason rather than a healthy-looking zero (#710).
+    ///
+    /// This is the fresh-`jack vitals` case and the one that matters most: a process with no
+    /// session must not claim "no drift", because nothing was ever inspected.
+    #[test]
+    fn the_language_row_skips_with_no_session_registering_counters() {
+        let check = language_drift(None);
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::LanguageDrift);
+        assert!(check.evidence.contains("no session"), "{}", check.evidence);
+    }
+
+    /// Armed but nothing inspected is also a SKIP, not a pass — and the counters still ride the
+    /// line so the zero is visible.
+    #[test]
+    fn the_language_row_skips_when_the_guard_has_inspected_nothing_yet() {
+        let check = language_drift(Some(drift(0, 0, 0)));
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check.evidence.contains("no turn inspected"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("language-guard:"),
+            "the counters ride the SKIP: {}",
+            check.evidence
+        );
+    }
+
+    /// A corrected drift is a WARN: the answer was right, but it cost a model call.
+    #[test]
+    fn a_caught_and_regenerated_drift_warns() {
+        let check = language_drift(Some(drift(4, 1, 0)));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("caught and regenerated"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("redos=1"),
+            "the counters are the evidence: {}",
+            check.evidence
+        );
+    }
+
+    /// A reply still wrong after its one redo reached the user that way ⇒ FAIL.
+    #[test]
+    fn a_reply_still_foreign_after_the_redo_fails() {
+        let check = language_drift(Some(drift(6, 1, 1)));
+        assert_eq!(check.level, Level::Fail);
+        assert!(
+            check.evidence.contains("still in the wrong language"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A config with one `PreToolUse`/`Bash` command hook, whose `probe_paths` the test sets by hand
+    /// so the check is exercised without a plugin root on disk.
+    fn config_with_one_guard(probe: Option<std::path::PathBuf>) -> jack_hooks::HooksConfig {
+        let hook = jack_hooks::Hook {
+            kind: "command".to_string(),
+            command: Some("bash /plugins/x/hooks/deny.sh".to_string()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: None,
+            probe_paths: probe.into_iter().collect(),
+        };
+        jack_hooks::HooksConfig(std::collections::BTreeMap::from([(
+            jack_hooks::PRE_TOOL_USE.to_string(),
+            vec![jack_hooks::HookMatcher {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![hook],
+            }],
+        )]))
+    }
+
+    /// No hook configured is NOT a pass (#217): nothing was checked, so it SKIPs and says so.
+    #[test]
+    fn a_config_with_no_hooks_skips_rather_than_passing() {
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &jack_hooks::HooksConfig::default(),
+        );
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// The healthy arm: a probe path that exists passes and reports how many were checked.
+    #[test]
+    fn a_hook_whose_script_exists_passes() {
+        let script = std::env::temp_dir().join(format!("jack-715-vitals-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\n").expect("write probe script");
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &config_with_one_guard(Some(script.clone())),
+        );
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("1 configured"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// The failure outranks the warning in the same tally: a marked turn is the worse outcome and
+    /// must not be reported as a mere warn because a redo also happened.
+    #[test]
+    fn a_marked_turn_outranks_a_successful_redo() {
+        assert_eq!(language_drift(Some(drift(9, 3, 1))).level, Level::Fail);
+    }
+
+    /// No drift at all is a measured PASS — every inspected turn was in the user's own script, and
+    /// the counters are shown so the claim is not bare.
+    #[test]
+    fn a_clean_session_passes_and_shows_the_counters() {
+        let check = language_drift(Some(drift(5, 0, 0)));
+        assert_eq!(check.level, Level::Pass);
+        assert!(check.evidence.contains("no drift"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("checked=5"),
+            "the denominator rides the PASS: {}",
+            check.evidence
+        );
+    }
+
+    /// Every arm names the same registry row.
+    #[test]
+    fn every_language_drift_arm_reports_under_its_expectation() {
+        for stats in [
+            None,
+            Some(drift(0, 0, 0)),
+            Some(drift(4, 1, 0)),
+            Some(drift(6, 1, 1)),
+        ] {
+            assert_eq!(
+                language_drift(stats).expectation,
+                Expectation::LanguageDrift
+            );
+        }
+    }
+
+    /// The defect row: a guard whose script is gone WARNs, names the missing path, and carries the
+    /// fix — never a silent pass, which is the whole of #715.
+    #[test]
+    fn a_hook_whose_script_is_missing_warns_and_names_the_path() {
+        let missing = std::env::temp_dir().join("jack-715-definitely-not-here/hooks/deny.sh");
+        let check = hooks_resolve(
+            Expectation::HookCommandsResolve,
+            &config_with_one_guard(Some(missing)),
+        );
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("deny.sh"),
+            "the missing path must be named: {}",
+            check.evidence
+        );
+        assert!(
+            check.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+    }
+
+    // ---- #607: the held backlog ------------------------------------------------------------
+
+    /// The node's `voter` block is the only source, and an ABSENT block must not read as "drained".
+    ///
+    /// This is the exact trap `sage_node::parse_voter_block` records: a node that reports no voter
+    /// says nothing about it, so a zero-read would be a fabricated PASS. #607 is the cost of that
+    /// silence — 609 rows, a fortnight, no surface saying a number.
+    #[test]
+    fn an_absent_voter_block_is_unread_not_drained() {
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"status": "ready"})),
+            None
+        );
+        // A block with no `pending_proposed` is equally unread: the count is the measurement.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"voter": {"running": true, "checked": true}})),
+            None
+        );
+        // The full shape parses.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({
+                "voter": {"pending_proposed": 609, "oldest_proposed_age_seconds": 1_242_150.0},
+            })),
+            Some(HeldBacklog {
+                pending: 609,
+                oldest_age_secs: 1_242_150.0,
+            })
+        );
+        // A backlog with no age still reports the COUNT, so the row speaks and only the age-based
+        // WARN is withheld.
+        assert_eq!(
+            parse_held_backlog(&serde_json::json!({"voter": {"pending_proposed": 3}})),
+            Some(HeldBacklog {
+                pending: 3,
+                oldest_age_secs: 0.0,
+            })
+        );
+    }
+
+    /// The ages an operator reads, in the `3d 4h` shape — the 14.4-day figure in #607's own title
+    /// renders as `14d 9h`, so the number in the report is the number in the issue.
+    #[test]
+    fn an_age_is_reported_in_days_and_hours() {
+        assert_eq!(humanise_age(0.0), "0h");
+        assert_eq!(humanise_age(59.0), "0h");
+        assert_eq!(humanise_age(3_600.0), "1h");
+        assert_eq!(humanise_age(45.0 * 3_600.0), "1d 21h");
+        assert_eq!(humanise_age(86_400.0), "1d 0h");
+        assert_eq!(humanise_age(1_242_150.0), "14d 9h");
+        // A non-finite age is not a number to print; it must not poison the line.
+        assert_eq!(humanise_age(f64::NAN), "0h");
+        assert_eq!(humanise_age(-5.0), "0h");
+    }
+
+    /// The four outcomes of the row, asserted on the LEVEL: this is the surface #607 was missing.
+    ///
+    /// A drained queue passes; a young queue passes and still states its size (a number is the point);
+    /// a queue past the expectation WARNs; and anything unreadable SKIPs — never passes, because a
+    /// backlog that could not be read has not been shown to be drained (#217).
+    #[test]
+    fn the_held_backlog_row_reports_size_and_age_and_never_passes_unread() {
+        let drained = held_backlog_row(Ok(HeldBacklog {
+            pending: 0,
+            oldest_age_secs: 0.0,
+        }));
+        assert_eq!(drained.expectation, Expectation::HeldBacklog);
+        assert_eq!(drained.level, Level::Pass, "{}", drained.evidence);
+
+        let young = held_backlog_row(Ok(HeldBacklog {
+            pending: 4,
+            oldest_age_secs: 3_600.0,
+        }));
+        assert_eq!(young.level, Level::Pass, "{}", young.evidence);
+        assert!(
+            young.evidence.contains("4 memories") && young.evidence.contains("1h"),
+            "a PASS must still state the size and age: {}",
+            young.evidence
+        );
+
+        // #607 itself: 609 rows, 14.4 days. It must WARN, name both numbers, and say why it matters.
+        let stale = held_backlog_row(Ok(HeldBacklog {
+            pending: 609,
+            oldest_age_secs: 1_242_150.0,
+        }));
+        assert_eq!(stale.level, Level::Warn, "{}", stale.evidence);
+        assert!(
+            stale.evidence.contains("609 memories") && stale.evidence.contains("14d 9h"),
+            "the WARN must name the size and the age: {}",
+            stale.evidence
+        );
+        assert!(
+            stale.evidence.contains("never re-judges"),
+            "the WARN must say why it will not clear itself: {}",
+            stale.evidence
+        );
+        assert!(
+            stale.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+
+        // Unread is a SKIP with its reason, never a PASS.
+        let unread = held_backlog_row(Err("the node reported no voter block".to_string()));
+        assert_eq!(unread.level, Level::Skip, "{}", unread.evidence);
+        assert!(
+            unread.evidence.contains("no voter block"),
+            "the SKIP must say what could not be read: {}",
+            unread.evidence
+        );
+    }
+
+    /// The expectation's fix line points at the ONLY thing that drains the queue: a person deciding.
+    #[test]
+    fn the_held_backlog_fix_names_the_operator_decision() {
+        let fix = Expectation::HeldBacklog.fix().expect("a fix line");
+        assert!(
+            fix.contains("review-queue") && fix.contains("accept"),
+            "the fix must name the command that drains it: {fix}"
+        );
+    }
+
+    // ---- #831: the verdict's source and its rate --------------------------------------------
+
+    /// The counters are read off the rows' own `status`, so an unknown status is counted apart
+    /// rather than dropped — a window whose rows all failed to parse must not look empty.
+    #[test]
+    fn a_rate_is_counted_from_the_rows_own_status() {
+        let body = serde_json::json!({
+            "memories": [
+                {"status": "committed"},
+                {"status": "committed"},
+                {"status": "proposed"},
+                {"status": "deprecated"},
+                {"status": "challenged"},
+            ],
+        });
+        assert_eq!(
+            parse_gate_rate(&body, Some(60.0)),
+            Some(GateRate {
+                accepted: 2,
+                held: 1,
+                rejected: 1,
+                other: 1,
+                oldest_held_age_secs: Some(60.0),
+            })
+        );
+        // A body with no `memories` array says nothing, so it is not an empty window.
+        assert_eq!(
+            parse_gate_rate(&serde_json::json!({"status": "ready"}), None),
+            None
+        );
+    }
+
+    /// Non-vacuity for the rate row (#831). **The WARN arm is the fixture flipped**: the field's
+    /// own shape (5 accepted against 23 held, a 32-day-old backlog) WARNs, and the mirror of the
+    /// same window with the two sides swapped does not. So the row is not a constant that happens
+    /// to print the text the test greps for.
+    #[test]
+    fn the_rate_row_warns_only_when_held_outnumbers_accepted() {
+        let held_heavy = gate_rate_row(Ok(GateRate {
+            accepted: 5,
+            held: 23,
+            rejected: 22,
+            oldest_held_age_secs: Some(2_784_112.8),
+            ..GateRate::default()
+        }));
+        assert_eq!(held_heavy.expectation, Expectation::GateVerdictRate);
+        assert_eq!(held_heavy.level, Level::Warn, "{}", held_heavy.evidence);
+        assert!(
+            held_heavy.evidence.contains("5 accepted") && held_heavy.evidence.contains("23 held"),
+            "a WARN must state BOTH counts, or the reading is not actionable: {}",
+            held_heavy.evidence
+        );
+        assert!(
+            held_heavy.evidence.contains("32d"),
+            "a WARN must carry the oldest held row's age: {}",
+            held_heavy.evidence
+        );
+        assert!(
+            held_heavy.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+
+        // The mirror: the same 50-write window with the sides swapped, and no age. It passes, so
+        // the WARN above is the ratio and not the mere presence of a held row.
+        let accepted_heavy = gate_rate_row(Ok(GateRate {
+            accepted: 23,
+            held: 5,
+            rejected: 22,
+            oldest_held_age_secs: None,
+            ..GateRate::default()
+        }));
+        assert_eq!(
+            accepted_heavy.level,
+            Level::Pass,
+            "{}",
+            accepted_heavy.evidence
+        );
+        assert!(
+            !accepted_heavy.evidence.contains("oldest"),
+            "with no age the line must simply omit it: {}",
+            accepted_heavy.evidence
+        );
+
+        // An empty window and an unread one are SKIPs, never PASSes.
+        assert_eq!(gate_rate_row(Ok(GateRate::default())).level, Level::Skip);
+        let unread = gate_rate_row(Err("the store answered 403".to_string()));
+        assert_eq!(unread.level, Level::Skip, "{}", unread.evidence);
+        assert!(unread.evidence.contains("403"), "{}", unread.evidence);
+    }
+
+    /// Non-vacuity for the source row: the arm it exists to catch is the local judge deciding
+    /// ALONE, and every other arm is distinguished from it. WARN, not FAIL, because a hold is
+    /// recoverable — the fix is the mistuned local judge, not a broken gate.
+    #[test]
+    fn a_local_judge_deciding_alone_is_the_warned_source() {
+        let read = |gate_on, local: &str, model: &str, problem: Option<&str>| VerdictSourceRead {
+            gate_on,
+            local_judge: local.to_string(),
+            local_judge_on: true,
+            main_route_model: model.to_string(),
+            main_route_problem: problem.map(str::to_string),
+        };
+
+        let alone = verdict_source_row(Ok(read(true, "local:abc123", "", None)));
+        assert_eq!(alone.expectation, Expectation::GateVerdictSource);
+        assert_eq!(alone.level, Level::Warn, "{}", alone.evidence);
+        assert!(
+            alone.evidence.contains("local:abc123") && alone.evidence.contains("decides alone"),
+            "the WARN must name the judge and the defect: {}",
+            alone.evidence
+        );
+
+        // The main route deciding passes, and names itself as the settling arm.
+        let routed = verdict_source_row(Ok(read(true, "local:abc123", "a-model", None)));
+        assert_eq!(routed.level, Level::Pass, "{}", routed.evidence);
+        assert!(
+            routed.evidence.contains("a-model") && routed.evidence.contains("only it may reject"),
+            "{}",
+            routed.evidence
+        );
+
+        // A model with a refused adapter is NOT a route, so it stays the warned arm and says so.
+        let refused = verdict_source_row(Ok(read(
+            true,
+            "local:abc123",
+            "a-model",
+            Some("unknown provider `nope`"),
+        )));
+        assert_eq!(refused.level, Level::Warn, "{}", refused.evidence);
+        assert!(
+            refused.evidence.contains("unknown provider"),
+            "{}",
+            refused.evidence
+        );
+
+        // Gate off, nothing configured, and an unreadable node are the three SKIPs.
+        assert_eq!(
+            verdict_source_row(Ok(read(false, "", "a-model", None))).level,
+            Level::Skip
+        );
+        assert_eq!(
+            verdict_source_row(Ok(read(true, "", "", None))).level,
+            Level::Skip
+        );
+        assert_eq!(
+            verdict_source_row(Err("no node".to_string())).level,
+            Level::Skip
+        );
+    }
+
+    /// The switch is the operator's lever, so vitals must NAME it — in both directions.
+    ///
+    /// Off with a route is a PASS that says the local model is not loaded; off with no route is a
+    /// SKIP that says a write is stored unjudged, which is a different fault from the WARN above.
+    /// On, the line must not claim anything is off.
+    #[test]
+    fn the_source_row_names_the_local_judge_switch() {
+        let read = |on: bool, local: &str, model: &str| VerdictSourceRead {
+            gate_on: true,
+            local_judge: local.to_string(),
+            local_judge_on: on,
+            main_route_model: model.to_string(),
+            main_route_problem: None,
+        };
+
+        // Off, with a route: PASS, and the line says the local model is not loaded.
+        let off = verdict_source_row(Ok(read(false, "local:abc123", "a-model")));
+        assert_eq!(off.level, Level::Pass, "{}", off.evidence);
+        assert!(
+            off.evidence.contains("local judge is OFF"),
+            "{}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains(crate::sage::GATE_LOCAL_JUDGE_ENV),
+            "the line must name the switch that undoes it: {}",
+            off.evidence
+        );
+        assert!(
+            off.evidence.contains("is not loaded"),
+            "the point of the switch is the model: {}",
+            off.evidence
+        );
+
+        // Off with no route: SKIP, and it says a write is stored unjudged — NOT the WARN arm.
+        let stranded = verdict_source_row(Ok(read(false, "local:abc123", "")));
+        assert_eq!(stranded.level, Level::Skip, "{}", stranded.evidence);
+        assert!(
+            stranded.evidence.contains("unjudged"),
+            "{}",
+            stranded.evidence
+        );
+
+        // On with a route: PASS, and nothing claims the judge is off.
+        let on = verdict_source_row(Ok(read(true, "local:abc123", "a-model")));
+        assert_eq!(on.level, Level::Pass, "{}", on.evidence);
+        assert!(on.evidence.contains("local judge is ON"), "{}", on.evidence);
+    }
+
+    // ---- #798 item 3: the banner's judge-health fact --------------------------------------
+
+    /// `memory_health_line` reads process-GLOBAL slots that the reconcile pass writes, and nothing
+    /// else in the binary serialises those, so two of these tests running in the same process would
+    /// clobber each other's setup. Held for the whole test, not just the setup.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    static HEALTH_SLOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Take the slot lock. Poison-tolerant: one failing arm must not fail every arm after it, which
+    /// would bury the real defect under a wall of poison panics.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn health_slots() -> std::sync::MutexGuard<'static, ()> {
+        HEALTH_SLOTS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A healthy judge must leave the banner byte-identical, so every arm below starts from a
+    /// cleared pair of slots.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    fn cleared_health() {
+        crate::sage_node::set_judge_notice(None);
+        crate::sage_node::set_judge_unavailable(None);
+    }
+
+    /// #798: the failure the whole issue is about gets a banner fact — and it says HELD, because
+    /// with a judge that cannot answer the writes really are held.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_down_judge_is_bannered_with_its_reason() {
+        let _slots = health_slots();
+        cleared_health();
+        assert_eq!(memory_health_line(), None, "a healthy judge adds no fact");
+
+        crate::sage_node::set_judge_unavailable(Some("read timeout".to_string()));
+        let line = memory_health_line().expect("a down judge is bannered");
+        assert!(line.starts_with("memory: judge DOWN"), "{line}");
+        assert!(line.contains("HELD"), "the consequence is named: {line}");
+        assert!(line.contains("read timeout"), "the cause is named: {line}");
+        cleared_health();
+    }
+
+    /// The gate being OFF is NOT the judge being down: nothing is held there, so the line must
+    /// not say HELD (the operator would go looking for a queue that never fills) and must not put
+    /// the fix command in the reason slot.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_gate_that_is_off_is_not_reported_as_held() {
+        let _slots = health_slots();
+        cleared_health();
+        crate::sage_node::set_judge_notice(Some(
+            "Jack: the SAGE node reports its memory gate is OFF — facts are being stored WITHOUT \
+             judging. Stop the node (`jack sage stop`) and start it again so SAGE builds the gate."
+                .to_string(),
+        ));
+        let line = memory_health_line().expect("an off gate is bannered");
+        assert!(line.contains("NOT judging"), "{line}");
+        assert!(
+            !line.contains("HELD"),
+            "nothing is held with the gate off: {line}"
+        );
+        assert!(
+            !line.contains("sage stop"),
+            "a command in parentheses is not the reason slot: {line}"
+        );
+        cleared_health();
+    }
+
+    /// When the reason slot is lost but the notice survived, the reason is still recovered from the
+    /// notice's own clause — never from the gate-OFF command.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_lost_reason_is_recovered_from_the_unavailable_notice() {
+        let _slots = health_slots();
+        cleared_health();
+        crate::sage_node::set_judge_notice(Some(
+            "Jack: the SAGE node's memory judge is UNAVAILABLE (read timeout). The gate cannot \
+             judge, so every memory write is HELD for review."
+                .to_string(),
+        ));
+        let line = memory_health_line().expect("a down judge is bannered");
+        assert!(line.contains("read timeout"), "the cause is named: {line}");
+        assert!(!line.contains("The gate"), "only the cause is kept: {line}");
+        cleared_health();
+    }
+
+    /// Settings for the ceilings row: the agent armed, and this directive/decision pair.
+    fn armed_at(directive_ms: u64, decision_ms: u64) -> jack_core::reasoning::ReasoningSettings {
+        jack_core::reasoning::ReasoningSettings {
+            gate: true,
+            directive_ms,
+            decision_ms,
+            ..jack_core::reasoning::ReasoningSettings::default()
+        }
+    }
+
+    /// #825, the shipped pair: derived from the measured tail, so both ceilings clear it and the row
+    /// passes. This is the non-vacuity control — the same predicate must be able to say yes, or the
+    /// FAIL below would only be proving that the check is always red.
+    #[test]
+    fn the_derived_ceilings_clear_the_measured_route() {
+        let check = ceilings_clear_route(&armed_at(
+            jack_core::reasoning::JACK_DIRECTIVE_TIMEOUT_MS,
+            jack_core::reasoning::JACK_DECISION_TIMEOUT_MS,
+        ));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        // The evidence carries both numbers and the tail, so the PASS is attributable rather than a
+        // bare "ok" the operator has to take on trust.
+        let measured = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+        assert!(
+            check.evidence.contains(&measured.to_string()),
+            "the tail is named: {}",
+            check.evidence
+        );
+    }
+
+    /// #825 the regression itself: the pair that was shipped before the fix — 800 / 1 500 against a
+    /// route whose tail is seconds — must FAIL. 1 500 alone clears nothing either; this is the
+    /// exact configuration that abandoned 78 of 78 calls.
+    #[test]
+    fn the_old_container_fitted_ceilings_fail() {
+        let check = ceilings_clear_route(&armed_at(800, 1_500));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        let fix = check.fix_line().expect("a FAIL carries a fix");
+        assert!(fix.contains("JACK_REASONING_DIRECTIVE_MS"), "{fix}");
+    }
+
+    /// A ceiling AT the tail still abandons the slowest answer, so it is a FAIL and not a PASS: the
+    /// boundary is "clears", not "reaches". Both sides are checked because the decision ceiling is
+    /// the quiet half of the same inert.
+    #[test]
+    fn the_floor_is_above_the_tail_on_both_ceilings() {
+        let tail = jack_core::reasoning::MEASURED_MAIN_ROUTE_ANSWER_MS;
+        for (directive, decision) in [(tail, tail + 1), (tail + 1, tail)] {
+            let check = ceilings_clear_route(&armed_at(directive, decision));
+            assert_eq!(
+                check.level,
+                Level::Fail,
+                "{directive}/{decision}: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// Agent off ⇒ SKIP and never PASS, so an install not running the agent is not made to look as
+    /// though it had passed the expectation (#217).
+    #[test]
+    fn an_off_agent_skips_the_ceilings_row() {
+        let check = ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::default());
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::CeilingsClearRoute);
+    }
+
+    /// #796: the report is a TABLE. The golden rows below are the whole contract: a named
+    /// LEVEL/CHECK/DETAIL heading, one row per check, PASS rows carrying no detail, and the fix
+    /// on its own aligned row. A one-row `Notice` (the defect) would have welded all of this into
+    /// a single wrapped paragraph.
+    #[test]
+    fn the_report_renders_as_a_named_table_one_row_per_check() {
+        let checks = vec![
+            check_pass(Expectation::NodeReachable, "answered in 3 ms"),
+            check_fail(
+                Expectation::GateVerdictSource,
+                "a gate cite cannot be resolved",
+            )
+            .with_fix("re-run the cited gate"),
+            check_skip(
+                Expectation::ManagedJudgeAnswers,
+                "JACK_GATE_LOCAL_JUDGE=off",
+            ),
+        ];
+        let text = render_table(&checks, 100);
+        let lines: Vec<&str> = text.lines().collect();
+
+        // The heading names all three columns, in order.
+        let head = lines
+            .iter()
+            .find(|line| line.contains("LEVEL"))
+            .unwrap_or_else(|| panic!("the table has no heading row:\n{text}"));
+        let level_at = head.find("LEVEL").unwrap();
+        let check_at = head.find("CHECK").unwrap();
+        let detail_at = head.find("DETAIL").unwrap();
+        assert!(
+            level_at < check_at && check_at < detail_at,
+            "the columns are named left to right: {head:?}"
+        );
+
+        // ONE ROW PER CHECK: each expectation id appears on exactly one row.
+        for id in [
+            Expectation::NodeReachable.id(),
+            Expectation::GateVerdictSource.id(),
+            Expectation::ManagedJudgeAnswers.id(),
+        ] {
+            let rows = lines.iter().filter(|line| line.contains(id)).count();
+            assert_eq!(rows, 1, "`{id}` must occupy one row:\n{text}");
+        }
+
+        // A PASS row is the level and the id, with no evidence repeated back.
+        let pass_row = lines
+            .iter()
+            .find(|l| l.trim_start().starts_with("PASS "))
+            .unwrap_or_else(|| panic!("the PASS has a row:\n{text}"));
+        assert!(
+            !pass_row.contains("answered in 3 ms"),
+            "a PASS row carries no detail: {pass_row:?}"
+        );
+
+        // A FAIL carries its evidence, and its fix is a separate aligned row under it.
+        // The summary line also carries `FAIL`, so the ROW is matched on its own level column.
+        let fail_row = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("FAIL "))
+            .unwrap_or_else(|| panic!("the FAIL has a row:\n{text}"));
+        assert!(
+            lines[fail_row].contains("a gate cite cannot be resolved"),
+            "the FAIL row carries the evidence: {:?}",
+            lines[fail_row]
+        );
+        let fix_row = lines
+            .iter()
+            .find(|l| l.contains("fix: re-run the cited gate"))
+            .unwrap_or_else(|| panic!("the fix has its own row:\n{text}"));
+        assert!(
+            fix_row.starts_with("       "),
+            "the fix row is indented past the columns: {fix_row:?}"
+        );
+    }
+
+    /// #796: a narrow pane truncates the DETAIL cell with an ellipsis; no row overruns the width.
+    #[test]
+    fn a_narrow_pane_truncates_the_detail_and_keeps_the_row_inside_it() {
+        let checks = vec![check_fail(Expectation::GateVerdictSource, "a".repeat(300))];
+        let text = render_table(&checks, 60);
+        let row = text
+            .lines()
+            .find(|line| line.contains(Expectation::GateVerdictSource.id()))
+            .unwrap_or_else(|| panic!("the row is rendered:\n{text}"));
+        assert!(row.contains('\u{2026}'), "the detail is cut: {row:?}");
+        for line in text.lines() {
+            assert!(
+                line.trim_end().chars().count() <= 60,
+                "a row overruns the 60-column pane ({} chars): {line:?}",
+                line.trim_end().chars().count()
+            );
+        }
+    }
+
+    /// #796: an empty run still says so rather than printing a bare heading.
+    #[test]
+    fn an_empty_report_says_no_checks_ran() {
+        let text = render_table(&[], 80);
+        assert!(text.contains("0 check(s)"), "{text}");
+        assert!(text.contains("no checks ran"), "{text}");
+    }
+
+    /// #796: the exact golden render, so any change to the table's shape has to be re-reviewed.
+    ///
+    /// This is the snapshot the issue asks for: the whole text of a small report, compared
+    /// literally. There is no `insta` in this workspace, so the expectation lives here rather
+    /// than in a `.snap` file. It pins the column order, the empty PASS detail cell, and the fix
+    /// row's alignment.
+    ///
+    /// The lines are joined rather than written as one continued literal: `\\`+newline trims the
+    /// next line's leading spaces, which is exactly the column alignment this pins.
+    #[test]
+    fn the_rendered_table_matches_the_golden_text() {
+        let checks = vec![
+            check_pass(Expectation::NodeReachable, "answered"),
+            check_fail(Expectation::GateVerdictSource, "unresolved cite").with_fix("re-run it"),
+        ];
+        let expected = [
+            "vitals: 2 check(s) (FAIL 1 · PASS 1)",
+            "  LEVEL CHECK                DETAIL",
+            "  PASS  node-reachable",
+            "  FAIL  gate-verdict-source  unresolved cite",
+            "                             fix: re-run it",
+        ]
+        .join("\n");
+        assert_eq!(render_table(&checks, 100), expected + "\n");
+    }
+
+    /// (2) An index that holds the ROWS but none of the vectors is the shape a rebuild-without-vec
+    /// leaves: row parity reads level, so a rows-only comparison would pass it. It has to FAIL.
+    #[test]
+    fn an_index_that_lost_its_vectors_fails_even_at_row_parity() {
+        let home = std::env::temp_dir().join(format!("jack-861-novec-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            concat!(r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#, "\n"),
+        )
+        .unwrap();
+        match jack_dynmem::sqlite::open(&dir) {
+            jack_dynmem::sqlite::Open::Ok(db) => {
+                // A sparse row with the same id: the row is there, the vector is not.
+                db.insert(&jack_dynmem::sqlite::Row {
+                    id: "a".to_string(),
+                    session_id: None,
+                    producer: None,
+                    model: None,
+                    created_at: 0,
+                    meta: None,
+                    text: "one".to_string(),
+                    vec: Vec::new(),
+                    vec_dim: None,
+                })
+                .unwrap();
+                assert_eq!(db.len().unwrap(), 1, "row parity holds...");
+                assert_eq!(
+                    db.dense_len().unwrap(),
+                    0,
+                    "...and the dense index is empty"
+                );
+            }
+            jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
+        }
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(check.evidence.contains("vector"), "{}", check.evidence);
+    }
+}

@@ -1,0 +1,41 @@
+{
+ "dataset": "terminal-bench@2.0",
+ "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+ "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+ "selection": {
+  "diagnostic_set": ["bn-fit-modify", "break-filter-js-from-html", "build-pmars", "circuit-fibsqrt", "cobol-modernization", "code-from-image", "configure-git-webserver", "filter-js-from-html", "financial-document-processor", "fix-git"],
+  "pool_never_mentioned": 40,
+  "scanned": "full bodies + all notes of #592, #595-#601 (8 bodies + 117 notes = 125 sources, 134 KB, every fetch a single page); zero of the 25 appear",
+  "method": "proportional stratified sample: largest-remainder on difficulty, then category; within a stratum ordered by sha256('jack592-holdout:'+task)",
+  "holdout_difficulty": {"medium": 14, "hard": 11},
+  "pool_difficulty": {"medium": 23, "hard": 17}
+ },
+ "holdout": [
+  {"task": "build-cython-ext", "category": "debugging", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "fix-code-vulnerability", "category": "security", "difficulty": "hard", "agent_timeout": 1800},
+  {"task": "gcode-to-text", "category": "file-operations", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "git-leak-recovery", "category": "software-engineering", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "headless-terminal", "category": "software-engineering", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "install-windows-3.11", "category": "system-administration", "difficulty": "hard", "agent_timeout": 3600},
+  {"task": "make-mips-interpreter", "category": "software-engineering", "difficulty": "hard", "agent_timeout": 1800},
+  {"task": "model-extraction-relu-logits", "category": "mathematics", "difficulty": "hard", "agent_timeout": 1200},
+  {"task": "modernize-scientific-stack", "category": "scientific-computing", "difficulty": "medium", "agent_timeout": 600},
+  {"task": "mteb-leaderboard", "category": "data-science", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "path-tracing-reverse", "category": "software-engineering", "difficulty": "hard", "agent_timeout": 1800},
+  {"task": "polyglot-rust-c", "category": "software-engineering", "difficulty": "hard", "agent_timeout": 1800},
+  {"task": "query-optimize", "category": "data-science", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "raman-fitting", "category": "scientific-computing", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "regex-log", "category": "data-processing", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "rstan-to-pystan", "category": "data-science", "difficulty": "medium", "agent_timeout": 1800},
+  {"task": "sam-cell-seg", "category": "data-science", "difficulty": "hard", "agent_timeout": 7200},
+  {"task": "sanitize-git-repo", "category": "security", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "schemelike-metacircular-eval", "category": "software-engineering", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "sparql-university", "category": "data-querying", "difficulty": "hard", "agent_timeout": 900},
+  {"task": "sqlite-db-truncate", "category": "debugging", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "sqlite-with-gcov", "category": "system-administration", "difficulty": "medium", "agent_timeout": 900},
+  {"task": "torch-pipeline-parallelism", "category": "software-engineering", "difficulty": "hard", "agent_timeout": 900},
+  {"task": "torch-tensor-parallelism", "category": "software-engineering", "difficulty": "hard", "agent_timeout": 900},
+  {"task": "train-fasttext", "category": "model-training", "difficulty": "hard", "agent_timeout": 3600}
+ ],
+ "reserve": ["feal-linear-cryptanalysis", "git-multibranch", "gpt2-codegolf", "hf-model-inference", "mcmc-sampling-stan", "merge-diff-arc-agi-task", "polyglot-c-py", "portfolio-optimization", "regex-chess", "reshard-c4-data", "tune-mjcf", "video-processing", "vulnerable-secret", "winning-avg-corewars", "write-compressor"]
+}

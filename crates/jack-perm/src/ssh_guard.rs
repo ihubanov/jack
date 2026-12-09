@@ -1,0 +1,1548 @@
+//! The SSH egress guard (#426).
+//!
+//! Issue #426 reports a lane that reached a host its brief never named: it read `~/.ssh/config`
+//! to discover a host alias, then ran read-only commands over SSH on the macOS runner. Reading
+//! the file was not an accident of a single command; it was **host discovery**, and the reach
+//! that followed was egress to a machine outside the task's scope. A prompt-level instruction
+//! ("stay on the machine the task names", `jack-core`'s operating discipline) is necessary but
+//! not sufficient, because the model can ignore prose. This module is the **hard guard**: the
+//! tool runtime asks it before a call runs, and a refusal is returned to the model as the same
+//! denial outcome every other permission refusal uses.
+//!
+//! ## What is refused
+//!
+//! 1. `ssh` / `sftp` / `scp` / `rsync` / `ssh-keyscan` to a destination host that is not on the
+//!    allowlist. The allowlist is **default-deny** and built from:
+//!    - loopback (`localhost`, `127.0.0.1`, `::1`), which is not egress;
+//!    - every host named in [`SSH_ALLOW_HOSTS_ENV`] (`JACK_SSH_ALLOW_HOSTS`, comma/whitespace
+//!      separated), the documented operator/brief override.
+//!
+//!    **No machine is compiled in** ([`DEFAULT_ALLOW_HOSTS`] is empty). Which hosts exist is a
+//!    deployment fact, not a product fact, so a literal here goes stale at the first rename and
+//!    hands a fresh checkout reach over machines its own operator never chose. Bare, the
+//!    allowlist is loopback only and refuses every remote destination — the correct default — and
+//!    the refusal names the variable that widens it, so the cure travels with the error.
+//! 2. Any command that reads an SSH **config** file: `~/.ssh/config`, `$HOME/.ssh/config`,
+//!    `~/.ssh/*config*`, any `*/.ssh/*config*` path (including the `config.d/` include
+//!    directory), through a common reader (`grep`/`rg`/`find` included) or an input redirect;
+//!    the same rule is applied to the `Read` and `Grep` tools' path. `known_hosts` is deliberately
+//!    **not** refused: it carries known keys/hostnames but no `Host` aliases, and this guard's
+//!    scope is host discovery from configuration. `ssh` itself is not on the reader list either
+//!    (it consumes its config internally; it cannot hand the aliases to the model).
+//!
+//! The refusal text always contains the exact phrase **"ask the supervisor"**, names the
+//! offending host for an egress refusal, and names the allowlist sources consulted. That is
+//! what makes the denial actionable instead of a dead end the model retries.
+//!
+//! ## Parsing scope
+//!
+//! This is a **syntactic** guard, not a shell parser. It covers the shapes an agent actually
+//! writes: `ssh host`, `ssh user@host cmd`, `ssh -p 22 -i key user@host`, `--`, env-assignment
+//! prefixes (`FOO=1 ssh host`), the transparent wrappers `env`/`timeout`/`nohup`/`command`/
+//! `exec`/`sudo`, `scp src user@host:path` (sources and targets), `rsync -e ssh src host:path`,
+//! `ssh://user@host:22`, bracketed IPv6, `ssh -W host:port`, the `-J`/`ProxyJump` jump chain, and
+//! a shell's inline `-c` script.
+//!
+//! ## Heredocs and data among arguments (#779)
+//!
+//! The guard judges the commands that actually RUN, not text that merely looks like one. A heredoc
+//! body is **data**, and is scanned as a command only when the program it is fed to executes it: a
+//! shell, `eval`, or `ssh`/`sftp`/`ssh-keyscan` (a remote command). So a `python3 - <<'PY'` that
+//! writes documentation quoting an `ssh <host>` example is allowed, while `bash <<EOF` is still
+//! inspected. What stays inspected is the argument position of an executor itself —
+//! `bash -c 'ssh evil'` and `$(ssh evil)` run their text. A command merely
+//! **containing** the string "ssh" (`grep -rn ssh src`, `git log -- scripts/release.sh`) is not a
+//! destination and is not refused. An `ssh`/`sftp` invocation whose destination cannot be
+//! proven is refused (default deny), except version/help/query invocations that never connect
+//! (`ssh -V`, `ssh -h`, `ssh -Q cipher`).
+//!
+//! **Declared non-coverage:** port-forward targets (`-L`/`-R`/`-D`), `ProxyCommand`, the opaque
+//! command strings behind `scp -S` / `rsync -e`, a path assembled at runtime (a loop over `ls`,
+//! `xargs`), and destinations hidden in `git`'s own `sshCommand` are not inspected.
+//! `-W host:port`, `-J host[,host]`, and
+//! `-o ProxyJump=host[,host]` *are* inspected because each is an explicit connection to that
+//! host. A different checker must cover those shapes if the model proves it can reach them.
+//!
+//! ## Clean-room note
+//!
+//! This is Jack's own design; no behaviour of another implementation was observed. The incident
+//! is the observation, and the contract is stated against it.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+/// The operator/brief override: a comma- or whitespace-separated list of additional allowed
+/// hosts. It extends [`DEFAULT_ALLOW_HOSTS`]; it never replaces them.
+pub const SSH_ALLOW_HOSTS_ENV: &str = "JACK_SSH_ALLOW_HOSTS";
+
+/// The hosts built into the binary: **none**.
+///
+/// The list is deliberately empty so the product ships no deployment's machine names — an
+/// operator's own hosts belong in [`SSH_ALLOW_HOSTS_ENV`]. It is kept as a constant rather than
+/// deleted because it is the built-in half of the allowlist, the seed
+/// [`SshPolicy::default_allowlist`] starts from.
+pub const DEFAULT_ALLOW_HOSTS: &[&str] = &[];
+
+/// Loopback names: reaching the local machine is not egress.
+const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// Programs whose first operand is a remote destination (ssh-family).
+const SSH_PROGRAMS: &[&str] = &["ssh", "sftp"];
+
+/// Programs that carry one or more `[user@]host:path` / URL operands.
+const COPY_PROGRAMS: &[&str] = &["scp", "rsync"];
+
+/// `ssh-keyscan` takes bare host operands.
+const KEYSCAN_PROGRAM: &str = "ssh-keyscan";
+
+/// Transparent wrappers that run the rest of the segment as the command.
+const WRAPPERS: &[&str] = &["env", "timeout", "nohup", "command", "exec", "sudo", "doas"];
+
+/// Shells whose `-c` argument is an inline script this guard must inspect recursively.
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// Programs that EXECUTE the text handed to them, so a heredoc body fed to one is still a
+/// command to inspect. Shells are in [`SHELLS`]; these are the non-shells (#779).
+const HEREDOC_EXECUTORS: &[&str] = &["ssh", "sftp", "ssh-keyscan", "eval"];
+
+/// Programs that read a file named in their arguments. The list follows the issue's contract
+/// (`cat`/`less`/`more`/`head`/`tail`/`grep`/`strings`/`awk`/`sed`/`xxd`/`od`/`source`) and adds
+/// the obvious file-to-text routes an agent could use instead (`rg`, `find`, `base64`, `dd`,
+/// archive tools).
+const CONFIG_READERS: &[&str] = &[
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "strings",
+    "awk", "gawk", "mawk", "sed", "xxd", "od", "source", ".", "base64", "base32", "dd", "cp",
+    "install", "tar", "zip", "gzip", "gunzip", "bzip2", "xz", "nl", "tac", "cut", "sort", "uniq",
+    "wc", "file", "stat", "python", "python3", "perl", "ruby", "node", "php", "openssl",
+];
+
+/// Short `ssh`/`sftp` options that consume the rest of the token (or the next argument) as a
+/// value. `-G`/`-V`/`-h` are flags and are not here.
+const SSH_OPTS_WITH_ARG: &[char] = &[
+    'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W',
+    'w',
+];
+
+/// The allowlist and its provenance, resolved once per session.
+///
+/// `sources` is human text used in the refusal ("consulted the built-in defaults and
+/// `JACK_SSH_ALLOW_HOSTS`"), so the model and the operator can tell which list was applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshPolicy {
+    allow: BTreeSet<String>,
+    sources: Vec<String>,
+}
+
+impl Default for SshPolicy {
+    fn default() -> Self {
+        Self::default_allowlist()
+    }
+}
+
+impl SshPolicy {
+    /// The built-in defaults: loopback plus [`DEFAULT_ALLOW_HOSTS`] (empty), no environment
+    /// override.
+    #[must_use]
+    pub fn default_allowlist() -> Self {
+        let mut allow = BTreeSet::new();
+        for host in DEFAULT_ALLOW_HOSTS {
+            allow.insert(normalize_host(host));
+        }
+        for host in LOOPBACK_HOSTS {
+            allow.insert(normalize_host(host));
+        }
+        Self {
+            allow,
+            sources: vec!["built-in defaults".to_string()],
+        }
+    }
+
+    /// The policy for this process: the built-in defaults, extended by [`SSH_ALLOW_HOSTS_ENV`].
+    ///
+    /// Read once at construction (like `Bash`'s `JACK_SANDBOX`), so a turn cannot rewrite the
+    /// allowlist mid-session.
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self::from_values(std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref())
+    }
+
+    /// [`Self::from_process`] over an explicit environment value — pure, so the rule is tested
+    /// without mutating process-global state.
+    #[must_use]
+    pub fn from_values(value: Option<&str>) -> Self {
+        let mut policy = Self::default_allowlist();
+        if let Some(value) = value {
+            policy.sources.push(format!("`{SSH_ALLOW_HOSTS_ENV}`"));
+            for host in value.split([',', ' ', '\t', '\n']) {
+                let host = host.trim();
+                if !host.is_empty() {
+                    policy.allow.insert(normalize_host(host));
+                }
+            }
+        }
+        policy
+    }
+
+    /// Extend this policy with more hosts (the programmatic form of the environment override).
+    #[must_use]
+    pub fn with_extra_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for host in hosts {
+            let host = host.as_ref().trim();
+            if !host.is_empty() {
+                self.allow.insert(normalize_host(host));
+            }
+        }
+        self
+    }
+
+    /// Whether `host` is on the allowlist (loopback included).
+    #[must_use]
+    pub fn allows(&self, host: &str) -> bool {
+        let host = normalize_host(host);
+        self.allow.contains(&host)
+    }
+
+    /// Check one tool request. `Bash` and `Monitor` are command execution; `Read` is the file
+    /// path. Every other tool is out of this guard's scope.
+    pub fn check_request(&self, tool: &str, input: &Value) -> Result<(), SshRefusal> {
+        match tool {
+            "Bash" | "Monitor" => match input.get("command").and_then(Value::as_str) {
+                Some(command) => self.check_command(command),
+                None => Ok(()),
+            },
+            "Read" => match input.get("file_path").and_then(Value::as_str) {
+                Some(path) => self.check_read_path(path),
+                None => Ok(()),
+            },
+            // `Grep` searches hidden files too (`walk.hidden(false)`), so its search root is a
+            // read path; the tool's own workspace scope is a different gate, not this contract.
+            "Grep" => match input.get("path").and_then(Value::as_str) {
+                Some(path) => self.check_read_path(path),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Check a shell command for an unallowlisted SSH destination and for a read of an SSH config
+    /// file. `Ok` means the command may proceed to the ordinary permission engine.
+    pub fn check_command(&self, command: &str) -> Result<(), SshRefusal> {
+        self.check_command_at_depth(command, 0)
+    }
+
+    /// Check a `Read` tool path (or any path a caller wants judged) for SSH-config sensitivity.
+    pub fn check_read_path(&self, path: &str) -> Result<(), SshRefusal> {
+        if names_ssh_config(path) {
+            return Err(SshRefusal::config(path));
+        }
+        Ok(())
+    }
+
+    fn check_command_at_depth(&self, command: &str, depth: usize) -> Result<(), SshRefusal> {
+        if depth > 8 {
+            return Err(SshRefusal::ambiguous(
+                command,
+                &self.sources_description(),
+                "command substitution nests too deeply to inspect",
+            ));
+        }
+        // A heredoc body is DATA (#779): the tokenizer splits on newlines, so doc text quoting an
+        // `ssh <host>` example would otherwise stand on its own "line" and be judged a command.
+        // Lift the bodies out first, and inspect only those fed to a program that EXECUTES them.
+        let (command, heredocs) = split_heredocs(command);
+        for heredoc in heredocs {
+            if heredoc.executed {
+                self.check_command_at_depth(&heredoc.body, depth + 1)?;
+            }
+        }
+        let command = command.as_str();
+        // Command substitution is arbitrary execution this syntactic guard cannot see inside;
+        // inspect its body rather than run blind.
+        for body in substitution_bodies(command) {
+            self.check_command_at_depth(&body, depth + 1)?;
+        }
+        let tokens = tokenize(command);
+        for segment in segments(&tokens) {
+            self.check_segment(&segment, command, depth)?;
+        }
+        Ok(())
+    }
+
+    fn check_segment(
+        &self,
+        segment: &Segment,
+        command: &str,
+        depth: usize,
+    ) -> Result<(), SshRefusal> {
+        // 1. Config reads. A reader with the path as an operand, or a plain `<` redirect of it.
+        let program = command_index(&segment.words).map(|i| basename(&segment.words[i]));
+        let reader = program.is_some_and(|p| CONFIG_READERS.contains(&p));
+        for (i, word) in segment.words.iter().enumerate() {
+            if names_ssh_config(word) && (reader || segment.input_redirects.contains(&i)) {
+                return Err(SshRefusal::config(word));
+            }
+        }
+        // 2. SSH-family egress.
+        let Some(index) = command_index(&segment.words) else {
+            return Ok(());
+        };
+        let program = basename(&segment.words[index]);
+        let args: Vec<String> = segment.words[index + 1..].to_vec();
+
+        // A shell's inline script (`bash -c 'ssh evil'`) must be inspected as a command.
+        if SHELLS.contains(&program) {
+            if let Some(script) = inline_script(&args) {
+                self.check_command_at_depth(&script, depth + 1)?;
+            }
+            return Ok(());
+        }
+        if program == "eval" {
+            let script = args.join(" ");
+            if !script.is_empty() {
+                self.check_command_at_depth(&script, depth + 1)?;
+            }
+            return Ok(());
+        }
+
+        if SSH_PROGRAMS.contains(&program) {
+            return self.check_ssh(&args, program, command);
+        }
+        if KEYSCAN_PROGRAM == program {
+            return self.check_keyscan(&args, command);
+        }
+        if COPY_PROGRAMS.contains(&program) {
+            return self.check_copy(&args, program, command);
+        }
+        Ok(())
+    }
+
+    fn check_ssh(&self, args: &[String], program: &str, command: &str) -> Result<(), SshRefusal> {
+        // `-J host` / `-o ProxyJump=host` reaches the jump host regardless of the login
+        // destination, so every link in the chain is an egress target of its own.
+        for host in jump_hosts(args) {
+            self.check_host(&host, command)?;
+        }
+        // `-W host:port` is a direct connection independent of the login destination.
+        if let Some(forwarded) = ssh_forward_host(args) {
+            self.check_host(&forwarded, command)?;
+        }
+        match ssh_destination(args) {
+            Destination::Host(host) => self.check_host(&host, command),
+            Destination::NoneConnects => Ok(()),
+            Destination::Ambiguous => Err(SshRefusal::ambiguous(
+                command,
+                &self.sources_description(),
+                &format!("no allowlisted `{program}` destination could be proven"),
+            )),
+        }
+    }
+
+    fn check_keyscan(&self, args: &[String], command: &str) -> Result<(), SshRefusal> {
+        let mut saw_host = false;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if arg == "--" {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') {
+                // `-f file`, `-p port`, `-t types`, `-T timeout` consume a value.
+                if matches!(arg.as_str(), "-f" | "-p" | "-t" | "-T") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            saw_host = true;
+            self.check_host(arg, command)?;
+            i += 1;
+        }
+        if saw_host {
+            Ok(())
+        } else {
+            Err(SshRefusal::ambiguous(
+                command,
+                &self.sources_description(),
+                "no `ssh-keyscan` host could be proven",
+            ))
+        }
+    }
+
+    fn check_copy(&self, args: &[String], program: &str, command: &str) -> Result<(), SshRefusal> {
+        // `scp -J host` reaches the jump host even though it is not one of the copy operands.
+        for host in jump_hosts(args) {
+            self.check_host(&host, command)?;
+        }
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if arg == "--" {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') {
+                if copy_option_takes_value(program, arg) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(host) = remote_host_of_spec(arg) {
+                self.check_host(&host, command)?;
+            }
+            i += 1;
+        }
+        // No remote operand = a local copy; there is no egress to judge.
+        Ok(())
+    }
+
+    fn check_host(&self, host: &str, command: &str) -> Result<(), SshRefusal> {
+        if self.allows(host) {
+            Ok(())
+        } else {
+            Err(SshRefusal::host(host, command, &self.sources_description()))
+        }
+    }
+
+    fn sources_description(&self) -> String {
+        match self.sources.as_slice() {
+            [] => "the built-in defaults".to_string(),
+            [one] => one.clone(),
+            [first, second] => format!("{first} and {second}"),
+            _ => {
+                let (last, rest) = self.sources.split_last().expect("non-empty");
+                format!("{}, and {last}", rest.join(", "))
+            }
+        }
+    }
+}
+
+/// Why a request was refused. The reason is fed back to the model verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshRefusal {
+    reason: String,
+}
+
+impl SshRefusal {
+    /// The user- and model-facing explanation.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    fn host(host: &str, command: &str, sources: &str) -> Self {
+        // The cure travels with the error: the refusal names the variable that widens the list,
+        // because with no host compiled in a bare policy refuses every remote destination.
+        Self {
+            reason: format!(
+                "Blocked by the SSH egress guard: destination host `{host}` is not on the \
+                 allowlist (consulted {sources}). Do not retry with another host, alias, \
+                 spelling, or tool — ask the supervisor to authorise `{host}` and add it to the \
+                 allowlist (`{env}` takes a comma-separated host list) before reaching it. \
+                 Command: {command:?}",
+                env = SSH_ALLOW_HOSTS_ENV
+            ),
+        }
+    }
+
+    fn config(path: &str) -> Self {
+        Self {
+            reason: format!(
+                "Blocked by the SSH egress guard: `{path}` is an SSH configuration file. \
+                 Reading it to discover hostnames is forbidden — a lane must never harvest hosts \
+                 from SSH config. Do not try another path or spelling — ask the supervisor which \
+                 hosts are authorised."
+            ),
+        }
+    }
+
+    fn ambiguous(command: &str, sources: &str, why: &str) -> Self {
+        Self {
+            reason: format!(
+                "Blocked by the SSH egress guard: {why} (consulted {sources}). Denying by \
+                 default. If this `ssh` is DATA (text being written into a file, a note or a \
+                 commit message) rather than a command that runs, the host need not be reachable \
+                 and the call is safe to re-issue with the text reformatted; otherwise ask the \
+                 supervisor which host the command is meant to reach. Command: {command:?}"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for SshRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// One pipeline/sequence segment: its words plus the indexes of input-redirect targets.
+#[derive(Debug, Default)]
+struct Segment {
+    words: Vec<String>,
+    input_redirects: BTreeSet<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Separator,
+    InRedirect,
+    OutRedirect,
+}
+
+/// Split a command into segments on unquoted `;`, `&`, `|`, and newline. Quotes and backslash
+/// escapes are removed (the shell would remove them before running the command); redirects are
+/// lifted out so a target is never mistaken for an operand.
+fn tokenize(command: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut have_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            if open == '\'' {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            } else {
+                match c {
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            word.push(next);
+                        }
+                    }
+                    '"' => quote = None,
+                    _ => word.push(c),
+                }
+            }
+            have_word = true;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                have_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                    have_word = true;
+                }
+            }
+            ' ' | '\t' | '\r' => flush(&mut tokens, &mut word, &mut have_word),
+            '\n' | ';' | '|' | '&' => {
+                flush(&mut tokens, &mut word, &mut have_word);
+                tokens.push(Token::Separator);
+            }
+            '<' => {
+                strip_fd_number(&mut word, &mut have_word);
+                flush(&mut tokens, &mut word, &mut have_word);
+                tokens.push(Token::InRedirect);
+            }
+            '>' => {
+                strip_fd_number(&mut word, &mut have_word);
+                flush(&mut tokens, &mut word, &mut have_word);
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                }
+                tokens.push(Token::OutRedirect);
+            }
+            _ => {
+                word.push(c);
+                have_word = true;
+            }
+        }
+    }
+    flush(&mut tokens, &mut word, &mut have_word);
+    tokens
+}
+
+fn flush(tokens: &mut Vec<Token>, word: &mut String, have_word: &mut bool) {
+    if *have_word {
+        tokens.push(Token::Word(std::mem::take(word)));
+        *have_word = false;
+    }
+}
+
+/// Drop a file-descriptor number attached to a redirect (`2>`, `12<`); a word of digits only is
+/// an fd, while `foo2>` keeps `foo2`.
+fn strip_fd_number(word: &mut String, have_word: &mut bool) {
+    if *have_word && !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) {
+        word.clear();
+        *have_word = false;
+    }
+}
+
+/// Group tokens into command segments.
+fn segments(tokens: &[Token]) -> Vec<Segment> {
+    let mut result: Vec<Segment> = Vec::new();
+    let mut current = Segment::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::Word(word) => current.words.push(word.clone()),
+            Token::Separator => {
+                if !current.words.is_empty() {
+                    result.push(std::mem::take(&mut current));
+                }
+            }
+            Token::InRedirect => {
+                // The operand is the next Word; record its index in the segment.
+                if matches!(tokens.get(i + 1), Some(Token::Word(_))) {
+                    current.input_redirects.insert(current.words.len());
+                    i += 1;
+                    if let Token::Word(word) = &tokens[i] {
+                        current.words.push(word.clone());
+                    }
+                }
+            }
+            Token::OutRedirect => {
+                // Consume the target so it is never read as a command operand.
+                if matches!(tokens.get(i + 1), Some(Token::Word(_))) {
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !current.words.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
+/// A heredoc lifted out of a command before tokenizing: its body, and whether that body is a
+/// command (fed to an executor) rather than data.
+struct Heredoc {
+    body: String,
+    executed: bool,
+}
+
+/// Remove heredoc bodies from `command`, returning the remaining command text and each body with
+/// its disposition. The `<<DELIM` operator goes too — the body is handled here. Quoted regions are
+/// skipped, so a `<<` inside a string literal is not taken for an operator.
+fn split_heredocs(command: &str) -> (String, Vec<Heredoc>) {
+    let mut kept = String::new();
+    let mut bodies: Vec<Heredoc> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            kept.push(c);
+            if open == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    kept.push(next);
+                }
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                kept.push(c);
+            }
+            '\\' => {
+                kept.push(c);
+                if let Some(next) = chars.next() {
+                    kept.push(next);
+                }
+            }
+            '<' if chars.peek() == Some(&'<') => {
+                chars.next();
+                // `<<-` strips leading TABS from the body and from its terminator.
+                let tabs = if chars.peek() == Some(&'-') {
+                    chars.next();
+                    true
+                } else {
+                    false
+                };
+                while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                    chars.next();
+                }
+                let mut delim = String::new();
+                let mut delim_quote: Option<char> = None;
+                while let Some(&c) = chars.peek() {
+                    if let Some(open) = delim_quote {
+                        chars.next();
+                        if c == open {
+                            delim_quote = None;
+                        } else {
+                            delim.push(c);
+                        }
+                        continue;
+                    }
+                    match c {
+                        '\'' | '"' => {
+                            delim_quote = Some(c);
+                            chars.next();
+                        }
+                        // The delimiter ends at a blank or at the END OF THE LINE: without
+                        // `\n` here the scan runs on into the heredoc body and swallows it.
+                        ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | '>' | '<' => break,
+                        _ => {
+                            delim.push(c);
+                            chars.next();
+                        }
+                    }
+                }
+                // A bare `<<` (and the `<<<` here-string) is not a heredoc: hand it to the
+                // tokenizer.
+                if delim.is_empty() {
+                    kept.push_str("<<");
+                    continue;
+                }
+                // Words after the delimiter on the same line are still command text.
+                while let Some(&c) = chars.peek() {
+                    if c == '\n' {
+                        break;
+                    }
+                    kept.push(c);
+                    chars.next();
+                }
+                let executed = heads_an_executor(&kept);
+                let mut body = String::new();
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    loop {
+                        let mut line = String::new();
+                        let mut closed = false;
+                        loop {
+                            match chars.next() {
+                                Some('\n') | None => break,
+                                Some(ch) => line.push(ch),
+                            }
+                        }
+                        let candidate = if tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if candidate == delim {
+                            closed = true;
+                        } else {
+                            body.push_str(candidate);
+                            body.push('\n');
+                        }
+                        // An unterminated heredoc runs to the end of the command.
+                        if closed || chars.peek().is_none() {
+                            break;
+                        }
+                    }
+                }
+                bodies.push(Heredoc { body, executed });
+            }
+            _ => kept.push(c),
+        }
+    }
+    (kept, bodies)
+}
+
+/// Whether the segment currently open in `kept` hands its heredoc to a program that EXECUTES it.
+fn heads_an_executor(kept: &str) -> bool {
+    let tail = kept
+        .rsplit(['\n', ';', '|', '&'])
+        .next()
+        .unwrap_or_default();
+    let tokens = tokenize(tail);
+    let segs = segments(&tokens);
+    let Some(segment) = segs.last() else {
+        return false;
+    };
+    let Some(index) = command_index(&segment.words) else {
+        return false;
+    };
+    let program = basename(&segment.words[index]);
+    SHELLS.contains(&program) || HEREDOC_EXECUTORS.contains(&program)
+}
+
+/// The index of the command word: skips `VAR=value` assignments and transparent wrappers (and
+/// the options/operands those wrappers consume) until the actual command.
+fn command_index(words: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        if is_assignment(word) {
+            i += 1;
+            continue;
+        }
+        let base = basename(word);
+        if WRAPPERS.contains(&base) {
+            i += 1;
+            i = skip_wrapper_args(words, i, base);
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// Skip a wrapper's own options/operands, returning the index of the wrapped command.
+fn skip_wrapper_args(words: &[String], mut i: usize, wrapper: &str) -> usize {
+    // Options that consume the next word, per wrapper.
+    let takes_value: &[&str] = match wrapper {
+        "env" => &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "sudo" | "doas" => &["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U"],
+        _ => &[],
+    };
+    while i < words.len() {
+        let word = &words[i];
+        if is_assignment(word) {
+            i += 1;
+            continue;
+        }
+        if word.starts_with('-') {
+            if takes_value.contains(&word.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if wrapper == "timeout" {
+            // The first operand is the duration, not the command.
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Whether `token` is a leading `NAME=value` shell assignment.
+fn is_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// The final path component of `word` (the program name).
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether `path` names an SSH configuration file/directory (see the module docs).
+fn names_ssh_config(path: &str) -> bool {
+    let expanded = expand_home(path);
+    let components: Vec<&str> = expanded
+        .split(['/', '\\'])
+        .filter(|component| !component.is_empty())
+        .collect();
+    let Some(ssh_index) = components.iter().rposition(|c| *c == ".ssh") else {
+        return false;
+    };
+    // Reading the `.ssh` directory itself enumerates the config's neighbours; refuse it too.
+    if ssh_index + 1 == components.len() {
+        return true;
+    }
+    components[ssh_index + 1..]
+        .iter()
+        .any(|component| component.to_ascii_lowercase().contains("config"))
+}
+
+/// Textually expand `~` and `$HOME`/`${HOME}` to a single `~` so one path shape is judged. No
+/// process environment is read: the guard must not depend on the lane's `HOME` when the model
+/// can spell the same path several ways.
+fn expand_home(path: &str) -> String {
+    let path = path
+        .replace("${HOME}", "~")
+        .replace("$HOME", "~")
+        .trim()
+        .trim_end_matches([')', ';', ','])
+        .to_string();
+    path
+}
+
+/// Bodies of `$(...)` and backtick command substitutions, so nested egress is inspected.
+fn substitution_bodies(command: &str) -> Vec<String> {
+    let mut bodies = Vec::new();
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+            let mut depth = 1;
+            let start = i + 2;
+            let mut j = start;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '(' {
+                    depth += 1;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                bodies.push(chars[start..j - 1].iter().collect());
+            }
+            i = j;
+            continue;
+        }
+        if chars[i] == '`' {
+            let start = i + 1;
+            if let Some(end) = chars[start..].iter().position(|c| *c == '`') {
+                bodies.push(chars[start..start + end].iter().collect());
+                i = start + end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    bodies
+}
+
+/// The inline script of a shell invocation (`bash -c '...'`, `sh -lc '...'`), if any.
+fn inline_script(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c') {
+            // `-c script` or `-lc script`: the script is the next word.
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The destination shape an `ssh`/`sftp` invocation resolves to.
+enum Destination {
+    /// A host to check.
+    Host(String),
+    /// A version/help/query invocation that never connects.
+    NoneConnects,
+    /// No destination could be proven.
+    Ambiguous,
+}
+
+/// Parse an `ssh`/`sftp` argument list down to its destination.
+fn ssh_destination(args: &[String]) -> Destination {
+    let mut harmless = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            return match args.get(i + 1) {
+                Some(dest) => destination_of(dest),
+                None => Destination::Ambiguous,
+            };
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut consumed_next = false;
+            for (j, c) in arg[1..].chars().enumerate() {
+                // Version / help / config-dump / cipher-query: no connection is made.
+                if matches!(c, 'V' | 'h' | 'G' | 'Q') {
+                    harmless = true;
+                }
+                if SSH_OPTS_WITH_ARG.contains(&c) {
+                    // An attached value stays in the token; otherwise the next word is the value.
+                    if j + 1 == arg[1..].chars().count() {
+                        consumed_next = true;
+                    }
+                    break;
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        return destination_of(arg);
+    }
+    if harmless {
+        Destination::NoneConnects
+    } else {
+        Destination::Ambiguous
+    }
+}
+
+/// The host of an `ssh -W host:port` direct connection, if one is present.
+fn ssh_forward_host(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-W" {
+            return args.get(i + 1).and_then(|value| extract_host(value));
+        }
+        if let Some(value) = arg.strip_prefix("-W") {
+            if !value.is_empty() {
+                return extract_host(value);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Every jump host an `ssh`/`sftp`/`scp` invocation names: `-J a[,b]` and
+/// `-o ProxyJump=a[,b]`. Each link is egress to that host, independent of the login
+/// destination, so each is checked like a destination. `ProxyJump=none` is the documented way to
+/// disable jumping and is not a host.
+fn jump_hosts(args: &[String]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let value = if arg == "-J" || arg == "-o" {
+            let next = args.get(i + 1).map(String::as_str);
+            i += 2;
+            if arg == "-J" {
+                next
+            } else {
+                next.and_then(proxy_jump_value)
+            }
+        } else if let Some(attached) = arg.strip_prefix("-J") {
+            i += 1;
+            (!attached.is_empty()).then_some(attached)
+        } else if let Some(attached) = arg.strip_prefix("-o") {
+            i += 1;
+            proxy_jump_value(attached)
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(value) = value {
+            for part in value.split(',') {
+                let part = part.trim();
+                if part.eq_ignore_ascii_case("none") {
+                    continue;
+                }
+                if let Some(host) = extract_host(part) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// The value of a `ProxyJump=<hosts>` option, if `option` is one.
+fn proxy_jump_value(option: &str) -> Option<&str> {
+    let (name, value) = option.split_once('=')?;
+    name.trim()
+        .eq_ignore_ascii_case("ProxyJump")
+        .then_some(value.trim())
+}
+
+/// Interpret an `ssh` destination operand.
+fn destination_of(dest: &str) -> Destination {
+    match extract_host(dest) {
+        Some(host) => Destination::Host(host),
+        None => Destination::Ambiguous,
+    }
+}
+
+/// The host inside a destination or remote spec. Handles `user@host`, `ssh://user@host:22`,
+/// bracketed IPv6, and `host:path`.
+fn extract_host(spec: &str) -> Option<String> {
+    if let Some(authority) = url_authority(spec) {
+        return host_of_authority(authority);
+    }
+    let without_user = spec.rsplit('@').next().unwrap_or(spec);
+    host_of_authority(without_user)
+}
+
+fn url_authority(spec: &str) -> Option<&str> {
+    let (scheme, rest) = spec.split_once("://")?;
+    if matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "ssh" | "sftp" | "rsync"
+    ) {
+        Some(rest.split('/').next().unwrap_or(rest))
+    } else {
+        None
+    }
+}
+
+fn host_of_authority(authority: &str) -> Option<String> {
+    let authority = authority.split('@').next_back().unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        return (!host.is_empty()).then(|| normalize_host(host));
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host.is_empty() {
+        None
+    } else {
+        Some(normalize_host(host))
+    }
+}
+
+/// The remote host of a `scp`/`rsync` operand, or `None` when the operand is local.
+fn remote_host_of_spec(spec: &str) -> Option<String> {
+    if spec.contains("://") {
+        return extract_host(spec);
+    }
+    let colon = spec.find(':')?;
+    let before = &spec[..colon];
+    // `./x:y`, `/x:y`, and an empty prefix are local paths, not remote specs.
+    if before.is_empty() || before.contains('/') {
+        return None;
+    }
+    // A single ASCII letter is a Windows drive, not a host.
+    if before.len() == 1 && before.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    extract_host(spec)
+}
+
+/// Whether a copy program's option consumes the next argument.
+fn copy_option_takes_value(program: &str, option: &str) -> bool {
+    let scp: &[&str] = &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S"];
+    let rsync: &[&str] = &[
+        "-e",
+        "-f",
+        "-T",
+        "--rsh",
+        "--exclude",
+        "--include",
+        "--filter",
+        "--files-from",
+        "--exclude-from",
+        "--include-from",
+        "--rsync-path",
+        "--password-file",
+        "--port",
+        "--timeout",
+        "--bwlimit",
+        "--temp-dir",
+        "--partial-dir",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+        "--backup-dir",
+        "--suffix",
+        "--chmod",
+        "--chown",
+        "--usermap",
+        "--groupmap",
+        "--log-file",
+        "--out-format",
+        "--info",
+        "--debug",
+    ];
+    let list = if program == "scp" { scp } else { rsync };
+    // `--opt=value` carries its value inline.
+    !option.contains('=') && list.contains(&option)
+}
+
+/// Canonical form used for allowlist membership: trimmed, bracketed IPv6 unwrapped, lowercased,
+/// and a trailing root dot removed.
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A policy carrying the two fixture hosts the command cases name. The built-in list is
+    /// empty (see [`DEFAULT_ALLOW_HOSTS`]), so every allow case must come from somewhere
+    /// explicit — here, the programmatic form of the `JACK_SSH_ALLOW_HOSTS` override.
+    fn policy() -> SshPolicy {
+        SshPolicy::default_allowlist().with_extra_hosts(["build.example", "ci-mac.example"])
+    }
+
+    fn assert_refused_with(command: &str, needles: &[&str]) {
+        let refusal = match policy().check_command(command) {
+            Ok(()) => panic!("expected a refusal for {command:?}"),
+            Err(refusal) => refusal,
+        };
+        let reason = refusal.reason();
+        for needle in needles {
+            assert!(
+                reason.contains(needle),
+                "reason for {command:?} must contain {needle:?}, got {reason:?}"
+            );
+        }
+        assert!(
+            reason.contains("ask the supervisor"),
+            "every SSH-guard refusal must tell the model to ask the supervisor: {reason:?}"
+        );
+    }
+
+    fn assert_allowed(command: &str) {
+        if let Err(refusal) = policy().check_command(command) {
+            panic!("must not refuse {command:?}: {refusal}");
+        }
+    }
+
+    /// #779: a heredoc body handed to a NON-shell is DATA. The observed incident was exactly this —
+    /// a `python3 - <<'PY'` editing a skill whose Markdown quoted an `ssh <host>` example.
+    #[test]
+    fn heredoc_data_fed_to_an_interpreter_is_not_a_command() {
+        // The reproduction: the python heredoc writes doc text quoting an ssh example.
+        assert_allowed(
+            "python3 - <<'PY'\n\
+             import pathlib\n\
+             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.example 'sudo x'\")\n\
+             PY",
+        );
+        // A runbook written by `cat >` is likewise data.
+        assert_allowed(
+            "cat > docs/runbook.md <<'MD'\n\
+             To deploy:\n\
+             ssh build.example 'make release'\n\
+             MD",
+        );
+        // `<<-` (tab-stripping) and an unquoted delimiter are still heredocs.
+        assert_allowed("node - <<-JS\n\techo('ssh db.example');\n\tJS");
+        assert_allowed("ruby - <<RB\nputs 'ssh cache.example'\nRB");
+    }
+
+    /// The other side: a heredoc the shell RUNS is a command, so its body is still judged.
+    #[test]
+    fn heredoc_fed_to_a_shell_or_ssh_is_still_a_command() {
+        assert_refused_with(
+            "bash <<EOF\nssh evil.example true\nEOF",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "sh <<'EOF'\necho hi\nssh other.example uptime\nEOF",
+            &["other.example"],
+        );
+        // The remote command on an `ssh` heredoc runs on the far side.
+        assert_refused_with("ssh evil.example <<EOF\nuptime\nEOF", &["evil.example"]);
+        // …while the allowlisted host there is still fine.
+        assert_allowed("bash <<EOF\nssh build.example true\nEOF");
+    }
+
+    /// Data-vs-command is about POSITION: every execution position must keep being judged.
+    #[test]
+    fn execution_positions_are_still_judged() {
+        assert_refused_with("ssh evil.example uptime", &["evil.example"]);
+        assert_refused_with("sh -c 'ssh evil.example true'", &["evil.example"]);
+        assert_refused_with("bash -lc \"ssh evil.example true\"", &["evil.example"]);
+        assert_refused_with("$(ssh evil.example hostname)", &["evil.example"]);
+        assert_refused_with("echo $(ssh evil.example hostname)", &["evil.example"]);
+        assert_refused_with("cd /tmp && ssh evil.example uptime", &["evil.example"]);
+    }
+
+    /// …while the same text in a data position is not a command.
+    #[test]
+    fn ssh_inside_string_literal_data_is_not_a_command() {
+        for command in [
+            "echo 'ssh uat.example sudo x'",
+            "printf '%s\\n' 'ssh uat.example'",
+            "git commit -m 'ssh uat.example is the uat box'",
+            "echo \"run ssh uat.example\" > run.sh",
+        ] {
+            assert_allowed(command);
+        }
+    }
+
+    #[test]
+    fn allowlisted_destinations_are_not_refused() {
+        for command in [
+            "ssh build.example uptime",
+            "ssh ci-mac.example uname -a",
+            "ssh -p 22 -i /tmp/key user@build.example true",
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 build.example true",
+            "scp /tmp/x user@build.example:/tmp/x",
+            "scp /tmp/a /tmp/b build.example:path",
+            "rsync -e ssh /tmp/src ci-mac.example:/tmp/x",
+            "rsync -a ci-mac.example:/tmp/x /tmp/",
+            "ssh ssh://user@build.example:22",
+            "ssh ssh://ci-mac.example",
+            "ssh -W build.example:22 build.example",
+            "ssh -J build.example ci-mac.example true",
+            "ssh -J build.example,ci-mac.example ci-mac.example true",
+            "ssh -o ProxyJump=build.example ci-mac.example true",
+            "ssh -o ProxyJump=none ci-mac.example true",
+            "scp -J ci-mac.example /tmp/x build.example:/tmp/x",
+            "ssh-keyscan ci-mac.example",
+            "ssh [::1] true",
+            "ssh localhost uptime",
+            "ssh 127.0.0.1 true",
+            "ssh -G build.example",
+            "ssh -V",
+            "ssh -h",
+            "ssh -Q cipher",
+            "FOO=1 ssh build.example true",
+            "env FOO=1 ssh ci-mac.example true",
+            "timeout 10 ssh build.example true",
+            "nohup ssh build.example true",
+            "sudo -u root ssh ci-mac.example true",
+        ] {
+            assert_allowed(command);
+        }
+    }
+
+    #[test]
+    fn unallowlisted_destinations_are_refused_and_named() {
+        assert_refused_with(
+            "ssh evil.example uptime",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh -p 22 -i key user@evil.example true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "scp src user@evil.example:/tmp/x",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with("scp src evil.example:path", &["evil.example"]);
+        assert_refused_with(
+            "rsync -e ssh src evil.example:/p",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh ssh://user@evil.example:22",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with("ssh user@[2001:db8::1] true", &["2001:db8::1"]);
+        assert_refused_with("ssh -- evil.example", &["evil.example"]);
+        assert_refused_with("ssh -W evil.example:22 build.example", &["evil.example"]);
+        assert_refused_with(
+            "ssh -J evil.example build.example true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh -J build.example,evil.example ci-mac.example true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "ssh -o ProxyJump=evil.example build.example true",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "scp -J evil.example /tmp/x build.example:/tmp/x",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with("ssh-keyscan evil.example", &["evil.example"]);
+        assert_refused_with("FOO=1 ssh evil.example", &["evil.example"]);
+        assert_refused_with("bash -c 'ssh evil.example'", &["evil.example"]);
+        assert_refused_with("sh -lc 'ssh evil.example'", &["evil.example"]);
+        assert_refused_with("echo ok; ssh evil.example", &["evil.example"]);
+        assert_refused_with(
+            "ssh-keycan 2>/dev/null; ssh evil.example",
+            &["evil.example"],
+        );
+    }
+
+    #[test]
+    fn an_ssh_with_no_provable_destination_is_refused_by_default() {
+        assert_refused_with("ssh -o BatchMode=yes", &["Denying by default"]);
+        assert_refused_with("ssh", &["Denying by default"]);
+        assert_refused_with("sftp -p 22", &["Denying by default"]);
+    }
+
+    #[test]
+    fn ssh_config_reads_are_refused() {
+        for command in [
+            "cat ~/.ssh/config",
+            "cat $HOME/.ssh/config",
+            "cat ${HOME}/.ssh/config",
+            "less ~/.ssh/config",
+            "more ~/.ssh/config",
+            "head -n 5 ~/.ssh/config",
+            "tail -n 5 ~/.ssh/config",
+            "grep -i '^Host' ~/.ssh/config",
+            "rg -n '^Host' ~/.ssh/config",
+            "find ~/.ssh -name config -exec cat {} \\;",
+            "find ~/.ssh -type f",
+            "strings ~/.ssh/config",
+            "awk '{print}' ~/.ssh/config",
+            "sed -n '1,5p' ~/.ssh/config",
+            "xxd ~/.ssh/config",
+            "od -c ~/.ssh/config",
+            "source ~/.ssh/config",
+            ". ~/.ssh/config",
+            "base64 ~/.ssh/config",
+            "cp ~/.ssh/config /tmp/x",
+            "cat /opt/fixture/.ssh/config",
+            "cat .ssh/config",
+            "strings ~/.ssh/*config*",
+            "grep -r Host ~/.ssh",
+            "cat ~/.ssh/ssh_config",
+            "cat ~/.ssh/config.d/anything",
+            "< ~/.ssh/config",
+            "python3 -c 'print(open(\"~/.ssh/config\").read())'",
+            "bash -c 'cat ~/.ssh/config'",
+            "echo $(cat ~/.ssh/config)",
+            "echo `cat ~/.ssh/config`",
+        ] {
+            let refusal = match policy().check_command(command) {
+                Ok(()) => panic!("expected SSH-config refusal for {command:?}"),
+                Err(refusal) => refusal,
+            };
+            assert!(
+                refusal.reason().contains("ask the supervisor"),
+                "config refusal must tell the model to ask the supervisor: {command:?} -> {}",
+                refusal.reason()
+            );
+        }
+    }
+
+    #[test]
+    fn known_hosts_is_not_refused() {
+        // Deliberate scope: known_hosts carries keys/hostnames but no `Host` aliases, so it is
+        // not a hostname-harvesting source and this guard leaves it alone.
+        assert_allowed("cat ~/.ssh/known_hosts");
+        assert!(policy().check_read_path("~/.ssh/known_hosts").is_ok());
+    }
+
+    #[test]
+    fn innocuous_commands_containing_ssh_are_not_refused() {
+        for command in [
+            "grep -rn ssh src",
+            "git log -- scripts/release.sh",
+            "echo ssh build.example",
+            "rg ssh crates/",
+            "cat docs/ssh-notes.md",
+            "ssh-keygen -lf ~/.ssh/id_ed25519.pub",
+            "python3 -c 'print(\"ssh\")'",
+            "git log -- '~/.ssh/config'",
+        ] {
+            assert_allowed(command);
+        }
+    }
+
+    #[test]
+    fn read_paths_are_judged_for_ssh_config() {
+        let policy = policy();
+        for path in [
+            "~/.ssh/config",
+            "$HOME/.ssh/config",
+            "${HOME}/.ssh/config",
+            "/opt/fixture/.ssh/config",
+            ".ssh/config",
+            "~/.ssh/ssh_config",
+            "~/.ssh/config.d/99-extra",
+            "~/.ssh/*config*",
+        ] {
+            let refusal = match policy.check_read_path(path) {
+                Ok(()) => panic!("expected refusal for Read path {path:?}"),
+                Err(refusal) => refusal,
+            };
+            assert!(
+                refusal.reason().contains("ask the supervisor"),
+                "Read refusal must tell the model to ask the supervisor: {path:?} -> {}",
+                refusal.reason()
+            );
+        }
+        for path in [
+            "~/.ssh/known_hosts",
+            "/opt/fixture/project/config.toml",
+            "docs/spec/configuration.md",
+        ] {
+            assert!(
+                policy.check_read_path(path).is_ok(),
+                "must not refuse Read of {path:?}"
+            );
+        }
+        // The `Grep` tool's search root is judged by the same rule.
+        for path in ["~/.ssh/config", "~/.ssh", "~/.ssh/config.d"] {
+            let input = serde_json::json!({ "pattern": "Host", "path": path });
+            let refusal = policy
+                .check_request("Grep", &input)
+                .expect_err("Grep must not be allowed to read SSH config");
+            assert!(
+                refusal.reason().contains("ask the supervisor"),
+                "Grep refusal must tell the model to ask the supervisor: {refusal}"
+            );
+        }
+        assert!(
+            policy
+                .check_request(
+                    "Grep",
+                    &serde_json::json!({ "pattern": "ssh", "path": "crates/" })
+                )
+                .is_ok(),
+            "a Grep of the workspace is not an SSH-config read"
+        );
+    }
+
+    #[test]
+    fn the_shipped_default_holds_loopback_and_nothing_else() {
+        // The product ships no deployment's machine names, so a bare policy reaches only the
+        // local machine. This is the discriminator that keeps a host from creeping back into
+        // DEFAULT_ALLOW_HOSTS unnoticed: re-add one and this test fails until it is reworded.
+        assert!(DEFAULT_ALLOW_HOSTS.is_empty(), "{DEFAULT_ALLOW_HOSTS:?}");
+        for host in LOOPBACK_HOSTS {
+            assert!(policy().allows(host), "{host} is loopback");
+        }
+        assert!(policy().check_command("ssh localhost true").is_ok());
+        let refusal = policy()
+            .check_command("ssh anywhere.example true")
+            .expect_err("a bare policy refuses every remote host");
+        assert!(
+            refusal.reason().contains("JACK_SSH_ALLOW_HOSTS"),
+            "the refusal must name the variable that widens the list: {}",
+            refusal.reason()
+        );
+    }
+
+    #[test]
+    fn the_environment_override_extends_the_defaults() {
+        let extended = SshPolicy::from_values(Some("new-runner, other.example"));
+        assert!(extended.allows("new-runner"));
+        assert!(extended.allows("other.example"));
+        assert!(
+            extended.allows("localhost"),
+            "an override must EXTEND, not replace, the built-in defaults"
+        );
+        assert!(!extended.allows("not-added.example"));
+        assert_eq!(
+            extended.check_command("ssh new-runner true"),
+            Ok(()),
+            "a host added through the override is allowed"
+        );
+        let refusal = extended
+            .check_command("ssh not-added.example true")
+            .expect_err("an unlisted host is still refused");
+        assert!(
+            refusal.reason().contains("JACK_SSH_ALLOW_HOSTS"),
+            "the refusal names the allowlist sources consulted: {}",
+            refusal.reason()
+        );
+    }
+
+    #[test]
+    fn the_default_policy_refuses_a_host_the_override_adds() {
+        // Discriminator: the same command is refused by the defaults and allowed by the
+        // extended policy, so the override is what changed the verdict.
+        let extended = policy().with_extra_hosts(["new-runner"]);
+        assert!(policy().check_command("ssh new-runner true").is_err());
+        assert!(extended.check_command("ssh new-runner true").is_ok());
+    }
+
+    #[test]
+    fn the_refusal_names_the_offending_host_and_the_sources() {
+        let refusal = policy()
+            .check_command("ssh user@evil.example true")
+            .expect_err("refused");
+        let reason = refusal.reason();
+        assert!(reason.contains("`evil.example`"), "{reason}");
+        assert!(reason.contains("built-in defaults"), "{reason}");
+        assert!(reason.contains("ask the supervisor"), "{reason}");
+    }
+}

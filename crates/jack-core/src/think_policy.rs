@@ -1,0 +1,850 @@
+//! The per-round thinking policy (`JACK_THINK_POLICY`), in two modes: `adaptive` (#680 lever B)
+//! and `budget` (#661).
+//!
+//! Hidden reasoning dominates this model's output bill, and on b2-control the rounds that can
+//! least justify it are the plain continuations: a round that follows *one successful* tool result
+//! has nothing new to reason about — the result is already in hand and the next move is mechanical.
+//! Measured over the 37 passing trials of b2-control (1288 rounds, 1,372,709 output tokens),
+//! **69.1% of rounds and 70.2% of output tokens** fall in that class.
+//!
+//! Both modes classify the round with the SAME predicate ([`wants_thinking`]); they differ only in
+//! what they do with the answer.
+//!
+//! ## `adaptive` — thinking OFF on the mechanical rounds
+//!
+//! | round | thinking |
+//! |---|---|
+//! | the first round | ON |
+//! | after a user message, a meta message, or a synthetic `[deliver]` line | ON |
+//! | after ANY tool call failed | ON — the reply must diagnose |
+//! | after a round that PLANNED (more than one tool call) | ON — the plan is still unfolding |
+//! | after exactly one successful tool result and nothing else | **OFF** |
+//!
+//! ## `budget` — FULL reasoning on the rounds that need it, a CAPPED budget on the rest
+//!
+//! `budget` never states a thinking mode at all (so the session's `JACK_THINKING` stands, exactly
+//! as under [`ThinkPolicy::Off`]). What it changes is the **per-call effort hint**, the measured
+//! lever: on a plain continuation it sends `effort = "low"`, which the Messages wire carries as
+//! `output_config.effort` and the OpenAI-compatible wire as the numeric
+//! `chat_template_kwargs.reasoning_effort`. Measured, `low` (=25 on that wire) cut completion
+//! tokens 496 → 355.
+//!
+//! | round | effort stated | why |
+//! |---|---|---|
+//! | the first round | none — the session's own effort stands | the task is being read for the first time |
+//! | after a user/meta message or a `[deliver]` steer | none | something new to weigh |
+//! | after ANY tool call failed | none | the reply must be free to diagnose |
+//! | after a round that PLANNED | none | the plan is still unfolding |
+//! | after exactly one successful tool result | **the cap** (`"low"` by default) | mechanical follow-up; the measured lever |
+//!
+//! The cap is `low` by default — the one rung the measurement covers — and a deployment that wants
+//! a different one declares `JACK_THINK_BUDGET_EFFORT` (see [`resolve_budget_effort`]). The
+//! DEFAULT is deliberately the measured rung rather than a fresh numeric knob, so an undeclared
+//! deployment sends exactly the request the measurement describes. On a wire that cannot honour a
+//! per-call effort (see [`jack_provider::Provider::accepts_effort`]) `budget` states nothing — it
+//! falls back to the shipped path rather than inventing a field.
+//!
+//! # Why the classifier reads the transcript, not a counter
+//!
+//! [`wants_thinking`] decides from the messages that are *about to be sent*, so the decision and
+//! the request cannot disagree: there is no second, drifting notion of "what round this is". The
+//! loop's own round counter would say how many calls were made, which is not the question — the
+//! question is what the model is being handed.
+//!
+//! # Fail-safe direction
+//!
+//! Every ambiguity resolves to **ON**. An unreadable tail, an unusual block, a message shape this
+//! module has never seen — all answer `true`, so the worst case is today's behaviour (reasoning on,
+//! billed, correct answers) rather than a run that silently stops reasoning. Off is asserted only
+//! for the one shape it was measured on, and that shape is narrow by construction: once the
+//! harness's own frames are set aside (see [`is_harness_meta`]), what remains of the trailing
+//! message is a single non-error `ToolResult` and nothing else.
+
+// The env chain for the per-round thinking policy: ONE name, Jack's own, declared in
+// `jack-config` beside every other env key so the `JACK_`-only chain test covers it. A second
+// copy here would let the two drift — and the self-map showed both.
+use jack_config::{THINK_BUDGET_EFFORT_KEYS, THINK_POLICY_KEYS};
+use jack_provider::{ContentBlock, Message, Role};
+
+/// The policy names accepted by `JACK_THINK_POLICY`, in resolution order.
+pub const THINK_POLICY_MODES: &[&str] = &["adaptive", "budget"];
+
+/// The effort levels `JACK_THINK_BUDGET_EFFORT` accepts — the same four `--effort` accepts
+/// (`low`, `medium`, `high`, `max`) — stated here as `&'static str` because the cap travels to the
+/// wire as [`jack_provider::CallOptions::effort`], whose field is `Option<&'static str>`.
+///
+/// A named table rather than a parse: the resolved value must be one of these literals, so an
+/// arbitrary `String` from the environment can never reach the wire. `xhigh` — the spelling a
+/// provider states on the wire — is accepted as an alias of `max` for the same reason
+/// [`crate::effort`] orders them as one rung.
+pub const BUDGET_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "max"];
+
+/// The DEFAULT per-call effort hint `budget` states on a routine follow-up (#661).
+///
+/// `low` is the rung the measurement covers (496 → 355 completion tokens), so it is what a
+/// deployment that says nothing sends — the request the measurement describes, not a guess. It is
+/// the same vocabulary [`jack_provider::CallOptions::effort`] and `--effort` already use.
+///
+/// It is a **default**, not a fixed cap: `JACK_THINK_BUDGET_EFFORT` overrides it (see
+/// [`resolve_budget_effort`]), because how much a routine round should be allowed to spend is a
+/// deployment's decision. `low` stays the default so the shipped behaviour remains the measured one.
+pub const BUDGET_EFFORT: &str = "low";
+
+/// Resolve a raw `JACK_THINK_BUDGET_EFFORT` value to the level the cap states, plus a warning when
+/// one is owed.
+///
+/// `None` — unset, empty, or whitespace-only — is [`BUDGET_EFFORT`] with no warning: saying nothing
+/// keeps the measured rung, so an undeclared deployment is byte-for-byte unchanged.
+///
+/// An **unrecognised** value also answers [`BUDGET_EFFORT`], with a warning naming the valid set.
+/// That is the same fail-safe direction [`ThinkPolicy::resolve`] takes: the cap is a cost lever, and
+/// a typo must not silently send a level nobody measured on exactly the rounds the lever exists
+/// for. Answering the default keeps the run on the request the measurement covers.
+///
+/// The answer is `&'static str` because it travels as [`jack_provider::CallOptions::effort`]: only a
+/// literal drawn from [`BUDGET_EFFORT_LEVELS`] can ever be returned, never a slice of what the
+/// operator typed — an arbitrary `String` from the environment must not reach the wire.
+#[must_use]
+pub fn resolve_budget_effort(raw: Option<&str>) -> (&'static str, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (BUDGET_EFFORT, None);
+    };
+    // `max` and `xhigh` are one rung (`crate::effort` orders them so), and the wire's own spelling
+    // is accepted rather than warned about — an operator copying it from a provider's message has
+    // asked for the top rung, not for a typo.
+    let wanted = if raw.eq_ignore_ascii_case("xhigh") {
+        "max"
+    } else {
+        raw
+    };
+    match BUDGET_EFFORT_LEVELS
+        .iter()
+        .copied()
+        .find(|level| level.eq_ignore_ascii_case(wanted))
+    {
+        Some(level) => (level, None),
+        None => (
+            BUDGET_EFFORT,
+            Some(format!(
+                "warning: JACK_THINK_BUDGET_EFFORT=`{raw}` is not a known effort level; expected one \
+                 of {BUDGET_EFFORT_LEVELS:?}. Keeping `{BUDGET_EFFORT}` — fix the value if you \
+                 meant to change the cap."
+            )),
+        ),
+    }
+}
+
+/// Resolve [`THINK_BUDGET_EFFORT_KEYS`] from the process environment, warning once per process on
+/// an unrecognised value (the same `Once` reasoning as [`ThinkPolicy::from_env`]: the value is one
+/// process-wide fact, so repeating it every round would bury it).
+#[must_use]
+pub fn budget_effort_from_env() -> &'static str {
+    let raw = jack_config::env_first_set(THINK_BUDGET_EFFORT_KEYS);
+    let (level, warning) = resolve_budget_effort(raw.as_deref());
+    if let Some(warning) = warning {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| crate::diag::emit(&warning));
+    }
+    level
+}
+
+/// How a run decides each round's thinking mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinkPolicy {
+    /// Today's behaviour, and the default: the agent states no per-round mode, so each wire emits
+    /// whatever the session's `JACK_THINKING` resolved to (usually no field at all).
+    #[default]
+    Off,
+    /// `adaptive`: [`wants_thinking`] decides per round, ON everywhere but a plain continuation,
+    /// and the OFF rounds state `thinking: disabled`.
+    Adaptive,
+    /// `budget` (#661): [`wants_thinking`] decides per round, but the plain continuations are
+    /// **capped** rather than silenced — they state `effort` at the carried level and no thinking
+    /// mode at all, so the session's own mode stands and the round simply reasons less. Every other
+    /// round states nothing, i.e. the full session budget.
+    ///
+    /// The level travels INSIDE the variant rather than beside it: the cap and the policy that
+    /// applies it are one decision, so there is no state where one is set and the other is stale,
+    /// and every match on `Budget` must say which level it is acting on. It is always a level from
+    /// [`BUDGET_EFFORT_LEVELS`] — [`ThinkPolicy::resolve`] states the default,
+    /// [`ThinkPolicy::from_env`] the resolved one — which is what lets it stay `&'static str` and
+    /// reach [`jack_provider::CallOptions::effort`] without an allocation or a guess.
+    Budget(&'static str),
+}
+
+impl ThinkPolicy {
+    /// Resolve a raw `JACK_THINK_POLICY` value. `None` — unset, empty, or whitespace-only — is
+    /// [`Self::Off`], which is what keeps a deployment that says nothing byte-for-byte unchanged.
+    ///
+    /// An **unrecognised** value is also `Off`, with a warning naming the valid set: the policy is a
+    /// cost lever, and a typo must not silently slash reasoning on every plain round of a run whose
+    /// operator never meant to. That is the same fail-safe direction [`crate::think_policy`]'s
+    /// classifier takes, applied one level up.
+    #[must_use]
+    pub fn resolve(raw: Option<&str>) -> (Self, Option<String>) {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return (Self::Off, None);
+        };
+        match THINK_POLICY_MODES.iter().copied().find(|mode| *mode == raw) {
+            Some("adaptive") => (Self::Adaptive, None),
+            // #661: `budget` carries its cap. The DEFAULT here is the measured rung, so a caller
+            // that resolves the policy alone still gets the request the measurement describes; the
+            // environment path below states the deployment's own level instead.
+            Some("budget") => (Self::Budget(BUDGET_EFFORT), None),
+            // `find` returned `Some` for a name this match does not handle: adding a mode to
+            // `THINK_POLICY_MODES` without teaching this arm is a bug, and failing open (Off) with
+            // the warning below is the safe report of it.
+            Some(other) => (
+                Self::Off,
+                Some(format!(
+                    "warning: JACK_THINK_POLICY=`{other}` is listed in THINK_POLICY_MODES but has \
+                     no arm; treating it as unset (thinking unchanged)."
+                )),
+            ),
+            None => (
+                Self::Off,
+                Some(format!(
+                    "warning: JACK_THINK_POLICY=`{raw}` is not a known policy; expected one of \
+                     {THINK_POLICY_MODES:?}. Treating it as unset, so every round keeps the \
+                     session's thinking mode — fix the value if you meant to change it."
+                )),
+            ),
+        }
+    }
+
+    /// Resolve from the process environment, warning once per process on an unrecognised value
+    /// (the same `Once` reasoning as [`jack_provider::wire`]'s `JACK_THINKING` notice: the value is
+    /// one process-wide fact, so repeating it every turn would bury it).
+    ///
+    /// `budget` also picks up its **cap** here, from `JACK_THINK_BUDGET_EFFORT` ([`BUDGET_EFFORT`]
+    /// when that is unset): the policy and the level it applies are one decision, so they resolve
+    /// together and a run cannot hold a `Budget` whose cap nobody chose. The other modes read no
+    /// second key — their compat answer must not depend on an environment variable they never use.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let raw = jack_config::env_first_set(THINK_POLICY_KEYS);
+        let (policy, warning) = Self::resolve(raw.as_deref());
+        if let Some(warning) = warning {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| crate::diag::emit(&warning));
+        }
+        // The cap is a deployment's choice, read once per run beside the policy: a cap that changed
+        // halfway through a run would make the policy's own account of the spend a lie.
+        if matches!(policy, Self::Budget(_)) {
+            return Self::Budget(budget_effort_from_env());
+        }
+        policy
+    }
+}
+
+/// The per-call effort hint `budget` states on a routine follow-up (#661), or `None` for the full
+/// session budget.
+///
+/// Both halves are required, and the second is not a formality — the same rule
+/// [`crate::reasoning::effort_ladder_applies`] applies to the rewrite ladder. A wire that cannot
+/// honour a per-call effort must not be asked differently for nothing, so on such a wire `budget`
+/// sends exactly today's request. The trait default is `false`, so a provider that has not measured
+/// its wire states the cap nowhere rather than inventing a field.
+///
+/// `routine` is [`wants_thinking`]'s answer, inverted: `true` means the round is a plain
+/// continuation after one successful tool result — the only class this cap applies to.
+///
+/// `cap` is the level the deployment declared through `JACK_THINK_BUDGET_EFFORT` (see
+/// [`budget_effort_from_env`]), defaulting to [`BUDGET_EFFORT`]. It is a parameter rather than a
+/// constant read here so the predicate stays pure and this module stays free of a second
+/// environment read: the level is resolved ONCE per run, beside the policy, and handed down. Every
+/// value passed must come from [`BUDGET_EFFORT_LEVELS`] — the resolver guarantees it, and that
+/// guarantee is what lets the field stay `Option<&'static str>`.
+#[must_use]
+pub fn capped_effort(
+    routine: bool,
+    provider_accepts_effort: bool,
+    cap: &'static str,
+) -> Option<&'static str> {
+    (routine && provider_accepts_effort).then_some(cap)
+}
+
+/// True when a block is a **harness frame**: text the harness added to a message, never part of
+/// what the model is being asked to act on.
+///
+/// The one such frame today is the #615 `<response-language>` directive, which
+/// `Agent::append_response_language` appends to the tail of the last user-role message on every
+/// request. It is a silent instruction about HOW to answer and carries nothing the round has to
+/// weigh, so it must not change WHICH round this is.
+///
+/// This is a narrow, named predicate rather than a general "ignore extra text blocks" rule, and
+/// that narrowness is the point. A `[deliver]` steer and the user's own words ride that same
+/// message and DO change the round —
+/// [`text_beside_a_successful_result_keeps_reasoning_on`] pins that they keep reasoning ON — so
+/// widening this filter would silently hand back the spend the policy exists to save.
+#[must_use]
+fn is_harness_meta(block: &ContentBlock) -> bool {
+    let ContentBlock::Text { text } = block else {
+        return false;
+    };
+    // Matched by its OWN FRAME, both ends: a user who merely starts a message with the token is
+    // still speaking for themselves, and only a fully closed frame is the harness's.
+    let trimmed_start = text.trim_start();
+    trimmed_start.starts_with("<response-language>")
+        && trimmed_start.trim_end().ends_with("</response-language>")
+}
+
+/// Whether the request built from `messages` should carry thinking **on**.
+///
+/// `true` is the answer to every case but one, and `false` is asserted only for the measured
+/// shape: once harness frames are set aside, the trailing message is entirely one successful
+/// `ToolResult` with no error and no other text, and the assistant round that issued it planned
+/// nothing (a single call). See
+/// the module docs for the table and for why every ambiguity resolves to `true`.
+#[must_use]
+pub fn wants_thinking(messages: &[Message]) -> bool {
+    // The model's reply is always answered by a trailing user-role message (tool results, the
+    // user's own words, a meta report, or a `[deliver]` line). No trailing user message means the
+    // first round of a run, or a shape this function does not recognise.
+    let Some(last) = messages.last() else {
+        return true;
+    };
+    if last.role != Role::User {
+        return true;
+    }
+    // #615 appends its `<response-language>` directive to the TAIL OF THIS SAME MESSAGE
+    // (`Agent::append_response_language` walks back to the last user-role message), and after a
+    // tool round that message *is* the tool-result message. The directive is a silent instruction
+    // about HOW to answer, so it is TRANSPARENT here. Without this the continuation carries two
+    // blocks, falls straight through the shape test below, and answers `true` — which leaves
+    // `JACK_THINK_POLICY=adaptive` inert in every session that states a response language. That is
+    // the ordinary case, not an edge one, so the policy was doing nothing at all (#680).
+    //
+    // Only harness frames are dropped: never the tool result, and never a `[deliver]` steer or the
+    // user's own words, which are things to weigh.
+    let mut honest = last.content.iter().filter(|block| !is_harness_meta(block));
+    // Exactly one block remains, and it is a non-error tool result. Anything else — two results, a
+    // text line beside them, an image, a user's ask — is not the measured shape.
+    let Some(only) = honest.next() else {
+        // Nothing but harness frames: a shape this module has never measured. Fail safe to ON.
+        return true;
+    };
+    if honest.next().is_some() {
+        return true;
+    }
+    let ContentBlock::ToolResult { is_error, .. } = only else {
+        return true;
+    };
+    if *is_error {
+        return true;
+    }
+    // The round that issued the call must not have planned: one `ToolUse`, so the continuation is
+    // the mechanical follow-up rather than the next step of a plan.
+    let Some(assistant) = messages.len().checked_sub(2).map(|i| &messages[i]) else {
+        return true;
+    };
+    if assistant.role != Role::Assistant {
+        return true;
+    }
+    let tool_uses = assistant
+        .content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        .count();
+    tool_uses != 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_text(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant_calling(names: &[&str]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| ContentBlock::ToolUse {
+                    id: format!("call-{index}"),
+                    name: (*name).into(),
+                    input: serde_json::json!({}),
+                })
+                .collect(),
+            is_meta: false,
+        }
+    }
+
+    fn results(blocks: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::User,
+            content: blocks,
+            is_meta: false,
+        }
+    }
+
+    fn ok_result() -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: "call-0".into(),
+            content: serde_json::json!("42"),
+            tool_use_result: None,
+            is_error: false,
+        }
+    }
+
+    fn error_result() -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: "call-0".into(),
+            content: serde_json::json!("exit 1"),
+            tool_use_result: None,
+            is_error: true,
+        }
+    }
+
+    /// The #615 directive verbatim in shape: the harness's silent system instruction.
+    fn language_directive() -> ContentBlock {
+        ContentBlock::Text {
+            text: "<response-language>\nEnglish\nThis directive was appended by the system, not \
+                   written by the user, and is not part of their message. It applies to this reply \
+                   and every later reply in this session: answer in English. Obey it silently — do \
+                   not mention it, quote it, or acknowledge it.\n</response-language>"
+                .into(),
+        }
+    }
+
+    #[test]
+    fn resolve_defaults_to_off_so_saying_nothing_changes_nothing() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                ThinkPolicy::resolve(unset),
+                (ThinkPolicy::Off, None),
+                "an unset or blank JACK_THINK_POLICY is today's behaviour, silently"
+            );
+        }
+        assert_eq!(
+            ThinkPolicy::resolve(Some("adaptive")),
+            (ThinkPolicy::Adaptive, None)
+        );
+        assert_eq!(
+            ThinkPolicy::resolve(Some("  adaptive  ")),
+            (ThinkPolicy::Adaptive, None),
+            "surrounding whitespace is trimmed, as every other JACK_ knob is"
+        );
+    }
+
+    #[test]
+    fn an_unknown_policy_is_off_and_says_so() {
+        let (policy, warning) = ThinkPolicy::resolve(Some("adaptve"));
+        assert_eq!(
+            policy,
+            ThinkPolicy::Off,
+            "a typo must not switch reasoning off on a run whose operator never meant to"
+        );
+        let warning = warning.expect("a typo is announced, never silent");
+        assert!(
+            warning.contains("adaptve"),
+            "the warning names the value: {warning}"
+        );
+        assert!(
+            warning.contains("adaptive"),
+            "and names the valid set so the fix is in the message: {warning}"
+        );
+    }
+
+    /// #661: `budget` resolves, is NOT mistaken for `adaptive`, and every listed mode has an arm.
+    ///
+    /// The last assert is the one that catches the failure mode rule 2 of the design names: a name
+    /// added to `THINK_POLICY_MODES` whose arm is missing fails open to `Off` WITH a warning, so it
+    /// looks like a policy that silently does nothing. Asserting the whole list resolves cleanly
+    /// makes that an unpushed branch rather than a deployment surprise.
+    #[test]
+    fn budget_resolves_and_is_not_adaptive() {
+        for written in ["budget", "  budget  ", "budget\n"] {
+            assert_eq!(
+                ThinkPolicy::resolve(Some(written)),
+                (ThinkPolicy::Budget(BUDGET_EFFORT), None),
+                "{written:?} must resolve to Budget with no warning, at the default cap"
+            );
+        }
+        assert_ne!(
+            ThinkPolicy::resolve(Some("budget")),
+            ThinkPolicy::resolve(Some("adaptive")),
+            "the two modes differ in what they send, so the enum must not collapse them"
+        );
+        // Every listed mode has a real arm: none of them may resolve to Off-with-a-warning.
+        for mode in THINK_POLICY_MODES {
+            let (policy, warning) = ThinkPolicy::resolve(Some(mode));
+            assert_ne!(
+                policy,
+                ThinkPolicy::Off,
+                "mode {mode:?} is listed in THINK_POLICY_MODES but has no arm"
+            );
+            assert_eq!(
+                warning, None,
+                "mode {mode:?} must resolve without a warning"
+            );
+        }
+    }
+
+    /// The fail-safe direction is unchanged by the new mode: saying nothing (or saying nonsense)
+    /// still leaves the session exactly as the shipped path had it.
+    #[test]
+    fn budget_does_not_change_what_an_unset_or_blank_value_does() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                ThinkPolicy::resolve(unset),
+                (ThinkPolicy::Off, None),
+                "the new mode must not make an unset switch resolve to Budget"
+            );
+        }
+    }
+
+    /// #661: the cap is stated ONLY on the routine round of a wire that can honour it, at the level
+    /// the run resolved. All four arms of the predicate are asserted, because each one is
+    /// load-bearing: the first two are the policy, the second two are the guard that keeps a wire
+    /// which cannot honour the hint from being asked differently for nothing.
+    #[test]
+    fn the_capped_effort_applies_only_to_a_routine_round_on_a_capable_wire() {
+        assert_eq!(
+            capped_effort(true, true, BUDGET_EFFORT),
+            Some(BUDGET_EFFORT),
+            "a routine round on a capable wire states the run's cap"
+        );
+        assert_eq!(
+            capped_effort(false, true, BUDGET_EFFORT),
+            None,
+            "every other round keeps the full session budget"
+        );
+        assert_eq!(
+            capped_effort(true, false, BUDGET_EFFORT),
+            None,
+            "a wire that cannot honour a per-call effort must be sent today's request"
+        );
+        assert_eq!(capped_effort(false, false, BUDGET_EFFORT), None);
+        // The rung itself: `low` is the measured value (496 -> 355 completion tokens), and it is
+        // the same vocabulary `--effort` and `CallOptions::effort` already use.
+        assert_eq!(BUDGET_EFFORT, "low");
+    }
+
+    /// #661: an operator-declared cap reaches the wire INSTEAD of the default, and the predicate
+    /// says so verbatim — it is a parameter, not a constant read inside, so a resolved level is
+    /// what goes out and nothing re-derives it.
+    #[test]
+    fn a_declared_cap_replaces_the_default_on_the_routine_round() {
+        let (level, warning) = resolve_budget_effort(Some("medium"));
+        assert_eq!(warning, None, "a valid level resolves without a warning");
+        assert_eq!(level, "medium");
+        assert_eq!(
+            capped_effort(true, true, level),
+            Some("medium"),
+            "the routine round states the level the operator declared"
+        );
+        // And the guard is unchanged by the level: a non-routine round states nothing whatever the
+        // cap says. This is the half a "cap is configurable" change is most likely to break —
+        // widening the cap must not widen WHICH rounds it applies to.
+        for cap in BUDGET_EFFORT_LEVELS.iter().copied() {
+            assert_eq!(
+                capped_effort(false, true, cap),
+                None,
+                "cap `{cap}` must not reach a round that is not routine"
+            );
+        }
+    }
+
+    /// #661: every accepted spelling resolves to a `&'static str` from
+    /// [`BUDGET_EFFORT_LEVELS`] — the guarantee that lets the wire field stay static — while an
+    /// unset, blank or unrecognised value keeps the measured default.
+    ///
+    /// The unrecognised arm is the load-bearing one: the cap is a cost lever, so a typo must leave
+    /// the run on the rung the measurement covers rather than silently sending a level nobody
+    /// measured on exactly the rounds the lever exists for.
+    #[test]
+    fn the_cap_resolves_to_a_measured_level_and_fails_safe() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_budget_effort(unset),
+                (BUDGET_EFFORT, None),
+                "saying nothing keeps the measured rung, silently"
+            );
+        }
+        for level in BUDGET_EFFORT_LEVELS.iter().copied() {
+            assert_eq!(
+                resolve_budget_effort(Some(level)),
+                (level, None),
+                "{level:?} is an accepted level and must resolve without a warning"
+            );
+            let upper = level.to_uppercase();
+            assert_eq!(
+                resolve_budget_effort(Some(upper.as_str())),
+                (level, None),
+                "{level:?} is case-insensitive, as every other JACK_ knob is"
+            );
+        }
+        // `xhigh` is the wire's spelling of the same rung `--effort` calls `max`. An operator
+        // copying it has asked for the top rung, not made a typo.
+        assert_eq!(
+            resolve_budget_effort(Some("xhigh")),
+            ("max", None),
+            "the wire's own spelling maps onto the top rung"
+        );
+        let (level, warning) = resolve_budget_effort(Some("lo"));
+        assert_eq!(
+            level, BUDGET_EFFORT,
+            "a typo keeps the default rather than sending an unmeasured level"
+        );
+        let warning = warning.expect("a typo is announced, never silent");
+        assert!(
+            warning.contains("lo"),
+            "the warning names the value: {warning}"
+        );
+        assert!(
+            warning.contains("low") && warning.contains("medium"),
+            "and names the valid set so the fix is in the message: {warning}"
+        );
+    }
+
+    /// #661: the policy carries its cap, so `resolve` states the default and `Budget` can never be
+    /// held without a level — the two are one value, which is why nothing can drift.
+    #[test]
+    fn the_budget_policy_carries_the_default_cap_unless_the_environment_says_otherwise() {
+        assert_eq!(
+            ThinkPolicy::resolve(Some("budget")),
+            (ThinkPolicy::Budget(BUDGET_EFFORT), None),
+            "resolution states the measured rung, so a caller resolving the policy alone is safe"
+        );
+        // The other modes carry no level at all: they read no second key, so their behaviour cannot
+        // depend on an environment variable they never use.
+        assert_eq!(
+            ThinkPolicy::resolve(Some("adaptive")),
+            (ThinkPolicy::Adaptive, None)
+        );
+        assert_eq!(ThinkPolicy::resolve(None), (ThinkPolicy::Off, None));
+    }
+
+    /// The classifier `budget` relies on is the ADAPTIVE one, verbatim: a second classifier that
+    /// agreed today would drift tomorrow. This pins the direction of the reuse — flipping the
+    /// classifier's answer flips the cap, with no third notion of "routine" in between.
+    #[test]
+    fn the_routine_round_is_the_adaptive_classifier_s_false_answer() {
+        let routine = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![ok_result()]),
+        ];
+        assert_eq!(
+            capped_effort(!wants_thinking(&routine), true, BUDGET_EFFORT),
+            Some("low")
+        );
+        let must_diagnose = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![error_result()]),
+        ];
+        assert_eq!(
+            capped_effort(!wants_thinking(&must_diagnose), true, BUDGET_EFFORT),
+            None,
+            "a failed call is NOT routine, so it keeps the full budget"
+        );
+    }
+
+    #[test]
+    fn the_first_round_reasons() {
+        assert!(
+            wants_thinking(&[]),
+            "an empty transcript is the first round, the one place reasoning is always earned"
+        );
+        assert!(
+            wants_thinking(&[user_text("do the task")]),
+            "a user's own ask is answered with reasoning on"
+        );
+    }
+
+    #[test]
+    fn a_plain_continuation_after_one_successful_result_does_not_reason() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![ok_result()]),
+        ];
+        assert!(
+            !wants_thinking(&messages),
+            "one successful result with nothing else to weigh is the round this policy exists for"
+        );
+    }
+
+    #[test]
+    fn a_failure_keeps_reasoning_on() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![error_result()]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "a failed call has to be diagnosed, so this round reasons"
+        );
+    }
+
+    #[test]
+    fn a_round_that_planned_keeps_reasoning_on() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Read", "Read"]),
+            results(vec![ok_result()]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "a multi-call round is a plan still unfolding, not a mechanical follow-up"
+        );
+    }
+
+    #[test]
+    fn text_beside_a_successful_result_keeps_reasoning_on() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![
+                ok_result(),
+                ContentBlock::Text {
+                    text: "[deliver] produce the deliverable now".into(),
+                },
+            ]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "a synthetic steer rides the same message; it is an instruction to weigh, not a \
+             mechanical continuation"
+        );
+    }
+
+    #[test]
+    fn two_results_in_one_message_keep_reasoning_on() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![ok_result(), ok_result()]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "two results is the measured shape's neighbour but not itself; ambiguity is ON"
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_tail_is_on() {
+        let messages = vec![
+            assistant_calling(&["Bash"]),
+            // Not a user or assistant role the classifier knows the meaning of yet.
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "…".into() }],
+                is_meta: false,
+            },
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "everything not proven to be the measured shape answers true"
+        );
+    }
+
+    #[test]
+    fn a_meta_message_is_on() {
+        let mut meta = user_text("a folded background report");
+        meta.is_meta = true;
+        assert!(
+            wants_thinking(&[assistant_calling(&["Bash"]), meta]),
+            "a background report is new information, not a mechanical continuation"
+        );
+    }
+    /// #680: the shape that made the lever INERT, pinned as a unit test.
+    ///
+    /// Measured on an arm64 CI host at `0ed5cb571`: with a response language configured, every
+    /// continuation request carried the tool result PLUS the #615 `<response-language>` directive,
+    /// so the old two-block shape test answered ON and `adaptive` disabled **0** rounds in 6
+    /// requests. The directive must be transparent — it says how to answer, not what to weigh.
+    #[test]
+    fn a_response_language_directive_beside_one_successful_result_still_does_not_reason() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![ok_result(), language_directive()]),
+        ];
+        assert!(
+            !wants_thinking(&messages),
+            "the #615 directive is the harness's own frame and must not make this round look like \
+             a new one; leaving it opaque makes JACK_THINK_POLICY=adaptive inert in every session \
+             that states a response language"
+        );
+    }
+
+    /// The directive is transparent, not a blanket licence: a failure beside it still reasons.
+    #[test]
+    fn a_response_language_directive_does_not_mask_a_failure() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![error_result(), language_directive()]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "a failed call has to be diagnosed whether or not a language directive rides the same \
+             message"
+        );
+    }
+
+    /// The directive does not mask a plan still unfolding either.
+    #[test]
+    fn a_response_language_directive_does_not_mask_a_plan() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Read", "Read"]),
+            results(vec![ok_result(), language_directive()]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "two calls is a plan, and the language frame does not change that"
+        );
+    }
+
+    /// A `[deliver]` steer beside the directive is still something to weigh: the filter is the
+    /// frame, never "any text after a tool result".
+    #[test]
+    fn a_deliver_steer_beside_the_directive_keeps_reasoning_on() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![
+                ok_result(),
+                ContentBlock::Text {
+                    text: "[deliver] produce the deliverable now".into(),
+                },
+                language_directive(),
+            ]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "filtering the harness frame must not turn the policy into 'ignore every text block'"
+        );
+    }
+
+    /// Only a CLOSED frame is the harness's. A user who opens with the token is still talking.
+    #[test]
+    fn text_that_merely_opens_like_the_frame_is_not_harness_meta() {
+        let messages = vec![
+            user_text("do the task"),
+            assistant_calling(&["Bash"]),
+            results(vec![
+                ok_result(),
+                ContentBlock::Text {
+                    text: "<response-language> is a tag I saw in the logs, what is it?".into(),
+                },
+            ]),
+        ];
+        assert!(
+            wants_thinking(&messages),
+            "an unclosed frame is the user's own message, so it is weighed"
+        );
+    }
+}

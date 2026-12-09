@@ -1,0 +1,5146 @@
+//! The `Bash` tool — run one shell command (issue #30).
+//!
+//! The single built-in the M1 walking skeleton needs. It runs `$SHELL -c <command>`, captures
+//! stdout/stderr and the exit code, and returns an [`Outcome`].
+//!
+//! ## Observed contract
+//!
+//! Behavior is pinned by `docs/spec/tools/bash-tool.md` §2 (issue #35): the command runs via
+//! the **user's profile shell** (`$SHELL`, default `/bin/bash`; `/bin/zsh` was observed on the
+//! reference host), and a successful call returns the structured `toolUseResult`
+//! `{stdout, stderr, interrupted, isImage, noOutputExpected}`. The model-facing shape (name,
+//! `command` required, `additionalProperties: false`) is from the captured `tools` array
+//! (`conformance/fixtures/tools/tools.json`, `docs/spec/tools/tool-set.md` §2).
+//!
+//! ## M1 scope / not yet reproduced
+//!
+//! - **Shell selection** is faithful (`$SHELL -c`, default `/bin/bash`); the fuller
+//!   **login-profile sourcing** ("environment initialized from the user's profile") is not yet
+//!   reproduced — noted, not silently dropped.
+//! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
+//!   (stdout then stderr); the exact `2>&1` ordering is not guaranteed.
+//! - `run_in_background` (#431) starts the command as a detached job and returns at once with the
+//!   job id and its output file; the session is told when the job ends through the
+//!   [`BackgroundShells`](crate::BackgroundShells) seam on the [`ToolContext`], and the report
+//!   reaches the lead by the same fold and wake a finished background subagent uses. Without that
+//!   seam the request is refused, never run in the foreground and described as background.
+//! - A non-zero exit is returned as [`Outcome::Error`] (fed back to the model as a failed tool
+//!   call), which matches the observed `is_error: true` on a failed call; the exact failure
+//!   message shape is not byte-pinned here.
+//!
+//! ## Command confinement (issue #428)
+//!
+//! This is the first **consumer** of the `jack-sandbox` seam: the shell child is confined through
+//! [`Sandbox::apply`] (the hook point is between the `process_group(0)` call and `spawn`), so
+//! Landlock + seccomp enforce the spec in the child. The seam is **OFF by default**: with
+//! [`SANDBOX_ENV`] unset this module's spawn path is byte-for-byte what it was before #428 — no
+//! spec is built and no backend is consulted.
+//!
+//! What the default build *does* gain is the `jack-sandbox` **seam** crate, which is
+//! dependency-light (serde only). The heavy, Linux-only backend (landlock + seccompiler) is still
+//! behind jack-sandbox's `linux-sandbox` feature, which this crate only *forwards* — so a default
+//! `cargo build --workspace` adds no OS-specific dependency, and the feature is also off by
+//! default here. With it off, `JACK_SANDBOX=1` **refuses** every call rather than running
+//! unconfined (see [`apply_confinement`]): an operator who asked for containment never silently
+//! gets none.
+//!
+//! The spec roots come from the [`ToolContext`], not from a guess: `workspace_root` and `cwd` are
+//! both readable **and** writable (`cwd` may be a subdirectory of the workspace, and commands run
+//! there), and `allowed_roots` (`--add-dir`) is readable only — the same read-only widening its
+//! own documentation states. Network is off: an empty host list is no network, exactly as
+//! `allow_network: false` already means. A host allow-list is issue **#355** and is deliberately
+//! not implemented here.
+//!
+//! The result states which layers **actually** engaged, from
+//! [`Sandbox::mechanisms`] at runtime — never an assumption that all three are up. On hosts that
+//! deny unprivileged user-namespace mapping, `namespaces` is reported inactive with its reason and
+//! only Landlock + seccomp enforce; that residue is surfaced in the tool result whenever
+//! confinement is on.
+//!
+//! `dangerouslyDisableSandbox` is now **refused** while confinement is enabled (the model must not
+//! be able to turn the confinement off for its own call — that would make the property vacuous),
+//! and it is inert when confinement is already off, which is exactly the pre-#428 behaviour
+//! (nothing to disable). The schema bytes are unchanged: the captured tool contract is not ours
+//! to rewrite here.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(unix)]
+use std::sync::OnceLock;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use jack_sandbox::{Sandbox, SandboxSpec};
+
+use crate::ledger::CreatedPaths;
+use crate::observe::Tail;
+use crate::{Outcome, Tool, ToolContext};
+
+/// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
+/// (10 minutes). By default, your command will timeout after 120000ms (2 minutes).").
+/// #396: how long the pipe drain waits for EOF after the DIRECT shell has exited. EOF arrives at
+/// once for a normal command; it never arrives when a grandchild inherited the pipe (`cmd &`), and
+/// that case must not block the call (or the exit that joins its worker) without a bound.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// #396: how long the drain waits for the buffered bytes AFTER the process group has been
+/// SIGKILLed. Only reached when a descendant held the pipe open.
+const PIPE_DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
+/// #446: how long the call waits, after SIGKILLing the group, for its members to FINISH exiting.
+/// `kill(2)` only queues the signal — the target runs its exit path the next time it is scheduled,
+/// so a call that returned at the kill could be observed while the descendant was still running.
+/// This is a poll on an observable state (no live group member), not a widened grace: a killed
+/// process is normally a zombie within an iteration. The bound only keeps a member stuck in
+/// uninterruptible sleep from pinning the call.
+#[cfg(unix)]
+const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Maximum command timeout accepted.
+const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// #816: how long the hold waits before its first re-run, and the ceiling each later wait backs
+/// off to. The schedule is 5 s, 10 s, 20 s, then 20 s — the observed re-poll intervals #661
+/// measured were 7 s and 10 s, so the first wait is set below them to catch a quick change.
+const POLL_FIRST_DELAY: Duration = Duration::from_secs(5);
+/// #816: the ceiling the backoff widens to, so a long hold stays cheap.
+const POLL_MAX_DELAY: Duration = Duration::from_secs(20);
+/// #816: the hard cap on one held call. A poll that has not moved in this long is returned
+/// unchanged with a note; the model is never held past it.
+const POLL_CAP: Duration = Duration::from_secs(60);
+/// #816: how finely a hold's sleep is sliced, so a stop signal is noticed promptly.
+const POLL_SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+/// The **one setting** that enables command confinement (#428): `JACK_SANDBOX`.
+///
+/// Jack's own name (#153 class 2). Read **once**, when the session's [`Bash`] is constructed, so a
+/// mid-session change cannot rewrite what a turn actually runs under (#304's stability rule for
+/// session facts). Any explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive) enables it;
+/// unset, empty, or anything else leaves it **off**, which is the pre-#428 path.
+///
+/// The settings-layer files are deliberately **not** consulted here. Their relative precedence is
+/// only partly established — `docs/spec/config/config-resolution.md` §2.1 leaves the **managed**
+/// layer's position unestablished — so modelling a new key's precedence in this crate would be
+/// inventing an order. The env var is reachable today, and it is where the value was read from.
+pub const SANDBOX_ENV: &str = "JACK_SANDBOX";
+
+/// Whether this `Bash` instance confines its shell children (#428).
+///
+/// Two states only: off (the default) or on. There is no "preferred but optional" middle state —
+/// an operator who turns this on is asking for confinement, and a child that cannot be confined is
+/// refused rather than run bare (see [`apply_confinement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confinement {
+    /// Confinement is off: `run` takes exactly the pre-#428 spawn path.
+    Off,
+    /// Confinement is on and applies to every call.
+    On,
+}
+
+impl Confinement {
+    /// Resolve the setting from the process environment (see [`SANDBOX_ENV`]).
+    pub(crate) fn from_process() -> Self {
+        Self::from_value(std::env::var(SANDBOX_ENV).ok().as_deref())
+    }
+
+    /// The setting's own truthiness rule, over any `JACK_SANDBOX` value.
+    ///
+    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; unset, empty, or any other value leaves
+    /// it off. Pure, so the rule is tested without touching shared process state.
+    fn from_value(value: Option<&str>) -> Self {
+        let enabled = value
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+        if enabled {
+            Confinement::On
+        } else {
+            Confinement::Off
+        }
+    }
+
+    /// Whether confinement applies.
+    pub(crate) fn is_on(self) -> bool {
+        matches!(self, Confinement::On)
+    }
+}
+
+/// Build the [`SandboxSpec`] for one call from the [`ToolContext`] — never from a guess (#428).
+///
+/// - **read** = `workspace_root`, `cwd`, and every `allowed_roots` entry (`--add-dir` is a
+///   read-only widening, by its own documentation);
+/// - **write** = `workspace_root` and `cwd` only — a command runs *in* `cwd`, which may be a
+///   subdirectory of the workspace, so both are writable roots;
+/// - **network** = never: this tool sets `allow_network: false`, which the kernel plane enforces by
+///   denying `socket`/`socketpair`. The host allow-list (#355) is therefore empty here, and that is
+///   genuinely deny-all — not the "no policy" an empty list means when `allow_network` is `true`.
+///
+/// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
+/// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
+pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut allow_read: Vec<PathBuf> = Vec::new();
+    let mut allow_write: Vec<PathBuf> = Vec::new();
+    for root in [&ctx.workspace_root, &ctx.cwd] {
+        let root = canonical(root);
+        if !allow_write.contains(&root) {
+            allow_write.push(root.clone());
+        }
+        if !allow_read.contains(&root) {
+            allow_read.push(root);
+        }
+    }
+    for root in &ctx.allowed_roots {
+        let root = canonical(root);
+        if !allow_read.contains(&root) {
+            allow_read.push(root);
+        }
+    }
+    SandboxSpec {
+        allow_read,
+        allow_write,
+        // #428/#355: the shell tool requests **no** network. With `allow_network: false` the kernel
+        // plane denies `socket`/`socketpair` outright, so no host policy can apply — an empty list
+        // here is the deny-all-sockets case, not "no policy" (#355 option B).
+        allow_network: false,
+        allow_hosts: Vec::new(),
+    }
+}
+
+/// #604: the child environment variables every tool process is given.
+///
+/// Both are set, not just one: `TMPDIR` is what `std` and most Unix software reads, and `TMP` is
+/// what shell scripts and a good deal of native tooling reads. Setting one and not the other leaves
+/// a documented hole. Kept as one list so no spawn site can set a different pair.
+pub(crate) const SCRATCH_TMPDIR_VARS: [&str; 2] = ["TMPDIR", "TMP"];
+
+/// #709: the shell-startup-proof copy of the scratch dir.
+///
+/// The `TMPDIR`/`TMP` writes above are inherited env, so a **startup file re-exports over them**:
+/// zsh sources `~/.zshenv` after the exec env is set, and the runner's contains
+/// `export TMPDIR=/home/u/Documents/tmp`, which is why the gh-runner saw the home dir while
+/// `TMP` — nothing re-exports it — stayed correct (job 145930761274). The same code passes on
+/// GitLab only because those jobs run in a container with a different `HOME`. So the value is
+/// carried under a name no rc file knows, and [`SCRIPT_PROGRAM`] re-asserts from it after startup.
+const SCRATCH_TMPDIR_CARRIER: &str = "JACK_BASH_TMPDIR";
+
+/// #604: point a child's `TMPDIR`/`TMP` at `dir`, before `spawn`.
+///
+/// Called at every spawn site in this module — foreground [`run`], background
+/// [`spawn_background`] — and by `Monitor`, so the tools that start a process cannot disagree about
+/// which temp dir a child gets. One helper for the same reason [`confinement_from_process`] exists:
+/// `Bash` and `Monitor` ask the same question and must get the same answer.
+///
+/// The dir comes from [`ToolContext::scratch_tmpdir`], which the **session** resolved once at start
+/// (`jack_core::scratch`, called before anything repoints `TMPDIR`). It is passed in as a value
+/// rather than read from that context here so the helper is total and pure: it cannot consult the
+/// environment, and therefore cannot be the place the nesting bug is reintroduced.
+///
+/// `None` — a test, an embedder that started no session — sets nothing, and the child inherits
+/// whatever `TMPDIR` the parent holds, which keeps every pre-#604 spawn path byte-identical.
+///
+/// This runs **before** [`apply_confinement`] at each site: the confinement hooks only arm on the
+/// `Command` and the env is fixed at exec, so confinement never depends on the env write.
+pub(crate) fn apply_scratch_tmpdir(cmd: &mut Command, dir: Option<&Path>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    for var in SCRATCH_TMPDIR_VARS {
+        cmd.env(var, dir);
+    }
+    cmd.env(SCRATCH_TMPDIR_CARRIER, dir);
+}
+
+/// #745: start the child in its **own session**, so it has no controlling terminal.
+///
+/// The reported defect: a command a tool ran (an `ssh`/`sudo` prompt, or anything calling
+/// `tcsetattr`) reconfigured the tty the TUI owns, leaving it in canonical mode. Enter then made a
+/// newline instead of submitting, `Ctrl-L` echoed `^L`, and an injected prompt sat unsubmitted.
+///
+/// `process_group(0)` alone is NOT enough, which is why this exists: it moves the child into a new
+/// process GROUP but the child keeps the tty as its **controlling terminal**, so `open("/dev/tty")`
+/// still succeeds and any program that prompts reconfigures the pane. `setsid(2)` creates a new
+/// session with no controlling terminal, so `/dev/tty` fails and a program that must prompt fails
+/// fast (the `ssh` case is answered by `BatchMode`) instead of knocking the TUI out of raw mode.
+///
+/// It is `setsid` rather than `process_group(0)` followed by `setsid`: `setsid` fails with `EPERM`
+/// when the caller is already a process-group leader, which `process_group(0)` makes it, so the
+/// two cannot be combined. `setsid` also leaves the child as the leader of a new process group
+/// whose id IS its pid — the same invariant [`kill_group`] and [`track_group`] rely on, so killing
+/// a timed-out command's group is unchanged.
+#[cfg(unix)]
+pub(crate) fn apply_own_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe, which is
+    // what the between-fork-and-exec contract requires. It cannot fail for a freshly forked child:
+    // a child inherits its parent's pgid and its own pid differs from it, so it is not already a
+    // group leader. A failure is still reported rather than ignored, so a spawn never silently
+    // proceeds with the tty attached.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// #680: the environment variable that carries a command's **script text** into its shell.
+///
+/// The text used to ride in the wrapper's argv (`$SHELL -c '<script>'`), which put the script in
+/// `/proc/<pid>/cmdline` for the whole time it ran. `pkill -f`/`killall`/`kill %1` match that
+/// cmdline, so a command whose own text contains the pattern it sweeps — `pkill -9 -f "xargs -P 14"`,
+/// `killall tesseract` — matched **Jack's own wrapper shell** and killed the shell running it. The
+/// process-group work (#396/#431) cannot help: the wrapper *is* the process being matched, and it is
+/// inside the group the sweep signals. The call then died by signal, so `status.code()` was `None`
+/// and the tool reported `Exit code -1` with no output — the failure note 35792 counted 18 times.
+const SCRIPT_ENV: &str = "JACK_BASH_SCRIPT";
+
+/// #680: the one-line program every command shell is started with, in place of the script.
+///
+/// It is a **fixed literal**: it never contains a caller's command, so no sweep can match it. The
+/// script is taken out of the environment into a shell variable and `JACK_BASH_SCRIPT` is cleared
+/// **before** the caller's script runs, so the caller cannot observe the carrier; the variable is
+/// then `eval`'d, which re-creates exactly the binding the script had inside `-c` (same `$0`, same
+/// `$#`, same unquoted text), which is what keeps spec §2-§4 and the `invoke-bash*` fixtures
+/// byte-identical for ordinary commands.
+///
+/// Two residual differences are accepted and recorded rather than hidden: the helper shell variable
+/// `__jack_bash_script` is visible to the command while it runs (it is a shell variable, NOT argv,
+/// so it cannot be matched by a cmdline sweep), and a shell that prints its own position in a
+/// diagnostic prints `(eval):1:` where it printed `zsh:1:` (zsh only; no fixture pins that text).
+///
+/// #709: it also re-asserts the scratch temp dir here, **after** the startup files have run, and
+/// unsets its own carrier so the command cannot see it. This is the point where the re-assert has
+/// to happen: the `TMPDIR`/`TMP` writes in [`apply_scratch_tmpdir`] are inherited env, and zsh
+/// sources `~/.zshenv` afterwards, so a runner whose rc exports `TMPDIR` overwrote the scratch dir
+/// and the tool handed the operator's home to the command.
+const SCRIPT_PROGRAM: &str = "__jack_bash_script=$JACK_BASH_SCRIPT; \
+unset JACK_BASH_SCRIPT; __jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
+if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
+export TMPDIR TMP; unset __jack_bash_tmpdir; fi; __jack_bash_shim=$JACK_BASH_SHIM_PATH; \
+unset JACK_BASH_SHIM_PATH; if [ -n \"$__jack_bash_shim\" ]; then \
+case \":$PATH:\" in \":$__jack_bash_shim:\"*) ;; *) PATH=$__jack_bash_shim:$PATH; export PATH ;; \
+esac; unset __jack_bash_shim; fi; eval \"$__jack_bash_script\"";
+
+/// #709: the same re-assert as [`SCRIPT_PROGRAM`], for the tools that run a bare `-c <command>`
+/// instead of a carried script ([`MonitorTool`](crate::monitor::MonitorTool) and
+/// [`WatchOutputTool`](crate::watch_output::WatchOutputTool)). They take the same spawn arguments
+/// as `Bash` and are subject to the same startup-file override, so they need the same prefix; there
+/// is no script carrier to fold it into. The body is a runtime `[ -n ... ]` test rather than a
+/// build-time choice, so the text is fixed and harmless when no scratch dir was set.
+pub(crate) fn tmpdir_reassert() -> &'static str {
+    "__jack_bash_tmpdir=$JACK_BASH_TMPDIR; unset JACK_BASH_TMPDIR; \
+if [ -n \"$__jack_bash_tmpdir\" ]; then TMPDIR=$__jack_bash_tmpdir; TMP=$__jack_bash_tmpdir; \
+export TMPDIR TMP; unset __jack_bash_tmpdir; fi"
+}
+
+/// #827: the shell-startup-proof copy of the local-build shim directory.
+///
+/// The `PATH` write in [`apply_shim_path`] is inherited env, and #709's lesson is exactly that a
+/// startup file re-exports over inherited env (zsh's `~/.zshenv` is sourced after the exec env is
+/// set). A runner whose rc sets `PATH=/opt/homebrew/bin:$PATH` would otherwise put its own `cargo`
+/// back in front of the shim on every call — the guard silently off for exactly the operator who
+/// has customised their shell. So the value travels under a name no rc knows and is restored after
+/// startup, the same mechanism as [`SCRATCH_TMPDIR_CARRIER`].
+const SHIM_PATH_CARRIER: &str = "JACK_BASH_SHIM_PATH";
+
+/// #827: the same re-assert as [`SHIM_PATH_CARRIER`], for the tools that run a bare `-c` — see
+/// [`tmpdir_reassert`] for why the body is a runtime test rather than a build-time choice.
+pub(crate) fn shim_path_reassert() -> &'static str {
+    "__jack_bash_shim=$JACK_BASH_SHIM_PATH; unset JACK_BASH_SHIM_PATH; \
+if [ -n \"$__jack_bash_shim\" ]; then case \":$PATH:\" in \":$__jack_bash_shim:\"*) ;; \
+*) PATH=$__jack_bash_shim:$PATH; export PATH ;; esac; unset __jack_bash_shim; fi"
+}
+
+/// #827: put the session's local-build shim FIRST on the child's `PATH`, before `spawn`.
+///
+/// This is the exec-time half of the floor: [`crate::bash`]'s text classifier reads the command
+/// line and cannot see a build behind a script name, a `-c` string, an `xargs` or a `Makefile`. A
+/// wrapper directory ahead of the real toolchain is reached however the command was assembled, so
+/// `sh /tmp/bt.sh` — the exact move that defeated the text guard — meets `cargo` as a shim.
+///
+/// Prepends rather than replaces: the rest of `PATH` stays, so every unguarded tool resolves
+/// normally. Only the CHILD's env is written — the parent's own `PATH` is untouched, so the
+/// session can still print and use it. `None` (a disarmed floor, an embedder, an old test) writes
+/// nothing and every pre-#827 spawn path stays byte-identical.
+///
+/// Called at the same sites as [`apply_scratch_tmpdir`] and for the same reason: the two must not
+/// be able to disagree about what a child runs under. The confinement hooks only arm on the
+/// `Command` and the env is fixed at exec, so a layer never depends on this write.
+pub(crate) fn apply_shim_path(cmd: &mut Command, shim: Option<&Path>) {
+    let Some(shim) = shim else {
+        return;
+    };
+    // The parent's `PATH` at spawn time is the base. A missing `PATH` is the empty-prefix case the
+    // shell treats as the current directory, so the join must not leave a bare `:` at the front.
+    let path = match std::env::var_os("PATH") {
+        Some(path) if !path.is_empty() => {
+            let mut joined = std::ffi::OsString::from(shim.as_os_str());
+            joined.push(":");
+            joined.push(path);
+            joined
+        }
+        _ => shim.as_os_str().to_os_string(),
+    };
+    cmd.env("PATH", path);
+    cmd.env(SHIM_PATH_CARRIER, shim);
+}
+
+/// #680: start `cmd` on `script` with the **script text carried out of band**, never in argv.
+///
+/// One helper for both spawn sites (foreground [`run`], [`spawn_background`]) for the same reason
+/// [`apply_scratch_tmpdir`] is one: two call sites that each built `-c` themselves could drift, and
+/// the invariant here — "no caller text is ever in the wrapper's argv" — has to hold everywhere a
+/// command is started or it does not hold at all.
+///
+/// The env write is safe for confinement: `apply_confinement` only arms pre-exec hooks on `cmd`, and
+/// the environment is fixed at exec, so the layers act on the same shell they always did.
+pub(crate) fn apply_script_carrier(cmd: &mut Command, script: &str) {
+    cmd.env(SCRIPT_ENV, script).arg("-c").arg(SCRIPT_PROGRAM);
+}
+
+/// Apply confinement to `cmd` and return the **honest** layer report for the tool result.
+///
+/// The backend is chosen by cfg: the native [`LinuxSandbox`](jack_sandbox::LinuxSandbox) when this
+/// build carries `linux-sandbox` on Linux, otherwise the pass-through
+/// [`NoopSandbox`](jack_sandbox::NoopSandbox). A backend that reports itself unavailable is a
+/// **refusal**, not a silent run: an operator who enabled containment must never be handed a
+/// "green" sandbox that confines nothing.
+///
+/// The report comes from [`Sandbox::mechanisms`] at runtime. A layer that does NOT engage is named
+/// with its reason — on a host that denies unprivileged user-namespace mapping only Landlock and
+/// seccomp enforce, and that residue is stated rather than hidden.
+pub(crate) fn apply_confinement(cmd: &mut Command, spec: &SandboxSpec) -> Result<String, String> {
+    let backend = backend();
+
+    if let jack_sandbox::Availability::Unsupported { reason } = backend.availability() {
+        return Err(format!(
+            "Bash: {SANDBOX_ENV} is on but command confinement cannot be enforced here \
+             (backend `{}`: {reason}); refusing to run the command unconfined",
+            backend.name()
+        ));
+    }
+    backend.apply(cmd, spec).map_err(|err| {
+        format!(
+            "Bash: {SANDBOX_ENV} is on but applying confinement failed (backend `{}`) — refusing \
+             to run the command unconfined: {err}",
+            backend.name()
+        )
+    })?;
+
+    // #355: the layers say how the process is confined; `reach` says what it may still reach on
+    // the network. Both are in the result because neither implies the other — a fully active
+    // Landlock/seccomp stack with `allow_network: true` still reaches anywhere.
+    Ok(format!(
+        "[sandbox] {} {}",
+        layer_report(&backend.mechanisms()),
+        spec.reach().report()
+    ))
+}
+
+/// The packaging backend for THIS build: the native one where `linux-sandbox` is on and the host
+/// is Linux, the pass-through one everywhere else.
+///
+/// Two `cfg`-selected definitions rather than one `cfg`-selected binding: exactly one exists per
+/// build, so there is no unreachable arm and no diverging-`return` shape to lint against.
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
+fn backend() -> &'static dyn Sandbox {
+    &jack_sandbox::LinuxSandbox
+}
+
+/// The pass-through backend (see the Linux definition): it confines nothing and reports
+/// [`Availability::Unsupported`], which [`apply_confinement`] turns into a refusal.
+#[cfg(not(all(target_os = "linux", feature = "linux-sandbox")))]
+fn backend() -> &'static dyn Sandbox {
+    &jack_sandbox::NoopSandbox
+}
+
+/// Render each layer's **real** state, in a fixed order, for the tool result (#428).
+///
+/// An active layer names its runtime detail where it has one (Landlock's achieved ABI level); an
+/// inactive one names its reason. A missing layer is the dangerous case, so it is stated with the
+/// same prominence as an active one rather than omitted.
+fn layer_report(mechanisms: &jack_sandbox::Mechanisms) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (name, mechanism) in [
+        ("namespaces", &mechanisms.namespaces),
+        ("landlock", &mechanisms.landlock),
+        ("seccomp", &mechanisms.seccomp),
+    ] {
+        if let Some(detail) = mechanism.detail() {
+            parts.push(format!("{name}=active({detail})"));
+        } else if mechanism.is_active() {
+            parts.push(format!("{name}=active"));
+        } else {
+            parts.push(format!(
+                "{name}=inactive: {}",
+                mechanism.reason().unwrap_or("no reason reported")
+            ));
+        }
+    }
+    parts.join(" ")
+}
+
+/// #816: the previous poll on this tool — the command's SHAPE and the output the model was shown.
+///
+/// The shape, not the command string, is compared, so reflowing the same command still counts as
+/// the same poll. The output is compared to decide whether the poll is still pointless: a clock that
+/// moves in every result is a changing poll and must not be held.
+#[derive(Debug, Clone)]
+struct LastPoll {
+    shape: String,
+    output: String,
+}
+
+/// #816: the comparison key for "the same poll". Whitespace runs collapse to one space — the fleet
+/// examples differ only in that, and a command whose words are identical is the same poll.
+fn poll_shape(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The part of an outcome the hold compares and reports: the content, or the error message.
+fn outcome_text(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Ok { content, .. } => content.clone(),
+        Outcome::Error { message } => message.clone(),
+        Outcome::Denied { reason } => reason.clone(),
+    }
+}
+
+/// Attach the hold's account of itself to the result, so the model learns the loop exists and can
+/// stop polling by reflex. Appended as its own line; the command's own output stays byte-exact.
+fn with_poll_note(outcome: Outcome, note: String) -> Outcome {
+    match outcome {
+        Outcome::Ok { content, data } => Outcome::Ok {
+            content: format!("{content}\n\npoll: {note}"),
+            data,
+        },
+        Outcome::Error { message } => Outcome::Error {
+            message: format!("{message}\n\npoll: {note}"),
+        },
+        other => other,
+    }
+}
+
+/// The `Bash` tool: executes one shell command and returns its output.
+///
+/// The description is **built** from the session environment (#304) — the profile shell, the
+/// dedicated tools this session advertises, and whether the working directory is a git repository
+/// — and then kept for the whole session (see [`crate::description`]).
+///
+/// #428: `confinement` is resolved **once**, here, from [`SANDBOX_ENV`], so the whole session runs
+/// under one answer and a turn cannot be moved between modes mid-flight.
+#[derive(Debug, Clone)]
+pub struct Bash {
+    description: String,
+    confinement: Confinement,
+    /// #680: paths this session's own tools created. `Bash` is the tool that creates the paths the
+    /// corpus error is about (`mkdir -p /tmp/frames` plus a frame loop), so this is where the
+    /// record has to start. `default_set` shares one set with `Read`; a `Bash::new` in a test gets
+    /// its own, which nobody reads.
+    created: CreatedPaths,
+    /// #680 fix 2: whether an `exit 127` is rendered as a named missing tool. Resolved once in
+    /// [`Self::with_env`] from `jack_config::MISSING_TOOL_HINT_KEYS`; `false` is the pre-#680 path.
+    missing_tool_hint: bool,
+    /// #696: whether a long foreground call is **observed** — its live output kept in a bounded
+    /// tail and looked at on a backing-off schedule, with an observer deciding continue / abort /
+    /// steer. Resolved once in [`Self::with_env`] from [`jack_config::BASH_OBSERVE_KEYS`]; `false`
+    /// is the exact pre-#696 path, where only the wall-clock `timeout` can end a call.
+    observe: bool,
+    /// #696: who is asked at each look. `None` means nobody — and a look with nobody to ask is
+    /// [`crate::observe::Action::Continue`], so an armed-but-unwired session behaves exactly like
+    /// an unarmed one.
+    ///
+    /// Held on the tool rather than in a process-global on purpose: a test that installs a fake
+    /// observer would otherwise change what a test running beside it sees, and two sessions in one
+    /// process must not share a judge.
+    observer: crate::observe::ObserverSlot,
+    /// #696: the first look's offset, normally [`crate::observe::FIRST_LOOK`]. A field so a test
+    /// can drive the schedule in milliseconds instead of sleeping through a real 30 s interval.
+    look_first: Duration,
+    /// #775: the previous signal death, so the second identical opaque one can ask for diagnosis
+    /// instead of inviting a third blind retry.
+    #[cfg(unix)]
+    recent: RecentDeaths,
+    /// #816: whether a REPEATED poll HOLDS inside the call instead of returning at once, so one
+    /// model call replaces several. Resolved once in [`Self::with_env`] from
+    /// [`jack_config::POLL_BACKOFF_KEYS`]; `false` is the exact pre-#816 path.
+    poll_backoff: bool,
+    /// #816: the previous poll — its command SHAPE and the output the model was shown. A run whose
+    /// shape matches holds while the output stays byte-identical. A `Mutex` because the schedule
+    /// needs it from a `&self` call, held for microseconds.
+    last_poll: Arc<Mutex<Option<LastPoll>>>,
+    /// #816: the first hold, normally [`POLL_FIRST_DELAY`]. A field, like `look_first`, so a test
+    /// can drive the schedule in milliseconds instead of sleeping through real 5 s waits.
+    poll_first: Duration,
+    /// #816: the hold's hard cap, normally [`POLL_CAP`]. A field for the same reason.
+    poll_cap: Duration,
+    /// #817: whether a read-only command repeated within [`REPEAT_WINDOW`] is answered from the
+    /// earlier result instead of being spawned again. Resolved once in [`Self::with_env`] from
+    /// [`jack_config::REPEAT_SHRINK_KEYS`]; `false` is the exact pre-#817 path, where nothing is
+    /// remembered and nothing is looked at.
+    repeat_shrink: bool,
+    /// #817: the per-session memory behind [`Self::repeat_shrink`]. Held on the tool and cloned by
+    /// `Arc`, exactly like [`Self::recent`], so it survives across the calls of one session without
+    /// a process global that two sessions in one process would share.
+    repeat: RepeatShrink,
+}
+
+impl Bash {
+    /// A `Bash` tool described for the captured environment.
+    ///
+    /// Session code builds the tool with [`Self::with_env`] so the guidance matches the tools it
+    /// actually advertises.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_env(&crate::description::DescriptionEnv::captured())
+    }
+
+    /// A `Bash` tool whose description is rendered for `env`.
+    #[must_use]
+    pub fn with_env(env: &crate::description::DescriptionEnv) -> Self {
+        Self {
+            description: crate::description::bash(env),
+            // #428: OFF unless `JACK_SANDBOX` says otherwise. With `Confinement::Off` the call
+            // path below is exactly what it was before this issue.
+            confinement: Confinement::from_process(),
+            created: crate::ledger::new_created(),
+            // #680 fix 2: OFF unless `JACK_MISSING_TOOL_HINT` says otherwise.
+            missing_tool_hint: jack_config::missing_tool_hint_from_env(),
+            // #696: OFF unless `JACK_BASH_OBSERVE` says otherwise. Off is the pre-#696 path: no
+            // tail is kept, no look is scheduled, and no observer is ever asked.
+            observe: jack_config::bash_observe_from_env(),
+            // Wired by the session (`with_observer`); unwired means every look is `Continue`.
+            observer: crate::observe::ObserverSlot::default(),
+            look_first: crate::observe::FIRST_LOOK,
+            #[cfg(unix)]
+            recent: RecentDeaths::default(),
+            // #816: OFF unless `JACK_POLL_BACKOFF` says otherwise. Off is the pre-#816 path: no
+            // state is kept and nothing holds.
+            poll_backoff: jack_config::poll_backoff_from_env(),
+            last_poll: Arc::new(Mutex::new(None)),
+            poll_first: POLL_FIRST_DELAY,
+            poll_cap: POLL_CAP,
+            // #817: OFF unless `JACK_REPEAT_SHRINK` says otherwise. Off is the pre-#817 path: no
+            // memory is consulted, no key is built, and every call spawns exactly as before.
+            repeat_shrink: jack_config::repeat_shrink_from_env(),
+            repeat: RepeatShrink::default(),
+        }
+    }
+
+    /// Share the session's created-path set (#680), so a file this tool writes through a shell is
+    /// readable back by `Read`/`Grep`.
+    #[must_use]
+    pub fn with_created(mut self, created: crate::ledger::CreatedPaths) -> Self {
+        self.created = created;
+        self
+    }
+
+    /// Override the missing-tool hint for this tool (#680 fix 2).
+    ///
+    /// The session resolves it from `JACK_MISSING_TOOL_HINT` in [`Self::with_env`]; this setter
+    /// exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_confinement`] does.
+    #[must_use]
+    pub fn with_missing_tool_hint(mut self, enabled: bool) -> Self {
+        self.missing_tool_hint = enabled;
+        self
+    }
+
+    /// Override output observation for this tool (#696).
+    ///
+    /// The session resolves it from [`jack_config::BASH_OBSERVE_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_missing_tool_hint`] does.
+    /// `false` is the pre-#696 path: nothing is kept and nothing is looked at.
+    #[must_use]
+    pub fn with_observe(mut self, enabled: bool) -> Self {
+        self.observe = enabled;
+        self
+    }
+
+    /// Override poll backoff for this tool (#816).
+    ///
+    /// The session resolves it from [`jack_config::POLL_BACKOFF_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_observe`] does.
+    #[must_use]
+    pub fn with_poll_backoff(mut self, enabled: bool) -> Self {
+        self.poll_backoff = enabled;
+        self
+    }
+
+    /// Drive the hold on a short schedule (#816) — for tests that must not sleep real seconds.
+    ///
+    /// `first` is the initial wait and `cap` the hard ceiling; production values are
+    /// [`POLL_FIRST_DELAY`] and [`POLL_CAP`].
+    #[must_use]
+    pub fn with_poll_schedule(mut self, first: Duration, cap: Duration) -> Self {
+        self.poll_first = first;
+        self.poll_cap = cap;
+        self
+    }
+
+    /// Override repeat shrink for this tool (#817).
+    ///
+    /// The session resolves it from [`jack_config::REPEAT_SHRINK_KEYS`] in [`Self::with_env`]; this
+    /// setter exists so a caller that already owns the decision (and tests, which must not race on
+    /// process env) can state it directly, exactly as [`Self::with_observe`] does. `false` is the
+    /// pre-#817 path: nothing is remembered and nothing is looked at.
+    #[must_use]
+    pub fn with_repeat_shrink(mut self, enabled: bool) -> Self {
+        self.repeat_shrink = enabled;
+        self
+    }
+
+    /// Wire the session's observer (#696) — in a session, the Hunch-backed one.
+    ///
+    /// `jack-tools` cannot depend on the judge (that would invert the crate graph), so the side
+    /// that CAN reach Hunch hands an [`crate::observe::OutputObserver`] in here at session start,
+    /// through the **shared** [`crate::observe::ObserverSlot`] this tool already holds. Leaving it
+    /// unwired is not an error: every look is then [`crate::observe::Action::Continue`], which is
+    /// the same posture as the switch being off.
+    #[must_use]
+    pub fn with_observer(
+        self,
+        observer: std::sync::Arc<dyn crate::observe::OutputObserver>,
+    ) -> Self {
+        self.observer.set(observer);
+        self
+    }
+
+    /// Share the set's observer slot (#696) — the builder form of [`Self::observer_slot`].
+    ///
+    /// [`crate::ToolSet`] constructs its own slot and hands the same handle to this tool, so a
+    /// launcher that resolves its judge after the set is built writes through
+    /// [`crate::ToolSet::set_output_observer`] and this `Bash` sees it.
+    #[must_use]
+    pub fn with_observer_slot(mut self, slot: crate::observe::ObserverSlot) -> Self {
+        self.observer = slot;
+        self
+    }
+
+    /// The shared observer slot this tool holds (#696), so a session that built the set BEFORE it
+    /// resolved its judge can still wire the observer in without rebuilding `Bash` — rebuilding
+    /// would drop the `#680` created-path ledger this instance shares with `Read`/`Grep`. The same
+    /// idiom, and the same reason, as [`crate::ToolSet::set_outside_read_gate`].
+    #[must_use]
+    pub fn observer_slot(&self) -> crate::observe::ObserverSlot {
+        self.observer.clone()
+    }
+
+    /// Override when the first look happens (#696), for tests that must not sleep 30 s.
+    ///
+    /// The production value is [`crate::observe::FIRST_LOOK`]; this setter exists only so the
+    /// observer's behaviour can be driven end-to-end without a real interval.
+    #[must_use]
+    pub fn with_look_interval(mut self, first: Duration) -> Self {
+        self.look_first = first;
+        self
+    }
+
+    /// Override the confinement decision for this tool (#428).
+    ///
+    /// The session resolves it from [`SANDBOX_ENV`] in [`Self::with_env`]; this setter exists so a
+    /// caller that already owns the decision (and tests, which must not race on process env) can
+    /// state it directly. It is not a permission bypass: it can only narrow or widen *this tool's*
+    /// confinement, never grant a call the model asked for.
+    #[must_use]
+    pub fn with_confinement(mut self, enabled: bool) -> Self {
+        self.confinement = if enabled {
+            Confinement::On
+        } else {
+            Confinement::Off
+        };
+        self
+    }
+}
+
+impl Default for Bash {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Tool for Bash {
+    fn name(&self) -> &str {
+        "Bash"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command"],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The command to execute"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Clear, concise description of what this command does in active voice."
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Optional timeout in ms (default 120000, max 600000); expiry kills the process group, output still returned."
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Set to true to run this command in the background."
+                },
+                "dangerouslyDisableSandbox": {
+                    "type": "boolean",
+                    "description": "Set to true to dangerously override sandbox mode and run commands without sandboxing."
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Set to true to run this command now, whatever the session would otherwise reuse: it re-runs instead of holding for a poll's output to change, and re-runs instead of serving an identical earlier result from the transcript."
+                }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(command) = input.get("command").and_then(Value::as_str) else {
+            return Outcome::error("Bash: missing required `command`");
+        };
+        // #504: a session may not rewrite its own `--debug` evidence log. This is a best-effort
+        // LEXICAL scan — an obvious `>`/`>>` redirect or a `cp`/`mv`/`tee` naming the sink — not a
+        // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
+        // log tamper-proof. A command that merely READS the sink is untouched.
+        if let Some(refusal) = crate::debug_sink::bash_refusal_for(command) {
+            return Outcome::error(refusal);
+        }
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(MAX_TIMEOUT_MS);
+        // #428: `dangerouslyDisableSandbox` is REFUSED while confinement is enabled. Honouring it
+        // would let the model turn the property off for its own call, which makes every refusal
+        // claim vacuous. When confinement is off there is nothing to disable, so the flag is inert
+        // — exactly the pre-#428 behaviour.
+        if self.confinement.is_on()
+            && input
+                .get("dangerouslyDisableSandbox")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return Outcome::error(format!(
+                "Bash: `dangerouslyDisableSandbox` is refused: command confinement is enabled \
+                 ({SANDBOX_ENV}) and the model cannot disable it for a single call"
+            ));
+        }
+        // #428: with confinement OFF this is `None` and `run` takes the untouched pre-#428 spawn
+        // path — no spec built, no backend consulted, no bytes changed.
+        let spec = self.confinement.is_on().then(|| sandbox_spec(ctx));
+        // #431: a background request is dispatched, not awaited. The schema has carried this
+        // property since the tool was captured; until now it was accepted-and-ignored, which made
+        // the tool's own description ("you'll be notified when it finishes") false. The session
+        // supplies the supervision seam; without one the request is refused honestly.
+        if input
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let Some(background) = ctx.background.clone() else {
+                return Outcome::error(
+                    "Bash: `run_in_background` is not available in this session (no background \
+                     supervision is wired); run the command in the foreground",
+                );
+            };
+            let description = input
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(command)
+                .to_string();
+            return spawn_background(
+                command,
+                &description,
+                &ctx.cwd,
+                &profile_shell(),
+                ctx.scratch_tmpdir.as_deref(),
+                ctx.shim_path.as_deref(),
+                spec.as_ref(),
+                background,
+            );
+        }
+        // #817: repeat shrink. A read-only command re-issued within [`REPEAT_WINDOW`] and whose
+        // earlier result SUCCEEDED is not spawned again: the earlier output is served back
+        // verbatim, marked with the round it came from, and `force` re-runs it. Order matters —
+        // this sits after the background dispatch (a job is never a cache hit: its result is
+        // delivered later through the report channel, not here) and before the spawn.
+        //
+        // Deferred to #816: a call re-issued on a TIMER to watch for a change (a poll) is #816's
+        // case, and no backoff is implemented here — the window is deliberately short so a poll's
+        // own re-issue is still a plain spawn once it falls out of it.
+        //
+        // The round advances on EVERY foreground call, not just the cacheable ones, so a mutating
+        // call in between still ages the entries around it. That is the `git status` after its own
+        // edits hazard the issue names: the window ages the entry, the marker says so, and `force`
+        // is the escape.
+        let round = self.repeat_shrink.then(|| self.repeat.next_round());
+        let force = input.get("force").and_then(Value::as_bool).unwrap_or(false);
+        // `armed` = worth remembering at all (the switch is on and the shape is read-only).
+        // `cacheable` = additionally allowed to ANSWER from memory, which `force` denies.
+        // Keeping the two apart is what lets `force` re-run AND refresh the entry it just proved
+        // stale, instead of leaving the stale bytes there to win the next plain repeat.
+        let armed = round.is_some() && repeat_read_only(command);
+        let cacheable = armed && !force;
+        let (key, cache_dir) = match armed {
+            true => {
+                let (key, cd_to) = repeat_key(command);
+                // A stripped `cd <dir>` moves the match's directory: `cd sub && cat f` must not be
+                // served for a later `cat f` at the session root.
+                let dir = match cd_to {
+                    Some(dir) => ctx.cwd.join(dir),
+                    None => ctx.cwd.clone(),
+                };
+                (key, dir)
+            }
+            false => (String::new(), ctx.cwd.clone()),
+        };
+        // `cacheable` already implies the switch is on, so `round` is `Some` here.
+        if let Some(round) = round.filter(|_| cacheable) {
+            if let Some((from, content, data)) = self.repeat.lookup(round, &cache_dir, &key) {
+                // `data` came back from the earlier call, so the structured `toolUseResult` is
+                // reused too; a caller reading `stdout` sees what a fresh run would have said.
+                return Outcome::Ok {
+                    content: format!("{content}\n\n{}", repeat_marker(from)),
+                    data,
+                };
+            }
+        }
+        // #544: a foreground result has no output bound of its own — `run` returns every byte it
+        // captured. An oversized one is spilled to disk here and the model is handed the path plus
+        // a bounded preview, never the whole payload presented as if it were complete. A result
+        // under the threshold is returned byte-for-byte, so the pinned fixtures are unaffected.
+        // #816: one foreground execution, callable again for each re-run the hold makes. A closure
+        // so the hold cannot drift from the real path: same args, same confinement, same stop.
+        let again = |command: &str| {
+            crate::spill::bound_outcome(
+                "Bash",
+                &ctx.call_id,
+                run(
+                    command,
+                    &ctx.cwd,
+                    Duration::from_millis(timeout_ms),
+                    &profile_shell(),
+                    ctx.output.clone(),
+                    ctx.scratch_tmpdir.as_deref(),
+                    ctx.shim_path.as_deref(),
+                    spec.as_ref(),
+                    ctx.cancelled.clone(),
+                    self.missing_tool_hint,
+                    #[cfg(unix)]
+                    &self.recent,
+                    // `get()` already clones out of the shared slot; a look with nothing wired is
+                    // `Continue`, so `None` here is the armed-but-unwired case, not an error.
+                    self.observe.then(|| (self.observer.get(), self.look_first)),
+                ),
+            )
+        };
+        let shape = poll_shape(command);
+        let mut outcome = again(command);
+        if self.poll_backoff && !force {
+            // #816: the hold only applies when the output is UNCHANGED — a clock moves in every
+            // result, so "same command" alone would hold a poll that always says something new.
+            match self.prior_output(&shape) {
+                // A repeat that says the same thing: hold, re-running until it differs or caps.
+                Some(prior) if outcome_text(&outcome) == prior => {
+                    outcome = self.hold_while_unchanged(
+                        &shape,
+                        outcome,
+                        prior,
+                        &|| again(command),
+                        ctx.cancelled.as_ref(),
+                    );
+                }
+                // A repeat whose output ALREADY moved: nothing to wait for, so say so and return
+                // it. The hold must never sit out its cap on a poll that has answered already.
+                Some(_) => {
+                    // Remember the bare body BEFORE noting, so the next call's comparison is
+                    // against the command's own output and not against this note.
+                    self.remember_poll(&shape, &outcome);
+                    outcome = with_poll_note(
+                        outcome,
+                        "this repeated the previous poll, whose output had already changed, so \
+                         it returned at once. Re-run to poll again."
+                            .to_string(),
+                    );
+                }
+                // Not a repeat: seed the comparison the next call will make.
+                None => self.remember_poll(&shape, &outcome),
+            }
+        }
+        // #817: only a SUCCESS is remembered — a retry after a failure is the point of the retry,
+        // so an errored call must spawn again. The content recorded is the BOUNDED one, so a later
+        // hit serves exactly the bytes the first call served.
+        if armed {
+            if let (Some(round), Outcome::Ok { content, data }) = (round, &outcome) {
+                self.repeat
+                    .record(round, &cache_dir, &key, content, data.as_ref());
+            }
+        }
+        // #680: the command may have created paths the model will want to read back. Recorded AFTER
+        // the run, so the record is of files that now exist — never of a name a command merely
+        // mentioned. See `crate::outside_read::created_paths_named_by` for exactly what a shell
+        // line can and cannot tell us, and why the scan is lexical by design.
+        if !matches!(outcome, Outcome::Error { .. }) {
+            crate::ledger::record_created(
+                &self.created,
+                &crate::outside_read::created_paths_named_by(command, &ctx.cwd),
+            );
+        }
+        outcome
+    }
+}
+
+impl Bash {
+    /// #816: the output of the last poll with this SHAPE. `None` means "this is not a repeat" —
+    /// every call with the switch off, a `force`, or a different command.
+    ///
+    /// Not filtered on equality: a repeat whose output has ALREADY moved is still a repeat, and
+    /// saying so ("it changed while you were away") is more useful than returning it bare. The
+    /// caller compares to decide whether a hold is worthwhile.
+    fn prior_output(&self, shape: &str) -> Option<String> {
+        let last = self
+            .last_poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.as_ref()
+            .filter(|p| p.shape == shape)
+            .map(|p| p.output.clone())
+    }
+
+    /// #816: remember this poll as the one a following identical call compares against.
+    fn remember_poll(&self, shape: &str, outcome: &Outcome) {
+        let mut last = self
+            .last_poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(LastPoll {
+            shape: shape.to_string(),
+            output: outcome_text(outcome),
+        });
+    }
+
+    /// #816: hold a REPEATED, unchanged poll inside the call.
+    ///
+    /// `first` has already run and its output is identical to the previous call's. Rather than hand
+    /// that to the model — which would spend a round-trip and a reasoning pass to learn nothing —
+    /// the command is re-run on a backing-off schedule (5 s, 10 s, 20 s, then every 20 s) and the
+    /// call returns as soon as the output DIFFERS. It also returns when the cap expires (unchanged,
+    /// with a note saying so) and when the owning turn is stopped.
+    ///
+    /// The stop is polled here for the same reason [`run`] polls it: this blocks its thread, so
+    /// dropping the future cannot reach it, and a hold that ignored the stop would make the call
+    /// un-interruptible for up to the cap.
+    fn hold_while_unchanged(
+        &self,
+        shape: &str,
+        first: Outcome,
+        prior: String,
+        again: &dyn Fn() -> Outcome,
+        cancelled: Option<&Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Outcome {
+        let started = Instant::now();
+        let mut delay = self.poll_first;
+        let mut current = first;
+        loop {
+            // Sleep in slices so a stop or the cap is noticed within a slice, not a whole delay.
+            let mut slept = Duration::ZERO;
+            while slept < delay {
+                if cancelled.is_some_and(|stop| stop()) {
+                    let held = started.elapsed();
+                    self.remember_poll(shape, &current);
+                    return with_poll_note(
+                        current,
+                        format!(
+                            "the same command had already returned this output; held {} ms, then \
+                             the turn was stopped. Still unchanged — re-run it to poll again.",
+                            held.as_millis()
+                        ),
+                    );
+                }
+                if started.elapsed() >= self.poll_cap {
+                    break;
+                }
+                let slice = POLL_SLEEP_SLICE.min(delay - slept);
+                std::thread::sleep(slice);
+                slept += slice;
+            }
+            let held = started.elapsed();
+            let next = again();
+            // A changed output is the whole point: return it, with the wait accounted for.
+            if outcome_text(&next) != prior {
+                self.remember_poll(shape, &next);
+                return with_poll_note(
+                    next,
+                    format!(
+                        "the same command had already returned this identical output; held {} ms \
+                         until it changed. This call replaced those repeated polls.",
+                        held.as_millis()
+                    ),
+                );
+            }
+            let capped = started.elapsed() >= self.poll_cap;
+            current = next;
+            if capped {
+                self.remember_poll(shape, &current);
+                return with_poll_note(
+                    current,
+                    format!(
+                        "still identical after {} ms (cap {} ms), so this is returned unchanged. \
+                         Re-run to poll again, or pass `force: true` to skip the hold.",
+                        started.elapsed().as_millis(),
+                        self.poll_cap.as_millis()
+                    ),
+                );
+            }
+            delay = (delay * 2).min(POLL_MAX_DELAY);
+        }
+    }
+}
+
+/// The shell Jack runs commands with: the user's profile shell — `$SHELL`, defaulting
+/// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
+pub(crate) fn profile_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/bash".to_string())
+}
+
+/// #396: the process GROUPS of live shell children, so an exit path can take their descendants
+/// with them. The operator's ^D hung because a background agent's shell had started a command
+/// that inherited the stdout pipe and outlived the shell: the drain below waited on that pipe
+/// with no bound, and the runtime could not join the worker.
+#[cfg(unix)]
+fn live_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
+    static LIVE: OnceLock<Mutex<std::collections::BTreeSet<u32>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// #689: the spawn/exit gate. A shell is RUNNING from `spawn()` but only visible to the exit path
+/// once `child.id()` -> `live_groups().insert()` has run, and the parent can be descheduled between
+/// the two: a `^D` landing in that window snapshots a table without the shell, kills nothing, and
+/// leaves the shell running past Jack. Every spawn holds this gate from `spawn()` to the `insert`,
+/// and [`kill_live_children`] takes it BEFORE it snapshots, so the snapshot can never miss a shell
+/// that already exists. Only the fork-and-insert is covered — never the child's own run.
+///
+/// Lock order is spawn-gate then `live_groups`, on BOTH sides, so the two cannot deadlock.
+#[cfg(unix)]
+pub(crate) fn spawn_gate() -> &'static Mutex<()> {
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(()))
+}
+
+/// SIGKILL a shell's whole process group (the group id IS the shell's pid, see the `process_group`
+/// call at spawn). Best-effort: an already-reaped group is not an error.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    // SAFETY: `kill` takes plain integers; a negative pid addresses the group. ESRCH on an exited
+    // group is expected and ignored — this is a kill, not a probe.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+/// #446: whether any member of `group` is still RUNNING. A descendant that has been killed but not
+/// yet reaped is a zombie: its exit path has already closed its pipe descriptors (so the drain's
+/// EOF arrived), but `/proc` still lists it. That state is "gone" for this call's purpose, which is
+/// why the Linux arm reads the process state instead of merely asking whether the group exists.
+#[cfg(target_os = "linux")]
+fn group_has_live_member(group: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue; // exited between the listing and the read
+        };
+        // `pid (comm) state ppid pgrp ...` — `comm` may itself contain spaces and parens, so the
+        // fields are read after the LAST `)`.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else { continue };
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pgrp == group && !matches!(state, "Z" | "X") {
+            return true;
+        }
+    }
+    false
+}
+
+/// #446: the same question without `/proc`. A killed, unreaped descendant still answers `kill(0)`;
+/// only a fully reaped group answers ESRCH, which is the "gone" the non-Linux test already uses.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_has_live_member(group: u32) -> bool {
+    // SAFETY: signal 0 only probes existence.
+    let rc = unsafe { libc::kill(-(group as libc::pid_t), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// #446: wait until a SIGKILLed group has no running member. `kill(2)` returns as soon as the
+/// signal is QUEUED — the target runs its exit path the next time it is scheduled — so a call that
+/// returned at the kill could still be observed with the descendant running. Bounded: a member
+/// stuck in uninterruptible sleep must not pin the tool call.
+#[cfg(unix)]
+fn wait_for_group_exit(group: u32) {
+    let deadline = Instant::now() + GROUP_EXIT_WAIT;
+    while group_has_live_member(group) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether this process confines its shell children (#428), resolved from the environment.
+///
+/// `Bash` resolves [`Confinement`] when it is constructed; a tool that also starts a shell
+/// (`Monitor`, #431) asks the same question here rather than re-reading `JACK_SANDBOX` itself, so
+/// the two can never disagree about what this session runs under.
+#[must_use]
+pub fn confinement_from_process() -> bool {
+    Confinement::from_process().is_on()
+}
+
+/// Register a just-spawned shell's process group as live (#396).
+///
+/// The group id IS the shell's pid, because every spawn here calls `process_group(0)`. A shell
+/// started OUTSIDE `Bash::run` (a `Monitor` script, #431) must join the same table, or the exit
+/// path's [`kill_live_children`] would leave it running past Jack.
+#[cfg(unix)]
+pub(crate) fn track_group(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid);
+}
+
+/// Forget a shell's process group once it has been reaped.
+///
+/// Without this the table only ever grows, and [`kill_live_children`] would report a group it can
+/// no longer signal as live.
+#[cfg(unix)]
+pub(crate) fn untrack_group_of(pid: u32) {
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
+}
+
+/// Take a shell's whole process group down (a timeout, or a caller's own kill).
+///
+/// The public face of [`kill_group`] for a shell that `Bash` itself did not spawn (#431): a
+/// monitored script gets its own group at spawn, so its descendants go with it.
+#[cfg(unix)]
+pub(crate) fn kill_group_of(pid: u32) {
+    kill_group(pid);
+}
+
+/// #396: kill every live shell group. Called by the CLI exit path so no command a background
+/// agent started outlives Jack. Returns how many groups were signalled.
+#[cfg(unix)]
+pub fn kill_live_children() -> usize {
+    let pids = live_groups_gated();
+    for pid in &pids {
+        kill_group(*pid);
+    }
+    pids.len()
+}
+
+/// #689: the live groups, snapshotted under the spawn gate — the read side of the invariant.
+///
+/// Taken BEFORE the snapshot: a spawn holds the gate from its fork until its group is in the table,
+/// so once this holds the lock there is no shell that both exists and is unlisted. Split from
+/// [`kill_live_children`] so a test can exercise the ordering without SIGKILLing every other
+/// concurrently-running test's shell.
+#[cfg(unix)]
+fn live_groups_gated() -> Vec<u32> {
+    let _gate = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
+}
+
+/// The process groups of FOREGROUND `Bash` calls still running (#435).
+///
+/// Kept apart from [`live_groups`] because the two callers want different scopes. The exit path
+/// must take everything down; the keyboard's `Esc` must stop the command the operator is waiting
+/// on and nothing else — a `run_in_background` job is detached by design (#371) and a `Monitor`
+/// script is meant to outlive the turn that started it.
+///
+/// Before this, `Esc` reused the exit-path killer and reached it only when a *subagent* had been
+/// cancelled, so a plain turn's own long command was never signalled: `run` blocks its thread in a
+/// `try_wait` poll, so dropping the tool future could not reach it either, and the command
+/// outlived the interrupt (#435).
+#[cfg(unix)]
+fn foreground_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
+    static FORE: OnceLock<Mutex<std::collections::BTreeSet<u32>>> = OnceLock::new();
+    FORE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// #435: SIGKILL every FOREGROUND shell group, returning how many were signalled.
+///
+/// This is the keyboard's stop, not the exit path's: it is scoped to commands a caller is
+/// synchronously waiting on, so `Esc` can never silently cancel detached background work.
+#[cfg(unix)]
+pub fn kill_foreground_children() -> usize {
+    // #689: the same gate the exit path takes — `Esc` must not miss a just-forked shell either.
+    let _gate = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pids: Vec<u32> = foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    drop(_gate);
+    for pid in &pids {
+        kill_group(*pid);
+    }
+    pids.len()
+}
+
+/// #435: a process group cannot be addressed on Windows, so there is nothing to signal.
+#[cfg(not(unix))]
+pub fn kill_foreground_children() -> usize {
+    0
+}
+
+/// #431: SIGKILL ONE background shell's whole process group, named by the group id its
+/// [`ShellJob`](crate::ShellJob) carried at start. This is the targeted stop behind `TaskStop`:
+/// every other job keeps running. Best-effort — an already-reaped group is not an error.
+#[cfg(unix)]
+pub fn stop_shell_group(group: u32) {
+    kill_group(group);
+}
+
+/// #431: background jobs are refused where a process group cannot be addressed (Windows), so there
+/// is no group to signal.
+#[cfg(not(unix))]
+pub fn stop_shell_group(_group: u32) {}
+
+/// #431: how many lines of a background job's output its completion carries. The full text stays
+/// in the job's output file; the lead folds the notification again, so this is a bound on the
+/// evidence, not on what the user can read.
+const BACKGROUND_TAIL_LINES: usize = 120;
+/// #431: byte cap on that tail, so one enormous line cannot bloat the fold.
+const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
+
+/// #431: start a command as a detached job and return at once, with the job's id and output path.
+///
+/// The spawn path is the foreground one — profile shell, `-c`, `current_dir`, its own process
+/// group, and [`apply_confinement`] at the same hook point — with two deliberate differences:
+/// both streams go to the job's output file instead of pipes (there is no caller left to drain
+/// them), and no wall-clock timeout applies (`timeout` is a wait bound, and the point of the flag
+/// is not to wait).
+///
+/// The job ends when its whole **process group** has exited, not when the direct shell does
+/// (#463): a command may fork the real work (`( loop ) &`, `nohup ... &`) and the launcher shell
+/// can exit first. Reporting at that exit announced completion while the live child still held its
+/// output, and the group kill that followed destroyed it. The supervisor now waits for the group
+/// to drain and reads the output then; `TaskStop` (which signals the group) still ends it early.
+// The same parameter set as [`run`] (it IS the foreground spawn path, minus the caller), so it
+// carries the same allow rather than a second struct that would drift from the one above.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn spawn_background(
+    command: &str,
+    description: &str,
+    cwd: &Path,
+    shell: &str,
+    // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
+    scratch_tmpdir: Option<&Path>,
+    // #827: the local-build shim dir prepended to the child's `PATH`; `None` leaves `PATH` alone.
+    shim_path: Option<&Path>,
+    spec: Option<&SandboxSpec>,
+    background: std::sync::Arc<dyn crate::BackgroundShells>,
+) -> Outcome {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = format!("shell-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+
+    let dir = background.output_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        return Outcome::error(format!(
+            "Bash: failed to create the background output directory {}: {err}",
+            dir.display()
+        ));
+    }
+    let output_path = dir.join(format!("{id}.log"));
+    let stdout_file = match std::fs::File::create(&output_path) {
+        Ok(file) => file,
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: failed to create the background output file {}: {err}",
+                output_path.display()
+            ))
+        }
+    };
+    let stderr_file = match stdout_file.try_clone() {
+        Ok(file) => file,
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: failed to open the background output file: {err}"
+            ))
+        }
+    };
+
+    let mut spawn = Command::new(shell);
+    // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
+    apply_script_carrier(&mut spawn, command);
+    spawn
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    // #604: the job's temp dir is the session scratch tree too — a background command writes just
+    // as much as a foreground one does.
+    apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
+    // #827: the shim ahead of the toolchain, on this child's `PATH` only.
+    apply_shim_path(&mut spawn, shim_path);
+    // #745: its own SESSION — which subsumes the own-process-group this used to do (#431/#396):
+    // `setsid` leaves the shell as leader of a fresh group whose id is its pid, so the job is still
+    // addressable by group when it ends, AND the shell no longer holds the TUI's controlling
+    // terminal, so nothing it runs can reconfigure the operator's tty. Replacing `process_group(0)`
+    // rather than adding to it is required: that call makes the child a group leader, after which
+    // `setsid` fails with EPERM.
+    #[cfg(unix)]
+    apply_own_session(&mut spawn);
+    let sandbox_note = match spec {
+        Some(spec) => match apply_confinement(&mut spawn, spec) {
+            Ok(note) => Some(note),
+            Err(err) => return Outcome::error(err),
+        },
+        None => None,
+    };
+    // #689: the same gate as the foreground path — a job is equally invisible between its fork and
+    // its insert, and a `^D` there would leave it running past Jack.
+    #[cfg(unix)]
+    let spawning = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut child = match spawn.spawn() {
+        Ok(child) => child,
+        // #775: a spawn failure, not a death — the same distinction the foreground path draws.
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: could not start the command shell `{shell}` for the background job — the \
+                 command never ran: {err}"
+            ))
+        }
+    };
+    let group = child.id();
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
+    #[cfg(unix)]
+    drop(spawning);
+
+    background.started(&crate::ShellJob {
+        id: id.clone(),
+        description: description.to_string(),
+        command: command.to_string(),
+        output_path: output_path.clone(),
+        // #431: the group id is the shell's pid; a targeted `TaskStop` signals exactly this one.
+        process_group: Some(group),
+    });
+
+    let job_started = Instant::now();
+    let job_id = id.clone();
+    let job_description = description.to_string();
+    let job_command = command.to_string();
+    let job_path = output_path.clone();
+    std::thread::spawn(move || {
+        // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
+        // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
+        // on that direct-shell exit reported a running job as done with an empty log, because the
+        // live child still held its output in userspace — and the SIGKILL of the group that
+        // followed destroyed that output. Wait for every member of the group to leave the RUNNING
+        // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
+        // signals the group, and this poll then sees it empty.
+        // #775: the same distinction the foreground path draws — a death is not a missing code.
+        let status = child.wait().ok();
+        let exit_code = status.as_ref().and_then(|s| s.code());
+        #[cfg(unix)]
+        let signal = status.as_ref().and_then(|s| s.signal());
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        while group_has_live_member(group) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+        background.finished(crate::ShellCompletion {
+            id: job_id,
+            description: job_description,
+            command: job_command,
+            output_tail: read_tail(&job_path),
+            exit_code,
+            signal,
+            elapsed: job_started.elapsed(),
+            output_path: job_path,
+        });
+    });
+
+    let mut content = format!(
+        "Command running in background with id {id}. Output is being written to: {}. You will be \
+         told when it finishes — do not poll or sleep; continue with other work or end your turn. \
+         If this command is watching for an event and keeps running after it prints (a poll loop, \
+         a tail), you will be told only at exit: use the Monitor tool instead (#490).",
+        output_path.display()
+    );
+    if let Some(note) = sandbox_note {
+        content = format!("{note}\n{content}");
+    }
+    Outcome::Ok {
+        content,
+        data: Some(json!({
+            "stdout": "",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+            "backgroundJobId": id,
+            "outputFile": output_path.display().to_string(),
+        })),
+    }
+}
+
+/// #431: background execution needs a process group to address when the job ends, which is a
+/// Unix concept here. Windows is refused explicitly rather than silently running the command in
+/// the foreground — the same honesty the no-seam branch keeps.
+#[cfg(not(unix))]
+fn spawn_background(
+    _command: &str,
+    _description: &str,
+    _cwd: &Path,
+    _shell: &str,
+    _scratch_tmpdir: Option<&Path>,
+    // #827: accepted so the CALL is the same shape as the unix one; unused, since the refusal
+    // here is the platform itself rather than a toolchain.
+    _shim_path: Option<&Path>,
+    _spec: Option<&SandboxSpec>,
+    _background: std::sync::Arc<dyn crate::BackgroundShells>,
+) -> Outcome {
+    Outcome::error("Bash: `run_in_background` is not supported on this platform")
+}
+
+/// #431: the bounded tail of a background job's output file — a byte cap first (so one enormous
+/// line cannot bloat the fold), then a line cap. An unreadable file degrades to an empty tail;
+/// the completion still reports the exit code and the path.
+fn read_tail(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(BACKGROUND_TAIL_BYTES);
+    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(BACKGROUND_TAIL_LINES);
+    lines[skip..].join("\n")
+}
+
+/// #696: one look that has been handed to the observer and whose answer has not arrived yet.
+///
+/// The request is kept alongside the handle because the model's note and the debug line are both
+/// built from the observation the judgement was made on — not from a later snapshot, which by then
+/// describes output the judge never saw.
+struct InFlight {
+    look: crate::observe::Look,
+    request: crate::observe::ObserveRequest,
+}
+
+/// #696: log one look's decision and turn it into the note the model will read.
+///
+/// Logged whether or not it acted: an abort that cannot be accounted for is indistinguishable from
+/// a bug, and #696's whole point is accounting. Called with the request the look was ASKED with, so
+/// a steer's note quotes the output the judgement was actually made on.
+fn log_look(
+    action: &crate::observe::Action,
+    request: &crate::observe::ObserveRequest,
+) -> Option<String> {
+    jack_provider::debug::log(&format!(
+        "jack-bash-observe: look={} elapsed_ms={} bytes_since={} since_line_ms={} \
+         repeating={} -> {}",
+        request.observation.look,
+        request.observation.elapsed.as_millis(),
+        request.observation.bytes_since_last_look,
+        request.observation.since_new_line.as_millis(),
+        request.observation.repeating,
+        match action {
+            crate::observe::Action::Continue => "continue".to_string(),
+            crate::observe::Action::Abort => "abort".to_string(),
+            crate::observe::Action::Steer(why) => format!("steer({why})"),
+        }
+    ));
+    match action {
+        crate::observe::Action::Steer(why) => Some(request.steer_note(why)),
+        _ => None,
+    }
+}
+
+/// #696: record a look that was taken and then decided nothing, because the call ended first.
+///
+/// Every look the schedule fires leaves exactly one line in the debug sink: an answered one says
+/// what it decided, and this says plainly that it was abandoned rather than silently vanishing. An
+/// abandoned look is [`crate::observe::Action::Continue`] — the fail-safe — so no decision is lost
+/// that the observer had actually reached.
+fn log_abandoned(pending: &InFlight) {
+    jack_provider::debug::log(&format!(
+        "jack-bash-observe: look={} abandoned (the call ended first) -> continue",
+        pending.request.observation.look
+    ));
+}
+
+/// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
+/// timeout.
+#[allow(clippy::too_many_arguments)]
+fn run(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    shell: &str,
+    output: Option<crate::OutputSink>,
+    // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
+    scratch_tmpdir: Option<&Path>,
+    // #827: the local-build shim dir prepended to the child's `PATH`; `None` leaves `PATH` alone.
+    shim_path: Option<&Path>,
+    spec: Option<&SandboxSpec>,
+    // #480 (note 25663): the owning turn's stop signal. `None` is the whole pre-#480 path.
+    cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    // #680 fix 2: name a missing tool on `exit 127`. `false` is the exact pre-#680 rendering.
+    missing_tool_hint: bool,
+    // #775: the session's run of previous signal deaths, so a second identical opaque death can
+    // ask for diagnosis instead of inviting a third blind retry.
+    #[cfg(unix)] recent: &RecentDeaths,
+    // #696: observe the live output and let an injected observer decide continue/abort/steer.
+    // `None` is the exact pre-#696 path: no tail is kept and nothing is looked at. `Some` carries
+    // who to ask (absent means nobody, so every look is `Continue`) and how far into the call the
+    // first look happens.
+    observe: Option<(
+        Option<std::sync::Arc<dyn crate::observe::OutputObserver>>,
+        Duration,
+    )>,
+) -> Outcome {
+    let mut spawn = Command::new(shell);
+    // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
+    apply_script_carrier(&mut spawn, command);
+    spawn
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // #604: the temp dir an agent's command writes to is the session's scratch tree, set on the
+    // child before the confinement hooks arm below.
+    apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
+    // #827: the shim ahead of the toolchain, on this child's `PATH` only.
+    apply_shim_path(&mut spawn, shim_path);
+    // #745: its own SESSION, which subsumes the own-process-group this used to be (#396). A
+    // timeout or an exit still kills the descendants, because `setsid` leaves the shell as leader
+    // of a fresh group whose id is its pid — and unlike a bare `process_group(0)` it also detaches
+    // the child from the TUI's controlling terminal, so a command that prompts (or merely calls
+    // `tcsetattr`) can no longer knock the operator's pane out of raw mode. The two calls cannot
+    // be combined: `process_group(0)` makes the child a group leader, and `setsid` then fails
+    // EPERM.
+    #[cfg(unix)]
+    apply_own_session(&mut spawn);
+    // #428: confiscate the child HERE — between the process-group call and the exec. `apply` only
+    // arms pre-exec hooks on `cmd`; the confinement itself happens in the child after fork, so the
+    // layers act on the shell before `-c` runs anything. With confinement off `spec` is `None` and
+    // not one byte above or below this line differs from the pre-#428 path.
+    let sandbox_note = match spec {
+        Some(spec) => match apply_confinement(&mut spawn, spec) {
+            Ok(note) => Some(note),
+            Err(err) => return Outcome::error(err),
+        },
+        None => None,
+    };
+    // #689: the gate is taken BEFORE the fork and held through the insert, so the exit path can
+    // never snapshot the table in the window where this shell exists but is not yet registered.
+    // #689: the gate is taken BEFORE the fork and released the instant the group is registered, so
+    // the exit path can never snapshot the table in the window where this shell exists but is not
+    // yet in it. Released here, NOT at the end of the call — the shell itself runs for as long as
+    // the command does and must not hold the gate.
+    #[cfg(unix)]
+    let spawning = spawn_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut child = match spawn.spawn() {
+        Ok(child) => child,
+        // #775: a spawn failure is NOT a death — nothing ran, so it must not be read as one when
+        // `Exit code -1` (or a signal sentence) is the shape the model has learned to expect. Said
+        // apart, naming the shell, because the usual cause is the shell itself.
+        Err(err) => {
+            return Outcome::error(format!(
+                "Bash: could not start the command shell `{shell}` — the command never ran: {err}"
+            ))
+        }
+    };
+    #[cfg(unix)]
+    let group = child.id();
+    #[cfg(unix)]
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
+    // #435: a foreground call is also tracked in its OWN table, which is what the keyboard's
+    // `Esc` signals. The call below blocks this thread inside the wait loop, so an interrupt
+    // cannot reach it by dropping the tool future — the group must be signalled from outside.
+    #[cfg(unix)]
+    foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
+    // Released only once BOTH tables carry the group: the exit path reads one and `Esc` the other.
+    #[cfg(unix)]
+    drop(spawning);
+
+    // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
+    let mut out = child.stdout.take().expect("stdout piped");
+    let mut err = child.stderr.take().expect("stderr piped");
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    // #696: the live tail both drain threads feed and the wait loop looks at. `None` when
+    // observation is off, so the pre-#696 path allocates nothing and never takes a lock.
+    //
+    // Shared behind a `Mutex` rather than an atomic byte counter because the observer is asked for
+    // a JUDGEMENT, and a judgement needs the text: "how many bytes arrived" cannot answer "is this
+    // stuck". The lock is held only for the few microseconds it takes to append a chunk, and the
+    // observer is called with a copy taken OUTSIDE the lock.
+    let live: Option<std::sync::Arc<std::sync::Mutex<Tail>>> = observe
+        .is_some()
+        .then(|| std::sync::Arc::new(std::sync::Mutex::new(Tail::new())));
+    // #319: each pipe is drained in chunks so a live renderer sees output while the command runs.
+    // The same bytes are still accumulated for the final result, so the display seam never changes
+    // what the model receives. Chunk boundaries are transport, not content: stdout and stderr are
+    // drained on separate threads, so their interleaving is approximate (the final result keeps the
+    // stdout-then-stderr order the spec pins).
+    let sink_out = output.clone();
+    let live_out = live.clone();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(tail) = &live_out {
+                        if let Ok(mut tail) = tail.lock() {
+                            tail.push(&chunk[..n]);
+                        }
+                    }
+                    if let Some(sink) = &sink_out {
+                        sink(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = out_tx.send(buf);
+    });
+    let sink_err = output;
+    let live_err = live.clone();
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match err.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(tail) = &live_err {
+                        if let Ok(mut tail) = tail.lock() {
+                            tail.push(&chunk[..n]);
+                        }
+                    }
+                    if let Some(sink) = &sink_err {
+                        sink(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = err_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut interrupted = false;
+    // #696: observation bookkeeping. `next_look` is when the NEXT look is due, taken from the
+    // backing-off schedule (`observe::look_at`), so a call is looked at on a few intervals rather
+    // than on every chunk. `last_look_bytes` is how much output had arrived at the previous look,
+    // which is what turns "bytes arrived" into "bytes since we last looked" for the observer.
+    let started = Instant::now();
+    let (observer, look_first) = match observe {
+        Some((observer, first)) => (observer, first),
+        None => (None, crate::observe::FIRST_LOOK),
+    };
+    let mut look = 0u32;
+    let mut next_look = crate::observe::look_at(1, look_first, timeout).map(|at| started + at);
+    let mut last_look_bytes = 0u64;
+    let mut seen_bytes = 0u64;
+    // How long since a new line appeared. The STAMP comes from the tail, which records it as the
+    // bytes arrive — a marker this loop set itself would only move when a look happened, and would
+    // read ~0 at the first look on exactly the stalled call this signal is for.
+    let mut since_new_line_since = started;
+    // Set when the OBSERVER (not the wall clock) ended the call, carrying the observer's steer
+    // note when it asked for one — the two need different wording for the model, and a steer needs
+    // to say what was seen.
+    let mut observed: Option<Option<String>> = None;
+    // #480 (note 25663): the owning turn was stopped while this command was running. A tool that
+    // blocks its thread cannot be reached by dropping its future, so the stop is polled HERE and
+    // the whole process group is signalled — a cancelled helper must not finish (or reach) a
+    // write and push after the lead stopped it.
+    let mut stopped_by_caller = false;
+    // #696: the look that has been asked and whose answer has not arrived yet — at most one at a
+    // time, so the schedule keeps its serial shape (a look is only ever taken after the previous
+    // answer came back).
+    let mut pending: Option<InFlight> = None;
+    let status = loop {
+        // #696: a look that was asked on an earlier iteration may have answered. Polled FIRST and
+        // WITHOUT waiting, which is the whole point of asking asynchronously: the child is still
+        // reaped and its output still read on this iteration however long the judge takes. It is
+        // also polled BEFORE the exit checks, so an `Abort` that arrived while the child was
+        // finishing is applied instead of being lost behind the exit — which is the decision the
+        // synchronous version would have reached too, having asked the same question at the same
+        // moment on the schedule.
+        //
+        // `take` owns the in-flight look for the length of the check and puts it back when the
+        // answer has still not arrived.
+        if let Some(mut in_flight) = pending.take() {
+            if let Some(action) = in_flight.look.take() {
+                // Logged against the request the look was ASKED with, so a steer's note quotes the
+                // output the judgement was actually made on.
+                let note = log_look(&action, &in_flight.request);
+                match action {
+                    crate::observe::Action::Continue => {}
+                    _ => {
+                        let _ = child.kill();
+                        #[cfg(unix)]
+                        kill_group(group);
+                        let _ = child.wait();
+                        #[cfg(unix)]
+                        wait_for_group_exit(group);
+                        observed = Some(note);
+                        break None;
+                    }
+                }
+            } else {
+                pending = Some(in_flight);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if cancelled.as_ref().is_some_and(|poll| poll()) {
+                    let _ = child.kill();
+                    #[cfg(unix)]
+                    kill_group(group);
+                    let _ = child.wait();
+                    #[cfg(unix)]
+                    wait_for_group_exit(group);
+                    stopped_by_caller = true;
+                    break None;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    #[cfg(unix)]
+                    kill_group(group);
+                    let _ = child.wait();
+                    // #446: the direct child is reaped, but a descendant the group kill reached can
+                    // still be running for a moment. A timed-out call must not return before it
+                    // finishes exiting either.
+                    #[cfg(unix)]
+                    wait_for_group_exit(group);
+                    interrupted = true;
+                    break None;
+                }
+                // #696: a look is due. Checked AFTER the wall clock so the two can never disagree
+                // about which one fired on the same iteration — a call already out of time is
+                // reported as a timeout, never as an observer decision.
+                //
+                // One look is in flight at a time, so a due look waits for an unanswered one to
+                // return first. That keeps the serial shape the schedule was designed around: a
+                // look can only be asked after the previous answer arrived, never on top of it.
+                if let (Some(due), Some(tail), None) = (next_look, live.as_ref(), pending.as_ref())
+                {
+                    // #709: a look is taken on the INTERVAL, but only once the command has been
+                    // quiet for it.
+                    //
+                    // `due` is `started + interval`, and `started` is when this loop began — not
+                    // when the shell first spoke. On a contended runner the fork, the shell's own
+                    // startup and the command's first write all land well after that clock is
+                    // running, so a look fired on `due` lands almost on top of the first line and
+                    // asks the judge to decide from it. The measured shape was `elapsed: 155ms`
+                    // over a tail that had held its only line for 64ms, reported `repeating: false`
+                    // because one line is never yet a repeat — and `Abort` fired there. The
+                    // evidence line of the abort was then dropped ("stopped after 0s" with nothing
+                    // quoted). `since_new_line: 64ms` was in fact not a measure of the command's
+                    // silence at all, only of how late the look itself was.
+                    //
+                    // So the look waits for the silence it is about to claim. The bound on that
+                    // wait is the caller's OWN interval — adaptive, never a new fixed deadline
+                    // (#209): a look waits at most one further interval, whatever the reason it
+                    // was held. That bound is also what keeps a SILENT command observed: nothing
+                    // will ever stamp its tail, so once the interval is past the look fires, and a
+                    // hung `until` loop reaches the judge on the schedule it always had.
+                    //
+                    // The silence is read from the TAIL's own stamp, not from `since_new_line_since`
+                    // — that variable still holds `started` until the first look is built, so it
+                    // would report the whole call's age as quiet and defer nothing.
+                    //
+                    // The look still counts on its ORIGINAL slot (`next_look` is recomputed from
+                    // `look`, not from now), so a deferred look cannot stretch the cadence behind it
+                    // and the backoff is unchanged.
+                    let overdue = Instant::now().saturating_duration_since(due);
+                    // No stamp yet means either nothing has been printed (stay silent, wait for the
+                    // bound) or the tail is momentarily unlocked; treating both as "not quiet" is
+                    // the conservative side, and the bound still releases it.
+                    let quiet = tail
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.last_line_at())
+                        .map_or(overdue >= look_first, |at| at.elapsed() >= look_first);
+                    if Instant::now() >= due && quiet {
+                        // Snapshot OUTSIDE the lock: the drain threads must never wait on a judge
+                        // call, and the observer must never hold a lock it could deadlock on.
+                        let (text, repeating, total, last_line) = match tail.lock() {
+                            Ok(guard) => (
+                                guard.text(),
+                                guard.repeating(),
+                                guard.len(),
+                                guard.last_line_at(),
+                            ),
+                            // A poisoned tail means a drain thread panicked mid-append. There is no
+                            // observation to make, so skip this look rather than invent one.
+                            Err(_) => (String::new(), false, seen_bytes, None),
+                        };
+                        // An empty stamp means nothing has arrived yet, so the silence is measured
+                        // from the start of the call.
+                        if let Some(at) = last_line {
+                            since_new_line_since = at;
+                        }
+                        seen_bytes = total;
+                        look += 1;
+                        let request = crate::observe::ObserveRequest {
+                            command: command.to_string(),
+                            observation: crate::observe::Observation {
+                                look,
+                                elapsed: started.elapsed(),
+                                tail: text,
+                                bytes_since_last_look: total.saturating_sub(last_look_bytes),
+                                since_new_line: since_new_line_since.elapsed(),
+                                repeating,
+                            },
+                        };
+                        // Counted at the moment the look is TAKEN — the bytes the observer is told
+                        // about and the total later looks are measured against are the same
+                        // snapshot, even though the answer arrives some time afterwards.
+                        last_look_bytes = total;
+                        // Asked on its own thread: same observer, same request, same
+                        // continue/abort/steer semantics — only the thread it runs on differs, so
+                        // the reaping above never waits for a judgement. FAIL SAFE is unchanged:
+                        // none wired, unreachable, timed out, or panicked all mean `Continue`, and
+                        // the wall-clock deadline above remains the hard ceiling.
+                        pending = Some(InFlight {
+                            look: crate::observe::ask_async(observer.clone(), request.clone()),
+                            request,
+                        });
+                        // Schedule the next look, backing off; `None` once the wall clock would
+                        // end the call first, which stops this loop scheduling pointless work.
+                        next_look = crate::observe::look_at(look + 1, look_first, timeout)
+                            .map(|at| started + at);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                live_groups()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&group);
+                return Outcome::error(format!("Bash: wait failed: {err}"));
+            }
+        }
+    };
+
+    // #696: a look that was asked and never answered before the call ended decided nothing. It is
+    // recorded rather than silently dropped, so every look the schedule fired leaves exactly one
+    // line: an answered one says what it decided, this one says it was abandoned. The observer
+    // thread is left to finish on its own — its send finds the channel closed — which is the same
+    // treatment a look had when its own timeout expired, and it never blocks this return.
+    if let Some(in_flight) = pending.take() {
+        log_abandoned(&in_flight);
+    }
+
+    // #396: BOUNDED drain. EOF normally arrives the instant the shell exits; it never arrives when
+    // a descendant inherited the pipe. Waiting on `recv()` there blocked the tool call — and with it
+    // the runtime worker the exit path joins — for as long as the descendant lived.
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let mut out_bytes = out_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    let mut err_bytes = err_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    if out_bytes.is_none() || err_bytes.is_none() {
+        // A descendant still holds a pipe: take the group down, then collect what the buffers
+        // already carry (the shell's own output stays intact — only the orphan is killed).
+        #[cfg(unix)]
+        kill_group(group);
+        // #446: `kill` only QUEUES the signal. Wait for the group to finish exiting (a zombie is
+        // fine — its descriptors are already closed) so the call never returns while a descendant
+        // it killed is still running.
+        #[cfg(unix)]
+        wait_for_group_exit(group);
+        if out_bytes.is_none() {
+            out_bytes = out_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+        }
+        if err_bytes.is_none() {
+            err_bytes = err_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+        }
+    }
+    let stdout = String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_bytes.unwrap_or_default()).into_owned();
+    // The reader threads are dropped, never joined: one may still sit in `read()` behind a
+    // descendant that has not exited yet, and joining it would restore the very hang above.
+    drop((t_out, t_err));
+    #[cfg(unix)]
+    live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+    // #435: the call is no longer waiting on this group, so `Esc` must not signal it afterwards —
+    // an untracked-then-killed later would be a group id the OS may have reused.
+    #[cfg(unix)]
+    foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+
+    if stopped_by_caller {
+        // The cancelled turn ends `Aborted` and this result is discarded; the sentence exists so
+        // the outcome is honest if anything ever renders it.
+        return Outcome::error(format!(
+            "Bash: command cancelled by the user\n{stdout}{stderr}"
+        ));
+    }
+    if interrupted {
+        return Outcome::error(format!(
+            "Bash: command timed out after {}ms\n{stdout}{stderr}",
+            timeout.as_millis()
+        ));
+    }
+    // #696: the OBSERVER ended the call (it judged the command stuck, failed, or waiting for
+    // something that has already happened). Said plainly and differently from a wall-clock
+    // timeout, because the two need different corrections: a timeout means "it was too slow", an
+    // abort means "it was not going to finish". A steer carries the observer's note, which names
+    // what was seen so the model can act on it instead of waiting again.
+    if let Some(note) = observed {
+        let what = note.unwrap_or_else(|| {
+            format!(
+                "Bash: stopped after {:.0}s — the command was judged stuck or waiting for \
+                 something that will not happen",
+                started.elapsed().as_secs_f64()
+            )
+        });
+        return Outcome::error(format!("{what}\n{stdout}{stderr}"));
+    }
+
+    // #775: a death by SIGNAL is its own outcome, not a mystery `-1`. `status.code()` is `None`
+    // exactly when the shell was signalled, so the model used to be told `Exit code -1` with no
+    // name, no time, and no way to tell a timeout from an OOM kill from an SSH drop. It is now said
+    // explicitly — signal name and number, elapsed time, the cheap likely cause — with whatever
+    // output was captured before the death, and a diagnosis nudge if this is the second identical
+    // opaque death in a row.
+    //
+    // `--allowed` Windows has no signals here; the `-1` path below still covers it.
+    #[cfg(unix)]
+    if let Some(signal) = status.and_then(|s| s.signal()) {
+        let merged = format!("{stdout}{stderr}");
+        let mut sentence =
+            killed_sentence(&signal_label(signal), started.elapsed(), signal, command);
+        if recent.record_death(command, merged.is_empty()) {
+            sentence.push('\n');
+            sentence.push_str(DIAGNOSE_NUDGE);
+        }
+        // The SAME two shapes the non-zero exit uses below, so a reader sees one layout: nothing
+        // captured, or the evidence under its banner. The confinement note is the only extra.
+        let content = match &sandbox_note {
+            Some(note) if merged.is_empty() => note.clone(),
+            Some(note) => format!("{note}\n{merged}"),
+            None => merged.clone(),
+        };
+        return Outcome::error(if merged.is_empty() {
+            if content.is_empty() {
+                sentence
+            } else {
+                format!("{sentence}\n{content}")
+            }
+        } else {
+            format!("{sentence}\n\n--- command output (stdout+stderr) ---\n{content}")
+        });
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    // Spec §3.1: the observed contract folds stderr into the single captured output and leaves the
+    // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
+    // guaranteed (documented nuance, not silently assumed).
+    let merged = format!("{stdout}{stderr}");
+    // #428: when confinement is on, the tool result leads with the layers that ACTUALLY engaged,
+    // so the model sees the environment its command ran under. It is prepended to `content` ONLY —
+    // never to `data.stdout`, which is the captured `toolUseResult` shape the spec pins and the
+    // conformance fixtures compare. With confinement off the note is `None` and every byte below
+    // is the pre-#428 path.
+    let content = match &sandbox_note {
+        Some(note) if merged.is_empty() => note.clone(),
+        Some(note) => format!("{note}\n{merged}"),
+        None => merged.clone(),
+    };
+    if code == 0 {
+        Outcome::Ok {
+            content,
+            data: Some(json!({
+                "stdout": merged,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "noOutputExpected": false
+            })),
+        }
+    } else {
+        // #389: a failed command's captured output must reach the model, as the success path's
+        // does. `merged` is the very buffer the success path returns, so this branch inherits
+        // that path's size handling and adds no bytes beyond it. A silent failure keeps the
+        // observed `Exit code <N>` shape (conformance `invoke-bash-nonzero`).
+        //
+        // #680 fix 2: with the hint ON, an `exit 127` whose own output named the command is
+        // rendered as a named missing tool instead. With it OFF the bytes below are exactly the
+        // pre-#680 ones, so the pinned fixture is unaffected.
+        if missing_tool_hint {
+            if let Some(rendered) = render_exit_127(code, &merged, sandbox_note.as_deref()) {
+                return Outcome::error(rendered);
+            }
+        }
+        if merged.is_empty() {
+            Outcome::error(match &sandbox_note {
+                Some(note) => format!("Exit code {code}\n{note}"),
+                None => format!("Exit code {code}"),
+            })
+        } else {
+            Outcome::error(format!(
+                "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{content}"
+            ))
+        }
+    }
+}
+
+/// #775: the conventional NAME of `signal`, for the death sentence.
+///
+/// A fixed table rather than `strsignal` so the text is stable across libcs and does not depend on
+/// locale. An unknown number falls back at the call site to `SIGNAL <n>`, so no signal is ever
+/// rendered as nothing.
+#[cfg(unix)]
+fn signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGURG => "SIGURG",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGVTALRM => "SIGVTALRM",
+        libc::SIGPROF => "SIGPROF",
+        libc::SIGWINCH => "SIGWINCH",
+        libc::SIGIO => "SIGIO",
+        // #775: `SIGPWR` is Linux-only — macOS's `libc` has no such constant, so leaving this arm
+        // ungated breaks `build-macos`. It has to be GATED rather than dropped: SIGPWR is signal 30
+        // on Linux, and macOS spends 30 on SIGUSR1, so the number cannot simply be shared.
+        #[cfg(target_os = "linux")]
+        libc::SIGPWR => "SIGPWR",
+        libc::SIGSYS => "SIGSYS",
+        _ => return None,
+    })
+}
+
+/// #775: `SIGKILL (signal 9)` — a name when the number is known, a plain number otherwise.
+#[cfg(unix)]
+pub(crate) fn signal_label(signal: i32) -> String {
+    match signal_name(signal) {
+        Some(name) => format!("{name} (signal {signal})"),
+        None => format!("signal {signal}"),
+    }
+}
+
+/// #775: `0.8s` — the elapsed time, in one decimal, for the death sentence.
+///
+/// Coarser than milliseconds on purpose: the number exists to separate "died at once" from "died
+/// after a while", and false precision would invite reading more from it than it can support.
+#[cfg(unix)]
+fn elapsed_label(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+/// #775: whether THIS process sits in a cgroup with a finite `memory.max`.
+///
+/// Read lazily, only on a SIGKILL, so the happy path pays nothing. The child stays in the parent's
+/// cgroup, so a finite cap here is a cap on the command too. Any unreadable step answers `false`:
+/// an absent hint is harmless, a wrong one is not.
+#[cfg(target_os = "linux")]
+fn under_memory_cap() -> bool {
+    let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    // `0::/user.slice/…` — cgroup v2's unified hierarchy is the `0::` line.
+    let Some(path) = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let Ok(max) = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")) else {
+        return false;
+    };
+    !matches!(max.trim(), "" | "max")
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn under_memory_cap() -> bool {
+    false
+}
+
+/// #775: the cheap likely cause of a death, where one can be named without guessing.
+///
+/// Only shapes a `Bash` command actually meets are covered, and each one is cheap: a cgroup read for
+/// SIGKILL, a constant for SIGPIPE/SIGHUP, and a lexical scan of the command for a self-kill sweep
+/// (#680's `pkill`/`killall` class). Anything unrecognised answers `None` rather than a speculation.
+#[cfg(unix)]
+fn death_hint(signal: i32, command: &str) -> Option<&'static str> {
+    match signal {
+        libc::SIGKILL if under_memory_cap() => Some(
+            "possible cause: the lane memory cap (MemoryMax) — the OOM killer SIGKILLs inside a \
+             capped cgroup",
+        ),
+        libc::SIGKILL => Some(
+            "a SIGKILL is never the command's own choice: an OOM kill, a supervisor, or `kill -9`",
+        ),
+        libc::SIGPIPE => {
+            Some("possible cause: a pipe reader exited early (`| head`, a closed pager)")
+        }
+        libc::SIGHUP => Some(
+            "possible cause: it lost its controlling terminal — the parent went away, or a \
+             `nohup`-less child outlived it",
+        ),
+        _ => None,
+    }
+    .or_else(|| {
+        // #680: a sweep in the command's own text can match the wrapper shell (`killall zsh`) or a
+        // sibling; `pkill -f`/`killall`/`kill %N` are the observed shapes.
+        let sweep = ["pkill", "killall", "kill %"]
+            .iter()
+            .any(|p| command.contains(p));
+        sweep.then_some(
+            "possible cause: a process sweep in the command itself (`pkill`/`killall`/`kill %N`) \
+             matched this shell",
+        )
+    })
+}
+
+/// #775: the whole death sentence, without the captured output.
+#[cfg(unix)]
+fn killed_sentence(label: &str, elapsed: Duration, signal: i32, command: &str) -> String {
+    let mut line = format!(
+        "Bash: command killed by {label} after {}",
+        elapsed_label(elapsed)
+    );
+    if let Some(hint) = death_hint(signal, command) {
+        line.push_str(&format!("\nHint: {hint}"));
+    }
+    line
+}
+
+/// #775: the nudge once the SAME command has died opaquely twice in a row (requirement 4).
+///
+/// A third blind retry is what the issue asks to stop. One line, on the second failure only, and
+/// only when nothing at all was captured — with output in hand the model already has evidence.
+#[cfg(unix)]
+const DIAGNOSE_NUDGE: &str = "Hint: this command has now died twice with no output — stop \
+     retrying it blind: re-run it under `bash -x`, send its stderr to a file, or take another route";
+
+/// #775: how many opaque deaths IN A ROW of the SAME command it takes to earn [`DIAGNOSE_NUDGE`].
+#[cfg(unix)]
+const OPAQUE_DEATHS_BEFORE_NUDGE: u8 = 2;
+
+/// #775: the last command that died by signal, and how many identical opaque deaths it has now
+/// had in a row.
+///
+/// Held on the tool and cloned by `Arc`, so it survives across calls of one session (the tool is
+/// built once and reused) without a process global that two sessions in one process would share.
+/// "Identical" is the exact command text: a changed command is a different attempt.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RecentDeaths(std::sync::Arc<std::sync::Mutex<RecentDeath>>);
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct RecentDeath {
+    command: Option<String>,
+    opaque: u8,
+}
+
+#[cfg(unix)]
+impl RecentDeaths {
+    /// Record one signal death of `command`; `true` when the nudge is now owed.
+    ///
+    /// A command that HAS output is not opaque, so it resets the run — the model already has
+    /// evidence to work from and a nudge would be noise.
+    fn record_death(&self, command: &str, opaque: bool) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !opaque {
+            state.command = Some(command.to_string());
+            state.opaque = 0;
+            return false;
+        }
+        let same = state.command.as_deref() == Some(command);
+        state.opaque = if same {
+            state.opaque.saturating_add(1)
+        } else {
+            1
+        };
+        state.command = Some(command.to_string());
+        state.opaque == OPAQUE_DEATHS_BEFORE_NUDGE
+    }
+}
+
+/// #817: how many calls back a remembered result stays servable.
+///
+/// The issue's window is "3 rounds". The tool has no round number handed to it — `ToolContext`
+/// carries a call id, not a turn index, and plumbing one through ~100 construction sites would
+/// make this switch a cross-crate refactor — so the window is counted in the tool's OWN calls,
+/// which is the same thing on the shape that matters (one `Bash` call per round is the ordinary
+/// case). A round that fires several calls in parallel only makes the window shorter, never
+/// longer, so it stays conservative.
+const REPEAT_WINDOW: u64 = 3;
+
+/// #817: how many remembered results are kept before the oldest is dropped.
+///
+/// Small on purpose: the window already bounds how useful an entry can be, and this only stops the
+/// memory growing on a long session that never repeats anything.
+const REPEAT_MEMORY: usize = 16;
+
+/// #817: the commands whose FIRST word makes a segment read-only.
+///
+/// A conservative allowlist, never "does it look like it writes". A false cache hit (serving stale
+/// output for something that did change) is worse than a missed one, so the list holds only
+/// commands that cannot mutate the filesystem or the remote. Deliberately absent: `find` (`-delete`,
+/// `-exec`), `sed` without a check (handled separately for `-i`), `tee` (writes its argument),
+/// `sort`-into-a-file (`>` is rejected before the list is consulted), and every editor or build
+/// tool. `tail -f` is also absent — a follow never really "finishes".
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "basename", "cat", "cut", "date", "df", "dirname", "du", "echo", "egrep", "fgrep", "file",
+    "grep", "head", "hostname", "id", "jq", "ls", "nl", "od", "printenv", "printf", "pwd",
+    "realpath", "readlink", "sort", "stat", "tr", "true", "uname", "uniq", "uptime", "wc", "which",
+    "whoami",
+];
+
+/// #817: the `git` subcommands that only read.
+///
+/// Anything else — `branch` (has `-d`/`-m`), `config` (writes with no arguments), `remote`, `stash`
+/// — is left out rather than sniffed for the flag that would make it safe. A missed cache is free;
+/// serving a stale `git status` after the agent's own edit is not.
+const READ_ONLY_GIT: &[&str] = &[
+    "blame",
+    "describe",
+    "diff",
+    "log",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
+];
+
+/// #817: the per-session memory behind repeat shrink: what was run, where, and what came back.
+///
+/// Held on the tool and cloned by `Arc` (the [`RecentDeaths`] idiom) so it lives as long as the
+/// session's tool without a process global two sessions would share.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RepeatShrink(std::sync::Arc<std::sync::Mutex<RepeatMemory>>);
+
+#[derive(Debug, Default)]
+struct RepeatMemory {
+    /// The tool's own call ordinal, which stands in for the round (see [`REPEAT_WINDOW`]).
+    round: u64,
+    /// Oldest first, so expiry is a pop from the front.
+    seen: std::collections::VecDeque<RepeatEntry>,
+}
+
+#[derive(Debug)]
+struct RepeatEntry {
+    /// The round the result came from, which is what the marker names.
+    round: u64,
+    cwd: PathBuf,
+    key: String,
+    content: String,
+    data: Option<Value>,
+}
+
+impl RepeatShrink {
+    /// Enter the next call and return its round number.
+    fn next_round(&self) -> u64 {
+        let mut state = self.lock();
+        state.round = state.round.saturating_add(1);
+        state.round
+    }
+
+    /// The remembered result for `(key, cwd)` if one is still inside the window.
+    fn lookup(&self, round: u64, cwd: &Path, key: &str) -> Option<(u64, String, Option<Value>)> {
+        let mut state = self.lock();
+        while state
+            .seen
+            .front()
+            .is_some_and(|e| round.saturating_sub(e.round) > REPEAT_WINDOW)
+        {
+            state.seen.pop_front();
+        }
+        let hit = state.seen.iter().find(|e| e.key == key && e.cwd == cwd)?;
+        Some((hit.round, hit.content.clone(), hit.data.clone()))
+    }
+
+    /// Remember `(key, cwd) -> result` as of `round`.
+    ///
+    /// A repeat REPLACES the older entry rather than adding a second one, so a `force` re-run
+    /// refreshes what a later repeat is served instead of leaving the stale copy to win a `find`.
+    fn record(&self, round: u64, cwd: &Path, key: &str, content: &str, data: Option<&Value>) {
+        let mut state = self.lock();
+        state.seen.retain(|e| !(e.key == key && e.cwd == cwd));
+        state.seen.push_back(RepeatEntry {
+            round,
+            cwd: cwd.to_path_buf(),
+            key: key.to_string(),
+            content: content.to_string(),
+            data: data.cloned(),
+        });
+        while state.seen.len() > REPEAT_MEMORY {
+            state.seen.pop_front();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RepeatMemory> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// #817: the cache key for `command`, plus the directory a stripped `cd` moved it to.
+///
+/// The issue is explicit that the match must be on the NORMALISED command: `cd <dir> && date` and
+/// `date` are the same work, and matching the raw string would let the incidental `cd` defeat the
+/// whole switch. So a leading `cd <dir> &&` is stripped and its target becomes the effective
+/// directory — `cd sub && cat f` must not be served for a later `cat f` at the session root — and
+/// the remaining text has its runs of whitespace collapsed.
+fn repeat_key(command: &str) -> (String, Option<String>) {
+    let mut rest = command.trim();
+    let mut cd_to = None;
+    if let Some((dir, after)) = strip_cd_prefix(rest) {
+        cd_to = Some(dir.to_string());
+        rest = after;
+    }
+    (rest.split_whitespace().collect::<Vec<_>>().join(" "), cd_to)
+}
+
+/// `"cd <dir> && rest"` → `("<dir>", "rest")`, quotes honoured; `None` otherwise.
+fn strip_cd_prefix(command: &str) -> Option<(&str, &str)> {
+    let rest = command
+        .strip_prefix("cd")
+        .and_then(|r| r.strip_prefix(char::is_whitespace))?
+        .trim_start();
+    let (dir, after) = if let Some(inner) = rest.strip_prefix('\'') {
+        inner.split_once('\'')?
+    } else if let Some(inner) = rest.strip_prefix('"') {
+        inner.split_once('"')?
+    } else {
+        let at = rest.find(char::is_whitespace)?;
+        rest.split_at(at)
+    };
+    let after = after.trim_start().strip_prefix("&&")?.trim_start();
+    (!dir.is_empty() && !after.is_empty()).then_some((dir, after))
+}
+
+/// #817: whether `command` is a shape whose re-run cannot have changed anything by itself.
+///
+/// Every segment of the line must be read-only, because `a && b` is only as safe as `b`. A `>`
+/// anywhere rejects the line outright (a redirect can land in any file, including one the agent
+/// itself just wrote) — except for the two discard redirects, `2>/dev/null` and `2>&1`, which name
+/// no file at all. Those are stripped before the segments are judged: #817's own example carries
+/// `2>/dev/null`, so rejecting them would leave the feature failing on the case that motivated it.
+fn repeat_read_only(command: &str) -> bool {
+    // Judged on the NORMALISED form, so a leading `cd sub &&` is stripped before the segments are
+    // split — otherwise the `cd` itself becomes a segment and fails the allowlist, defeating the
+    // very shape the normalisation exists for.
+    let (normalised, _) = repeat_key(command);
+    let normalised = normalised.replace("2>/dev/null", " ").replace("2>&1", " ");
+    if normalised.contains('>') {
+        return false;
+    }
+    let mut saw_segment = false;
+    for segment in normalised.split([';', '|', '&']) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue; // `a && b` and `a || b` split into empty halves
+        }
+        saw_segment = true;
+        if !repeat_read_only_segment(segment) {
+            return false;
+        }
+    }
+    saw_segment
+}
+
+fn repeat_read_only_segment(segment: &str) -> bool {
+    // Quotes are trimmed from every word first: the outer split is on `;`/`|`/`&` and does not
+    // know about quoting, so an `ssh host 'a; b'` leaves its fragments carrying a dangling `'`.
+    // Each fragment is then judged on its own terms.
+    let tokens: Vec<&str> = segment.split_whitespace().map(trim_quotes).collect();
+    let Some(word) = tokens.first().copied() else {
+        return false;
+    };
+    // A pathed first word (`/bin/ls`) is not worth normalising away here; the allowlist compares
+    // the bare name.
+    if word.contains('/') || word.contains('=') {
+        return false;
+    }
+    if word == "git" {
+        let Some(sub) = tokens.get(1) else {
+            return false; // a bare `git` is `git help`, which pages
+        };
+        // `--output` writes a file, so the read is not the only thing a re-run does. Both spellings
+        // count: the bare flag (`--output f`), the joined one (`--output=f`), and the short `-o`.
+        return READ_ONLY_GIT.contains(sub)
+            && !tokens
+                .iter()
+                .any(|t| *t == "-o" || t.starts_with("--output"));
+    }
+    if word == "ssh" {
+        // `ssh [-o opt]… [-i id]… <target> '<remote command>'`. The remote command is judged by
+        // this same function, so a remote `rm` is refused exactly like a local one. A bare
+        // `ssh host` is an interactive session that never finishes, and `-t` allocates a tty.
+        let mut i = 1;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if token == "-t" || token == "-tt" {
+                return false;
+            }
+            if matches!(token, "-o" | "-i" | "-p" | "-l") {
+                i += 2; // the option's own value
+                continue;
+            }
+            if token.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            break; // the target
+        }
+        return tokens
+            .get(i + 1..)
+            .map(|remote| remote.join(" "))
+            .is_some_and(|remote| !remote.is_empty() && repeat_read_only(&remote));
+    }
+    if word == "glab" {
+        // Only `api` reads, and only until a verb or a field makes it a write. The read verbs are
+        // named rather than inferred, so a NEW glab subcommand is a missed cache, not a stale hit.
+        return match tokens.get(1).copied() {
+            Some("api") => !tokens.iter().any(|t| {
+                matches!(*t, "-X" | "--method" | "-f" | "--field")
+                    || t.starts_with("--method=")
+                    || t.starts_with("--field=")
+            }),
+            Some("issue" | "mr" | "ci" | "pipeline") => {
+                matches!(
+                    tokens.get(2).copied(),
+                    Some("view" | "list" | "status" | "diff")
+                )
+            }
+            _ => false,
+        };
+    }
+    if word == "curl" {
+        // A bare curl is a GET; a body, an upload, an explicit verb, or an output file is not.
+        // `-K` is excluded because the method and body can live in the file, unseen.
+        return !tokens.iter().any(|t| {
+            t.starts_with("-d")
+                || t.starts_with("-F")
+                || t.starts_with("-T")
+                || t.starts_with("-X")
+                || t.starts_with("-o")
+                || t.starts_with("-O")
+                || t.starts_with("-K")
+                || *t == "--output"
+                || *t == "--upload-file"
+        });
+    }
+    if word == "sed" {
+        // `sed` prints by default; it only writes when asked to edit in place.
+        return !tokens
+            .iter()
+            .any(|a| *a == "--in-place" || (a.starts_with("-i") && !a.starts_with("-n")));
+    }
+    if word.starts_with("python") {
+        // #817's own example pipes into `python3 -c '… json.load(sys.stdin) …'`, a pure stdin
+        // filter. `-c` is the only form accepted: a script PATH could do anything, and an
+        // interactive `python` never finishes.
+        return tokens.contains(&"-c");
+    }
+    READ_ONLY_COMMANDS.contains(&word)
+}
+
+/// Trim one layer of matching shell quotes from a word, so `'x'` compares as `x`.
+fn trim_quotes(word: &str) -> &str {
+    for quote in ['\'', '"'] {
+        if word.len() >= 2 && word.starts_with(quote) && word.ends_with(quote) {
+            return &word[1..word.len() - 1];
+        }
+        let trimmed = word.trim_start_matches(quote);
+        if trimmed.len() != word.len() {
+            return trimmed; // a fragment left with an unbalanced quote by the outer split
+        }
+    }
+    word
+}
+
+/// #817: the visible sentence a shrunk call carries, so the reuse is obvious in the transcript.
+fn repeat_marker(round: u64) -> String {
+    format!("(unchanged, cached from round {round}; pass force to re-run)")
+}
+
+/// Extract the command name from a shell's own "command not found" diagnostic (#680 fix 2).
+///
+/// Returns `None` unless the output carries a recognisable diagnostic **and** a plausible command
+/// token can be read from it. Parsing the shell's line rather than guessing from the command text
+/// is deliberate: the command may be a pipeline, a `&&` chain, a `sudo`-prefixed call, or a
+/// function, so "the first word the model typed" is not reliably the tool that is missing. The
+/// shell already named it.
+///
+/// Recognised shapes (the observed ones across `bash`, `zsh`, and `dash`):
+///
+/// - `zsh: command not found: curl`
+/// - `bash: curl: command not found`
+/// - `bash: line 1: curl: command not found`
+/// - `sh: 1: curl: not found` (dash)
+///
+/// Bounded on purpose: only the first line carrying a diagnostic is examined, and the token must
+/// be a bare word (no whitespace, no `/`), so a long command's own output cannot be mistaken for
+/// the diagnostic. A shell that localises this message yields `None` and the caller keeps the
+/// plain `Exit code 127`, which is the strictly-safe fallback.
+fn missing_tool_name(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("command not found") || line.ends_with(": not found"))?;
+
+    // `zsh: command not found: curl`
+    if let Some((_, rest)) = line.split_once("command not found:") {
+        return tool_token(rest);
+    }
+    // `bash: curl: command not found`, `bash: line 1: curl: command not found`
+    if let Some((prefix, _)) = line.split_once(": command not found") {
+        return tool_token(prefix.rsplit(':').next().unwrap_or(prefix));
+    }
+    // `sh: 1: curl: not found`
+    if let Some((prefix, _)) = line.rsplit_once(": not found") {
+        return tool_token(prefix.rsplit(':').next().unwrap_or(prefix));
+    }
+    None
+}
+
+/// The bare command word in `candidate`, if it is one.
+///
+/// Rejects anything with whitespace or a `/`: a path is not a tool name the model can act on, and
+/// a sentence is a mis-parse. Also rejects a leading digit so `sh: 1: …`'s line number cannot be
+/// mistaken for the command.
+fn tool_token(candidate: &str) -> Option<String> {
+    let token = candidate.trim();
+    let ok = !token.is_empty()
+        && !token.contains(char::is_whitespace)
+        && !token.contains('/')
+        && !token.starts_with(|c: char| c.is_ascii_digit());
+    ok.then(|| token.to_string())
+}
+
+/// Render the `exit 127` tool result (#680 fix 2).
+///
+/// With the hint **on** and a tool named in the output, the model is told which tool is absent —
+/// `«curl» is not installed in this environment` — instead of a bare `Exit code 127` it would
+/// otherwise retry blindly (#680 note 35792: exit 127 was 21 of 253 errored calls). The captured
+/// output still follows, unchanged: the rendering replaces the header, not the evidence.
+///
+/// With the hint **off**, or with `127` from a command that IS installed (a script's own
+/// `exit 127`, a `sudo` refusal), this returns `None` and the caller emits exactly the pre-#680
+/// bytes.
+fn render_exit_127(code: i32, merged: &str, sandbox_note: Option<&str>) -> Option<String> {
+    if code != 127 {
+        return None;
+    }
+    let tool = missing_tool_name(merged)?;
+    let note = match sandbox_note {
+        Some(note) => format!("\n{note}"),
+        None => String::new(),
+    };
+    // `missing_tool_name` only returns `Some` for a non-empty diagnostic line, so `merged` always
+    // has the shell's own output to keep as evidence.
+    Some(format!(
+        "{tool} is not installed in this environment{note}\n\n--- command output (stdout+stderr) ---\n{merged}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Outcome, Tool, ToolContext};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// #816: a unique, empty scratch dir per test — these tests write files they then poll, and two
+    /// tests sharing a path would see each other's writes as "the output changed".
+    fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jack-816-poll-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-test".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+    /// #680 fix 2: the four shell dialects' "not found" diagnostics all yield the command name.
+    #[test]
+    fn missing_tool_name_reads_each_shells_diagnostic() {
+        assert_eq!(
+            missing_tool_name("zsh: command not found: curl").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("bash: curl: command not found").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("bash: line 1: curl: command not found").as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            missing_tool_name("sh: 1: curl: not found").as_deref(),
+            Some("curl")
+        );
+    }
+
+    /// A diagnostic whose "command" is a path or a sentence is not a tool name to act on, and a
+    /// successful command's own output is never a diagnostic.
+    #[test]
+    fn missing_tool_name_rejects_unusable_tokens_and_ordinary_output() {
+        assert!(missing_tool_name("/usr/bin/curl: not found").is_none());
+        assert!(missing_tool_name("sh: 1: some sentence here: not found").is_none());
+        assert!(missing_tool_name("total 12\ndrwxr-xr-x 2 u u 4096 .").is_none());
+        assert!(missing_tool_name("").is_none());
+    }
+
+    /// The rendering names the tool and keeps the captured output as evidence.
+    #[test]
+    fn render_exit_127_names_the_tool_and_keeps_the_output() {
+        let rendered = render_exit_127(127, "zsh: command not found: curl", None)
+            .expect("a named 127 renders");
+        assert!(rendered.starts_with("curl is not installed in this environment"));
+        assert!(
+            rendered.contains("zsh: command not found: curl"),
+            "the shell's own line stays as evidence: {rendered}"
+        );
+    }
+
+    /// Anything that is not a *named* 127 keeps the pre-#680 rendering: a different exit code, or a
+    /// 127 with no diagnostic in its output (a script's own `exit 127`, a `sudo` refusal).
+    #[test]
+    fn render_exit_127_leaves_every_other_failure_alone() {
+        assert!(render_exit_127(1, "zsh: command not found: curl", None).is_none());
+        assert!(render_exit_127(127, "", None).is_none());
+        assert!(render_exit_127(127, "curl: (7) Failed to connect", None).is_none());
+    }
+
+    /// **The switch-off contract.** With the hint off, a real `exit 127` call renders exactly the
+    /// pre-#680 bytes — the pinned `Exit code 127` shape — so the conformance fixture is unaffected.
+    #[tokio::test]
+    async fn switch_off_renders_a_missing_tool_as_a_bare_exit_code() {
+        let ctx = ctx();
+        let out = Bash::new()
+            .with_missing_tool_hint(false)
+            .call(
+                serde_json::json!({
+                    "command": "__jack_680_tool_that_does_not_exist__",
+                    "description": "probe"
+                }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("a missing tool must be an error");
+        };
+        assert!(
+            message.starts_with("Exit code 127"),
+            "switch off must keep the bare shape: {message}"
+        );
+        assert!(!message.contains("is not installed in this environment"));
+    }
+
+    /// With the hint on, the same call names the missing tool instead.
+    #[tokio::test]
+    async fn switch_on_names_the_missing_tool() {
+        let ctx = ctx();
+        let out = Bash::new()
+            .with_missing_tool_hint(true)
+            .call(
+                serde_json::json!({
+                    "command": "__jack_680_tool_that_does_not_exist__",
+                    "description": "probe"
+                }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("a missing tool must be an error");
+        };
+        assert!(
+            message.starts_with(
+                "__jack_680_tool_that_does_not_exist__ is not installed in this environment"
+            ),
+            "switch on must name the tool: {message}"
+        );
+    }
+
+    /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
+    /// line runs, so a stopped helper cannot land a write (or a push) after the lead stopped it.
+    ///
+    /// The command's first statement is a 5 s sleep, so the stop lands while the shell is alive and
+    /// the write would still be ahead of it; with the pre-fix code the tool future is dropped but
+    /// the shell keeps running and the marker appears.
+    #[tokio::test]
+    async fn a_cancelled_call_never_runs_the_write_after_the_stop() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = std::env::temp_dir().join(format!(
+            "jack-480-cancel-must-not-exist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let seen = std::sync::Arc::clone(&flag);
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-480-cancel".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: Some(std::sync::Arc::new(move || {
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let flipper = {
+            let flag = std::sync::Arc::clone(&flag);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let out = Bash::new()
+            .call(
+                json!({ "command": format!("sleep 5; touch {}", marker.display()) }),
+                &ctx,
+            )
+            .await;
+        flipper.join().expect("the cancel flipper");
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("cancelled by the user"),
+                    "the stop did not reach the tool: {message}"
+                );
+            }
+            other => panic!("expected a cancellation error, got {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !marker.exists(),
+            "the cancelled command still ran `touch` after the stop"
+        );
+    }
+
+    /// Whether `pid` is no longer RUNNING. A live table entry is not by itself survival: a child
+    /// Jack killed becomes a zombie until its reaper runs, and a zombie is gone for our purposes.
+    #[cfg(target_os = "linux")]
+    fn process_is_gone(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true; // no table entry at all
+        };
+        // `pid (comm) S ...` — `comm` may itself contain spaces and parens, so the state is the
+        // first token AFTER the last `)`.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        matches!(rest.split_whitespace().next(), Some("Z") | Some("X"))
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_is_gone(pid: i32) -> bool {
+        // No `/proc` on macOS: a live table entry is treated as survival (today's behaviour).
+        // SAFETY: signal 0 only probes existence; a reaped pid answers ESRCH.
+        unsafe { libc::kill(pid, 0) == -1 }
+    }
+
+    /// #689: the exit sweep must not be able to snapshot the live table while a shell is between
+    /// its fork and its registration.
+    ///
+    /// A `^D` in that window used to take the table without the shell, kill nothing, and leave the
+    /// shell running past Jack. The gate is what closes it, and the invariant has a direction that
+    /// can be asserted without racing: while the gate is HELD, [`kill_live_children`] must not
+    /// return. The wait below is a bounded negative check (`recv_timeout`) rather than a sleep used
+    /// as synchronisation — the assertion is that nothing arrives, which no amount of extra time
+    /// can make true on unfixed code.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_sweep_cannot_run_while_a_shell_is_spawning() {
+        let gate = spawn_gate()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sweep = std::thread::spawn(move || {
+            // SIGKILL-free, so the test does not disturb other tests' shells.
+            live_groups_gated();
+            // The send is what proves the sweep got past its snapshot.
+            let _ = tx.send(());
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "the gated snapshot returned while the spawn gate was held -- it reads the live \
+             table in the window where a just-forked shell is running but not yet registered"
+        );
+        // Releasing the gate is the registration; the sweep must have been waiting on it.
+        drop(gate);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "kill_live_children never returned after the spawn gate was released"
+        );
+        sweep.join().expect("the sweep thread panicked");
+    }
+
+    #[tokio::test]
+    async fn a_descendant_holding_the_pipe_does_not_block_the_call() {
+        // #396: the operator's ^D hung because a shell line like `cmd &` leaves a descendant
+        // holding stdout after the shell itself exits — the drain waited on that pipe forever.
+        // The call must return promptly AND keep the shell's own output.
+        //
+        // #446: the premise used to be `sleep 30`, i.e. a descendant that would outlive the call
+        // only IF the machine were fast enough — a timing assumption. It is now a `cat` blocked on
+        // a FIFO that this test owns and never opens for writing, so the descendant CANNOT exit on
+        // its own: whether it is gone when the call returns is decided by the product's kill, not
+        // by a time window. The last assertion is also the race's witness: `kill(2)` only queues
+        // the signal, so a call that returned at the kill can still be observed with the
+        // descendant running.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let tag = std::process::id();
+            let fifo = std::env::temp_dir().join(format!("jack-446-descendant-{tag}.fifo"));
+            let pid_file = std::env::temp_dir().join(format!("jack-446-descendant-{tag}.pid"));
+            let _ = std::fs::remove_file(&fifo);
+            let _ = std::fs::remove_file(&pid_file);
+            let fifo_c = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path has no NUL");
+            // SAFETY: `mkfifo` creates `fifo_c` with the given mode; the path is NUL-terminated.
+            assert_eq!(
+                unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) },
+                0,
+                "mkfifo {}",
+                fifo.display()
+            );
+
+            let started = std::time::Instant::now();
+            let out = Bash::new()
+                .call(
+                    json!({
+                        "command": format!(
+                            "cat '{}' & echo $! > '{}'; printf 'shell-said-this'",
+                            fifo.display(),
+                            pid_file.display()
+                        ),
+                        "timeout": 20_000
+                    }),
+                    &ctx(),
+                )
+                .await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "the drain is bounded even though the descendant `cat` inherited the pipe: {elapsed:?}"
+            );
+            match out {
+                Outcome::Ok { data, .. } => {
+                    let data = data.expect("structured data");
+                    assert_eq!(
+                        data["stdout"], "shell-said-this",
+                        "the shell's own output survives"
+                    );
+                }
+                other => panic!("expected Ok, got {other:?}"),
+            }
+            // The other half of the contract: the descendant is GONE, not merely ignored.
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .expect("the shell recorded the descendant's pid")
+                .trim()
+                .parse()
+                .expect("numeric pid");
+            // Cleanup runs even when the assertion below panics, so a leaked descendant cannot
+            // follow this test into the rest of the suite.
+            struct Cleanup {
+                pid: i32,
+                fifo: PathBuf,
+                pid_file: PathBuf,
+            }
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    // SAFETY: signal-only best effort; an already-reaped pid answers ESRCH.
+                    unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                    let _ = std::fs::remove_file(&self.fifo);
+                    let _ = std::fs::remove_file(&self.pid_file);
+                }
+            }
+            let _cleanup = Cleanup {
+                pid,
+                fifo,
+                pid_file,
+            };
+            // A SIGKILLed, not-yet-reaped descendant is a zombie: signal 0 still answers 0, but
+            // it is not running. `process_is_gone` reads the state instead (#410).
+            assert!(
+                process_is_gone(pid),
+                "the descendant `cat` must not outlive the call (pid {pid})"
+            );
+        }
+        // Non-unix: the bounded drain is the same code path, but the group kill that ends the
+        // descendant is unix-only, so the assertion above is skipped rather than faked.
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_liveness_predicate_distinguishes_a_zombie_from_a_running_process() {
+        // #410: the old assertion used `kill(pid, 0) == 0`, which also succeeds on a zombie.
+        // This proves the new predicate discriminates: while the child runs it reports alive;
+        // after SIGKILL, with the child un-reaped, it reports gone even though the raw signal-0
+        // probe still answers alive.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn `sleep 30`");
+        let pid = child.id() as i32;
+
+        assert!(
+            !process_is_gone(pid),
+            "a running `sleep 30` must not be reported gone (pid {pid})"
+        );
+        // SAFETY: signal 0 only probes existence; the child is still running here.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the raw probe sees the running child (pid {pid})"
+        );
+
+        child.kill().expect("SIGKILL the child");
+        // Deliberately do NOT reap (`wait`): the child stays a zombie and its `/proc` entry
+        // persists, so this is a stable state, not a race with a reaper.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the SIGKILLed child never became a zombie (pid {pid})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The discriminating claim, read at one instant: the new predicate says gone, the old
+        // probe still says alive. A green here without this pair would not test the defect.
+        assert!(
+            process_is_gone(pid),
+            "the zombie must be reported gone (pid {pid})"
+        );
+        // SAFETY: signal 0 only probes existence; the zombie has not been reaped.
+        let raw_alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            raw_alive,
+            "the un-reaped zombie must still answer the raw signal-0 probe (pid {pid})"
+        );
+
+        // Reap, so the zombie does not outlive the test.
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_group_liveness_predicate_ignores_a_zombie() {
+        // #446: the fix waits for a SIGKILLed group to leave the RUNNING state. That wait is only
+        // correct if a member that has exited — a zombie, whose descriptors are already closed —
+        // reads as gone; otherwise every descendant-held pipe would wait out the bound.
+        use std::os::unix::process::CommandExt;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn `sleep 30` in its own group");
+        let group = child.id();
+        assert!(
+            group_has_live_member(group),
+            "a running group member must read as live (group {group})"
+        );
+
+        child.kill().expect("SIGKILL the child");
+        // Deliberately do NOT reap: the zombie's `/proc` entry persists, which is the state the
+        // group wait must treat as gone.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group_has_live_member(group) {
+            assert!(
+                Instant::now() < deadline,
+                "the SIGKILLed group member never became a zombie (group {group})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn runs_a_command_and_returns_stdout() {
+        let out = Bash::new()
+            .call(json!({ "command": "printf 'hello-jack'" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(content.contains("hello-jack"), "content={content:?}");
+                let data = data.expect("structured data");
+                assert_eq!(data["stdout"], "hello-jack");
+                assert_eq!(data["stderr"], "");
+                assert_eq!(data["interrupted"], false);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_is_merged_into_stdout() {
+        // Spec §3.1: both streams appear in the captured stdout; the `stderr` field is empty.
+        let out = Bash::new()
+            .call(
+                json!({ "command": "printf 'o-line\\n'; printf 'e-line\\n' 1>&2" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let data = data.expect("structured data");
+                let stdout = data["stdout"].as_str().unwrap_or_default();
+                assert!(stdout.contains("o-line"), "stdout={stdout:?}");
+                assert!(stdout.contains("e-line"), "stdout={stdout:?}");
+                assert_eq!(data["stderr"], "");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_zero_exit_is_an_error() {
+        let out = Bash::new()
+            .call(json!({ "command": "printf out-line-389; exit 3" }), &ctx())
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                // #389: the exit code still labels the failure, and the captured output rides
+                // along instead of being dropped. The marker is distinctive on purpose: a bare
+                // `contains("out")` would also match the `--- command output ---` label.
+                assert!(message.starts_with("Exit code 3"), "message={message:?}");
+                assert!(message.contains("out-line-389"), "message={message:?}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_reports_stderr_and_stdout() {
+        // #389: a failing command's stderr must reach the caller, clearly labelled, exactly as
+        // the success path surfaces the combined capture. Before the fix the error text was a
+        // bare `Exit code 7`, so the marker assertions below fail.
+        let out = Bash::new()
+            .call(
+                json!({ "command": "printf 'out-marker-389\\n'; printf 'err-marker-389\\n' 1>&2; exit 7" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("Exit code 7"), "message={message:?}");
+                assert!(
+                    message.contains("err-marker-389"),
+                    "stderr lost: {message:?}"
+                );
+                assert!(
+                    message.contains("out-marker-389"),
+                    "stdout lost: {message:?}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_command_is_an_error() {
+        let out = Bash::new().call(json!({}), &ctx()).await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    /// #680: a command whose own text matches a process sweep must survive that sweep and return
+    /// its own output.
+    ///
+    /// The wrapper used to be `$SHELL -c "<the command>"`, so the command's text lived in the
+    /// wrapper shell's own `/proc/<pid>/cmdline`, and `pkill -f`/`killall`/`kill %1` matched the
+    /// very shell running the sweep. That shell died by signal, `status.code()` was `None`, and the
+    /// tool reported `Exit code -1` with no output — note 35792 counted 18 of those in 48 trials.
+    ///
+    /// The token is unique to this run, so nothing but this command can carry it; the sweep is
+    /// pointed at a pattern no other process matches, which keeps the test deterministic and
+    /// independent of the host having real `tesseract`/`xargs` processes. With the pre-fix wrapper
+    /// the call returns `Exit code -1` and `survived-…` never appears.
+    #[tokio::test]
+    async fn a_command_survives_its_own_self_matching_sweep() {
+        let token = format!(
+            "jack680-self-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        // `2>/dev/null` because a sweep that matches nothing exits non-zero by design; the point is
+        // that the shell reaches the `echo` at all.
+        let command = format!("pkill -9 -f '{token}' 2>/dev/null; echo survived-{token}");
+        let out = Bash::new()
+            .call(json!({ "command": command }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    content.contains(&format!("survived-{token}")),
+                    "the sweep killed its own shell: content={content:?}"
+                );
+                let data = data.expect("structured data");
+                assert_eq!(data["stdout"], format!("survived-{token}\n"));
+                assert_eq!(data["stderr"], "");
+            }
+            other => panic!("the self-matching sweep killed the wrapper shell: {other:?}"),
+        }
+    }
+
+    /// #680: the same invariant without `pkill` — the decisive, fully deterministic witness.
+    ///
+    /// `pkill -f` decides by reading `/proc/<pid>/cmdline`, so this asserts the property directly:
+    /// the command's own text must not appear in the wrapper shell's argv. Under the pre-fix
+    /// wrapper the captured argv *is* the script, so the assertion fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_command_text_is_not_in_the_wrapper_shells_argv() {
+        let out = Bash::new()
+            .call(
+                json!({ "command": "tr '\\0' '\\n' < /proc/$$/cmdline" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let data = data.expect("structured data");
+                let argv = data["stdout"].as_str().unwrap_or_default();
+                assert!(
+                    !argv.contains("/proc/$$/cmdline"),
+                    "the command text rode in the wrapper shell's argv: {argv:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #504: the guard is wired into `Bash::call`, not merely tested as a pure rule. The redirect
+    /// target is inside the sink dir `JACK_CONFIG_DIR` resolves to, and the refusal proves the
+    /// command never ran: the file does not exist afterwards.
+    #[tokio::test]
+    async fn a_redirect_into_the_debug_sink_is_refused_before_it_runs() {
+        let sink = crate::debug_sink::test_config_dir().join("debug");
+        std::fs::create_dir_all(&sink).unwrap();
+        let target = sink.join(format!("jack-bash-{}.txt", std::process::id()));
+        std::fs::remove_file(&target).ok();
+
+        let out = Bash::new()
+            .call(
+                json!({ "command": format!("echo clobbered > {}", target.display()) }),
+                &ctx(),
+            )
+            .await;
+
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("NOT caught"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!target.exists(), "the refused command still ran");
+    }
+
+    #[tokio::test]
+    async fn schema_pins_the_required_command_property() {
+        let schema = Bash::new().schema();
+        assert_eq!(schema["required"][0], "command");
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().unwrap();
+        for key in [
+            "command",
+            "description",
+            "timeout",
+            "run_in_background",
+            "dangerouslyDisableSandbox",
+        ] {
+            assert!(props.contains_key(key), "missing property {key}");
+        }
+    }
+
+    /// #680: the `timeout` property is the ONLY place the model can learn the bound, so it must
+    /// state all three facts. The numbers are read from the constants the call path enforces
+    /// (`.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS)`), so a widened or narrowed bound
+    /// cannot leave the prose claiming a value nothing enforces.
+    #[tokio::test]
+    async fn the_timeout_property_states_the_default_the_ceiling_and_what_expiry_does() {
+        let schema = Bash::new().schema();
+        let text = schema["properties"]["timeout"]["description"]
+            .as_str()
+            .expect("the timeout property carries a description");
+        let default = DEFAULT_TIMEOUT_MS.to_string();
+        let ceiling = MAX_TIMEOUT_MS.to_string();
+        assert!(
+            text.contains(&default),
+            "the model is never told the default it will be held to: {text}"
+        );
+        assert!(
+            text.contains(&ceiling),
+            "the model is never told the ceiling: {text}"
+        );
+        assert!(
+            text.contains("process group"),
+            "the model is not told that expiry kills the whole process group: {text}"
+        );
+        assert!(
+            text.contains("still returned"),
+            "the model is not told that the captured output survives the kill: {text}"
+        );
+    }
+
+    /// #680: the description must point at the way OUT of the bound, not just state it. A model
+    /// that only meets the limit by tripping it runs its long builds in the foreground. The whole
+    /// clause is pinned, so a rewrite that keeps the words but loses the instruction (or the
+    /// `Monitor` half of it) fails here rather than shipping unread.
+    #[test]
+    fn the_description_names_the_background_path_for_work_that_cannot_fit() {
+        let text = Bash::new().description().to_string();
+        assert!(
+            text.contains(
+                "outlive that bound — a build, a training run, a download, a long-running \
+                 server — should go to `run_in_background` and be watched with `Monitor`"
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_in_the_context_cwd() {
+        let dir = std::env::temp_dir();
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "cwd".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                // `/tmp` may be a symlink (e.g. /private/tmp); assert the resolved dir matches.
+                let want = std::fs::canonicalize(&dir).unwrap_or(PathBuf::from(&dir));
+                let got = std::fs::canonicalize(stdout.trim()).unwrap_or_default();
+                assert_eq!(got, want);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #604: a spawned shell actually SEES the session scratch dir as its temp dir.
+    ///
+    /// This is the load-bearing end-to-end check: it goes through the real `Bash` tool, spawns the
+    /// real shell, and reads `$TMPDIR` / `$TMP` back out of it. A resolver test that only compared
+    /// paths would not prove the enforcement reached a child. `scratch_tmpdir` is set directly on
+    /// the context rather than by mutating the process env, so the test cannot race the harness.
+    #[tokio::test]
+    async fn a_spawned_shell_sees_the_scratch_dir_as_its_temp_dir() {
+        let root = std::env::temp_dir().join(format!("jack-604-spawn-{}", std::process::id()));
+        let scratch = root
+            .join("jack-1000")
+            .join("-import-ws")
+            .join("session-604");
+        std::fs::create_dir_all(&scratch).expect("the scratch dir");
+        let ctx = ToolContext {
+            workspace_root: root.clone(),
+            cwd: root.clone(),
+            call_id: "scratch-tmpdir".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: Some(scratch.clone()),
+            shim_path: None,
+        };
+        let out = Bash::new()
+            .call(
+                // #709: three lines — the two vars, then the carrier, which the command must NOT
+                // be able to see (the program strips it before the script runs).
+                json!({
+                    "command": "printf '%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$TMP\" \"$JACK_BASH_TMPDIR\""
+                }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let seen: Vec<&str> = stdout.lines().collect();
+                // `/tmp` may be a symlink (e.g. `/private/tmp`); compare resolved paths.
+                let want = std::fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
+                for (idx, var) in ["TMPDIR", "TMP"].into_iter().enumerate() {
+                    let got = std::fs::canonicalize(seen.get(idx).copied().unwrap_or_default())
+                        .unwrap_or_default();
+                    assert_eq!(
+                        got, want,
+                        "{var} must point at the session scratch dir; stdout was {stdout:?}"
+                    );
+                }
+                assert_eq!(
+                    seen.get(2).copied().unwrap_or_default(),
+                    "",
+                    "JACK_BASH_TMPDIR is an implementation carrier and must not leak; stdout was \
+                     {stdout:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte after the declared voice substitutions (#680
+        // extends the timeout bullet, so the count carries that row); an edit or re-wrap moves
+        // the count.
+        assert_eq!(Bash::new().description().len(), 10_558);
+        assert!(Bash::new()
+            .description()
+            .starts_with("Executes a given bash command and returns its output."));
+    }
+
+    #[test]
+    fn description_is_rendered_from_the_session_environment() {
+        // #304: the description is BUILT per session. The captured environment renders the
+        // pinned bytes; a session outside a git repository must not be told to
+        // commit, and a session with no `Grep` must not be told to prefer it.
+        let captured = crate::description::DescriptionEnv::captured();
+        let reference = Bash::with_env(&captured);
+        assert!(reference
+            .description()
+            .contains("# Committing changes with git"));
+
+        let no_git = crate::description::DescriptionEnv {
+            git: false,
+            ..crate::description::DescriptionEnv::captured()
+        };
+        let rendered = Bash::with_env(&no_git);
+        assert!(!rendered
+            .description()
+            .contains("# Committing changes with git"));
+        assert!(rendered.description().contains("# Other common operations"));
+        assert!(!rendered.description().contains("{{"));
+    }
+
+    #[test]
+    fn the_setting_is_off_unless_it_says_on() {
+        // #428: the ONE setting. Only an explicit truthy value enables confinement, so an unset,
+        // empty, misspelled or nonsense value leaves the pre-#428 path exactly as it was. Pure over
+        // an `Option<&str>` so the rule is tested without racing on shared process state.
+        for on in ["1", "true", "TRUE", "yes", "on", " true "] {
+            assert_eq!(
+                Confinement::from_value(Some(on)),
+                Confinement::On,
+                "`{on}` must enable confinement"
+            );
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert_eq!(
+                Confinement::from_value(off),
+                Confinement::Off,
+                "`{off:?}` must leave confinement off"
+            );
+        }
+    }
+
+    /// On a build with no confining backend there is nothing to enforce with, so an operator who
+    /// asked for confinement must be REFUSED rather than handed a silent unconfined run.
+    ///
+    /// Gated to exactly the configurations that use the pass-through backend: everything except
+    /// Linux-with-`linux-sandbox`. On Linux with the feature the native backend IS available, so
+    /// this expectation would be wrong there — and that direction is asserted in
+    /// `tests/bash_confinement.rs` instead.
+    #[cfg(not(all(target_os = "linux", feature = "linux-sandbox")))]
+    #[tokio::test]
+    async fn refuses_rather_than_runs_unconfined_with_no_backend() {
+        let dir = std::env::temp_dir();
+        let context = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "bash-no-backend".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        // A command whose side effect is visible, so "refused" cannot be confused with "ran".
+        let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let out = Bash::new()
+            .with_confinement(true)
+            .call(
+                json!({ "command": format!("touch {}", marker.display()) }),
+                &context,
+            )
+            .await;
+        let message = match &out {
+            Outcome::Error { message } => message.clone(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("cannot be enforced here"),
+            "the refusal must say confinement cannot be enforced here: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "the command must NOT run when confinement is unavailable"
+        );
+    }
+
+    // ---- #431: `run_in_background` ----
+
+    /// Records what the session is told, so the seam can be asserted without a session.
+    #[derive(Default)]
+    struct RecordingShells {
+        dir: PathBuf,
+        started: std::sync::Mutex<Vec<crate::ShellJob>>,
+        finished: std::sync::Mutex<Vec<crate::ShellCompletion>>,
+    }
+
+    /// The scratch dir AND the background jobs a test started, cleaned up on every exit path.
+    ///
+    /// #644: a panicking assertion used to leave two things behind — the `jack-431-jobs-*` dir and
+    /// the job's own shell process group, which for the watcher test is a `while` loop polling a
+    /// gate the test will now never write. The product spawns those shells with `process_group(0)`
+    /// (detached by design, #371), so nothing ties their lifetime to this process; the guard is that
+    /// tie: on drop it SIGKILLs the group of any job the test never saw finish, then removes the
+    /// directory.
+    ///
+    /// Only a group that still has a LIVE member is signalled (the product's own
+    /// [`super::group_has_live_member`] definition of live, which treats a zombie as gone), so a
+    /// group id that has already been recycled cannot take an unrelated process out. `Deref` keeps
+    /// the call sites reading as before (`sinks.dir`, `sinks.started`, `sinks.finished`).
+    struct ShellScratch(std::sync::Arc<RecordingShells>);
+
+    impl std::ops::Deref for ShellScratch {
+        type Target = RecordingShells;
+
+        fn deref(&self) -> &RecordingShells {
+            &self.0
+        }
+    }
+
+    impl Drop for ShellScratch {
+        fn drop(&mut self) {
+            // A test that observed every completion has already stopped its jobs (the monitor
+            // thread reaps them), so there is nothing to signal and no group id to reuse.
+            let finished = self
+                .0
+                .finished
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            let started = self
+                .0
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if finished < started {
+                for job in self
+                    .0
+                    .started
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                {
+                    let Some(group) = job.process_group else {
+                        continue;
+                    };
+                    // `group_has_live_member` is Linux-only; elsewhere the group id is still the
+                    // shell's pid and the kill is unconditional but bounded to this test's jobs.
+                    #[cfg(target_os = "linux")]
+                    if !super::group_has_live_member(group) {
+                        continue;
+                    }
+                    // SAFETY: a negative pid addresses the whole group; ESRCH on an exited group is
+                    // expected and ignored — this is a kill, not a probe.
+                    unsafe {
+                        libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0.dir);
+        }
+    }
+
+    impl crate::BackgroundShells for RecordingShells {
+        fn output_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn started(&self, job: &crate::ShellJob) {
+            self.started.lock().unwrap().push(job.clone());
+        }
+
+        fn finished(&self, completion: crate::ShellCompletion) {
+            self.finished.lock().unwrap().push(completion);
+        }
+    }
+
+    fn recording_shells(label: &str) -> (ShellScratch, ToolContext) {
+        let dir =
+            std::env::temp_dir().join(format!("jack-431-jobs-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sinks = std::sync::Arc::new(RecordingShells {
+            dir: dir.clone(),
+            ..Default::default()
+        });
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-431".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: Some(sinks.clone()),
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        (ShellScratch(sinks), ctx)
+    }
+
+    /// Without a supervision seam a background request is REFUSED. It must not silently run in
+    /// the foreground — that is exactly the old lie the flag used to tell.
+    #[tokio::test]
+    async fn a_background_request_with_no_seam_is_refused() {
+        let ctx = ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-431-no-seam".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let marker =
+            std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": format!("touch {}", marker.display()),
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert!(
+                message.contains("not available in this session"),
+                "the refusal must name the missing seam: {message}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!marker.exists(), "a refused background call must not run");
+    }
+
+    /// The flag is ACTED ON: the call returns before the command finishes, the session is told the
+    /// job started and then that it finished, and the completion carries the output tail.
+    ///
+    /// "Returns early" is a control-flow fact, not a stopwatch reading: the script cannot exit
+    /// until this test creates `gate`, the same sentinel
+    /// `a_background_job_waits_for_its_process_tree_before_reporting` uses. A call that returned
+    /// while the gate is still absent did not wait for the command. The old `elapsed < 800ms`
+    /// bound measured only spawn latency, so a loaded runner could red it in code the MR never
+    /// touched while proving nothing the gate does not prove more strongly.
+    #[tokio::test]
+    async fn a_background_call_returns_early_and_reports_the_finished_job() {
+        let (sinks, ctx) = recording_shells("early");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let command = format!(
+            "until [ -e '{gate}' ]; do sleep 0.02; done; echo SHELL-TAIL-431",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "slow job",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        // The call returned with the gate still absent, so the script cannot have exited and
+        // nothing released it: the call did not wait for the background command.
+        assert!(
+            !gate.exists(),
+            "the call released the gate itself; it waited for the background command"
+        );
+        // No completion may be reported while the script is gated. If one is, that is a product
+        // race (a completion announced before the command finished), not test timing.
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "a completion was reported while the background command was still gated"
+        );
+        // The job starts synchronously, so the started callback has fired by the time we look.
+        let started_jobs = sinks.started.lock().unwrap().clone();
+        assert_eq!(started_jobs.len(), 1, "one job was recorded as started");
+        assert!(
+            content.contains(&started_jobs[0].id),
+            "the dispatch result names the job id: {content}"
+        );
+        assert_eq!(started_jobs[0].command, command);
+        assert!(
+            started_jobs[0].output_path.exists(),
+            "the job's output file exists at dispatch"
+        );
+        assert!(
+            started_jobs[0].process_group.is_some(),
+            "a background job records its process group so a targeted stop can signal it"
+        );
+
+        // Release the script; only now can it exit. The monitor thread then reports the completion,
+        // and the tail it carries can only hold SHELL-TAIL-431 after the release — so a completion
+        // that arrived before the gate would fail the tail assertion below, not merely be slow.
+        std::fs::write(&gate, b"go").expect("release the background command");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the background job never reported a completion"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert_eq!(done[0].exit_code, Some(0));
+        assert!(
+            done[0].output_tail.contains("SHELL-TAIL-431"),
+            "the completion carries the job's output tail: {}",
+            done[0].output_tail
+        );
+        assert!(!done[0].is_error());
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #490: a background shell does NOT wake the lead while it runs, and the dispatch result must
+    /// say so and point at the tool that does.
+    ///
+    /// The dogfood defect: J2 armed `ops/ci-watch.py` as a `run_in_background` shell, said "the
+    /// watcher will report the first blocking red as EARLY-RED", and ended its turn. The watcher
+    /// printed EARLY-RED mid-run — `watch()` loops until the pipeline TERMINALISES, so it had not
+    /// exited — and nothing woke the lead. A poll loop is the shape the Monitor tool exists for;
+    /// a background shell reports once, at exit.
+    ///
+    /// The gate is behavioural, not a string check: the script prints WATCHER-RED and then keeps
+    /// polling a gate only this test releases, so "no completion before the release" can only mean
+    /// the mid-run line was not delivered. The result text must then name the Monitor tool, which is
+    /// what the lead reads at the moment it decides to watch something. On the pre-#490 tree that
+    /// sentence is absent, so this test fails there.
+    #[tokio::test]
+    async fn a_background_watcher_line_does_not_wake_the_lead_while_it_runs() {
+        let (sinks, ctx) = recording_shells("watcher");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        // The ci-watch shape: print the event, then KEEP POLLING. The loop cannot reach its exit on
+        // its own — it waits for a file only this test creates — so "no completion yet" is a
+        // control-flow fact, not a sleep long enough to usually hold under load.
+        let command = format!(
+            "echo WATCHER-RED-490; while [ ! -e '{gate}' ]; do sleep 0.02; done; echo WATCHER-DONE",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "ci watcher",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        let job = sinks
+            .started
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the watcher was recorded as started");
+
+        // The line is really on disk — the watcher DID report — while the shell is still running.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(&job.output_path).unwrap_or_default();
+            if log.contains("WATCHER-RED-490") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the watcher never printed its line: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // ... and nothing reached the session: a background shell has no mid-run delivery path.
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "a background shell reported while its watcher loop was still running (#490)"
+        );
+
+        // The steer the lead reads: this shape needs a Monitor, whose windows DO wake it.
+        assert!(
+            content.contains("Monitor"),
+            "the background result must point a would-be watcher at the Monitor tool, got: {content}"
+        );
+
+        // Release the loop; the completion then arrives as the single, exit-time wake.
+        std::fs::write(&gate, b"go").expect("release the watcher");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher never reported its completion after the release"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert!(
+            done[0].output_tail.contains("WATCHER-DONE"),
+            "the exit-time report carries what the watcher wrote: {}",
+            done[0].output_tail
+        );
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #463: the job is the whole process tree, not the launcher shell.
+    ///
+    /// `$SHELL -c "( loop ) &"` forks the real work and exits at once. Completion used to fire on
+    /// that direct-shell exit: it killed the group, so the loop's output — still buffered in the
+    /// live child — was lost and the lead was told a job it had started had "finished" with an
+    /// empty log while the loop was only just beginning. The completion must wait for every
+    /// process in the group to leave the running state, then read what they wrote.
+    ///
+    /// The loop CANNOT reach its exit on its own: it waits for `GATE`, which only this test
+    /// creates. So "no completion yet" is a property of the control flow, not of a sleep long
+    /// enough to usually hold under load.
+    #[tokio::test]
+    async fn a_background_job_waits_for_its_process_tree_before_reporting() {
+        let (sinks, ctx) = recording_shells("tree");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        // The launcher writes its line itself (so it is in the log before the shell exits), then
+        // forks the loop and exits. The loop inherits the same output file and process group.
+        let command = format!(
+            "echo LAUNCHER-DONE; ( while [ ! -e '{gate}' ]; do echo TICK; sleep 0.1; done; \
+             echo TREE-DONE ) &",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "forked loop",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_ok(), "dispatch: {out:?}");
+        let job = sinks.started.lock().unwrap()[0].clone();
+
+        // The launcher shell always writes this before it exits; waiting on it proves the shell
+        // has run, without assuming anything about how fast the fork lands.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(&job.output_path).unwrap_or_default();
+            if log.contains("LAUNCHER-DONE") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launcher shell never wrote its line: {log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // NEGATIVE: while the gate is absent the loop cannot exit, so a reported completion here
+        // is the #463 defect (the launcher's exit announced for the whole tree). The buggy
+        // completion fires within milliseconds of the launcher exit, so this window catches it;
+        // the fix cannot fire at all until the gate makes the loop end.
+        let watch = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < watch {
+            assert!(
+                sinks.finished.lock().unwrap().is_empty(),
+                "a completion was announced while the forked loop was still running (#463)"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Release the loop; only now may the job end — and its output must be in the tail.
+        std::fs::write(&gate, b"go").expect("release the loop");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the background job never reported after its whole tree exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = sinks.finished.lock().unwrap().clone();
+        assert_eq!(done.len(), 1, "one completion per job");
+        assert!(
+            done[0].output_tail.contains("TREE-DONE"),
+            "the completion must carry the output the live child wrote: {:?}",
+            done[0].output_tail
+        );
+        let _ = std::fs::remove_dir_all(&sinks.dir);
+    }
+
+    /// #644: a scratch dir removed on every exit path, `panic!` included.
+    ///
+    /// [`ShellScratch`] covers the tests that go through [`recording_shells`]; this one does not,
+    /// and its old `remove_dir_all` sat after the last assertion, so a failing assertion leaked the
+    /// dir. Same class, same fix: the removal happens in `Drop`, during unwinding too.
+    struct TailScratch(PathBuf);
+
+    impl std::ops::Deref for TailScratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TailScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `read_tail` bounds the evidence: many lines cannot blow the fold's budget.
+    #[test]
+    fn the_output_tail_is_bounded_by_lines_and_bytes() {
+        let dir =
+            TailScratch(std::env::temp_dir().join(format!("jack-431-tail-{}", std::process::id())));
+        std::fs::create_dir_all(&*dir).unwrap();
+        let path = dir.join("big.log");
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("line-{i}\n"));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let tail = read_tail(&path);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), BACKGROUND_TAIL_LINES);
+        assert_eq!(lines.last().copied(), Some("line-499"));
+        assert!(tail.len() <= BACKGROUND_TAIL_BYTES);
+        // No explicit teardown: `TailScratch::drop` removes the dir on the normal AND the
+        // panicking path. A bare `remove_dir_all(&dir)` here would not even compile — `&TailScratch`
+        // is not `AsRef<Path>`.
+    }
+
+    /// #696: a scripted observer for these tests — answers from a fixed list in order, repeats the
+    /// last answer once the list runs out, and records what it was shown so a test can assert the
+    /// SIGNALS as well as the action. Stands in for Hunch, which is what a session wires in.
+    struct Scripted {
+        answers: Mutex<std::collections::VecDeque<crate::observe::Action>>,
+        seen: Mutex<Vec<crate::observe::ObserveRequest>>,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<crate::observe::Action>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn looks(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl crate::observe::OutputObserver for Scripted {
+        fn look(&self, request: &crate::observe::ObserveRequest) -> crate::observe::Action {
+            self.seen.lock().unwrap().push(request.clone());
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(crate::observe::Action::Continue)
+        }
+    }
+
+    /// #696: an observer that THINKS for `after` before answering — the shape of a real judge,
+    /// which is a network round trip rather than an instant. This is what makes the cost of an
+    /// inline look measurable: the wait loop used to be unable to reap its child for this long.
+    struct Slow {
+        after: Duration,
+        action: crate::observe::Action,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Slow {
+        fn new(after: Duration, action: crate::observe::Action) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                after,
+                action,
+                looks: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn looks(&self) -> usize {
+            self.looks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::observe::OutputObserver for Slow {
+        fn look(&self, _request: &crate::observe::ObserveRequest) -> crate::observe::Action {
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.after);
+            self.action.clone()
+        }
+    }
+
+    /// #696: the cost this change removes. A call that finishes WHILE the judge is still thinking
+    /// must not wait for that judgement, and must not be ended by it either.
+    ///
+    /// The scheduling is unchanged — the look is taken on the same backing-off schedule — so the
+    /// only thing under test is where the judge call happens. Inline, this call cannot return before
+    /// the observer's `after` elapses (the wait loop was blocked inside it), and the `Abort` it then
+    /// answers is applied to a command that had already exited: the model gets "stopped after" for a
+    /// call that in fact succeeded. With the look asked asynchronously the child is reaped on the
+    /// next poll, the call returns at its own exit, and the judgement that arrived too late is not
+    /// applied to it.
+    #[tokio::test]
+    async fn a_call_that_finishes_mid_look_does_not_wait_for_the_judge() {
+        // Far longer than the command lives, so any wait for it is unmistakable.
+        let judge_takes = Duration::from_secs(2);
+        let observer = Slow::new(judge_takes, crate::observe::Action::Abort);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let started = Instant::now();
+        let out = bash
+            .call(json!({ "command": "sleep 0.25; echo finished" }), &ctx())
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(stdout.contains("finished"), "{stdout}");
+            }
+            other => panic!("a late judgement ended a call that had finished: {other:?}"),
+        }
+        // The look really was taken (the case is not vacuous), and the call still returned without
+        // waiting for it: a synchronous look could not return inside its own thinking time.
+        assert_eq!(observer.looks(), 1, "the scheduled look was never taken");
+        assert!(
+            elapsed < judge_takes,
+            "the call waited for the judge: {elapsed:?} (the judge takes {judge_takes:?})"
+        );
+    }
+
+    /// #696: an `Abort` is still ACTED ON while the command is running — the asynchronous look
+    /// changed when the judge is asked, not what is done with its answer.
+    #[tokio::test]
+    async fn an_abort_that_arrives_while_the_command_runs_is_applied() {
+        let observer = Slow::new(Duration::from_millis(200), crate::observe::Action::Abort);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(50));
+        let started = Instant::now();
+        let out = bash
+            .call(
+                json!({ "command": "echo started; until false; do sleep 0.05; done" }),
+                &ctx(),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("stopped after"),
+                    "the failure does not say it was stopped: {message}"
+                );
+                assert!(
+                    message.contains("started"),
+                    "output produced before the abort was dropped: {message}"
+                );
+            }
+            other => panic!("an endless loop was not aborted: {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the abort did not fire promptly: {elapsed:?}"
+        );
+    }
+
+    /// #696: a command that keeps producing output while a SLOW judge is deciding still runs to
+    /// completion, and its output is still collected.
+    ///
+    /// This is the "does not finish mid-look" case, where the asynchronous look must behave exactly
+    /// as the inline one did: the look is answered while the command is still running, the answer is
+    /// `Continue`, and nothing about the call is disturbed by the judge's latency.
+    #[tokio::test]
+    async fn a_slow_judge_does_not_disturb_a_running_command() {
+        let observer = Slow::new(Duration::from_millis(150), crate::observe::Action::Continue);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(
+                json!({ "command": "echo one; sleep 0.2; echo two; sleep 0.2; echo three" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        // The command outlives its first look by enough to be sure the look was answered while it
+        // was still running, so this asserts the real path rather than a race.
+        assert!(
+            observer.looks() >= 1,
+            "no look was taken, so nothing was asserted"
+        );
+    }
+
+    /// #696: a build that is quiet for a while but still progressing must never be aborted.
+    ///
+    /// This is the property a silence timer gets wrong and observation gets right: the compiler
+    /// between two lines looks identical to a hang to a clock, and the observer is asked with the
+    /// tail in hand. Here the observer says `Continue` and the build runs to completion.
+    #[tokio::test]
+    async fn a_quiet_but_progressing_build_is_not_aborted() {
+        let observer = Scripted::new(vec![crate::observe::Action::Continue]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(
+                json!({
+                    "command": "i=0; while [ $i -lt 20 ]; do echo compiling-$i.o; \
+                                i=$((i+1)); sleep 0.05; done"
+                }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(
+                    stdout.contains("compiling-19.o"),
+                    "a progressing build was cut off: {stdout}"
+                );
+            }
+            other => panic!("a progressing build was aborted: {other:?}"),
+        }
+    }
+
+    /// #696: the shape that burned 1,237.1s across two control trials — a command that prints once
+    /// and then spins forever (`until …`, `while true`). The observer sees the repeating tail with
+    /// nothing new arriving and says `Abort`; code does the killing, promptly, and the model is
+    /// told it was stopped rather than left to the 600s wall clock.
+    #[tokio::test]
+    async fn the_endless_until_loop_is_aborted() {
+        let observer = Scripted::new(vec![crate::observe::Action::Abort]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(150));
+        let started = Instant::now();
+        let out = bash
+            .call(
+                json!({ "command": "echo started; until false; do sleep 0.05; done" }),
+                &ctx(),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("stopped after"),
+                    "the failure does not say it was stopped: {message}"
+                );
+                assert!(
+                    message.contains("started"),
+                    "the output produced before the abort was dropped: {message}"
+                );
+            }
+            other => panic!("an endless loop was not aborted: {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the abort did not fire promptly: {elapsed:?}"
+        );
+        // The observer was shown the repeating signal it needs to reach that verdict, rather than
+        // being asked to guess from a byte count.
+        let seen = observer.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "expected exactly one look, got {}",
+            seen.len()
+        );
+        assert!(
+            seen[0].observation.since_new_line >= Duration::from_millis(100),
+            "the silence signal was not carried: {:?}",
+            seen[0].observation
+        );
+    }
+
+    /// #696: the third action. Output shows the thing being waited for has already happened — a
+    /// server printed its ready line — so waiting longer is the mistake. The model gets the
+    /// observer's note plus the evidence line, which it can act on; a bare "timed out" teaches it
+    /// nothing.
+    #[tokio::test]
+    async fn a_server_ready_line_gives_a_steer() {
+        let observer = Scripted::new(vec![crate::observe::Action::Steer(
+            "the server is already listening".into(),
+        )]);
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(150));
+        let out = bash
+            .call(
+                json!({ "command": "echo 'listening on :8081'; sleep 30" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("the server is already listening"),
+                    "the observer's note was dropped: {message}"
+                );
+                assert!(
+                    message.contains("listening on :8081"),
+                    "the evidence line was dropped: {message}"
+                );
+            }
+            other => panic!("a ready server did not produce a steer: {other:?}"),
+        }
+    }
+
+    /// #696: Hunch down, slow, or never wired must mean `Continue` — NEVER an abort. A judge
+    /// outage may not kill the operator's build, so the wall-clock timeout stays the only ceiling
+    /// an absent observer can reach.
+    ///
+    /// Here the switch is armed and NO observer is wired, which is exactly the shape of a judge
+    /// that cannot be reached: the looks happen, every one answers `Continue`, and the command
+    /// finishes normally.
+    #[tokio::test]
+    async fn with_no_observer_wired_a_call_continues() {
+        let bash = Bash::new()
+            .with_observe(true)
+            .with_look_interval(Duration::from_millis(100));
+        let out = bash
+            .call(json!({ "command": "sleep 0.4; echo finished" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(stdout.contains("finished"), "{stdout}");
+            }
+            other => panic!("an unreachable observer aborted the call: {other:?}"),
+        }
+    }
+
+    /// #696: with the switch OFF (the default) nothing is observed at all — no tail is kept, no
+    /// look is scheduled, and an observer that WOULD abort is never asked. This is the
+    /// byte-identical pre-#696 path, and the default the A/B has to beat.
+    #[tokio::test]
+    async fn with_observation_off_no_observer_is_ever_asked() {
+        let observer = Scripted::new(vec![crate::observe::Action::Abort]);
+        let bash = Bash::new()
+            .with_observe(false)
+            .with_observer(observer.clone())
+            .with_look_interval(Duration::from_millis(50));
+        let out = bash
+            .call(json!({ "command": "sleep 0.4; echo done" }), &ctx())
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the switch must default to off: {out:?}"
+        );
+        assert_eq!(
+            observer.looks(),
+            0,
+            "an unarmed tool asked the observer anyway"
+        );
+    }
+
+    /// #775: a signal is named, both ways it is rendered — the number is never lost and an unknown
+    /// number still reads as a signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_is_named_and_unknown_numbers_still_read() {
+        assert_eq!(signal_name(libc::SIGKILL), Some("SIGKILL"));
+        assert_eq!(signal_label(libc::SIGKILL), "SIGKILL (signal 9)");
+        assert_eq!(signal_label(libc::SIGHUP), "SIGHUP (signal 1)");
+        assert_eq!(signal_label(libc::SIGPIPE), "SIGPIPE (signal 13)");
+        // #775: SIGPWR is a Linux-only constant, so the arm is gated and so is its proof — without
+        // this the gate could quietly become a deletion and nothing would notice on Linux.
+        #[cfg(target_os = "linux")]
+        assert_eq!(signal_label(libc::SIGPWR), "SIGPWR (signal 30)");
+        assert_eq!(signal_name(12345), None);
+        assert_eq!(signal_label(12345), "signal 12345");
+    }
+
+    /// #775: the elapsed time is one decimal and coarse — it separates "at once" from "after a
+    /// while" and claims nothing finer.
+    #[cfg(unix)]
+    #[test]
+    fn the_elapsed_time_is_coarse() {
+        assert_eq!(elapsed_label(Duration::from_millis(800)), "0.8s");
+        assert_eq!(elapsed_label(Duration::from_millis(50)), "0.1s");
+        assert_eq!(elapsed_label(Duration::from_secs(12)), "12.0s");
+    }
+
+    /// #775: the cheap causes are named where they are known and nowhere else — a wrong hint is
+    /// worse than none.
+    #[cfg(unix)]
+    #[test]
+    fn a_likely_cause_is_named_only_where_one_is_cheap() {
+        let k = death_hint(libc::SIGKILL, "true").expect("SIGKILL always has a line");
+        assert!(k.contains("SIGKILL"), "{k}");
+        assert!(death_hint(libc::SIGPIPE, "true")
+            .unwrap()
+            .contains("pipe reader"));
+        assert!(death_hint(libc::SIGHUP, "true")
+            .unwrap()
+            .contains("controlling terminal"));
+        assert_eq!(
+            death_hint(libc::SIGTERM, "true"),
+            None,
+            "nothing cheap to say"
+        );
+        // #680: a self-kill sweep in the command's own text is called out on ANY death.
+        let sweep = death_hint(libc::SIGTERM, "killall zsh").expect("a sweep is named");
+        assert!(sweep.contains("pkill`/`killall"), "{sweep}");
+        assert!(death_hint(libc::SIGINT, "pkill -f xargs").is_some());
+    }
+
+    /// #775: the death sentence carries the label, the time and, only when there is one, the hint.
+    #[cfg(unix)]
+    #[test]
+    fn the_death_sentence_names_the_signal_and_the_time() {
+        let line = killed_sentence(
+            "SIGKILL (signal 9)",
+            Duration::from_millis(800),
+            libc::SIGKILL,
+            "true",
+        );
+        assert!(
+            line.starts_with("Bash: command killed by SIGKILL (signal 9) after 0.8s"),
+            "{line}"
+        );
+        assert!(line.contains("Hint: "), "{line}");
+        let bare = killed_sentence(
+            "SIGTERM (signal 15)",
+            Duration::from_millis(300),
+            libc::SIGTERM,
+            "true",
+        );
+        assert_eq!(
+            bare,
+            "Bash: command killed by SIGTERM (signal 15) after 0.3s"
+        );
+        assert!(!bare.contains("Hint"), "an unhelpful hint was emitted");
+    }
+
+    /// #775: the nudge is owed on the SECOND identical opaque death — once, not on every one after.
+    #[cfg(unix)]
+    #[test]
+    fn the_diagnosis_nudge_is_owed_once_on_the_second_identical_death() {
+        let recent = RecentDeaths::default();
+        assert!(
+            !recent.record_death("cmd", true),
+            "the first death must not nudge"
+        );
+        assert!(
+            recent.record_death("cmd", true),
+            "the second identical death owes the nudge"
+        );
+        assert!(!recent.record_death("cmd", true), "and not the third");
+        // A different command starts its own run.
+        assert!(!recent.record_death("other", true));
+        assert!(recent.record_death("other", true));
+    }
+
+    /// #775: a death that DID capture output is not opaque, so it breaks the run.
+    #[cfg(unix)]
+    #[test]
+    fn a_death_with_output_breaks_the_opaque_run() {
+        let recent = RecentDeaths::default();
+        assert!(!recent.record_death("cmd", true));
+        assert!(
+            !recent.record_death("cmd", false),
+            "output in hand: no nudge"
+        );
+        assert!(
+            !recent.record_death("cmd", true),
+            "the run restarted, so this is the first again"
+        );
+        assert!(recent.record_death("cmd", true));
+    }
+
+    /// #816: the comparison key collapses whitespace, so reflowing the same command is still the
+    /// same poll — the fleet examples differ only in spacing.
+    #[test]
+    fn poll_shape_collapses_whitespace_but_not_words() {
+        assert_eq!(
+            poll_shape("glab  api  projects/13/pipelines/13019"),
+            poll_shape("glab api projects/13/pipelines/13019")
+        );
+        assert_ne!(
+            poll_shape("ssh host uptime"),
+            poll_shape("ssh host df -h"),
+            "a different command is a different poll"
+        );
+    }
+
+    /// #816 with the switch OFF: two identical polls both return at once and nothing is remembered.
+    /// This is the pre-#816 path, so an off build must not spend a single extra run.
+    #[tokio::test]
+    async fn with_the_switch_off_a_repeat_does_not_hold() {
+        let bash = Bash::new().with_poll_backoff(false);
+        let mut ctx = ctx();
+        ctx.cwd = std::env::temp_dir();
+        let input = serde_json::json!({ "command": "echo same" });
+        for _ in 0..2 {
+            let started = Instant::now();
+            let outcome = bash.call(input.clone(), &ctx).await;
+            // Off means the second call returns without the first wait (5 s by default).
+            assert!(
+                started.elapsed() < POLL_FIRST_DELAY,
+                "an off build held the poll: {:?}",
+                started.elapsed()
+            );
+            assert!(outcome_text(&outcome).contains("same"), "{outcome:?}");
+        }
+    }
+
+    /// #816: three identical polls collapse to ONE model call. The first seeds, the second and
+    /// third are repeats held inside it; the transcript sees one result, not three.
+    #[tokio::test]
+    async fn three_identical_polls_collapse_to_one_call() {
+        let dir = temp_dir();
+        // A file the command cats: it never changes, so every poll is byte-identical.
+        let target = dir.join("stable.txt");
+        std::fs::write(&target, "unchanged\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_millis(120));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+
+        // The seed run: the first poll establishes what a comparison is made against.
+        let first = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        assert!(!outcome_text(&first).contains("poll:"), "{first:?}");
+
+        // The repeat: identical output, so this call holds until its cap and says so.
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let text = outcome_text(&second);
+        assert!(text.contains("unchanged"), "the output is kept: {text}");
+        assert!(
+            text.contains("poll:") && text.contains("cap"),
+            "the hold must report the cap it hit, not pretend to be a plain result: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: a changed output returns IMMEDIATELY — the hold must not sit out its cap when the
+    /// thing being polled has already moved.
+    #[tokio::test]
+    async fn a_changing_output_returns_immediately() {
+        let dir = temp_dir();
+        let target = dir.join("moving.txt");
+        std::fs::write(&target, "one\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            // A first wait long enough that "immediate" is impossible to confuse with "held": the
+            // change has to be found by a re-run, so the wait must complete first.
+            .with_poll_schedule(Duration::from_millis(30), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+
+        let first = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        assert!(outcome_text(&first).contains("one"), "{first:?}");
+        // Move it before the repeat, so the hold's first re-run already differs.
+        std::fs::write(&target, "two\n").unwrap();
+
+        let started = Instant::now();
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let held = started.elapsed();
+        let text = outcome_text(&second);
+        assert!(text.contains("two"), "the NEW output is returned: {text}");
+        assert!(
+            text.contains("already changed"),
+            "a repeat that already moved says so instead of holding: {text}"
+        );
+        assert!(
+            held < Duration::from_secs(30),
+            "a changed output must not wait out the cap: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: a private directory for one repeat-shrink test, so the two tests that both run `cat`
+    /// cannot see each other's files.
+    fn shrink_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-817-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the test directory is created");
+        dir
+    }
+
+    /// `ctx()` in `dir`.
+    fn ctx_in(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_path_buf(),
+            workspace_root: dir.to_path_buf(),
+            ..ctx()
+        }
+    }
+
+    /// #817 Dan-when 1: a second identical `cat` inside the window does NOT spawn. The file is
+    /// OVERWRITTEN between the two calls, so the stale bytes can only come from the memory — a real
+    /// run would have shown the new ones. The marker and the round it names ride on the result.
+    #[tokio::test]
+    async fn a_repeated_cat_inside_the_window_is_served_from_memory() {
+        let dir = shrink_dir("hit");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "first-contents").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let first = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content: first, .. } = first else {
+            panic!("the first call must run: {first:?}");
+        };
+        assert_eq!(first, "first-contents", "the first call spawns");
+
+        std::fs::write(&file, "second-contents").unwrap();
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("a repeat is still an Ok: {second:?}");
+        };
+        assert!(
+            content.starts_with("first-contents"),
+            "the earlier output is served verbatim: {content:?}"
+        );
+        assert!(
+            !content.contains("second-contents"),
+            "the call spawned again instead of using the memory: {content:?}"
+        );
+        // The structured `toolUseResult` is reused too, so the model's own `stdout` agrees.
+        assert_eq!(data.unwrap()["stdout"], "first-contents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817 Done-when 1, second half: the marker is present AND names the round it serves, so a
+    /// reuse is obvious in the transcript rather than looking like a fresh run.
+    #[tokio::test]
+    async fn the_cache_hit_carries_a_marker_naming_the_round() {
+        let dir = shrink_dir("marker");
+        std::fs::write(dir.join("f.txt"), "body").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = second else {
+            panic!("expected a served repeat: {second:?}");
+        };
+        assert!(
+            content.contains("(unchanged, cached from round 1; pass force to re-run)"),
+            "the marker must be visible and name the round: {content:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: the hold is interruptible. The owning turn's stop signal ends it inside its cap, so
+    /// an Esc (or a peer/monitor wake) is never blocked behind a 60 s hold.
+    #[tokio::test]
+    async fn the_stop_signal_interrupts_the_hold() {
+        let dir = temp_dir();
+        let target = dir.join("stuck.txt");
+        std::fs::write(&target, "stuck\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            // A FIRST wait far longer than the watcher's poll interval, so once the stop is set the
+            // hold is certain to be asleep and certain to see it before it re-runs. A cap far beyond
+            // the test's patience: only the stop signal can end this in time.
+            .with_poll_schedule(Duration::from_millis(200), Duration::from_secs(30));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        ctx.cancelled = Some(Arc::new(move || flag.load(Ordering::Relaxed)));
+        // The output must stay byte-identical on every run, so the run COUNT is the only signal
+        // that the hold is under way. The marker is appended AFTER the `cat`, so a count only ever
+        // means "that run has finished" and the marker itself never disturbs the compared output.
+        let counter = dir.join("runs.txt");
+        let command = format!(
+            "sh -c 'cat {}; echo x >> {}'",
+            target.display(),
+            counter.display()
+        );
+
+        bash.call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        // A fixed timer is racy: on a loaded box it can elapse before the hold exists, and then
+        // the held call's own FIRST run is cancelled instead of the hold — a different path that
+        // says "cancelled by the user" and proves nothing about interrupting a hold.
+        // Stop only once TWO runs have COMPLETED — the seeding call and the held call's first run
+        // — so the stop always lands INSIDE the hold, while it sleeps, never in a run.
+        let flag2 = stopped.clone();
+        let watched = counter.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                let runs = std::fs::read_to_string(&watched)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                if runs >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag2.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let held = started.elapsed();
+        let text = outcome_text(&second);
+        assert!(
+            text.contains("stopped"),
+            "the hold reports the stop that ended it: {text}"
+        );
+        assert!(
+            held < Duration::from_secs(30),
+            "the stop must end the hold before the cap: {held:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #816: `force` opts one call out of the hold even when it is a repeat, so the model keeps
+    /// the escape hatch the brief requires.
+    #[tokio::test]
+    async fn force_skips_the_hold() {
+        let dir = temp_dir();
+        let target = dir.join("forced.txt");
+        std::fs::write(&target, "same\n").unwrap();
+        let bash = Bash::new()
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let command = format!("cat {}", target.display());
+        bash.call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+
+        let outcome = bash
+            .call(
+                serde_json::json!({ "command": command, "force": true }),
+                &ctx,
+            )
+            .await;
+        let text = outcome_text(&outcome);
+        assert!(
+            !text.contains("poll:"),
+            "a forced poll returns bare, with no hold and no note: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: the marker escapes the hit. `force` re-runs — proven by the overwritten file coming
+    /// back — and refreshes the entry, so a plain repeat AFTER the forced run serves the fresh
+    /// bytes rather than the stale ones the force just disproved.
+    #[tokio::test]
+    async fn force_reruns_and_refreshes_the_entry() {
+        let dir = shrink_dir("force");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "stale").unwrap();
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        std::fs::write(&file, "fresh").unwrap();
+
+        let forced = bash
+            .call(
+                json!({ "command": "cat f.txt", "force": true }),
+                &ctx_in(&dir),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = forced else {
+            panic!("a forced re-run is an Ok: {forced:?}");
+        };
+        assert_eq!(content, "fresh", "force must spawn and show the new bytes");
+        assert!(
+            !content.contains("cached from round"),
+            "a forced run is not marked as served: {content:?}"
+        );
+
+        // The forced run refreshed the entry: an unforced repeat now serves `fresh`, not `stale`.
+        let after = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = after else {
+            panic!("expected a served repeat: {after:?}");
+        };
+        assert!(
+            content.starts_with("fresh"),
+            "the forced run must have refreshed the memory: {content:?}"
+        );
+        // The memory was refreshed by the FORCED call, so this plain repeat serves THAT result —
+        // round 2, not the stale round 1 the force disproved.
+        assert!(content.contains("cached from round 2"), "{content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: a mutating command is never served from memory. `mkdir` is not on the allowlist, so
+    /// both calls run and the second is unmarked. The second would also FAIL if it had been
+    /// skipped — but here it must genuinely succeed twice by running twice into distinct dirs.
+    #[tokio::test]
+    async fn a_mutating_command_is_never_cached() {
+        let dir = shrink_dir("mutate");
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        for name in ["a", "b"] {
+            let out = bash
+                .call(json!({ "command": format!("mkdir {name}") }), &ctx_in(&dir))
+                .await;
+            let Outcome::Ok { content, .. } = out else {
+                panic!("mkdir {name} must run: {out:?}");
+            };
+            assert!(
+                !content.contains("cached from round"),
+                "a write must not be served from memory: {content:?}"
+            );
+        }
+        assert!(dir.join("a").is_dir(), "the first mkdir really ran");
+        assert!(dir.join("b").is_dir(), "the second mkdir really ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: an errored first call is retried, not served — the retry after a failure is the whole
+    /// point of the retry. Both calls fail, and neither carries the marker.
+    #[tokio::test]
+    async fn an_errored_first_call_is_retried_rather_than_served() {
+        let dir = shrink_dir("error");
+        let bash = Bash::new().with_repeat_shrink(true);
+
+        let first = bash
+            .call(json!({ "command": "cat absent.txt" }), &ctx_in(&dir))
+            .await;
+        assert!(matches!(first, Outcome::Error { .. }), "{first:?}");
+
+        let second = bash
+            .call(json!({ "command": "cat absent.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Error { message } = second else {
+            panic!("an error is never remembered, so the retry runs and fails too: {second:?}");
+        };
+        assert!(
+            !message.contains("cached from round"),
+            "an error must not be served as a hit: {message:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: with the switch OFF (the default) nothing is remembered: both calls spawn, so the
+    /// overwritten file shows its NEW bytes and no marker appears. This is the byte-identical
+    /// pre-#817 path the opt-in rule requires.
+    #[tokio::test]
+    async fn with_the_switch_off_every_call_still_spawns() {
+        let dir = shrink_dir("off");
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "one").unwrap();
+        let bash = Bash::new().with_repeat_shrink(false);
+
+        let _ = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        std::fs::write(&file, "two").unwrap();
+        let second = bash
+            .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))
+            .await;
+        let Outcome::Ok { content, .. } = second else {
+            panic!("expected an Ok: {second:?}");
+        };
+        assert_eq!(content, "two", "the default must re-run, with no marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #817: the key is the NORMALISED command plus the directory — an incidental `cd` and
+    /// whitespace must not defeat the match, but a `cd` into another directory must not collide
+    /// with the same command at the session root.
+    #[test]
+    fn the_key_normalises_a_leading_cd_and_whitespace_but_keeps_the_directory() {
+        let (key, cd) = repeat_key("cd sub &&   cat   f.txt");
+        assert_eq!(
+            key, "cat f.txt",
+            "the cd and the spacing are normalised away"
+        );
+        assert_eq!(cd.as_deref(), Some("sub"), "the directory is carried apart");
+
+        let (bare, cd) = repeat_key("cat f.txt");
+        assert_eq!(bare, "cat f.txt");
+        assert_eq!(cd, None, "no cd means the session directory");
+
+        // A quoted target survives its spaces.
+        let (quoted, cd) = repeat_key("cd 'a dir' && cat f");
+        assert_eq!(quoted, "cat f");
+        assert_eq!(cd.as_deref(), Some("a dir"));
+        // A `cd` with no `&&` is not stripped: the rest of the line is a different command line.
+        assert_eq!(repeat_key("cd sub").0, "cd sub");
+    }
+
+    /// #817: the read-only test is the safety property, so it is graded directly on both sides —
+    /// every allowance must pass and every mutation shape must be refused.
+    #[test]
+    fn only_read_only_shapes_are_cacheable() {
+        for ok in [
+            "cat f",
+            "ls -la",
+            "grep -rn foo src",
+            "pwd",
+            "git status",
+            "git log --oneline -3",
+            "git diff",
+            "date -u +%H:%M:%S",
+            "hostname; uptime",
+            "cat a | head -5",
+            "cd sub && cat f",
+            "sed -n '1,5p' f",
+            // The two shapes #817 names by example: a remote read triple and a glab API read.
+            "ssh -o BatchMode=yes -o ServerAliveInterval=15 u@host 'hostname; uptime; df -h /'",
+            "glab api \"/projects/13/pipelines/12907\" 2>/dev/null | python3 -c 'print(1)'",
+            "date -u +%H:%M:%S; glab api \"/projects/13/pipelines/12907\"",
+            "glab mr view 12",
+            "curl https://example.com/x",
+            // A discard redirect names no file, so it cannot be what a re-run changed. `2>&1` is
+            // stripped like `2>/dev/null` before the segments are judged; #817's own example
+            // carries `2>/dev/null`.
+            "cat a 2>&1",
+        ] {
+            assert!(repeat_read_only(ok), "{ok:?} must be cacheable");
+        }
+        for no in [
+            "mkdir x",
+            "rm f",
+            "mv a b",
+            "touch f",
+            "make",
+            "cargo test",
+            "git add -A",
+            "git commit -m x",
+            "git checkout main",
+            "git stash push",
+            "git branch -d x",
+            "git remote add o url",
+            "cat a > out.txt",
+            "sed -i 's/a/b/' f",
+            "git log --output=log.txt",
+            "cd sub",
+            "curl -X POST example.com",
+            "ls; rm f",
+            "something-unknown",
+            "",
+            // The same two shapes, made to write: an ssh whose REMOTE command writes, a bare ssh
+            // (an interactive session that never finishes), a tty-allocating ssh, a glab that
+            // issues a method or a field, a POSTing curl, and a curl whose body is in a config.
+            "ssh u@host 'rm -rf build'",
+            "ssh u@host",
+            "ssh -t u@host 'uptime'",
+            "glab api -X POST \"/projects/13/pipelines\"",
+            "glab api --field ref=main \"/projects/13/pipelines\"",
+            "glab mr create -t x",
+            "glab issue close 4",
+            "curl -d 'a=1' example.com",
+            "curl -K cfg example.com",
+        ] {
+            assert!(!repeat_read_only(no), "{no:?} must NOT be cacheable");
+        }
+    }
+
+    /// #817: `force` is advertised to the model, and the schema still refuses extra properties.
+    #[tokio::test]
+    async fn the_schema_advertises_force() {
+        let schema = Bash::new().schema();
+        assert!(schema["properties"]["force"]["type"] == "boolean");
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    /// #817 measurement: the re-do share this lever removes, counted on a synthetic transcript
+    /// shaped like the #661 finding — a read-only status probe re-issued between other work.
+    ///
+    /// The figures here are the SHAPE of the #661 measurement (1,877 re-issued calls of 56,338 is
+    /// 3.33%), not a replay of it: the workload is generated, so this demonstrates the mechanism
+    /// and its direction, not the production number.
+    #[test]
+    fn the_repeat_share_of_a_status_heavy_transcript_collapses() {
+        // The probe `date -u` is re-issued repeatedly; `pwd`, `ls`, `git status` and `cat` are
+        // distinct reads, and the mutations between them are never cached. Two probes fall outside
+        // the window on purpose (rounds 6 and 19), so the test also pins that expiry, not just the
+        // hit.
+        let workload = [
+            "date -u",     // 1  runs
+            "date -u",     // 2  hit (served)
+            "date -u",     // 3  hit
+            "cargo test",  // 4  mutation
+            "cat a.txt",   // 5  runs
+            "date -u",     // 6  EXPIRED (the probe's run was round 1) -> runs
+            "mkdir x",     // 7  mutation
+            "git status",  // 8  runs
+            "date -u",     // 9  hit on round 6
+            "git status",  // 10 hit on round 8
+            "cargo build", // 11 mutation
+            "ls",          // 12 runs
+            "make",        // 13 mutation
+            "ls",          // 14 hit on round 12
+            "touch y",     // 15 mutation
+            "pwd",         // 16 runs
+            "pwd",         // 17 hit on round 16
+            "cargo test",  // 18 mutation
+            "date -u",     // 19 OUTSIDE the window (last run round 9) -> runs
+            "date -u",     // 20 hit on round 19
+        ];
+
+        // Walk the same rule the call path uses, against a fresh memory.
+        let memory = RepeatShrink::default();
+        let cwd = Path::new("/w");
+        let mut spawned = 0_usize;
+        for command in workload {
+            let round = memory.next_round();
+            let armed = repeat_read_only(command);
+            let key = repeat_key(command).0;
+            if armed && memory.lookup(round, cwd, &key).is_some() {
+                continue; // served: no spawn, which is the model call saved
+            }
+            spawned += 1;
+            if armed {
+                memory.record(round, cwd, &key, "out", None);
+            }
+        }
+
+        let served = workload.len() - spawned;
+        assert_eq!(
+            served, 7,
+            "7 of the 20 calls are inside the window and served"
+        );
+        assert_eq!(
+            spawned, 13,
+            "every mutation and every first/expired read still spawns"
+        );
+        // 7 in 20 is 35% here. #661's production figure was 3.33% because its transcripts are far
+        // more heterogeneous than this deliberately probe-heavy slice; the direction is what this
+        // test pins — a re-issued read stops costing a spawn.
+        assert!(
+            served * 100 / workload.len() >= 33,
+            "the re-do share must collapse, not merely shrink"
+        );
+    }
+}

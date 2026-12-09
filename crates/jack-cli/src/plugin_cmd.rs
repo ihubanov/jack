@@ -1,0 +1,1337 @@
+//! The `plugin` surface (#172, surface parity S10): **presence + refusal**, never discovery.
+//!
+//! The observed CLI advertises a top-level `plugin`/`plugins` command with eight leaves, a
+//! `marketplace` group of four more, and a top-level `--plugin-dir` flag. Every COMMAND name here
+//! EXISTS — it appears in `--help` and the surface gate counts it present — and REFUSES with a
+//! sentence naming that non-coverage, exit 1, empty stdout: nothing is installed, enabled, or
+//! discovered. The `--plugin-dir` flag is the one exception: its roots are session-scoped load
+//! inputs. The `agents` path consumes them for the roster (#158, [`plugin_agents`]), and a turn
+//! consumes the root's other payload kinds (#282, [`plugin_payloads`]); every `plugin`/`plugin
+//! marketplace` LEAF still refuses, and a supplied flag on any other top-level command still
+//! refuses by name before that command acts.
+//!
+//! The help text is deliberately Jack's own voice. The pinned `--help` capture describes a third
+//! party's plugin registry; copying those sentences into a clap doc comment would ship that
+//! product's name in Jack's `--help`, which REDs `ops/vendor-voice-gate.sh` (direction A). Same
+//! reason `mcp_cmd` omits its eighth leaf.
+//!
+//! Live wire-up: [`PluginCommand`] is the clap subtree, [`run`] is the refusal dispatcher.
+
+use std::process::ExitCode;
+
+use clap::Subcommand;
+
+// The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
+#[derive(Debug, Subcommand)]
+pub enum PluginCommand {
+    // Not supported: Jack has no plugin registry, so there is nothing to disable.
+    /// Disable a plugin (not supported).
+    Disable {
+        // Accepted so the advertised grammar parses; the command refuses before using it.
+        /// Accepted so the grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // Not supported: Jack has no plugin registry, so there is nothing to enable.
+    /// Enable a plugin (not supported).
+    Enable {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #159/#160: this leaf ACTS — it writes a resolved payload into the config home and pins it.
+    /// Install a plugin.
+    Install {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #160: there IS a registry to list.
+    /// List plugins.
+    List {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // Manage plugin marketplaces (not supported: Jack has no marketplace to manage).
+    /// Manage plugin marketplaces (not supported).
+    Marketplace {
+        #[command(subcommand)]
+        cmd: Option<MarketplaceCommand>,
+    },
+    // #160 §5: acts — removes every cached version, then the pin.
+    /// Uninstall a plugin.
+    Uninstall {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #160 §4: acts — moves a pin forwards, never backwards, never implicitly.
+    /// Update a plugin.
+    Update {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // Not supported: Jack has no manifest format to validate.
+    /// Validate a plugin manifest (not supported).
+    Validate {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+}
+
+// The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
+#[derive(Debug, Subcommand)]
+pub enum MarketplaceCommand {
+    // #159: Jack now HAS a marketplace, so this leaf acts. The one exception is a remote source,
+    // which the store refuses by name rather than subscribing and failing on first read.
+    /// Add a marketplace source.
+    Add {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #159: there ARE sources to list.
+    /// List marketplace sources.
+    List {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #159: a source CAN be removed (refusing while an install depends on it).
+    /// Remove a marketplace source.
+    Remove {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+    // #159: a source CAN be re-read. (No-op today beyond reporting; a directory is read live.)
+    /// Update a marketplace source.
+    Update {
+        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        rest: Vec<String>,
+    },
+}
+
+/// What Jack does instead of loading plugins, appended to every refusal.
+const WHAT_JACK_DOES: &str = "Jack runs the tools and commands it ships";
+
+/// Print `msg` to stderr and exit 1 (#155 bucket D's contract: a refusal is non-zero and NAMES what
+/// Jack does instead; it never acts and never silently accepts).
+fn refuse(msg: String) -> ExitCode {
+    eprintln!("{msg}");
+    ExitCode::from(1)
+}
+
+/// Append the tokens the caller supplied, so a refusal reports the operation it was asked for.
+fn requested(rest: &[String]) -> String {
+    if rest.is_empty() {
+        String::new()
+    } else {
+        format!(" (requested: {})", rest.join(" "))
+    }
+}
+
+/// The sentence a `plugin` invocation prints: it names the operation and what Jack does instead.
+pub fn refusal(cmd: Option<&PluginCommand>) -> String {
+    let Some(cmd) = cmd else {
+        return format!(
+            "jack: `plugin` is not supported: Jack has no plugin system — {WHAT_JACK_DOES}"
+        );
+    };
+    match cmd {
+        // #741: both ACT now. These arms are unreachable from `run`, kept only so the match stays
+        // exhaustive; the sentence says what the store does rather than claiming non-coverage.
+        PluginCommand::Disable { rest } => format!(
+            "jack: `plugin disable` acts on the plugin store; there is no plugin to disable — \
+             {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::Enable { rest } => format!(
+            "jack: `plugin enable` acts on the plugin store; there is no plugin to enable — \
+             {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::Install { rest } => format!(
+            "jack: `plugin install` is not supported: Jack installs nothing at runtime — \
+             {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::List { rest } => format!(
+            "jack: `plugin list` is not supported: Jack has no plugin registry, so there is \
+             nothing to list — {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::Marketplace { cmd } => match cmd {
+            None => format!(
+                "jack: `plugin marketplace` is not supported: Jack has no marketplace — \
+                 {WHAT_JACK_DOES}"
+            ),
+            Some(MarketplaceCommand::Add { rest }) => format!(
+                "jack: `plugin marketplace add` is not supported: Jack has no marketplace, so \
+                 there is no source to add — {WHAT_JACK_DOES}{}",
+                requested(rest)
+            ),
+            Some(MarketplaceCommand::List { rest }) => format!(
+                "jack: `plugin marketplace list` is not supported: Jack has no marketplace, so \
+                 there is nothing to list — {WHAT_JACK_DOES}{}",
+                requested(rest)
+            ),
+            Some(MarketplaceCommand::Remove { rest }) => format!(
+                "jack: `plugin marketplace remove` is not supported: Jack has no marketplace, so \
+                 there is nothing to remove — {WHAT_JACK_DOES}{}",
+                requested(rest)
+            ),
+            Some(MarketplaceCommand::Update { rest }) => format!(
+                "jack: `plugin marketplace update` is not supported: Jack has no marketplace, so \
+                 there is nothing to update — {WHAT_JACK_DOES}{}",
+                requested(rest)
+            ),
+        },
+        PluginCommand::Uninstall { rest } => format!(
+            "jack: `plugin uninstall` is not supported: Jack installs nothing at runtime, so \
+             there is nothing to uninstall — {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::Update { rest } => format!(
+            "jack: `plugin update` is not supported: Jack installs nothing at runtime, so there \
+             is nothing to update — {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+        PluginCommand::Validate { rest } => format!(
+            "jack: `plugin validate` is not supported: Jack has no plugin manifest format to \
+             validate — {WHAT_JACK_DOES}{}",
+            requested(rest)
+        ),
+    }
+}
+
+/// Dispatch a `plugin` invocation.
+///
+/// The store verbs ACT (#159/#160): `install`, `update`, `uninstall` and `list`, plus the four
+/// `marketplace` children. #741 added `enable` and `disable`, which are the persisted consent that
+/// gates whether a pin is a session root (`plugin-format-interop.md` §7: install is inert, enabling
+/// is the explicit act). `validate` still **refuses by name** — there is no manifest-format
+/// validator, and a refusal that says so is what keeps "this did something" distinguishable from
+/// "this silently did nothing".
+pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
+    let Some(cmd) = cmd else {
+        return refuse(refusal(None));
+    };
+    let store = crate::plugin_install::Store::at(&crate::config_home());
+    let outcome: Result<String, String> = match cmd {
+        PluginCommand::Install { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::install_with_report(&store, &name)),
+        PluginCommand::Uninstall { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::uninstall(&store, &name)),
+        PluginCommand::Update { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::update(&store, &name)),
+        PluginCommand::List { .. } => crate::plugin_install::list(&store),
+        // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
+        // session root. `validate` remains a refusal (no manifest-format validator exists).
+        PluginCommand::Enable { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::enable(&store, &name)),
+        PluginCommand::Disable { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::disable(&store, &name)),
+        PluginCommand::Marketplace { cmd: None } => {
+            Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
+        }
+        PluginCommand::Marketplace { cmd: Some(market) } => match market {
+            MarketplaceCommand::Add { rest } => marketplace_add(rest, &store),
+            MarketplaceCommand::List { .. } => crate::plugin_install::marketplace_list(&store),
+            MarketplaceCommand::Remove { rest } => marketplace_remove(rest, &store),
+            MarketplaceCommand::Update { rest } => marketplace_update(rest, &store),
+        },
+        // Still a refusal, and deliberately so.
+        PluginCommand::Validate { .. } => return refuse(refusal(Some(cmd))),
+    };
+    match outcome {
+        Ok(message) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => refuse(message),
+    }
+}
+
+/// The single positional argument a store verb takes, or a refusal naming the usage.
+fn one_argument(rest: &[String], what: &str) -> Result<String, String> {
+    match rest {
+        [] => Err(format!(
+            "no {what} named: expected `jack plugin <verb> <name>[@<source-id>]`"
+        )),
+        [one] if !one.trim().is_empty() => Ok(one.clone()),
+        _ => Err(format!(
+            "expected one {what}, got {}: quote the name if it contains spaces",
+            rest.join(" ")
+        )),
+    }
+}
+
+/// Split `rest` into positional arguments and the flags this surface understands. Unknown flags
+/// refuse rather than being silently dropped as positionals — a mistyped `--forse` must not become
+/// a plugin name.
+fn split_flags(rest: &[String], known: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut positional = Vec::new();
+    let mut flags = Vec::new();
+    for token in rest {
+        if let Some(flag) = token.strip_prefix("--") {
+            let name = flag.split('=').next().unwrap_or(flag);
+            if !known.contains(&name) {
+                return Err(format!(
+                    "unknown flag `--{name}` (known: {})",
+                    known
+                        .iter()
+                        .map(|k| format!("--{k}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            flags.push(name.to_string());
+        } else {
+            positional.push(token.clone());
+        }
+    }
+    Ok((positional, flags))
+}
+
+/// `plugin marketplace add <location> [<id>]` (#159 §2.1).
+fn marketplace_add(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, _) = split_flags(rest, &[])?;
+    match positional.as_slice() {
+        [] => Err(
+            "no marketplace location given: `jack plugin marketplace add <dir> [<id>]`".to_string(),
+        ),
+        [location] => crate::plugin_install::marketplace_add(store, location, None),
+        [location, id] => crate::plugin_install::marketplace_add(store, location, Some(id)),
+        _ => Err(format!(
+            "expected a location and at most one id, got: {}",
+            positional.join(" ")
+        )),
+    }
+}
+
+/// `plugin marketplace remove <id> [--force]` (#159).
+fn marketplace_remove(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, flags) = split_flags(rest, &["force"])?;
+    let id = match positional.as_slice() {
+        [id] => id.clone(),
+        [] => return Err("no source id given: `jack plugin marketplace remove <id>`".to_string()),
+        _ => {
+            return Err(format!(
+                "expected one source id, got: {}",
+                positional.join(" ")
+            ))
+        }
+    };
+    crate::plugin_install::marketplace_remove(store, &id, flags.iter().any(|f| f == "force"))
+}
+
+/// `plugin marketplace update [<id>]` (#159). A `dir` source is read live, so this re-reads and
+/// reports rather than fetching — it is the honest answer, not a no-op pretending to be one.
+fn marketplace_update(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, _) = split_flags(rest, &[])?;
+    let id = positional.first().cloned();
+    crate::plugin_install::marketplace_update(store, id.as_deref())
+}
+
+/// The refusal for the top-level `--plugin-dir` flag on a command that cannot consume it. Present
+/// in `--help`; a top-level **command** with the flag refuses, while `agents` (#158) and a session
+/// turn (#282) consume the roots — the observed CLI's own launches pass the flag to a `-p` turn,
+/// so a subcommand silently discarding it is the case this guard prevents (#280).
+pub fn plugin_dir_refused() -> ExitCode {
+    refuse(format!(
+        "jack: `--plugin-dir` is not supported on this command: only `agents` and a session load \
+         plugin roots — {WHAT_JACK_DOES}"
+    ))
+}
+
+/// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
+///
+/// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
+/// occurrence names **one plugin root**: a directory that holds the manifest directory (the
+/// child `MANIFEST_DIR`, carrying `PLUGIN_FILE`) and, beside it, the payload `agents/`.
+/// The plugin name is the manifest `name`; an agent renders as
+/// `<plugin>:<agent>`. Roots are read in **argument order**, and a name collision is namespace
+/// disjointness: nothing shadows, replaces, or de-duplicates (§2.6).
+///
+/// No recursion (§2.2/E4): a directory that only *contains* plugin roots has no manifest of its
+/// own, so it contributes nothing — no error, exit 0, baseline roster. Unreadable or malformed
+/// manifests are treated the same way; manifest validation is declared non-coverage (§4).
+pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
+    plugin_payloads(roots).agents
+}
+
+/// The full plugin agent payloads (#388d) for a session: the same `agents/*.md` entries the roster
+/// lists, carrying each agent's description, body and `tools:` list so the session can advertise it
+/// and resolve a spawn by its `<plugin>:<agent>` name.
+pub fn plugin_agent_definitions(roots: &[std::path::PathBuf]) -> Vec<jack_core::PluginAgent> {
+    plugin_payloads(roots).agent_defs
+}
+
+/// Every agent a session can spawn: the plugin roots' own, then the ones the **installed Squire**
+/// ships (#797), named `squire:<agent>`.
+///
+/// Squire's agents are appended rather than merged into the plugin scan because they come from a
+/// machine-wide installation, not from a `--plugin-dir` the caller passed. The prefix is what keeps
+/// them clear of a same-named plugin or built-in agent, so nothing is shadowed by adding them.
+pub fn plugin_agent_definitions_all(roots: &[std::path::PathBuf]) -> Vec<jack_core::PluginAgent> {
+    let mut defs = plugin_agent_definitions(roots);
+    if let Some(source) =
+        crate::squire_assets::home().and_then(|home| crate::squire_assets::resolve(&home))
+    {
+        defs.extend(source.agent_definitions());
+    }
+    defs
+}
+
+/// Everything one or more session plugin roots carry (#282, spec §2.7–§2.8).
+///
+/// Each kind is discovered **independently** from its default directory under the root and a root
+/// without that directory contributes nothing — not an error (§3.3). Names are rendered in the
+/// namespaced display form `<plugin>:<name>` (§2.7); the prefix is what keeps a plugin payload
+/// from colliding with a built-in of the same bare name (§2.6 applied to non-agent kinds).
+#[derive(Debug, Default)]
+pub struct PluginPayloads {
+    /// `agents/*.md` — `(namespaced name, model)` rows for the roster (§2.1–§2.6).
+    pub agents: Vec<(String, String)>,
+    /// `agents/*.md` in full (#388d): the qualified name, description, body and tools, for the
+    /// session's agent-type reminder and spawn resolution. Same entries as `agents`, same order.
+    pub agent_defs: Vec<jack_core::PluginAgent>,
+    /// `skills/<name>/SKILL.md` — namespaced names, sorted (§2.7, E10).
+    pub skills: Vec<String>,
+    /// `commands/*.md` — namespaced names, sorted (§2.7, E11).
+    pub commands: Vec<String>,
+    /// `output-styles/*.md` — namespaced names, sorted (§2.7, E13).
+    pub output_styles: Vec<String>,
+    /// `hooks/hooks.json` — `(plugin, the file's "hooks" object)` for each root that carries one
+    /// (§2.8, E12). Parsed as JSON only; the schema semantics are `jack-hooks`'.
+    pub hooks: Vec<(String, serde_json::Value)>,
+    /// Top-level entries under a root that **no payload kind consumed** — `(plugin, entry name)`
+    /// (#572). An unexpected directory or a stray file lands here instead of vanishing, so a root's
+    /// coverage is reported rather than assumed complete. Reporting only: nothing listed here is
+    /// loaded, parsed or run.
+    pub unconsumed: Vec<(String, String)>,
+}
+
+/// Discover every payload kind under each root, in argument order.
+///
+/// Selection and dispatch for the non-agent kinds are **not observed** (spec §4): this loader
+/// establishes what is LOADED, and each consumer decides what it can honestly do with it.
+pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
+    let mut out = PluginPayloads::default();
+    for root in roots {
+        let Some(plugin) = plugin_name(root) else {
+            continue;
+        };
+        for agent in agent_files(root) {
+            let agent_name = agent.name;
+            let name = format!("{plugin}:{agent_name}");
+            // The roster row keeps its existing shape and the raw frontmatter spelling (the
+            // `inherit` sentinel included), so `plugin agents` output does not change.
+            out.agents.push((name.clone(), agent.model.clone()));
+            // #622: `model:` is a standing pin, so it must reach the spawn rather than only
+            // annotate the roster row. The parser renders an omitted `model:` as the sentinel
+            // `inherit`, which means "follow the lead" — carried as `None`, so an unpinned agent
+            // takes today's path exactly and only a real pin changes the route.
+            let model = Some(agent.model).filter(|model| !model.is_empty() && model != "inherit");
+            out.agent_defs.push(jack_core::PluginAgent {
+                name,
+                description: agent.description,
+                system: agent.system,
+                tools: agent.tools,
+                model,
+            });
+        }
+        for skill in skill_dirs(root) {
+            out.skills.push(format!("{plugin}:{skill}"));
+        }
+        for name in markdown_names(&root.join("commands")) {
+            out.commands.push(format!("{plugin}:{name}"));
+        }
+        for name in markdown_names(&root.join("output-styles")) {
+            out.output_styles.push(format!("{plugin}:{name}"));
+        }
+        for entry in unconsumed_entries(root) {
+            out.unconsumed.push((plugin.clone(), entry));
+        }
+        if let Some(hooks) = plugin_hooks(root) {
+            out.hooks.push((plugin, hooks));
+        }
+    }
+    out
+}
+
+/// One `commands/*.md` payload, parsed for DISPATCH (#535).
+///
+/// The invocation name is the **namespaced** form `<manifest name>:<file stem>`, the only spelling
+/// the observed CLI resolves (`docs/spec/plugins/plugin-command-dispatch.md` §2.1, E1/E2): a bare
+/// `/<stem>` never reaches a plugin command, it stays a built-in/skill lookup. Storing the name
+/// already namespaced is what keeps the two resolvers disjoint without a precedence rule (§5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCommandDef {
+    /// `<plugin>:<file stem>` — the invocation spelling without the leading `/`.
+    pub name: String,
+    /// The command body after the frontmatter fence, trimmed. `$ARGUMENTS` is still literal here;
+    /// substitution belongs to the dispatch site (`crate::slash`), which knows the arguments.
+    pub body: String,
+    /// The frontmatter `description:` — the one-line annotation the `/commands` listing prints
+    /// (#796). Empty when the file declares none; the listing then draws a bare name. `#535`
+    /// modelled the body only, so this is read here rather than left unread.
+    pub description: String,
+}
+
+/// Discover and parse each root's `commands/*.md` for dispatch (#535).
+///
+/// Distinct from [`plugin_payloads`], which lists names for accounting only. Roots are visited in
+/// argument order and each root's commands in file-name order ([`md_files`]), so the resolved set
+/// is deterministic. A root without a readable manifest, or without a `commands/` directory,
+/// contributes nothing — not an error (the §3.3 fail-open posture the other kinds share).
+#[must_use]
+pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
+    let mut out = Vec::new();
+    for root in roots {
+        let Some(plugin) = plugin_name(root) else {
+            continue;
+        };
+        for path in md_files(&root.join("commands")) {
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            let Some(body) = command_body(&path) else {
+                continue;
+            };
+            out.push(PluginCommandDef {
+                name: format!("{plugin}:{stem}"),
+                body,
+                description: md_description(&path),
+            });
+        }
+    }
+    out
+}
+
+/// A `commands/*.md` file's body — everything after a well-formed frontmatter fence (#535).
+///
+/// Tolerant by the same rule the agent/skill loaders use (`plugin-load-path.md` §3): a file with no
+/// fence is all body, and an **unterminated** block is not an error — the whole file reads as body.
+/// The frontmatter is dropped here rather than modelled: the observed CLI annotates its menu row with
+/// `description:` and falls back to the first body line (§4.2, P4/P5b), but Jack's completion menu
+/// is name-only, exactly like its built-ins' — it has no description column. Rendering one is a
+/// menu-shape change beyond this dispatch issue, so the field would be loaded and never read.
+fn command_body(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Some(text.trim().to_string());
+    }
+    let mut closed = false;
+    let mut body: Vec<&str> = Vec::new();
+    for line in lines {
+        if closed {
+            body.push(line);
+        } else if line.trim_end() == "---" {
+            closed = true;
+        }
+    }
+    if !closed {
+        return Some(text.trim().to_string());
+    }
+    Some(body.join("\n").trim().to_string())
+}
+
+/// The top-level names a plugin root may carry that the loader CONSUMES: the five payload kinds
+/// (§2.7–§2.8), the MCP declaration (§4.4), plus the manifest directory (§2). Every other top-level
+/// entry is reported as unconsumed (#572).
+const CONSUMED_ENTRIES: [&str; 7] = [
+    crate::plugin_ident::MANIFEST_DIR,
+    "agents",
+    "skills",
+    "commands",
+    "output-styles",
+    "hooks",
+    crate::plugin_ident::MCP_FILE,
+];
+
+/// The payload kinds the loader DOES implement, as one readable list for the warning text (#741).
+/// It sits beside [`CONSUMED_ENTRIES`] because both answer "what does Jack read?", and a kind added
+/// to one without the other would make the warning lie.
+const SUPPORTED_KINDS: &str =
+    "agents/, skills/<name>/SKILL.md, commands/, output-styles/, hooks/hooks.json, .mcp.json";
+
+/// One warning per unconsumed entry, for [`report_unconsumed`] (#741).
+///
+/// Split from the printing so the sentences are assertable: a session start prints them, a test
+/// compares them.
+///
+/// #741: an unknown file or directory in a third-party plugin is NORMAL — a `bin/`, a `docs/`, an
+/// `lsp/`. The entry contributes nothing and the plugin still loads, so the verdict is `ignored`,
+/// not `refused`; only the warning stays, because silent acceptance is the opposite failure.
+#[must_use]
+pub fn unconsumed_warnings(roots: &[std::path::PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in roots {
+        let Some(plugin) = plugin_name(root) else {
+            continue;
+        };
+        for entry in unconsumed_entries(root) {
+            out.push(format!(
+                "jack: plugin `{plugin}` carries {}, which Jack does not read (reads: \
+                 {SUPPORTED_KINDS}) — ignored, the plugin still loads",
+                root.join(&entry).display()
+            ));
+        }
+    }
+    out
+}
+
+/// Warn, by plugin name and by path, about every top-level entry a root carries that no payload
+/// kind consumes (#741) — written to stderr at session start.
+///
+/// An unsupported payload kind used to be present, trusted and never read — the opposite failure
+/// from discovery, and one only `--dump-skills`' `unconsumed` list could show, to a caller who asked
+/// for it. A session now says so unprompted: one line per entry, naming the plugin, the path it came
+/// from, and the kinds that ARE read.
+///
+/// The exit status is unchanged, and refusing was never the behaviour: the root's supported
+/// payloads load and the entry contributes nothing. #741 is about the WORD — a plugin carrying one
+/// extra directory read as a plugin Jack had rejected, which is what the operator reported. A root
+/// with no manifest is not a plugin at all (E4) and stays silent, exactly as it does for every
+/// other kind.
+pub fn report_unconsumed(roots: &[std::path::PathBuf]) {
+    for line in unconsumed_warnings(roots) {
+        eprintln!("{line}");
+    }
+}
+
+/// Top-level entries under one root that no payload kind consumed, sorted by name (#572).
+///
+/// This exists because a root's extra entries were previously dropped without a trace, which made
+/// "this root carried nothing else" indistinguishable from "this root carried things Jack ignored"
+/// — the silent-acceptance failure the `plugin` surface exists to prevent. [`report_unconsumed`] is
+/// the loud half of that answer (#741); the `--dump-skills` `unconsumed` list is the inspectable
+/// one. Only TOP-LEVEL entries are reported: a file inside a consumed directory that the kind's own
+/// reader skipped (say `commands/README.txt`) is not listed, so this does not restate each reader's
+/// filter.
+///
+/// `.mcp.json` is NOT listed any more: this loader reads it, so it is a consumed kind like the
+/// other six. A file that is present but will not parse is likewise not listed — the same
+/// fail-open posture the other kinds take, where a malformed payload contributes nothing rather
+/// than being reported as coverage.
+fn unconsumed_entries(root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| !CONSUMED_ENTRIES.contains(&name.as_str()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The `hooks` object of `<root>/hooks/hooks.json` (the plugin's standard hook location, §2.8).
+/// A root without the file, or with an unreadable/malformed one, contributes nothing — the same
+/// fail-open posture the hook bus takes for a layer that will not parse.
+fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(root.join("hooks").join("hooks.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("hooks").cloned()
+}
+
+/// `(plugin, its declared servers)` for every root that declares any (#572).
+///
+/// This is the discovery point `--dump-mcp` was missing: a plugin root's `.mcp.json` is data the
+/// loader must read, not an entry it silently drops. It stands beside [`plugin_payloads`] rather
+/// than inside [`PluginPayloads`] for two reasons — MCP discovery wants only this kind, so parsing
+/// a root's agents and skills to reach its servers would be work no consumer can see; and jack-cli
+/// is a binary, so a payload field with no non-test reader is `dead_code` under `-D warnings`.
+///
+/// A root contributes only when it has a readable manifest AND a non-empty `mcpServers` map: no
+/// manifest means it is not a plugin at all (the E4 shape), and an empty map declares no server, so
+/// naming it would put a plugin in the listing that adds nothing to the discovered set. Reading is
+/// side-effect free — nothing is spawned or approved here (spec §8.4).
+pub(crate) fn plugin_mcp_servers(
+    roots: &[std::path::PathBuf],
+) -> Vec<(
+    String,
+    std::collections::BTreeMap<String, serde_json::Value>,
+)> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let plugin = plugin_name(root)?;
+            Some((plugin, read_mcp_servers(root)?))
+        })
+        .filter(|(_, servers)| !servers.is_empty())
+        .collect()
+}
+
+/// The `mcpServers` map of `<root>/.mcp.json` — the plugin's MCP declaration (§4.4).
+///
+/// A root without the file, or with an unreadable/malformed one, contributes nothing: the same
+/// fail-open posture as [`plugin_hooks`], and the one the session's own bridging already takes for
+/// a plugin whose declaration will not parse (spec §8.5: skipped, never fatal).
+///
+/// The parse is `jack_config::read_mcp_servers` — the SAME leaf the settings/`.mcp.json` discovery
+/// path uses, so this adds a discovery point and not a second parser of the `mcpServers` shape.
+fn read_mcp_servers(
+    root: &std::path::Path,
+) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
+        .ok()
+        .flatten()
+}
+
+/// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
+pub(crate) fn plugin_name(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = manifest.get("name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `agents/*.md` under one root, sorted by file name so the roster is stable.
+fn agent_files(root: &std::path::Path) -> Vec<AgentFile> {
+    md_files(&root.join("agents"))
+        .iter()
+        .filter_map(|path| parse_agent_file(path))
+        .collect()
+}
+
+/// One `agents/*.md` payload, parsed (#388d): the roster row plus the spawn-resolution fields.
+struct AgentFile {
+    /// Frontmatter `name:`, else the file stem.
+    name: String,
+    /// Frontmatter `model:`, else `inherit`.
+    model: String,
+    /// Frontmatter `description:`, else empty.
+    description: String,
+    /// Frontmatter `tools:` list, or `None` when absent/empty.
+    tools: Option<Vec<String>>,
+    /// Everything after the closing frontmatter fence — the agent's system prompt.
+    system: String,
+}
+
+/// `skills/<dir>/SKILL.md` under one root, in file-name order: each skill's bare name (frontmatter
+/// `name`, else the directory name — the tolerant fallback `jack-skills` uses, §2.7).
+fn skill_dirs(root: &std::path::Path) -> Vec<String> {
+    let dir = root.join("skills");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter_map(|dir| {
+            let skill_md = dir.join("SKILL.md");
+            skill_md.is_file().then(|| {
+                let fallback = dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                md_name(&skill_md, &fallback)
+            })
+        })
+        .collect()
+}
+
+/// The bare names of the `*.md` files directly under a kind's directory (§2.7: `commands/*.md`,
+/// `output-styles/*.md`), in file-name order.
+fn markdown_names(dir: &std::path::Path) -> Vec<String> {
+    md_files(dir)
+        .iter()
+        .map(|path| {
+            let fallback = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            md_name(path, &fallback)
+        })
+        .collect()
+}
+
+/// The `*.md` files directly under `dir`, sorted. A missing/unreadable directory yields nothing.
+fn md_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == std::ffi::OsStr::new("md"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A markdown file's frontmatter `name:`, else `fallback`. The same tolerant read the skill loader
+/// uses (§3): no fence means no frontmatter, never an error.
+fn md_name(path: &std::path::Path, fallback: &str) -> String {
+    md_frontmatter(path, "name").unwrap_or_else(|| fallback.to_string())
+}
+
+/// A markdown file's frontmatter `description:`, or `None` when it declares none.
+///
+/// Empty is reported as absent: a bare `description:` annotates nothing, and the `/commands`
+/// listing draws a bare name rather than a blank column (#796).
+fn md_description(path: &std::path::Path) -> String {
+    md_frontmatter(path, "description").unwrap_or_default()
+}
+
+/// One frontmatter scalar: the first `key: value` before the closing fence, its quotes trimmed.
+///
+/// The tolerant read shared by [`md_name`] and [`md_description`] — no fence, or no such key,
+/// yields `None` rather than an error (§3).
+fn md_frontmatter(path: &std::path::Path, want: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return None;
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim().trim_matches('"');
+            if key.trim() == want && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse one agent file: frontmatter `name`/`model`/`description`/`tools` and the body after the
+/// closing `---` fence (the system prompt). Falls back to the file stem and `inherit` when `name`
+/// or `model` is omitted — an unprobed edge, since every observed file carried both. A file with
+/// no frontmatter fence is treated as all body, named by its stem (the tolerant read [`md_name`]
+/// uses).
+fn parse_agent_file(path: &std::path::Path) -> Option<AgentFile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    let (mut name, mut model, mut description, mut tools) = (None, None, None, None);
+    let mut lines = text.lines();
+    let has_fence = lines.next().map(str::trim_end) == Some("---");
+    let mut body = String::new();
+    if has_fence {
+        let lines: Vec<&str> = lines.collect();
+        let close = lines.iter().position(|line| line.trim_end() == "---");
+        if let Some(close) = close {
+            let block = &lines[..close];
+            // #883: the same YAML reader the skill loader uses — a block-scalar description
+            // (`description: >-`) is the identical defect here, and this file had its own copy of
+            // the broken `split_once(':')` reader.
+            match jack_skills::frontmatter::block(block) {
+                Ok(map) => {
+                    name = map.get("name").map(|value| value.trim().to_string());
+                    model = map.get("model").map(|value| value.trim().to_string());
+                    description = map.get("description").cloned();
+                    tools = map.get("tools").and_then(|value| parse_tools(value.trim()));
+                }
+                // Malformed YAML: fall back to the tolerant line reader (a malformed agent file
+                // still loads) and say so, exactly as the skill loader does.
+                Err(reason) => {
+                    jack_provider::debug::log(&format!(
+                        "agent frontmatter: {} is not YAML ({reason}); using the line reader",
+                        path.display()
+                    ));
+                    for line in block {
+                        if let Some((key, value)) = line.split_once(':') {
+                            let value = value.trim().trim_matches('"');
+                            match key.trim() {
+                                "name" => name = Some(value.to_string()),
+                                "model" => model = Some(value.to_string()),
+                                "description" => description = Some(value.to_string()),
+                                "tools" => tools = parse_tools(value),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            body = lines[close + 1..].join("\n");
+        }
+    } else {
+        // No fence: the whole file is the body (never an error, the §3 tolerant read).
+        body = text.to_string();
+    }
+    let name = name.filter(|name| !name.is_empty()).or_else(|| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    })?;
+    Some(AgentFile {
+        name,
+        model: model
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "inherit".to_string()),
+        description: description.unwrap_or_default(),
+        tools,
+        system: body.trim().to_string(),
+    })
+}
+
+/// A frontmatter `tools:` value as a list. Accepts the observed comma-separated spelling
+/// (`Read, Grep, Glob`) and a bracketed list; an absent or empty value is `None` (every tool).
+fn parse_tools(value: &str) -> Option<Vec<String>> {
+    let value = value.trim().trim_matches('"');
+    let value = value.trim_start_matches('[').trim_end_matches(']');
+    let tools: Vec<String> = value
+        .split(',')
+        .map(|tool| tool.trim().trim_matches('"').to_string())
+        .filter(|tool| !tool.is_empty())
+        .collect();
+    (!tools.is_empty()).then_some(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refusal names the operation and names what Jack does instead.
+    fn assert_names(cmd: Option<&PluginCommand>, needle: &str) {
+        let msg = refusal(cmd);
+        assert!(msg.contains(needle), "must name `{needle}`: {msg}");
+        assert!(msg.contains(WHAT_JACK_DOES), "must say what to do: {msg}");
+    }
+
+    #[test]
+    fn bare_plugin_refuses() {
+        assert_names(None, "`plugin`");
+    }
+
+    #[test]
+    fn every_leaf_names_its_own_operation() {
+        assert_names(
+            Some(&PluginCommand::Disable { rest: vec![] }),
+            "`plugin disable`",
+        );
+        assert_names(
+            Some(&PluginCommand::Enable { rest: vec![] }),
+            "`plugin enable`",
+        );
+        assert_names(
+            Some(&PluginCommand::Install { rest: vec![] }),
+            "`plugin install`",
+        );
+        assert_names(Some(&PluginCommand::List { rest: vec![] }), "`plugin list`");
+        assert_names(
+            Some(&PluginCommand::Marketplace { cmd: None }),
+            "`plugin marketplace`",
+        );
+        assert_names(
+            Some(&PluginCommand::Uninstall { rest: vec![] }),
+            "`plugin uninstall`",
+        );
+        assert_names(
+            Some(&PluginCommand::Update { rest: vec![] }),
+            "`plugin update`",
+        );
+        assert_names(
+            Some(&PluginCommand::Validate { rest: vec![] }),
+            "`plugin validate`",
+        );
+    }
+
+    #[test]
+    fn every_marketplace_child_names_its_own_operation() {
+        for (cmd, needle) in [
+            (
+                MarketplaceCommand::Add { rest: vec![] },
+                "`plugin marketplace add`",
+            ),
+            (
+                MarketplaceCommand::List { rest: vec![] },
+                "`plugin marketplace list`",
+            ),
+            (
+                MarketplaceCommand::Remove { rest: vec![] },
+                "`plugin marketplace remove`",
+            ),
+            (
+                MarketplaceCommand::Update { rest: vec![] },
+                "`plugin marketplace update`",
+            ),
+        ] {
+            assert_names(Some(&PluginCommand::Marketplace { cmd: Some(cmd) }), needle);
+        }
+    }
+
+    /// The tokens the operator supplied must reach the message, so a refusal reports what was asked.
+    #[test]
+    fn requested_tokens_are_echoed() {
+        assert_eq!(requested(&[]), "");
+        assert_eq!(requested(&["a".into(), "b".into()]), " (requested: a b)");
+        let msg = refusal(Some(&PluginCommand::Install {
+            rest: vec!["demo".into()],
+        }));
+        assert!(msg.ends_with("(requested: demo)"), "{msg}");
+    }
+
+    /// Negative control: the assertions above are not vacuously true — a different operation's
+    /// sentence does not carry this one's name.
+    #[test]
+    fn negative_control_different_leaf_has_a_different_sentence() {
+        let install = refusal(Some(&PluginCommand::Install { rest: vec![] }));
+        let list = refusal(Some(&PluginCommand::List { rest: vec![] }));
+        assert_ne!(install, list);
+        assert!(!list.contains("`plugin install`"));
+    }
+
+    /// A plugin agent markdown file: frontmatter (`name`, `description`, `tools`) then the body.
+    const AGENT_MD: &str = "---\nname: jack-core\ndescription: Core & Provider for the Jack rewrite.\ntools: Read, Grep, Glob, Bash, Edit, Write\n---\nYou are **jack-core**.\n\n**You build:** the agent loop.\n";
+
+    /// An agent file with no `tools:` key — the allowlist must fall back to every tool.
+    const HELPER_MD: &str = "---\nname: helper\ndescription: no tools key\n---\nbody\n";
+
+    /// A unique scratch plugin root for one test, cleaned up by `Drop`.
+    struct ScratchRoot(std::path::PathBuf);
+
+    impl ScratchRoot {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = format!("jack-388d-{}-{seq}-{tag}", std::process::id());
+            let root = std::env::temp_dir().join(dir);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("scratch root");
+            Self(root)
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("scratch parent");
+            }
+            std::fs::write(path, text).expect("scratch write");
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// #388d: the loader splits frontmatter from the body, parses the `tools:` list, and emits a
+    /// full payload keyed by the plugin-qualified name — plus the roster row it already emitted.
+    #[test]
+    fn agent_file_frontmatter_body_and_tools_are_parsed() {
+        let root = ScratchRoot::new("parse");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"jack-dev"}"#);
+        root.write("agents/jack-core.md", AGENT_MD);
+
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1, "one agent payload");
+        let agent = &defs[0];
+        assert_eq!(agent.name, "jack-dev:jack-core");
+        assert_eq!(agent.description, "Core & Provider for the Jack rewrite.");
+        assert_eq!(
+            agent.tools,
+            Some(vec![
+                "Read".to_string(),
+                "Grep".to_string(),
+                "Glob".to_string(),
+                "Bash".to_string(),
+                "Edit".to_string(),
+                "Write".to_string(),
+            ])
+        );
+        // The body is everything after the closing fence — never the frontmatter.
+        assert_eq!(
+            agent.system,
+            "You are **jack-core**.\n\n**You build:** the agent loop."
+        );
+        assert!(!agent.system.contains("tools:"));
+        // #622: no `model:` in this file, so the payload carries no pin and the child follows the
+        // lead — the roster row's `inherit` sentinel must NOT leak through as a model name.
+        assert_eq!(
+            agent.model, None,
+            "an omitted `model:` means follow the lead"
+        );
+        // The roster row still names the same entry (the model defaults to `inherit`).
+        assert_eq!(
+            plugin_agents(std::slice::from_ref(&root.0)),
+            vec![("jack-dev:jack-core".to_string(), "inherit".to_string())]
+        );
+    }
+
+    /// #622: a declared frontmatter `model:` reaches the payload, so the spawn can apply it.
+    ///
+    /// Before this, the loader read `model:` only to annotate the roster row: the value was listed
+    /// and then dropped, so a pinned agent ran on the lead's model. This asserts the payload — the
+    /// object the child factory actually resolves a spawn through — carries the pin.
+    #[test]
+    fn a_declared_model_reaches_the_spawn_payload() {
+        let root = ScratchRoot::new("modelpin");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"translator"}"#);
+        root.write(
+            "agents/translate.md",
+            "---\nname: translate\nmodel: cheap-model\ndescription: translates\n---\nbody\n",
+        );
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(
+            defs[0].model.as_deref(),
+            Some("cheap-model"),
+            "the declared pin must reach the payload the factory resolves spawns through"
+        );
+        // The roster row keeps its existing shape and value.
+        assert_eq!(
+            plugin_agents(std::slice::from_ref(&root.0)),
+            vec![(
+                "translator:translate".to_string(),
+                "cheap-model".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn missing_tools_list_means_every_tool() {
+        let root = ScratchRoot::new("notools");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"demo"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].tools.is_none(), "no tools key → None (All)");
+        assert_eq!(defs[0].allowlist(), jack_core::ToolAllowlist::All);
+    }
+
+    /// #572: a root's top-level entries outside the five payload kinds are REPORTED rather than
+    /// dropped in silence. `.mcp.json` is the spec's own example of a kind this loader does not
+    /// consume (§4.4); a directory no reader looks for is the other shape.
+    #[test]
+    fn unconsumed_root_entries_are_reported() {
+        let root = ScratchRoot::new("unconsumed");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"oddplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        // #572: `.mcp.json` is a consumed kind now, so it must NOT be listed as unconsumed — this
+        // is the assertion that used to encode the gap. It carries an empty `mcpServers` map, so it
+        // is also not a server-contributing root (asserted below).
+        root.write(crate::plugin_ident::MCP_FILE, r#"{"mcpServers":{}}"#);
+        root.write("vendor-notes/README.txt", "notes\n");
+
+        let payloads = plugin_payloads(std::slice::from_ref(&root.0));
+        assert_eq!(
+            payloads.unconsumed,
+            vec![("oddplug".to_string(), "vendor-notes".to_string())],
+            "only the entry no kind consumes is reported, sorted, under the plugin namespace"
+        );
+        assert!(
+            !payloads
+                .unconsumed
+                .iter()
+                .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
+            "the MCP declaration is consumed by this loader and must not be reported as a gap"
+        );
+        // Reporting is add-only: the consumed kinds are unchanged, and being LISTED as unconsumed
+        // never means being loaded — the unexpected directory contributes no payload of any kind.
+        assert_eq!(payloads.agents.len(), 1, "the agent still loads");
+        assert!(payloads.skills.is_empty());
+        assert!(payloads.commands.is_empty());
+        assert!(payloads.output_styles.is_empty());
+        assert!(payloads.hooks.is_empty());
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&root.0)).is_empty(),
+            "an EMPTY mcpServers map declares no server, so the root contributes nothing"
+        );
+    }
+
+    /// #572: a root whose `.mcp.json` declares servers contributes them under the plugin namespace,
+    /// and the file is consumed rather than reported as a gap. The negative control is the sibling
+    /// test above: the same file with an EMPTY map contributes nothing, so a non-empty `mcp` is
+    /// attributable to the declared servers and not to the file merely existing.
+    #[test]
+    fn a_plugin_root_contributes_its_mcp_servers() {
+        let root = ScratchRoot::new("mcp-servers");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"srvplug"}"#);
+        root.write(
+            crate::plugin_ident::MCP_FILE,
+            r#"{"mcpServers":{"squire":{"command":"python3","args":["s.py"]},"probe":{"command":"probe"}}}"#,
+        );
+
+        let roots = std::slice::from_ref(&root.0);
+        let found = plugin_mcp_servers(roots);
+        assert_eq!(found.len(), 1, "one declared root: {found:?}");
+        let (plugin, servers) = &found[0];
+        assert_eq!(plugin, "srvplug");
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["probe".to_string(), "squire".to_string()],
+            "both declared servers, in the map's own sorted order"
+        );
+        assert_eq!(
+            servers["probe"]["command"], "probe",
+            "each entry is handed on verbatim — the shape is MCP discovery's to interpret"
+        );
+        let payloads = plugin_payloads(roots);
+        assert!(
+            !payloads
+                .unconsumed
+                .iter()
+                .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
+            "a root that declares servers is still a CONSUMED root: {:?}",
+            payloads.unconsumed
+        );
+    }
+
+    /// #741: an unknown payload kind is IGNORED with a warning by name and by path at session
+    /// start, naming the kinds that ARE read — so "present but unread" stops looking like "read",
+    /// while the verdict no longer implies the plugin was rejected (#628's word was the pain).
+    #[test]
+    fn an_unsupported_kind_is_ignored_with_a_warning() {
+        let root = ScratchRoot::new("refuse");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"oddplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        root.write("lsp/servers.json", "{}");
+        root.write("vendor.md", "notes\n");
+
+        let lines = unconsumed_warnings(std::slice::from_ref(&root.0));
+        assert_eq!(lines.len(), 2, "one line per ignored entry: {lines:?}");
+        // Sorted, so `lsp/` precedes `vendor.md`: the message order is the list's order.
+        let lsp = &lines[0];
+        assert!(lsp.contains("oddplug"), "must name the plugin: {lsp}");
+        assert!(
+            lsp.contains(&root.0.join("lsp").display().to_string()),
+            "must name the path it came from: {lsp}"
+        );
+        assert!(
+            lsp.contains("reads: ") && lsp.contains("agents/"),
+            "must say which kinds ARE read: {lsp}"
+        );
+        assert!(lsp.contains("ignored, the plugin still loads"), "{lsp}");
+        assert!(
+            !lsp.contains("refused"),
+            "#741: the verdict must not claim the plugin was refused: {lsp}"
+        );
+        assert!(lines[1].contains("vendor.md"), "{:?}", lines[1]);
+
+        // Add-only, exactly like the #572 list: the supported payload still loads either way.
+        let agents = plugin_agents(std::slice::from_ref(&root.0));
+        assert_eq!(
+            agents.len(),
+            1,
+            "the supported payload still loads: {agents:?}"
+        );
+        assert_eq!(agents[0].0, "oddplug:helper");
+    }
+
+    /// #628 negative control: a fully consumed root warns about nothing, so a line above is
+    /// attributable to the extra entry and not to the reporter always speaking.
+    #[test]
+    fn a_fully_consumed_root_warns_about_nothing() {
+        let root = ScratchRoot::new("quiet");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"cleanplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        root.write("skills/probe/SKILL.md", "---\nname: probe\n---\nbody\n");
+        root.write(crate::plugin_ident::MCP_FILE, r#"{"mcpServers":{}}"#);
+        root.write("hooks/hooks.json", r#"{"hooks":{}}"#);
+
+        assert!(
+            unconsumed_warnings(std::slice::from_ref(&root.0)).is_empty(),
+            "a fully consumed root must stay quiet"
+        );
+    }
+
+    /// #628: a directory with no manifest is not a plugin (E4) and warns about nothing, even though
+    /// it carries entries of its own — the reporter must not claim a plugin that does not exist.
+    #[test]
+    fn a_manifestless_root_warns_about_nothing() {
+        let root = ScratchRoot::new("nomanifest");
+        root.write("lsp/servers.json", "{}");
+        assert!(unconsumed_warnings(std::slice::from_ref(&root.0)).is_empty());
+    }
+
+    /// #572 negative control: a root carrying ONLY consumed entries reports nothing unconsumed, so
+    /// a non-empty list is attributable to the extra entry and not to the surface always ticking.
+    #[test]
+    fn a_fully_consumed_root_reports_no_unconsumed_entries() {
+        let root = ScratchRoot::new("consumed");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"cleanplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        root.write(
+            "skills/probe-skill/SKILL.md",
+            "---\nname: probe-skill\n---\nbody\n",
+        );
+
+        let payloads = plugin_payloads(std::slice::from_ref(&root.0));
+        assert!(
+            payloads.unconsumed.is_empty(),
+            "a fully consumed root must report nothing: {:?}",
+            payloads.unconsumed
+        );
+        assert_eq!(payloads.agents.len(), 1);
+        assert_eq!(payloads.skills.len(), 1);
+    }
+}

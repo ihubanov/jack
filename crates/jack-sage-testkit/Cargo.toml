@@ -1,0 +1,31 @@
+# jack-sage-testkit — the throwaway TLS identity the #691 remote-node tests handshake against.
+#
+# WHY THIS IS ITS OWN CRATE, NOT A FEATURE OF jack-sage. `scripts/release.sh` builds
+# `--workspace --all-features`, and jack-sage is a workspace member, so ANY feature it declares is
+# ON in every release build. A `remote-testkit` feature therefore compiled the fixture private key
+# into the shipped library by default, whatever its "off by default" comment claimed. A dev-
+# dependency of `jack-cli` is not part of a normal build, so keeping the test identity behind one is
+# the only shape that cannot be flipped on by a flag: `cargo build` never resolves a dev-dep.
+#
+# `scripts/release.sh` additionally passes `--exclude jack-sage-testkit`, and
+# `ops/release-testkit-gate.sh` asserts the markers below appear in no shipped binary.
+
+[package]
+name = "jack-sage-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Test-only support for Jack's #691 remote SAGE node: a throwaway TLS identity and loopback stubs. Never a release dependency."
+
+[dependencies]
+# `default-features = false` for the same reason jack-sage names it that way: rustls's default set
+# pulls `aws-lc-rs`, which needs a C toolchain and a newer rustc than this workspace's MSRV pin.
+# `ring` is already the provider resolved in the lockfile, so this adds no new compiled dependency.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }

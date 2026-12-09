@@ -1,0 +1,96 @@
+{
+  "issue": "#883",
+  "spec": "docs/spec/skills/skill-loader.md §2",
+  "why": "Frontmatter is YAML. The old `split_once(':')` reader reported a block scalar as the literal `>-` and dropped its indented body, so a skill written in the usual style indexed with no usable description and could never trigger by description (seen live: 8 operator skills).",
+  "rule": "Every scalar form below parses to the same description string a YAML parser produces. A block the reader cannot parse falls back to the old tolerant line reader with a debug note — malformed frontmatter still loads the skill (spec §3).",
+  "forms": [
+    {
+      "form": "folded, strip",
+      "frontmatter": "description: >-\n  Diagnose and operate ...\n  Use before ANY of: ...",
+      "expects": "Diagnose and operate ... Use before ANY of: ..."
+    },
+    {
+      "form": "folded, clip",
+      "frontmatter": "description: >\n  Diagnose and operate ...\n  Use before ANY of: ...",
+      "expects": "Diagnose and operate ... Use before ANY of: ...\n"
+    },
+    {
+      "form": "folded, keep",
+      "frontmatter": "description: >+\n  folded keep\n\n",
+      "expects": "folded keep\n\n\n"
+    },
+    {
+      "form": "literal, strip",
+      "frontmatter": "description: |-\n  line one\n  line two",
+      "expects": "line one\nline two"
+    },
+    {
+      "form": "literal, clip",
+      "frontmatter": "description: |\n  line one\n  line two",
+      "expects": "line one\nline two\n"
+    },
+    {
+      "form": "literal, keep",
+      "frontmatter": "description: |+\n  literal keep\n\n",
+      "expects": "literal keep\n\n\n"
+    },
+    {
+      "form": "plain, single line",
+      "frontmatter": "description: A single-line description.",
+      "expects": "A single-line description."
+    },
+    {
+      "form": "plain, wrapped",
+      "frontmatter": "description: A description that the author\n  wrapped onto a second line.",
+      "expects": "A description that the author wrapped onto a second line."
+    },
+    {
+      "form": "double quoted",
+      "frontmatter": "description: \"A quoted description with a \\\" quote.\"",
+      "expects": "A quoted description with a \" quote."
+    },
+    {
+      "form": "double quoted, wrapped",
+      "frontmatter": "description: \"first half\n  second half\"",
+      "expects": "first half second half"
+    },
+    {
+      "form": "single quoted",
+      "frontmatter": "description: 'A literal ''quoted'' description.'",
+      "expects": "A literal 'quoted' description."
+    },
+    {
+      "form": "comment after a plain scalar",
+      "frontmatter": "description: The value # not part of it",
+      "expects": "The value"
+    },
+    {
+      "form": "hash inside a word survives",
+      "frontmatter": "description: Use C# and F# too",
+      "expects": "Use C# and F# too"
+    },
+    {
+      "form": "comment line ignored",
+      "frontmatter": "# a leading comment\nname: x\ndescription: after a comment",
+      "expects": "after a comment"
+    },
+    {
+      "form": "unknown key ignored",
+      "frontmatter": "name: x\nunknown: dropped\ndescription: kept",
+      "expects": "kept"
+    }
+  ],
+  "malformed_falls_back": [
+    {
+      "case": "indented line with no open scalar",
+      "frontmatter": "  orphan: x",
+      "why": "nothing opened a continuation, so the indented line has no home"
+    },
+    {
+      "case": "unterminated double quote",
+      "frontmatter": "description: \"never closed\nname: x",
+      "why": "the quote swallows the rest and never closes"
+    }
+  ],
+  "not_established": "Whether the reference CLI's own YAML parser chomps exactly as below was not probed; the expectations here are YAML 1.2 semantics, and the acceptance is that a skill using >- shows its full description in the catalogue."
+}

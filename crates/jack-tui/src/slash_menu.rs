@@ -1,0 +1,507 @@
+//! Tab-completion for slash commands (#213, T-52/T-53/T-55) and the ONE command registry (#512).
+//!
+//! **Scope:** slash commands only — file paths and `@` are a later seam (T-54). [`COMMANDS`] is
+//! the **single source of truth** for every surface that names or offers a command: the completion
+//! menu ([`matches`]), the `/help` reply, and the interactive interception table (both read
+//! [`COMMANDS`] through `jack-cli`'s `slash` module). A command added here appears in all three,
+//! and a menu can never offer a command Jack does not serve (T-51's fabrication) or withhold one
+//! Jack does serve (#512 — the menu withheld three commands `/help` advertised because each
+//! surface kept its own hand-maintained list).
+//!
+//! **Operator-specified, not observed** (`docs/TUI_ARCHITECTURE_SPEC.md` §12).
+
+/// One command Jack serves: the name as typed (with the leading `/`) and a one-line description.
+///
+/// The suggestion source is fuzzy-indexed by name **and** description (`docs/TUI_ARCHITECTURE_SPEC.md`
+/// §12), so the description travels with the name in the one registry rather than in a second
+/// table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    /// The command as typed, including the leading `/` (e.g. `/help`).
+    pub name: &'static str,
+    /// A one-line description of what the command does.
+    pub description: &'static str,
+    /// The IRC name this row aliases (#866), or `None` for a command under its own name.
+    ///
+    /// An alias row carries its OWN name and the canonical one here, and the dispatcher matches
+    /// the canonical — so an alias is never a second handler, only a second name for the first.
+    pub alias_of: Option<&'static str>,
+}
+
+/// The commands Jack serves, in the order `/help` advertises them. THE single registry: the
+/// completion menu, the `/help` reply, and the interactive interception table all derive from it.
+///
+/// `/model` (#507) is served: no argument opens the model picker, `/model <name>` switches the
+/// session's model.
+pub const COMMANDS: &[Command] = &[
+    // #866: the IRC/BitchX names sit directly ABOVE the command they rename, so `/help` and the
+    // menu read as one pair per line with the IRC name first. Each is an ALIAS: the plain name
+    // keeps working and no handler is duplicated — the dispatcher matches `alias_of`'s target.
+    // `session` is the channel and an agent/peer is a user, which is what makes `/join` read right.
+    Command {
+        name: "/help",
+        description: "show the commands Jack serves",
+        alias_of: None,
+    },
+    Command {
+        name: "/effort",
+        description: "show the session's reasoning effort",
+        alias_of: None,
+    },
+    Command {
+        name: "/server",
+        description: "pick or switch the model endpoint (alias of /model)",
+        alias_of: Some("/model"),
+    },
+    Command {
+        name: "/model",
+        description: "pick or switch the session model",
+        alias_of: None,
+    },
+    Command {
+        name: "/review-queue",
+        description: "list and decide memories the gate holds (formerly /review)",
+        alias_of: None,
+    },
+    // #708: Jack's built-in self-check — the same registry `jack vitals` runs. It belongs in the
+    // registry because it is SERVED: an entry that does nothing is the fabrication this module's
+    // note forbids (T-51), and `/vitals` runs the real checks and shows the real lines.
+    Command {
+        name: "/stats",
+        description: "check Jack's own subsystems (alias of /vitals)",
+        alias_of: Some("/vitals"),
+    },
+    Command {
+        name: "/vitals",
+        description: "check Jack's own subsystems and report what is broken",
+        alias_of: None,
+    },
+    Command {
+        name: "/rewind",
+        description: "restore the files of an earlier turn",
+        alias_of: None,
+    },
+    // #587: the importer as a slash command, so the operator need not leave the session. It ACTS
+    // — it runs the same `takeover` code the CLI runs, with its two streams captured instead of
+    // written — so the verbs and flags are the CLI's own clap grammar rather than a second one.
+    Command {
+        name: "/takeover",
+        description: "import agents, skills and sessions from an upstream install",
+        alias_of: None,
+    },
+    // #693: the session picker as a command, and a name the picker can address it by. Both are
+    // registry entries rather than hidden words, so `/help` and the completion menu advertise the
+    // surface the operator can actually reach.
+    Command {
+        name: "/join",
+        description: "join a session: the picker, or one by id or name (alias of /resume)",
+        alias_of: Some("/resume"),
+    },
+    Command {
+        name: "/resume",
+        description: "switch to another session in this folder",
+        alias_of: None,
+    },
+    Command {
+        name: "/topic",
+        description: "show or set this session's name (alias of /rename)",
+        alias_of: Some("/rename"),
+    },
+    Command {
+        name: "/rename",
+        description: "name this session, for /resume and the window title",
+        alias_of: None,
+    },
+    // #737: the full identity of the session this terminal is in — the whole id and the
+    // transcript path, which the one-row header cannot carry.
+    Command {
+        name: "/status",
+        description: "show this session's full id and transcript path",
+        alias_of: None,
+    },
+    // #819: the footer run cell says HOW MANY timers are armed; this says which they are, and is
+    // the only way to cancel them without a model turn.
+    Command {
+        name: "/schedules",
+        description: "list this session's armed schedules; `/schedules cancel <id>|all`",
+        alias_of: None,
+    },
+    Command {
+        name: "/part",
+        description: "leave this session for the picker (alias of /quit)",
+        alias_of: Some("/quit"),
+    },
+    Command {
+        name: "/quit",
+        description: "end the session",
+        alias_of: None,
+    },
+    Command {
+        name: "/exit",
+        description: "end the session (same as /quit)",
+        alias_of: None,
+    },
+    // #739: the four listings of what the session actually loads, each row with its source layer
+    // and file path. They belong in the registry for the same reason `/vitals` does — they are
+    // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
+    Command {
+        name: "/list",
+        description:
+            "the agents, skills, commands, hooks, tools and MCP listings (alias of /agents)",
+        alias_of: Some("/agents"),
+    },
+    Command {
+        name: "/agents",
+        description: "list the agents this session can spawn and where each came from",
+        alias_of: None,
+    },
+    Command {
+        name: "/skills",
+        description: "list the skills this session loads and where each came from",
+        alias_of: None,
+    },
+    Command {
+        name: "/commands",
+        description: "list the slash commands this session serves and where each came from",
+        alias_of: None,
+    },
+    Command {
+        name: "/hooks",
+        description: "list the hook entries this session runs and where each came from",
+        alias_of: None,
+    },
+    // #847: the two listings that are not on the filesystem, and therefore had no command. Both
+    // open the same full-frame menu as the four above — tools from the live roster, MCP servers with
+    // their reconnect/disable actions.
+    Command {
+        name: "/tools",
+        description: "list the tools this session offers, with the server each comes from",
+        alias_of: None,
+    },
+    Command {
+        name: "/mcp",
+        description: "list the MCP servers this session resolved, with reconnect and disable",
+        alias_of: None,
+    },
+];
+
+/// The command names in registry order, leading `/` included.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().map(|command| command.name)
+}
+
+/// The command a registry name DISPATCHES to, leading `/` included: the name itself for a plain
+/// command, or its row's `alias_of` for an IRC alias (#866).
+///
+/// This is the one place an alias is resolved, so neither a handler nor a match arm is duplicated:
+/// the dispatcher resolves its word once and matches the result. `None` for a name the registry
+/// does not carry, which lets the caller fall through to the skill registry.
+#[must_use]
+pub fn canonical(name: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|command| command.name == name)
+        .map(|command| command.alias_of.unwrap_or(command.name))
+}
+
+/// Commands fuzzy-matching `input`, merging the ONE static registry with SESSION-SUPPLIED names
+/// (#535) — the `--plugin-dir` roots' commands, read at session start and therefore `String`s
+/// rather than `&'static str`.
+///
+/// Same subsequence rule and ranking as [`matches`], so a plugin command is offered exactly the
+/// way a built-in is: the caller cannot accidentally give one source a different matching
+/// behaviour. The static registry is listed first at equal rank, keeping built-ins discoverable
+/// under a bare `/`.
+#[must_use]
+pub fn matches_with(input: &str, extra: &[String]) -> Vec<String> {
+    let Some(rest) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let needle: Vec<char> = rest.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut out: Vec<String> = names()
+        .filter(|&cmd| is_subsequence(&needle, cmd))
+        .map(str::to_string)
+        .chain(
+            extra
+                .iter()
+                .filter(|cmd| is_subsequence(&needle, cmd))
+                .cloned(),
+        )
+        .collect();
+    out.sort_by_key(|c| (!c.starts_with(input), c.len(), c.clone()));
+    out
+}
+
+/// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
+/// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
+/// matches every command. Ranking is a **prefix hit first**, then shorter, then alphabetical: a
+/// command the input is an actual prefix of outranks one it merely fuzzy-matches (`/e` ranks
+/// `/effort` above `/help`, because the `e` in "h-e-lp" is only a subsequence). Without the prefix
+/// term the shorter fuzzy match wins and Enter fires the wrong command.
+#[must_use]
+pub fn matches(input: &str) -> Vec<&'static str> {
+    let merged = matches_with(input, &[]);
+    // `matches_with` returns owned names; map each back to its static entry. Every row it produced
+    // with an EMPTY `extra` came from `COMMANDS`, so the lookup always succeeds.
+    merged
+        .into_iter()
+        .filter_map(|name| names().find(|&cmd| cmd == name.as_str()))
+        .collect()
+}
+
+/// `needle` is a subsequence of `cmd` (case-insensitive, ignoring the command's leading `/`).
+fn is_subsequence(needle: &[char], cmd: &str) -> bool {
+    let hay: Vec<char> = cmd
+        .trim_start_matches('/')
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let mut it = hay.into_iter();
+    needle.iter().all(|n| it.any(|h| h == *n))
+}
+
+/// The longest unambiguous completion of `input` against the real command list, if Tab should
+/// change it: the sole match, or the longest common prefix of several — but only when that prefix
+/// is longer than `input` (otherwise Tab would do nothing and should be a no-op). `None` means
+/// "leave the composer alone".
+///
+/// Tab **extends** what was typed, so the actual-prefix matches are preferred: a command the input
+/// merely fuzzy-matches must not block a real prefix completion. This is what keeps `/q` → `/quit`
+/// now that `/review-queue` contains a `q` (#519); the fuzzy matches still populate the dropdown.
+#[must_use]
+pub fn complete(input: &str) -> Option<String> {
+    let ms = matches(input);
+    let prefixed: Vec<&'static str> = ms
+        .iter()
+        .copied()
+        .filter(|command| command.starts_with(input))
+        .collect();
+    let candidates = if prefixed.is_empty() { ms } else { prefixed };
+    match candidates.as_slice() {
+        [] => None,
+        [only] => Some((*only).to_string()),
+        many => {
+            let lcp = longest_common_prefix(many)?;
+            (lcp.len() > input.len()).then_some(lcp)
+        }
+    }
+}
+
+/// The longest common prefix of `ms` (byte-wise, ASCII command names), or `None` if fewer than two
+/// or the prefix is empty.
+#[must_use]
+pub fn longest_common_prefix(ms: &[&str]) -> Option<String> {
+    let first = ms.first()?;
+    let mut end = first.len();
+    for other in &ms[1..] {
+        end = end.min(other.len());
+        while end > 0 && first[..end] != other[..end] {
+            end -= 1;
+        }
+    }
+    (end > 0).then(|| first[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q_tab_resolves_to_quit() {
+        // `/review-queue` contains a `q`, so it is a fuzzy match too — but Tab must still extend
+        // `/q` to the command it is a prefix of (#519).
+        assert_eq!(matches("/q"), vec!["/quit", "/review-queue"]);
+        assert_eq!(complete("/q").as_deref(), Some("/quit"));
+    }
+
+    /// #866: an IRC name is an ALIAS. It resolves to the command it renames, and the plain name
+    /// resolves to ITSELF — so the alias can never drift into being its own command.
+    #[test]
+    fn an_irc_alias_resolves_to_the_command_it_renames() {
+        assert_eq!(canonical("/join"), Some("/resume"));
+        assert_eq!(canonical("/list"), Some("/agents"));
+        assert_eq!(canonical("/resume"), Some("/resume"));
+        assert_eq!(canonical("/help"), Some("/help"));
+        assert_eq!(canonical("/notacommand"), None);
+    }
+
+    /// Every canonical target is itself a registry row, so an alias can never point at a name the
+    /// menu does not offer (a typo in the table would otherwise resolve to nothing at dispatch).
+    #[test]
+    fn every_alias_points_at_a_registered_command() {
+        for command in COMMANDS {
+            if let Some(target) = command.alias_of {
+                assert!(
+                    names().any(|name| name == target),
+                    "{name} aliases {target}, which the registry does not carry",
+                    name = command.name
+                );
+                // and the target is not itself an alias: one hop, never a chain to resolve.
+                let target_row = COMMANDS
+                    .iter()
+                    .find(|c| c.name == target)
+                    .expect("checked just above");
+                assert!(
+                    target_row.alias_of.is_none(),
+                    "{target} is an alias itself; aliases must point at a plain command"
+                );
+            }
+        }
+    }
+
+    /// The completion menu offers BOTH names (#866): the alias is a registry row like any other, so
+    /// typing `/jo` can reach `/join` and `/resu` still reaches `/resume`.
+    #[test]
+    fn completion_offers_the_alias_and_the_plain_name() {
+        assert!(matches("/jo").contains(&"/join"));
+        assert!(matches("/resu").contains(&"/resume"));
+        assert_eq!(complete("/joi").as_deref(), Some("/join"));
+    }
+
+    #[test]
+    fn a_lone_slash_offers_everything_and_tab_is_a_noop() {
+        // Every command matches a bare `/` (the empty needle is a subsequence of anything), and the
+        // dropdown shows them all.
+        assert_eq!(matches("/").len(), COMMANDS.len());
+        // Tab cannot extend `/`: it is already the longest common prefix of every command, so it
+        // must leave the composer alone. The menu disambiguates instead.
+        assert_eq!(complete("/"), None);
+        let all: Vec<&str> = names().collect();
+        assert_eq!(longest_common_prefix(&all).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
+        // `/e` fuzzily matches every command whose name contains an `e` as a subsequence:
+        // `/effort`, `/exit`, `/help`, `/model`, `/review-queue`, `/rewind` and — since #587 added
+        // it to the registry — `/takeover` (`t-a-k-e`). Their common prefix is just `/`, which
+        // does not extend `/e`, so Tab is a no-op (the dropdown disambiguates). This is the
+        // subsequence matcher's behaviour, not prefix matching.
+        //
+        // The `/takeover` row is the intent, not an incidental: the matcher owes every registered
+        // command its fuzzy match (#512 — the menu may never withhold one Jack serves), so a new
+        // command whose name carries an `e` MUST appear here. Ranking places it by length (9),
+        // after `/rewind` (7) and before `/review-queue` (13).
+        assert_eq!(
+            matches("/e"),
+            vec![
+                "/exit",
+                "/effort",
+                "/help",
+                "/model",
+                // #693 added both: `/rename` (r-e-n-a-m-e) and `/resume` (r-e-s-u-m-e) carry an
+                // `e`, so the matcher owes them a match here for the same reason `/takeover`
+                // does. Ranking places each by length, beside the other six-letter `/model`.
+                //
+                // #739 added `/agents` (a-g-`e`-n-t-s), which the same #512 rule obliges the
+                // matcher to offer. It is seven characters like `/rename` and `/resume`, so it
+                // sorts into that group alphabetically, ahead of both.
+                "/agents",
+                "/rename",
+                "/resume",
+                "/rewind",
+                // #866 added `/server` (s-`e`-r-v-e-r), which the same #512 rule obliges the
+                // matcher to offer. Seven characters like `/rename`, `/resume` and `/rewind`, so
+                // it sorts into that group, after all three.
+                "/server",
+                "/takeover",
+                // #819 added `/schedules` (s-ch-`e`-d-u-l-e-s), which the same #512 rule
+                // obliges the matcher to offer. Ten characters, so it sorts after
+                // `/takeover` (9) and before `/review-queue` (13).
+                "/schedules",
+                "/review-queue"
+            ]
+        );
+        assert_eq!(complete("/e"), None);
+        // A longer, unambiguous stem completes outright.
+        assert_eq!(complete("/ef").as_deref(), Some("/effort"));
+    }
+
+    #[test]
+    fn a_prefix_match_outranks_a_shorter_fuzzy_match() {
+        // The RULE, not the one case: when `input` is an actual prefix of a command, that command
+        // must rank above any command it merely fuzzy-matches — even a shorter one. Ranking by
+        // length alone put `/help` (5) over `/effort` (7), so `/e` + Enter ran the wrong command.
+        let ranked = matches("/e");
+        assert_eq!(ranked.first().copied(), Some("/exit"));
+        // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
+        // `/model` (6) before `/rewind` (7) before `/review-queue` (13).
+        assert_eq!(ranked.last().copied(), Some("/review-queue"));
+        // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
+        // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
+        // used to head. Both are prefix hits, which is the property this case is about.
+        assert_eq!(matches("/").first().copied(), Some("/mcp"));
+        // Two prefix hits still fall back to shorter-first (`/exit` before `/effort`).
+        assert_eq!(
+            complete("/ex").as_deref(),
+            Some("/exit"),
+            "a two-letter unambiguous stem lands, shorter-first"
+        );
+    }
+
+    #[test]
+    fn a_non_slash_is_not_a_command() {
+        assert!(matches("hello").is_empty());
+        assert_eq!(complete("hello"), None);
+    }
+
+    #[test]
+    fn no_match_is_a_noop() {
+        assert!(matches("/zzz").is_empty());
+        assert_eq!(complete("/zzz"), None);
+    }
+
+    /// #507: `/model` is served and is offered by the menu. `/m` narrows to it (the one command
+    /// whose name starts with `m`), so Enter after `/model` reaches the real dispatch.
+    #[test]
+    fn model_is_on_the_menu() {
+        assert!(COMMANDS.iter().any(|command| command.name == "/model"));
+        // `/m` no longer narrows to `/model` alone: #693's `/rename` (r-e-n-a-**m**-e) and
+        // `/resume` (r-e-s-u-**m**-e) both fuzzy-match `m`, and the prefix rule puts every true
+        // prefix ahead of them.
+        //
+        // #847 added a SECOND prefix hit: `/mcp`. Both prefixes sort by length, so `/mcp` (4) now
+        // leads `/model` (6) and `/m`+Enter reaches `/mcp`. The four-letter prefix is one more key
+        // (`/mo`), which is why `complete("/mo")` below still lands on `/model` alone — the
+        // guarantee this test is about is that `/model` stays reachable and unambiguous, not that
+        // it wins the shortest input.
+        //
+        // #739's `/commands` (c-o-**m**-mands) fuzzy-matches `m` too, and ranks last of the
+        // five: it is not a prefix and, at nine characters, is longer than every other match.
+        assert_eq!(
+            matches("/m"),
+            vec!["/mcp", "/model", "/rename", "/resume", "/commands"]
+        );
+        // The prefix rule is what keeps a prefix hit ahead of the fuzzy ones.
+        assert_eq!(matches("/m").first().copied(), Some("/mcp"));
+        assert_eq!(complete("/mo").as_deref(), Some("/model"));
+    }
+
+    /// #512: the menu offers EVERY command the registry serves — the direction that was broken
+    /// (`/review` (now `/review-queue`), `/rewind` and `/exit` were served and advertised but
+    /// absent from the menu).
+    #[test]
+    fn the_menu_offers_every_registered_command() {
+        assert_eq!(matches("/").len(), names().count());
+        for name in names() {
+            assert!(
+                matches("/").contains(&name),
+                "the menu withholds the served command {name}"
+            );
+        }
+    }
+
+    /// #519: the built-in that views the SAGE memory queue is `/review-queue`, not `/review` — the
+    /// name `/review` belongs to the bundled diff-review skill, and a built-in of that name
+    /// silently shadowed it (the interactive resolver consults built-ins before skills). The queue
+    /// command stays discoverable under its new, unambiguous name.
+    #[test]
+    fn review_is_not_a_builtin_name() {
+        assert!(
+            !names().any(|name| name == "/review"),
+            "a built-in named /review would shadow the bundled review skill (#519)"
+        );
+        assert!(matches("/").contains(&"/review-queue"));
+        assert_eq!(complete("/review-q").as_deref(), Some("/review-queue"));
+    }
+}

@@ -1,0 +1,25 @@
+# jack-graph — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically.
+#
+# Owns ONE thing: the on-disk shape of the persisted task graph (#610, from RFC #609 §2/§5).
+# It exists as its own crate so the serialized format is defined in exactly one place and the
+# crates that produce records (jack-core's agent loop, jack-tools' TodoWrite) and the crates
+# that consume them agree on the same types rather than on two structs that happen to match.
+# The dependency direction is one-way — jack-graph knows nothing about agents, tools or turns,
+# which is what keeps it small and testable in isolation.
+
+[package]
+name = "jack-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The persisted task graph: append-only journal, fold, spawn invariant, and subtask claim/lease (RFC #609 §2/§5)."
+
+[dependencies]
+# The journal record is JSON, and the fold parses that JSON back. Nothing else is needed:
+# no async runtime, no HTTP, no serde derive (the records are built and read by hand so a
+# torn or unknown record can be reported precisely rather than failing a derive).
+serde_json.workspace = true

@@ -1,0 +1,114 @@
+# jack-tools — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate
+# is picked up as a member automatically (the root now exists; before it did, this built
+# standalone).
+# Versions are pinned locally (not inherited via `workspace = true`) so the crate can be
+# checked on its own; the root's [workspace.dependencies] may later supersede them.
+
+[package]
+name = "jack-tools"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's Tool seam: the Tool trait, tool context, and outcome types that every built-in and every MCP tool implements uniformly (plan §5)."
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The permission-gated tool-call path (issue #31): `ToolRuntime` consults jack-perm's engine
+# before dispatching to a tool. jack-tools -> jack-perm is a DAG edge (jack-perm is a leaf),
+# so the workspace stays acyclic; jack-core consumes the seam without depending on either.
+jack-perm = { path = "../jack-perm" }
+# The process-wide `--debug` seam (#292/#491): `Monitor`'s no-sink refusal is a diagnostic the
+# operator must be able to find, so the tool writes ONE line naming itself and the call context
+# before returning the error. Default features only (no `live-transport`, so no HTTP dependency).
+jack-provider = { path = "../jack-provider" }
+# The debug-sink write guard (#504) must resolve `<config-home>/debug` with the SAME resolver the
+# sink writers use (`resolve_config_home`: `$JACK_CONFIG_DIR` else `$HOME/.jack`), never a second
+# copy of that chain — a guard that disagreed with the writer would protect a directory nobody
+# writes to. jack-config depends only on serde/serde_json, so this adds no weight and cannot cycle.
+jack-config = { path = "../jack-config" }
+# The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
+# block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
+jack-bridge = { path = "../jack-bridge" }
+# The persisted task graph (#610, RFC #609 §2/§5): `TodoWrite` mirrors its list into the journal
+# so a kill no longer costs the plan. jack-graph is a dep-light leaf (serde_json only) and does
+# NOT depend back on this crate, so the edge cannot cycle. The types must be the SAME ones
+# jack-core consumes, which is the whole reason §4 ruled the graph into its own crate.
+jack-graph = { path = "../jack-graph" }
+# The payload budget (#546): `Read` must refuse an over-budget image BEFORE base64-encoding it,
+# and the budget number belongs with the other numbers that govern request size. jack-context is
+# a dep-light leaf (jack-provider + serde_json), so this edge cannot cycle.
+jack-context = { path = "../jack-context" }
+# The confinement seam (#428): `Bash` is its first consumer. The dependency itself is
+# dependency-LIGHT — the heavy native backend (landlock + seccompiler) stays behind
+# jack-sandbox's own `linux-sandbox` feature, which this crate only FORWARDS (see [features]).
+# So the default workspace build gains a leaf crate and no OS-specific dependency.
+jack-sandbox = { path = "../jack-sandbox" }
+# `Glob`'s pattern matching (issue #39). Small, std-only tree.
+glob = "0.3"
+# Grep (#40): ripgrep's own libraries — native search, never a spawned `rg` binary (plan §6.1).
+# **Optional**, behind the `grep-tool` feature (off by default): this tree's newest releases
+# need rustc >= 1.88, so the default workspace build stays clean. The bounded versions below
+# (#124) hold each dep on its last line that still BUILDS on the declared 1.86 floor; the bound
+# is inline because the crate declaring the feature is the one that owns it, and it stays in the
+# resolved graph across a lock refresh (a bare root `[workspace.dependencies]` entry would not).
+grep = { version = "0.3", optional = true }
+# Gitignore-aware, hidden-file-controllable directory walking for Grep. 0.4.30 uses let-chains
+# (1.88-only); 0.4.31+ declare rustc 1.88. 0.4.29 is the last ≤1.86 line.
+ignore = { version = ">=0.4, <0.4.30", optional = true }
+# Glob → matcher for Grep's `glob` filter. 0.4.20 declares rustc 1.88.
+globset = { version = ">=0.4, <0.4.20", optional = true }
+# Transitive MSRV pin (#124): no code names `encoding_rs`; it is here so the bound reaches
+# grep-searcher's transitive encoding_rs when `grep-tool` is on. 0.8.40+ declare rustc 1.88.
+encoding_rs = { version = ">=0.8, <0.8.40", optional = true }
+# WebFetch (#42): real HTTP fetch of non-denylisted hosts. **Optional**, behind the `webfetch`
+# feature (off by default): reqwest's tree needs rustc >= 1.88, so the default workspace build
+# stays 1.87-clean (same pattern as jack-provider's `live-transport`). With the feature off,
+# WebFetch still enforces the denylist but cannot fetch.
+reqwest = { workspace = true, optional = true }
+# #555: the bundled-Squire start probe waits between readiness attempts. `tokio` is already in the
+# dep graph through reqwest (which drives its I/O on a tokio reactor), so naming it adds no
+# compilation; `time` is the only module needed. `sync` is here for the lazy bundled-server slot:
+# starting a browser awaits, so the slot is a tokio Mutex held across that await (a std one would
+# not be `Send`). Optional and tied to `webfetch`, because a build with no HTTP client has no host
+# to wait for.
+tokio = { version = "1", features = ["time", "sync"], optional = true }
+
+# #396: `kill(-pgid, SIGKILL)` for a shell's process group, so a command a background agent
+# started cannot outlive Jack's exit or a tool timeout. Unix only — the bounded pipe drain (the
+# "exit returns" half) is portable; the group kill is the "child is gone" half.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = []
+# Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.
+webfetch = ["dep:reqwest", "dep:tokio"]
+# Enables the `Grep` tool (and its ripgrep dependencies). See the note above.
+grep-tool = ["dep:grep", "dep:ignore", "dep:globset", "dep:encoding_rs"]
+# Forwards jack-sandbox's native Linux backend to `Bash`'s confinement path (#428). Named
+# `linux-sandbox` to match the crate it forwards, so one word enables and names it everywhere.
+#
+# OFF by default, and deliberately so: with this feature off `Bash` still compiles and runs, and
+# `JACK_SANDBOX=1` then REFUSES every call with the backend's own "no confinement backend on this
+# host" reason rather than running commands unconfined. That refusal is the point — an operator
+# who asked for containment must never silently get none. The feature is also what keeps macOS and
+# Windows builds green: `src/linux.rs` is `cfg(all(target_os = "linux", feature = "linux-sandbox"))`
+# and jack-sandbox scopes landlock/seccompiler to `cfg(target_os = "linux")`, so enabling this on a
+# Darwin or Windows host adds no Linux-only dependency to the graph.
+linux-sandbox = ["jack-sandbox/linux-sandbox"]
+
+[dev-dependencies]
+# Only so the async `Tool::call` path can be exercised in tests.
+#
+# `rt-multi-thread` is required, not optional: `monitor.rs`'s tests declare
+# `#[tokio::test(flavor = "multi_thread")]`, and the macro expands to a multi-thread runtime
+# builder under the TEST crate's feature set. Without it the build fails on the expansion itself,
+# so "use the current-thread runtime instead" would be a behaviour change rather than a fix — the
+# rows spawn the tool's sampler on a std thread and assert mid-stream delivery, which is the very
+# timing the row exists to pin.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }

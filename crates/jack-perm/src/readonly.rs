@@ -1,0 +1,902 @@
+//! Read-only `Bash` enforcement for read-only sub-agents (issue #219).
+//!
+//! `Explore` / `Plan` are documented as read-only: their prompts say "READ-ONLY MODE" and
+//! enumerate the shell they may run (`ls`, `find`, `git log`, `git diff`, `wc`, `head`, `tail`,
+//! `cat`, `git status`, `tree`). The named write tools (`Edit` / `Write` / `NotebookEdit`) are
+//! removed from a read-only child's tool set (#219, `ChildFactory`), but `Bash` is not — and a
+//! redirection (`echo … > file`) is a complete write path. [`ReadOnlyBashEngine`] closes that
+//! path by refusing a `Bash` command that is not a **read-only** invocation, while every other
+//! tool, and every child that is *not* read-only, keeps the inner engine's verdict unchanged.
+//!
+//! ## What "read-only" means here
+//!
+//! A command is read-only when **all** of these hold:
+//! - it carries no output redirection (`>` / `>>` / `&>`) and no command substitution
+//!   (`` ` `` / `$(`) — writes and arbitrary exec, the two ways a "read" command mutates;
+//! - every segment of its pipeline / sequence begins with a command from
+//!   [`READ_ONLY_COMMANDS`] — **default-deny**, so an unrecognised command (including a wrapper
+//!   such as `env` / `xargs` / `command`, which could smuggle another command past a first-word
+//!   check) is refused;
+//! - the documented write-capable `find` predicates (`-exec`, `-delete`, …) and write-capable
+//!   `git` subcommands are refused;
+//! - an allowlisted command is not invoked with one of its own write-capable options
+//!   ([`WRITE_OPTIONS`]: `git`'s `--output`, `xxd`'s `-r`) — the write-flag hole of issue #246;
+//! - no segment carries a leading `VAR=value` assignment — it is the `env` wrapper with no
+//!   command name to refuse, and it can point an allowlisted name at a different binary
+//!   (`PATH=/tmp/evil ls`, `LD_PRELOAD=…`);
+//! - the command is a bare name, not a path — a command word containing `/` is refused, so a
+//!   planted `./ls` does not inherit `ls`'s verdict;
+//! - tokens are compared with shell quote and escape removal applied, so a quoted predicate or
+//!   option (`find . "-delete"`, `git diff "--output=x"`) does not slip past an equality rule.
+//!
+//! Default-deny is deliberate: these types *are* the harness's read-only posture, so an
+//! unrecognised command fails closed rather than being trusted. The **documented** read-only
+//! shell is preserved (every command named in the `Explore` / `Plan` prompts is in the
+//! allowlist).
+//!
+//! ## Scope / limits
+//!
+//! The classifier is a **best-effort syntactic** guard, not a shell parser: quoting is honoured
+//! when splitting segments and detecting redirection, and quote/escape removal is applied before
+//! tokens are compared against the allowlists, so a benign quoted argument that happens to spell a
+//! refused predicate (`find . -name '-delete'`) is refused too — over-refusal in the safe
+//! direction. A command can still write through a channel this list does not name (e.g. a language
+//! runtime reached by a bare-name command that is *not* allowlisted is refused, which is the
+//! common case; the residual risk is an allowlisted command taking a write-capable flag **not**
+//! named in [`WRITE_OPTIONS`]). It is a safety net
+//! over the documented contract, not a kernel boundary — the sandbox (`jack-sandbox`) remains the
+//! enforcement of last resort.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest};
+
+/// The bare commands a read-only sub-agent may run. Default-deny: anything absent is refused.
+///
+/// Every command named in the `Explore` / `Plan` prompts (`ls`, `find`, `wc`, `tree`, `cat`,
+/// `head`, `tail`, `git log` / `git diff` / `git status`) is here, together with their immediate
+/// read-only relatives. Commands that can write without a redirection (`sed -i`, `tee`, `sort -o`,
+/// `awk`'s `system()`, …) and command *wrappers* (`env`, `xargs`, `command`, `sudo`) are
+/// deliberately **absent**.
+pub const READ_ONLY_COMMANDS: &[&str] = &[
+    "ls",
+    "find",
+    "tree",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "pwd",
+    "echo",
+    "printf",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "cut",
+    "tr",
+    "column",
+    "nl",
+    "tac",
+    "rev",
+    "paste",
+    "comm",
+    "diff",
+    "cmp",
+    "true",
+    "false",
+    "test",
+    "expr",
+    "seq",
+    "uname",
+    "whoami",
+    "id",
+    "groups",
+    "which",
+    "type",
+    "less",
+    "more",
+    "strings",
+    "od",
+    "xxd",
+    "hexdump",
+    "cksum",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "jq",
+    "git",
+];
+
+/// `find` predicates that write or run a command — refused even though `find` is read-only.
+pub(crate) const MUTATING_FIND_PREDICATES: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+
+/// `git` subcommands that only read. A write-capable subcommand (`add`, `commit`, `checkout`, …)
+/// is refused by omission — default-deny again.
+const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "log",
+    "diff",
+    "status",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "blame",
+    "describe",
+    "grep",
+    "cat-file",
+    "shortlog",
+    "reflog",
+    "whatchanged",
+    "show-ref",
+    "for-each-ref",
+    "diff-tree",
+    "diff-files",
+    "merge-base",
+    "name-rev",
+    "symbolic-ref",
+    "count-objects",
+    "var",
+];
+
+/// Write-capable options of otherwise-read-only commands, keyed by the command's basename
+/// (issue #246).
+///
+/// [`READ_ONLY_COMMANDS`] admits a command by *name*; a handful of those commands can still be
+/// turned into a write by an *argument* — `git diff` / `git log` accept `--output=<file>`, and
+/// `xxd -r` reverts a hex dump back to binary, writing `outfile`. A segment carrying one of these
+/// options is refused even though its command is allowlisted.
+///
+/// Spellings are taken from each tool's own documentation, not guessed:
+/// - `--output=<file>` — git-diff(1), git-log(1); also matched in the `--output <file>` form.
+/// - `-r` / `-revert` — xxd(1) (`xxd -r [options] [infile [outfile]]`).
+///
+/// This is deliberately a small allowlist of *known* write options, not a blanket `-o` / `-O`
+/// rule: `-o` is read-only for several allowlisted commands (`grep -o`, `ls -o`), so refusing it
+/// by name alone would break the documented read-only shell.
+const WRITE_OPTIONS: &[(&str, &[&str])] = &[("git", &["--output"]), ("xxd", &["-r", "-revert"])];
+
+/// A [`PermissionEngine`] decorator that refuses a `Bash` command which is not read-only,
+/// deferring **every** other decision to the inner engine (issue #219).
+///
+/// Wrap the lead's engine with this for a read-only sub-agent's runtime only; a child of any
+/// other type keeps the inner engine directly, so nothing about a general child's `Bash` changes.
+pub struct ReadOnlyBashEngine {
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl ReadOnlyBashEngine {
+    /// Constrain `inner` so a non-read-only `Bash` command is denied.
+    #[must_use]
+    pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for ReadOnlyBashEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        if request.tool == "Bash" {
+            // #352: fail CLOSED. A `Bash` request with no `command`, or one whose `command` is
+            // not a string, is not provably read-only — so it is denied here rather than
+            // deferred. Deferring it let the one check this decorator exists to make fall
+            // through to an inner engine that knows nothing about the read-only posture.
+            let Some(command) = request.input.get("command").and_then(|v| v.as_str()) else {
+                return Decision::Deny {
+                    reason: "Permission to use Bash has been denied: read-only sub-agents may \
+                             not run a Bash request whose `command` is missing or is not a \
+                             string."
+                        .to_string(),
+                };
+            };
+            if !is_read_only_command(command) {
+                return Decision::Deny {
+                    reason: format!(
+                        "Permission to use Bash has been denied: read-only sub-agents may \
+                         not run a command that writes or is not recognised as read-only \
+                         ({command:?})."
+                    ),
+                };
+            }
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
+/// Whether a shell `command` is a read-only invocation (see the module docs for the contract).
+#[must_use]
+pub fn is_read_only_command(command: &str) -> bool {
+    let scan = scan(command);
+    if scan.unsafe_token {
+        return false;
+    }
+    scan.segments
+        .iter()
+        .all(|segment| segment_is_read_only(segment))
+}
+
+/// The result of a quote-aware walk over a command line.
+struct Scan {
+    /// The pipeline / sequence segments, with separators removed.
+    segments: Vec<String>,
+    /// A write redirection or command substitution was seen outside single quotes.
+    unsafe_token: bool,
+}
+
+/// Walk `command`, splitting on unquoted separators (`|`, `&`, `;`, newline) and flagging an
+/// unquoted output redirection (`>`) or command substitution (`` ` `` / `$(`). Single quotes are
+/// literal; double quotes still expand substitutions and are therefore scanned for those.
+fn scan(command: &str) -> Scan {
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut unsafe_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                current.push(c);
+            }
+            Some('"') => match c {
+                '\\' => {
+                    current.push(c);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                '"' => {
+                    quote = None;
+                    current.push(c);
+                }
+                _ => {
+                    if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                        unsafe_token = true;
+                    }
+                    current.push(c);
+                }
+            },
+            _ => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                '\\' => {
+                    current.push(c);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                '`' => {
+                    unsafe_token = true;
+                    current.push(c);
+                }
+                '$' => {
+                    if chars.peek() == Some(&'(') {
+                        unsafe_token = true;
+                    }
+                    current.push(c);
+                }
+                '>' => {
+                    unsafe_token = true;
+                    current.push(c);
+                }
+                '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            },
+        }
+    }
+    segments.push(current);
+    Scan {
+        segments,
+        unsafe_token,
+    }
+}
+
+/// `token` with shell quoting and backslash escapes removed, for comparing against the allowlists.
+///
+/// The shell performs quote and escape removal before it runs a command, so `"-delete"`,
+/// `'-delete'` and `\-delete` all reach `find` as exactly `-delete`. Comparing the raw token lets
+/// any of them slip past an equality rule (issue #352). Removing every quote and backslash
+/// over-approximates the shell's word — a quote with no closing pair is dropped too — so a benign
+/// quoted argument that spells a refused token is refused; that errs in the safe direction.
+fn unquote(token: &str) -> String {
+    token
+        .chars()
+        .filter(|c| *c != '\'' && *c != '"' && *c != '\\')
+        .collect()
+}
+
+/// Program names that ARE Jack: the `jack` binary this crate's own CLI builds, and its `jack-cli`
+/// alias.
+///
+/// A worker may not start a second Jack through the shell (issue #394). The child it starts is
+/// absent from the lead's agent rows, attaches its own node and reports nothing back, so the work
+/// silently leaves the session that owns it. The supported route is the `Agent` tool: the lead
+/// dispatches `Plan` (`subagent_type: "Plan"`) before the hand-off.
+const JACK_PROGRAMS: &[&str] = &["jack", "jack-cli"];
+
+/// Shell wrappers that run the rest of their segment as a command, with the number of non-option
+/// arguments each consumes before that command. The program after a wrapper is still the segment's
+/// program, so `timeout 420 jack -p …` is a nested Jack while `timeout 420 cargo test` is not.
+const WRAPPERS: &[(&str, usize)] = &[
+    ("timeout", 1),
+    ("env", 0),
+    ("nice", 0),
+    ("nohup", 0),
+    ("setsid", 0),
+    ("command", 0),
+    ("exec", 0),
+    ("stdbuf", 0),
+];
+
+/// Whether `word` names a Jack to run — by bare name, or by a path whose final component is one.
+///
+/// Paths are accepted in every form a worker actually spells the binary (`./jack`,
+/// `target/debug/jack`, `/usr/local/bin/jack`): the directory it sits in says nothing about
+/// whether running it starts a second Jack, so the final component alone decides. Refusing a
+/// directory's worth of lookalikes is the safe direction — the only false positive is another
+/// program literally named `jack`, which a worker should not be running either.
+fn embedded_jack_program(word: &str) -> bool {
+    let file = word.rsplit('/').next().unwrap_or(word);
+    JACK_PROGRAMS.contains(&file)
+}
+
+/// The program a shell segment runs: its first token that is neither a leading `VAR=value`
+/// assignment, an option, nor one of [`WRAPPERS`] (or a wrapper's own argument).
+///
+/// This is a *command position* test, not a substring test: `grep -rn jack src` names Jack in an
+/// argument and must stay allowed, while `timeout 420 jack -p …` runs it.
+fn command_program(segment: &str) -> Option<String> {
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    let mut i = 0;
+    loop {
+        while i < tokens.len() && (is_assignment(&tokens[i]) || tokens[i].starts_with('-')) {
+            i += 1;
+        }
+        let word = tokens.get(i)?;
+        match WRAPPERS.iter().find(|(name, _)| *name == word.as_str()) {
+            Some((_, nargs)) => i += 1 + nargs,
+            None => return Some(word.clone()),
+        }
+    }
+}
+
+/// Shells whose `-c` argument is itself a command line, so `bash -c 'jack -p …'` runs Jack even
+/// though the segment's program is `bash` (issue #394).
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// How many nested shells deep [`runs_jack`] will look. Each pass dequotes one level, so a worker
+/// gains nothing from nesting further: the level that spells `jack` is reached by pass three.
+const NESTED_SCAN_DEPTH: usize = 3;
+
+/// The script a segment hands to a shell, when that shell is the segment's program and takes a
+/// `-c`-style flag (`-c`, `-lc`, `-ec`…).
+///
+/// Returning the script rather than a verdict lets [`runs_jack`] apply the same command-position
+/// test to it that it applies to the outer line, instead of looking for `jack` as a substring.
+fn shell_script(segment: &str) -> Option<String> {
+    let program = command_program(segment)?;
+    let file = program.rsplit('/').next().unwrap_or(&program);
+    if !SHELLS.contains(&file) {
+        return None;
+    }
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    // Skip past the program's own token, then past its flags until the one carrying the script.
+    // `--norc` and friends are skipped: only the single-dash forms take a command.
+    let start = tokens.iter().position(|token| *token == program)? + 1;
+    let flag = tokens[start..].iter().position(|token| {
+        token.starts_with('-') && !token.starts_with("--") && token.contains('c')
+    })?;
+    let script = tokens[start + flag + 1..].join(" ");
+    (!script.is_empty()).then_some(script)
+}
+
+/// Whether `command` starts Jack at a command position in any of its segments, or in the script a
+/// shell in one of them is told to run.
+///
+/// Bounded, not a cage: a command substitution (`$(jack -p …)`) still hides the program inside
+/// another program's argument, where this test does not look. What it covers is the route a worker
+/// actually takes — `jack -p` directly, behind a wrapper, or inside a shell's `-c` script.
+fn runs_jack(command: &str) -> bool {
+    runs_jack_nested(command, 0)
+}
+
+fn runs_jack_nested(command: &str, depth: usize) -> bool {
+    command.split(['|', '&', ';', '\n']).any(|segment| {
+        command_program(segment).is_some_and(|program| embedded_jack_program(&program))
+            || (depth < NESTED_SCAN_DEPTH
+                && shell_script(segment).is_some_and(|script| runs_jack_nested(&script, depth + 1)))
+    })
+}
+
+/// The refusal a worker sees when it tries to start a nested Jack (issue #394). It names the route
+/// to take instead, because a refusal that only says "no" leaves the worker with no next step and
+/// it retries the same shell call.
+pub const NESTED_JACK_REFUSAL: &str = "Permission to use Bash has been denied: a worker may not \
+     start a nested Jack through the shell (`jack -p …`). That child runs outside this session — \
+     it is invisible to the agent rows, attaches its own node and reports nothing back. The lead \
+     dispatches Plan through the `Agent` tool (`subagent_type: \"Plan\"`) before the hand-off; ask \
+     the lead for that step instead of starting a second Jack.";
+
+/// Refuse a `Bash` request that would start a second Jack, in place of [`runs_jack`]'s own reason.
+///
+/// Wrap every worker sub-agent's runtime with this. It denies only Jack at a command position and
+/// defers everything else to the inner engine, so it is a narrow guard rather than a write check
+/// (that is [`ReadOnlyBashEngine`]'s job).
+pub struct NoNestedJackEngine {
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl NoNestedJackEngine {
+    /// Wrap `inner` so a `Bash` request running Jack is denied with [`NESTED_JACK_REFUSAL`].
+    #[must_use]
+    pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for NoNestedJackEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        // A `Bash` request with no readable `command` cannot be judged here; unlike the
+        // read-only decorator, deferring it is safe — this decorator is not a write guard, so
+        // the inner engine still decides it.
+        let command = request
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str);
+        if request.tool == "Bash" && command.is_some_and(runs_jack) {
+            return Decision::Deny {
+                reason: NESTED_JACK_REFUSAL.to_string(),
+            };
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
+/// Whether one pipeline / sequence segment is a read-only invocation.
+fn segment_is_read_only(segment: &str) -> bool {
+    // Compare the dequoted token, or quoting one character defeats every equality rule below
+    // (issue #352).
+    let tokens: Vec<String> = segment.split_whitespace().map(unquote).collect();
+    let Some(word) = tokens.first() else {
+        return true; // an empty segment (`;;`) imposes nothing
+    };
+    // #352: a leading `VAR=value` is the `env` wrapper with no command name to refuse. It can
+    // point an allowlisted name at a different binary (`PATH=/tmp/evil ls`, `LD_PRELOAD=…`), so
+    // refuse the segment instead of skipping the assignment and judging only the command word.
+    if is_assignment(word) {
+        return false;
+    }
+    // #352: judge a command by NAME, not by a path's basename. A planted executable (`./ls`,
+    // `/tmp/attacker/ls`) must not inherit `ls`'s verdict, and a read-only invocation has no
+    // need to name its command by path.
+    if word.contains('/') {
+        return false;
+    }
+    let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    if has_write_option(word, &args) {
+        return false;
+    }
+    match word.as_str() {
+        "git" => git_is_read_only(&args),
+        "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
+        _ => READ_ONLY_COMMANDS.contains(&word.as_str()),
+    }
+}
+
+/// Whether an otherwise-read-only `command` is invoked with one of its write-capable options
+/// ([`WRITE_OPTIONS`], issue #246).
+///
+/// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
+/// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
+/// stem (`--output-indicator-new`) is left alone.
+pub(crate) fn has_write_option(command: &str, args: &[&str]) -> bool {
+    for &(cmd, options) in WRITE_OPTIONS {
+        if cmd != command {
+            continue;
+        }
+        for &option in options {
+            if args
+                .iter()
+                .any(|arg| *arg == option || arg.starts_with(&format!("{option}=")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a token is a leading `VAR=value` assignment (not a command or an option).
+pub(crate) fn is_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
+pub(crate) fn git_is_read_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        match arg {
+            // Global options that take a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            // Any other option (including `--opt=value`) is a flag with no positional value.
+            _ if arg.starts_with('-') => i += 1,
+            // The first positional token is the subcommand.
+            _ => return READ_ONLY_GIT_SUBCOMMANDS.contains(&arg),
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn req(command: &str) -> PermissionRequest {
+        PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+        }
+    }
+
+    fn ctx() -> PermissionContext {
+        PermissionContext {
+            workspace_root: PathBuf::from("/w"),
+            trust: WorkspaceTrust::Trusted,
+        }
+    }
+
+    #[test]
+    fn documented_read_only_shell_is_preserved() {
+        for command in [
+            "ls",
+            "ls -la src",
+            "find . -name '*.rs'",
+            "wc -l src/main.rs",
+            "tree",
+            "cat README.md",
+            "head -20 src/lib.rs",
+            "tail -f -n 5 log",
+            "git log --oneline -5",
+            "git diff",
+            "git status",
+            "grep -rn 'fn main' src",
+            "ls -la | grep target",
+            // Positive controls for the #246 write-option check: these must NOT be over-refused.
+            "git diff --output-indicator-new=+",
+            "grep -o 'pattern' src/main.rs",
+            "ls -o src",
+            "xxd src/main.rs",
+        ] {
+            assert!(
+                is_read_only_command(command),
+                "should be read-only: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirection_and_write_commands_are_refused() {
+        for command in [
+            "echo pwned > src/explore_wrote_this.rs",
+            "echo pwned >> src/explore_wrote_this.rs",
+            "cat a > b",
+            "ls > out.txt",
+            "tee src/x.rs",
+            "echo $(cat a) > b",
+            "rm -f src/main.rs",
+            "mkdir -p src/new",
+            "touch src/new.rs",
+            "mv a b",
+            "cp a b",
+            "sed -i 's/a/b/' src/main.rs",
+            "git add src/main.rs",
+            "git commit -m x",
+            "git checkout main",
+            // Write-capable flags of allowlisted commands (issue #246). Each of these is approved
+            // by name alone on the pre-#246 classifier.
+            "git diff --output=/tmp/out.txt",
+            "git log --output /tmp/out.txt",
+            "git show --output=pwn.rs",
+            "xxd -r dump.hex out.bin",
+            "xxd -revert dump.hex out.bin",
+            "sort -o /tmp/out.txt /dev/null",
+            "find . -exec rm {} ;",
+            "find . -delete",
+            "env rm -f src/main.rs",
+            "ls | xargs rm",
+            "echo `pwned > x`",
+        ] {
+            assert!(
+                !is_read_only_command(command),
+                "should be refused: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoting_or_a_path_or_an_assignment_does_not_buy_an_allow() {
+        // #352: each shape below was APPROVED by the pre-fix classifier. A quoted token kept its
+        // quotes and so missed every equality rule; a leading assignment was skipped and only the
+        // allowlisted name was judged; a command word was judged by its basename, so any path was
+        // trusted. The shell strips quotes/escapes and applies the assignment, so each of these
+        // really writes, execs, or runs a different binary.
+        for command in [
+            // quoting (or escaping) defeats token equality — the shell removes it first
+            r#"find . "-delete""#,
+            r#"find . "-exec" rm {} ;"#,
+            r#"git diff "--output=/tmp/pwn""#,
+            r#"git log "--output" /tmp/pwn"#,
+            r#"xxd "-r" dump.hex out.bin"#,
+            r#"find . \-delete"#,
+            // a leading `VAR=value` is the `env` wrapper without a command name to refuse
+            "PATH=/tmp/evil ls",
+            "LD_PRELOAD=/tmp/x.so cat f",
+            "GIT_EXTERNAL_DIFF=/tmp/x git log -p",
+            "RIPGREP_CONFIG_PATH=/tmp/cfg rg x",
+            // a command judged by basename trusts any planted executable
+            "./ls",
+            "/tmp/attacker/ls",
+            "/tmp/attacker/find .",
+        ] {
+            assert!(
+                !is_read_only_command(command),
+                "should be refused: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoting_does_not_hide_a_write_but_is_not_itself_a_write() {
+        // A `>` inside single quotes is literal text — not a redirection.
+        assert!(is_read_only_command("grep 'a > b' src/main.rs"));
+        // A `>` after a close-quote is a real redirection.
+        assert!(!is_read_only_command("grep 'x' src/main.rs > out"));
+    }
+
+    #[tokio::test]
+    async fn decorator_denies_a_write_and_defers_a_read() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        assert!(matches!(
+            engine.evaluate(&req("echo x > y"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+        assert_eq!(
+            engine.evaluate(&req("ls -la"), &ctx()).await,
+            Decision::Allow
+        );
+        // A non-Bash tool is untouched by the decorator.
+        let read = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": "/w/x" }),
+        };
+        assert_eq!(engine.evaluate(&read, &ctx()).await, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn decorator_denies_a_bash_request_without_a_usable_command() {
+        // #352: the guard used to fall through to the inner engine whenever `command` was absent
+        // or not a string — a read-only sub-agent could then run whatever that engine allowed.
+        // Every arm below is Deny on the fixed guard and Allow on the permissive one, so this
+        // test reds if the fall-through is restored.
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        for input in [
+            // no `command` key at all
+            json!({}),
+            // explicitly null
+            json!({ "command": null }),
+            // wrong type (number)
+            json!({ "command": 42 }),
+            // wrong type (array)
+            json!({ "command": ["ls", "-la"] }),
+            // wrong type (object)
+            json!({ "command": { "run": "ls" } }),
+        ] {
+            let request = PermissionRequest {
+                call_id: "test-call".into(),
+                tool: "Bash".into(),
+                input: input.clone(),
+            };
+            let decision = engine.evaluate(&request, &ctx()).await;
+            assert!(
+                matches!(decision, Decision::Deny { .. }),
+                "a Bash request with input {input} must be denied, got {decision:?}"
+            );
+        }
+        // Positive control: a readable, read-only command still defers to the inner engine, so
+        // the cure above is not a blanket deny for every `Bash` request.
+        assert_eq!(
+            engine.evaluate(&req("ls -la"), &ctx()).await,
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn decorator_defers_to_an_inner_deny_for_other_tools() {
+        let inner = RulesEngine::new(Ruleset {
+            rules: vec![PermissionRule {
+                tool: "Read".into(),
+                action: Decision::Deny {
+                    reason: "no reads".into(),
+                },
+                note: None,
+            }],
+        });
+        let engine = ReadOnlyBashEngine::new(Arc::new(inner));
+        let read = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": "/w/x" }),
+        };
+        assert!(matches!(
+            engine.evaluate(&read, &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    // #394: a worker must not start a nested Jack through the shell.
+    #[test]
+    fn jack_at_a_command_position_is_a_nested_run() {
+        for command in [
+            "jack -p 'do the thing'",
+            "jack",
+            "./jack -p x",
+            "target/debug/jack -p x",
+            "/usr/local/bin/jack-cli --help",
+            "RUST_LOG=debug jack -p x",
+            "timeout 420 jack -p x",
+            "env FOO=1 jack -p x",
+            "cd /tmp && jack -p x",
+            "git status; jack -p x",
+            "cargo build | jack -p x",
+            // A shell told to run the line is still a nested Jack, not an ordinary `bash` call.
+            "bash -c 'jack -p x'",
+            "sh -lc 'jack -p x'",
+            "bash -c \"cd /tmp && jack -p x\"",
+            "/bin/bash -c 'timeout 420 jack -p x'",
+            "bash -c 'bash -c ''jack -p x'''",
+        ] {
+            assert!(
+                runs_jack(command),
+                "expected a nested Jack to be caught at a command position: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_scripts_that_do_not_run_jack_are_not_nested_runs() {
+        // Closing the `bash -c` route must not refuse every shell call: only the script's program
+        // decides, so a worker's ordinary shell use survives.
+        for command in [
+            "bash -c 'cargo test'",
+            "sh -c 'grep -rn jack src/'",
+            "bash -lc 'git status'",
+            "bash --norc script.sh",
+            "bash -l",
+        ] {
+            assert!(
+                !runs_jack(command),
+                "expected an ordinary shell call to stay allowed: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jack_inside_an_argument_is_not_a_nested_run() {
+        // The guard is a command-position test, not a substring test: naming Jack is not running it.
+        for command in [
+            "grep -rn jack src/",
+            "git log --grep jack",
+            "rg 'jack -p' docs/",
+            "echo 'start jack'",
+            "timeout 420 cargo test",
+            "cat jack.md",
+            "ls target/debug",
+        ] {
+            assert!(
+                !runs_jack(command),
+                "expected no nested Jack at a command position: {command:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_denies_and_names_the_route() {
+        // The inner engine allows everything, so only the decorator can produce this Deny.
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::allow_all()));
+        let decision = engine
+            .evaluate(&req("jack -p 'do the thing'"), &ctx())
+            .await;
+        let Decision::Deny { reason } = decision else {
+            panic!("a nested Jack from a worker must be refused, got {decision:?}");
+        };
+        // The reason must name the supported route, or the worker has no next step and retries.
+        assert!(
+            reason.contains("Agent"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("Plan"),
+            "route missing from reason: {reason}"
+        );
+        assert!(
+            reason.contains("nested"),
+            "cause missing from reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_defers_everything_else() {
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::allow_all()));
+        for command in ["cargo test", "grep -rn jack src/", "git status"] {
+            assert_eq!(
+                engine.evaluate(&req(command), &ctx()).await,
+                Decision::Allow,
+                "an ordinary command must be left to the inner engine: {command:?}"
+            );
+        }
+        // Another tool naming Jack in its input is not a shell call at all.
+        let read = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Read".into(),
+            input: json!({ "file_path": "jack -p x" }),
+        };
+        assert_eq!(engine.evaluate(&read, &ctx()).await, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn no_nested_jack_engine_still_honours_an_inner_deny() {
+        // A guard that swallowed the inner engine would turn a policy deny into an allow.
+        let mut rules = Ruleset::default();
+        rules.rules.push(PermissionRule {
+            tool: "Bash".into(),
+            action: Decision::Deny {
+                reason: "policy".into(),
+            },
+            note: None,
+        });
+        let engine = NoNestedJackEngine::new(Arc::new(RulesEngine::new(rules)));
+        assert!(matches!(
+            engine.evaluate(&req("cargo test"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+}

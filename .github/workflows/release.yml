@@ -1,0 +1,364 @@
+name: release
+
+# Publishes the Jack bundle (#709 phase 2b).
+#
+# The BUILD here is the bundle build that already exists and is proven in
+# `.github/workflows/pr-gate.yml`: the same three upstream jobs (`sage-node`, `hunch-zipapp`,
+# `sage-node-darwin`), the same two `scripts/release.sh` invocations, the same pins read out of
+# `bundle.lock` / `sage-version.lock`, and the same artifact names. Nothing below re-invents a
+# build — the only new work is the publish step, which pr-gate deliberately does not have (it
+# builds the artifact but never ships it).
+#
+# TWO ARMS, ONE WORKFLOW:
+#   * a `vX.Y.Z` TAG push publishes a real GitHub Release named after the tag;
+#   * a `main` push publishes/updates the rolling pre-release tagged `main`
+#     (`prerelease: true`), so the newest build is always downloadable without cutting a tag.
+# Both arms re-run safely on a repeated push: the release is created only when absent and the
+# assets are re-uploaded with `--clobber`, so an update never fails on "already exists".
+#
+# WHAT IT MAY REFERENCE: `scripts/` ONLY. `ops/` is excluded from the public export
+# (`ops/publish-exclude.txt`), so a job that named an `ops/…` path would be red on every run in
+# the published tree.
+#
+# LEAST PRIVILEGE: the workflow is `contents: read`; `contents: write` is granted on the
+# `release` job ALONE, and the only credential read anywhere below is the default
+# `GITHUB_TOKEN`. No other secret is used.
+
+on:
+  push:
+    # Only a plain `vX.Y.Z` tag is a release tag. The filter syntax supports `+` ("one or more of
+    # the preceding character") and `[...]` sets, so a `v0.2.0-rc1` or a moving branch-like tag
+    # does not start a publish.
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Keyed by the ref: the `main` arm converges on ONE rolling release, and a tag push is its own
+# publish. `cancel-in-progress` is FALSE on purpose — a publish is never cancelled halfway through
+# attaching assets. A superseded `main` run queues and then converges on the same release, which
+# `--clobber` below makes harmless.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # The shipped artifacts. `sage-node`, `hunch-zipapp` and `sage-node-darwin` are copied in shape
+  # from `pr-gate.yml`; the comment there explains why each is a separate upstream build: the
+  # release artifact is the WHOLE stack, `scripts/release.sh --require-sage-bundle` makes a
+  # node-less artifact a FAILURE, and `--require-bundle` refuses a judge-less linux-x64 bundle.
+  # Every component comes from an immutable pin in the lock files — never from a developer's
+  # machine, never from a floating branch — so what is BUILT and what is CHECKED cannot disagree.
+  # ---------------------------------------------------------------------------------------------
+
+  sage-node:
+    name: sage-node (linux x64, from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: go (the SAGE node is Go; the pinned upstream's go.mod wants 1.26)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: build sage-gui from sage-version.lock and verify its own report
+        run: |
+          set -eu
+          bash scripts/sage-vendor.sh sage-gui
+          # The pin check EXECUTES the binary it just produced, so a node that lies about its own
+          # version fails here rather than at a user's install.
+          JACK_SAGE_BIN="$PWD/sage-gui" bash scripts/sage-pin-check.sh
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sage-gui-linux
+          path: sage-gui
+          if-no-files-found: error
+          retention-days: 7
+
+  hunch-zipapp:
+    name: hunch-zipapp (the judge, from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: python (venv support is mandatory for the vendored wheels)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: build the offline zipapp from bundle.lock and verify it
+        run: |
+          set -eu
+          bash scripts/build-hunch-zipapp.sh --out "$PWD/hunch.pyz"
+          python3 hunch.pyz --version
+          # The lock is the single pin: an archive that DISAGREES with bundle.lock must fail HERE,
+          # not two jobs later. `--version` only prints whatever was built, so this asserts the
+          # RESULT where the artifact is made.
+          lock_tag="$(sed -n 's/^HUNCH_TAG=//p' bundle.lock | head -1)"
+          got="$(python3 hunch.pyz --version | sed -n 's/^hunch \(v[^+]*\).*/\1/p')"
+          [ "$got" = "$lock_tag" ] || { echo "bundled hunch is $got but bundle.lock pins $lock_tag"; exit 1; }
+          python3 hunch.pyz --selftest
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunch-pyapp
+          path: hunch.pyz
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: build (linux-x64 musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [sage-node, hunch-zipapp]
+    steps:
+      # FULL HISTORY AND TAGS. `scripts/release.sh` derives the version from
+      # `git describe --tags --match 'v*.*.0' --long` (#700), and a shallow clone makes that fail
+      # or return a number that belongs to a different tree — which would then be baked into the
+      # artifact NAME and the binary's own `--version`. pr-gate can stay shallow because its tree
+      # has no tag history at all (see the note on the release.sh step below); here the derivation
+      # is the whole point, so the checkout that feeds it must be complete.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: musl target + C cross-compiler (`ring` builds its own C/asm)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools
+
+      - name: "cache (registry only: this is a musl --release build in its own target dir)"
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: build-musl
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: fetch the node and the judge this build consumes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{sage-gui-linux,hunch-pyapp}"
+          merge-multiple: true
+
+      # The judge's PINNED interpreter: a python-build-standalone `install_only` tarball, never
+      # "latest". URL and digest live in bundle.lock ONLY — one pin, not a second copy in this
+      # file — and the digest is verified here so a moved asset never reaches a user.
+      - name: fetch the judge's pinned interpreter (verify sha256 against bundle.lock)
+        run: |
+          set -eu
+          PY_URL=$(sed -n 's/^PYTHON_RUNTIME_URL=//p' bundle.lock | head -1)
+          PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' bundle.lock | head -1)
+          # `if`/`then`, not `[ … ] && [ … ] || { …; }` (shellcheck SC2015).
+          if [ -z "$PY_URL" ] || [ -z "$PY_SHA" ]; then
+            echo "build: bundle.lock names no PYTHON_RUNTIME_URL/SHA256 — refusing to build a judge-less bundle"
+            exit 1
+          fi
+          echo "build: fetching the pinned python runtime"
+          curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
+          echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -
+          echo "build: python runtime $(wc -c <python-runtime.tar.gz) bytes, sha256 verified"
+
+      # Default target is x86_64-unknown-linux-musl (the SHIPPED artifact): musl-static, no host
+      # shared object, no interpreter. `--require-sage-bundle` / `--require-bundle` make a missing
+      # node or judge a FAILURE, so this can never produce a brainless tarball.
+      #
+      # JACK_REQUIRE_DERIVED_VERSION is deliberately NOT set here, and `pr-gate.yml` does not set
+      # it either — but for a DIFFERENT reason, and the distinction matters:
+      #   * in pr-gate the tree has no tag history, so demanding a tag would red every build for an
+      #     environmental reason that is not about the product;
+      #   * here, on a TAG push, the tag IS present (the checkout above fetches full history and
+      #     tags), so `git describe` yields a REAL derived version and the artifact it names is
+      #     genuinely the tagged tree.
+      # The hard requirement is still not switched on, because the `main` arm has no fresh tag and
+      # the derivation only matches `vX.Y.0` shapes; in both cases `scripts/release.sh` falls back
+      # to the DOCUMENTED form `v<workspace version>-g<sha>` rather than to a silent literal
+      # "0.2.0", so the fallback is honest and visible in the filename. Turning the flag on would
+      # convert a legitimate rolling build into a red.
+      - name: scripts/release.sh (musl, full bundle)
+        run: |
+          bash scripts/release.sh --out dist \
+            --sage-gui sage-gui \
+            --require-sage-bundle \
+            --hunch hunch.pyz \
+            --python-runtime python-runtime.tar.gz
+
+      - name: upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: |
+            dist/jack-*-linux-x64.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # macOS arm64. The artifact is built ON the target host: `--target aarch64-apple-darwin` is the
+  # host triple named explicitly, so the build stays native arm64 — no cross-compiler and no clang
+  # sysroot. The darwin node is CROSS-built on Linux from the same pin (pure Go, CGO_ENABLED=0),
+  # and its pin is verified by the tag+sha strings the `-ldflags -X` embeds, because a Linux
+  # builder cannot EXECUTE a Mach-O.
+  #
+  # The judge is deliberately ABSENT from this bundle: `install.sh` refuses an interpreter older
+  # than 3.10 by design, and the pinned python-standalone for this shape is older than that, so a
+  # darwin bundle carrying the judge would refuse every install. `--no-hunch` states that, rather
+  # than leaving it to be inferred from a missing file.
+  # ---------------------------------------------------------------------------------------------
+
+  sage-node-darwin:
+    name: sage-node-darwin (cross-built from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: cross-build sage-gui for darwin/arm64
+        run: |
+          set -eu
+          GOOS=darwin GOARCH=arm64 bash scripts/sage-vendor.sh sage-gui-darwin --cross
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sage-gui-darwin
+          path: sage-gui-darwin
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build-macos (arm64)
+    runs-on: macos-14
+    timeout-minutes: 60
+    needs: [sage-node-darwin]
+    steps:
+      # Same reason as the linux job: the artifact NAME comes from `git describe`, so the checkout
+      # that feeds it must see the tags.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: "runner report (evidence: every row below is read against THESE toolchains)"
+        run: |
+          sw_vers
+          uname -m
+          rustc --version || true
+          cargo --version || true
+          python3 --version || true
+          rustup target list --installed || true
+          command -v shasum && command -v tar && command -v file
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sage-gui-darwin
+
+      - name: scripts/release.sh (aarch64-apple-darwin, node required, no judge)
+        run: |
+          bash scripts/release.sh --out dist \
+            --target aarch64-apple-darwin \
+            --sage-gui sage-gui-darwin \
+            --require-sage-bundle \
+            --no-hunch
+
+      - name: upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: |
+            dist/jack-*-macos-arm64.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # The publish. Both build jobs are REQUIRED: a release that silently ships one platform is worse
+  # than no release, because the missing asset is invisible from the download page.
+  #
+  # `gh release` is used rather than a third-party action: it is preinstalled on the runner, it is
+  # driven by the default `GITHUB_TOKEN`, and its `upload --clobber` is what makes a repeated push
+  # an update instead of an "already exists" failure. `GH_REPO` is set explicitly because this job
+  # has no checkout — without it `gh` has no git remote to infer the repository from.
+  # ---------------------------------------------------------------------------------------------
+
+  release:
+    name: release (GitHub Release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - name: download every dist artifact set (both platforms into one directory)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: state what will be attached
+        run: |
+          set -eu
+          find dist -maxdepth 1 -type f -printf '%10s  %p\n' | sort -k2
+          for slug in linux-x64 macos-arm64; do
+            art="$(find dist -maxdepth 1 -type f -name "jack-*-${slug}.tar.gz" | sort | head -1)"
+            test -n "$art" || { echo "release: no ${slug} tarball — refusing to publish a partial release"; exit 1; }
+            test -f "$art.sha256" || { echo "release: $art carries no .sha256 — refusing to publish"; exit 1; }
+            echo "release: ${slug} -> $(basename "$art") (+ .sha256)"
+          done
+
+      - name: create the release if absent, then attach every tarball WITH its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            echo "release: TAG arm — publishing $tag"
+            # `--verify-tag`: the tag was pushed by the operator and must already exist. Creating
+            # one here would let a typo become a release.
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --title "$tag" --verify-tag --generate-notes
+            else
+              echo "release: $tag already has a release — updating its assets in place"
+            fi
+          else
+            tag="main"
+            echo "release: MAIN arm — publishing the rolling pre-release 'main'"
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --target main --title main --prerelease \
+                --notes "Rolling pre-release built from the tip of \`main\`."
+            else
+              echo "release: the 'main' release exists — updating its assets in place"
+            fi
+          fi
+          # Each tarball travels WITH its `.sha256`: the checksum is what the install instructions
+          # tell an operator to verify against, so an asset without one is an incomplete release.
+          gh release upload "$tag" \
+            dist/jack-*-linux-x64.tar.gz dist/jack-*-linux-x64.tar.gz.sha256 \
+            dist/jack-*-macos-arm64.tar.gz dist/jack-*-macos-arm64.tar.gz.sha256 \
+            --clobber
+          # Read the release BACK rather than trusting the upload's exit code: the asset list is
+          # the only evidence that what an operator can download is what this run built.
+          gh release view "$tag" --json tagName,isPrerelease,assets

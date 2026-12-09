@@ -1,0 +1,309 @@
+name: windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "install.ps1"
+      - "sage-version.lock"
+      - ".github/**"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: python (the stub model)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: toolchain (MSRV pinned in the action ref; no rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.86.0
+
+      - name: go (the SAGE node is Go; pinned upstream's go.mod wants 1.26)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      # sage-gui IS Jack's SAGE node (the name predates that: it is not a graphics GUI). It is
+      # pinned in sage-version.lock, exactly as the Linux/darwin bundles pin it, and built from
+      # that pinned source with the SAME `-ldflags -X main.version/main.commit` that
+      # scripts/sage-vendor.sh uses — the binary's own `version` reports what it was built from.
+      #
+      # It is reproduced here rather than calling scripts/sage-vendor.sh because the GitHub mirror is a
+      # PUBLISH-EXPORT tree: it carries sage-version.lock but NOT ops/ (the export excludes it), so
+      # the script is not present on the runner. The pin is still READ from the lock, never invented.
+      #
+      # Built BEFORE `cargo build` so a broken node fails in minutes, not after a 35-minute Rust build.
+      - name: the pinned SAGE node (sage-gui.exe, built from sage-version.lock)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lock = Get-Content "sage-version.lock" -Raw
+          function Pin([string]$k) {
+            $m = [regex]::Match($lock, "(?m)^$k=(.+)$")
+            if (-not $m.Success) { throw "sage-version.lock has no $k" }
+            return $m.Groups[1].Value.Trim()
+          }
+          $tag = Pin "SAGE_TAG"; $sha = Pin "SAGE_SHA"; $up = Pin "SAGE_UPSTREAM"
+          Write-Host "pin: $tag ($sha) from $up"
+
+          $src = Join-Path $env:RUNNER_TEMP "sage-src"
+          git clone --quiet $up $src
+          if ($LASTEXITCODE -ne 0) { throw "git clone $up failed ($LASTEXITCODE)" }
+          git -C $src checkout --quiet $sha
+          if ($LASTEXITCODE -ne 0) { throw "git checkout $sha failed ($LASTEXITCODE)" }
+          $head = (git -C $src rev-parse HEAD).Trim()
+          if ($head -ne $sha) { throw "checked out $head but sage-version.lock pins $sha" }
+
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          New-Item -ItemType Directory -Path "target\release" -Force | Out-Null
+          $out = Join-Path (Get-Location) "target\release\sage-gui.exe"
+          Push-Location $src
+          try {
+            $env:CGO_ENABLED = "0"
+            & go build -ldflags "-s -w -X main.version=$tag -X main.commit=$sha -X main.date=$date" -o $out ./cmd/sage-gui
+            if ($LASTEXITCODE -ne 0) { throw "go build ./cmd/sage-gui exited $LASTEXITCODE" }
+          } finally { Pop-Location }
+
+          # Verify the BUILT binary reports the pin — the claim scripts/sage-pin-check.sh makes, run here
+          # because ops/ is not in the export. This also proves the Windows artifact EXECUTES, which a
+          # string scan cannot.
+          $ver = (& $out version 2>&1 | Out-String)
+          Write-Host "sage-gui version: $($ver.Trim())"
+          if ($ver -notmatch [regex]::Escape($tag)) { throw "sage-gui.exe does not report pinned tag $tag (got: $ver)" }
+          $short = $sha.Substring(0, 12)
+          if (($ver -notmatch [regex]::Escape($sha)) -and ($ver -notmatch [regex]::Escape($short))) {
+            throw "sage-gui.exe does not report pinned commit $sha (got: $ver)"
+          }
+          Write-Host "the built sage-gui.exe matches pin $tag ($sha)"
+
+      - name: build (host msvc; no --target)
+        timeout-minutes: 35
+        run: cargo build --release --workspace --all-features
+
+      # `cargo build` never compiles test targets, so without this step a test file that is
+      # Unix-only (`std::os::unix`, a pty helper, `#![cfg(unix)]` at the crate root of the test)
+      # could land and this workflow would stay green while the jack-cli test target does not
+      # build on MSVC at all. `--no-run` compiles without executing: the close condition is that
+      # the target builds, and running the suite on Windows is a later change. The feature set
+      # matches the build step above so the artifacts (and the cfg paths) are the same ones the
+      # shipped binary is built from.
+      - name: test target (jack-cli test binaries compile; not run)
+        timeout-minutes: 25
+        run: cargo test --release --no-run -p jack-cli --all-features
+
+      - name: stage the bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
+          New-Item -ItemType Directory -Path stage -Force | Out-Null
+          Copy-Item "target\release\jack.exe" "stage\jack.exe"
+          # The pinned node is a REQUIRED bundle member: without it Jack ships brainless and the node
+          # arm is UNMEASURED. Its build step above is a required step, so a missing file here means
+          # the bundle would silently lose the node — fail instead.
+          if (-not (Test-Path "target\release\sage-gui.exe")) {
+            throw "target\release\sage-gui.exe is missing - the bundle would ship without the SAGE node"
+          }
+          Copy-Item "target\release\sage-gui.exe" "stage\sage-gui.exe"
+          # The judge is still a later change on Windows; its absence is stated, not silently passed.
+          if (Test-Path "target\release\hunch.pyz") {
+            Copy-Item "target\release\hunch.pyz" "stage\hunch.pyz"
+          } else {
+            Write-Host "bundle: hunch.pyz ABSENT (the Windows judge build is a later change) - the judge arm stays UNMEASURED"
+          }
+          Copy-Item "install.ps1" "stage\install.ps1"
+          $zip = "jack-windows-$arch.zip"
+          Compress-Archive -Path "stage\*" -DestinationPath $zip -Force
+          $hex = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hex  $zip" | Set-Content -Encoding ascii "$zip.sha256"
+          Write-Host "bundle: $zip sha256=$hex"
+
+      - name: install (PowerShell 7)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = (Get-ChildItem jack-windows-*.zip).Name
+          $log = & pwsh -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Source "./$zip" -Prefix "$env:LOCALAPPDATA\jack" 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 (PowerShell 7) exited $LASTEXITCODE" }
+          if ($log -notmatch "checksum OK") { throw "the checksum arm did not run - the .sha256 sibling was not verified" }
+          if ($log -notmatch "health OK") { throw "the health check did not run" }
+          if ($log -notmatch "the bundled SAGE node is installed") { throw "the bundled sage-gui.exe was not installed - the Windows bundle carries no node" }
+
+      - name: install (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = (Get-ChildItem jack-windows-*.zip).Name
+          $log = & powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source ".\$zip" -Prefix "$env:LOCALAPPDATA\jack" 2>&1 | Out-String
+          Write-Host $log
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 (PowerShell 5.1) exited $LASTEXITCODE" }
+          if ($log -notmatch "checksum OK") { throw "the checksum arm did not run (PowerShell 5.1)" }
+          if ($log -notmatch "health OK") { throw "the health check did not run (PowerShell 5.1)" }
+          if ($log -notmatch "the bundled SAGE node is installed") { throw "the bundled sage-gui.exe was not installed (PowerShell 5.1) - the Windows bundle carries no node" }
+
+      # The planted control. "checksum OK" above proves the verifier ran; only a digest that is
+      # WRONG proves it can refuse. Without this arm a verifier that always prints OK passes both
+      # install steps. The sibling .sha256 is corrupted, install must exit non-zero, and it must
+      # name the checksum as the reason.
+      - name: install (a planted bad digest must be refused)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = (Get-ChildItem jack-windows-*.zip).Name
+          $bad = Join-Path $env:RUNNER_TEMP "bad"
+          New-Item -ItemType Directory -Path $bad -Force | Out-Null
+          Copy-Item $zip (Join-Path $bad $zip)
+          "0000000000000000000000000000000000000000000000000000000000000000  $zip" |
+            Set-Content -Encoding ascii (Join-Path $bad "$zip.sha256")
+          $log = & pwsh -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Source (Join-Path $bad $zip) -Prefix (Join-Path $env:RUNNER_TEMP "bad-prefix") 2>&1 | Out-String
+          $rc = $LASTEXITCODE
+          Write-Host $log
+          if ($rc -eq 0) { throw "install.ps1 accepted a planted bad digest - the checksum arm is vacuous" }
+          if ($log -notmatch "checksum verification failed") { throw "install.ps1 refused for the wrong reason - expected the checksum refusal, got exit $rc" }
+          Write-Host "PLANTED CONTROL: bad digest refused ($rc)"
+          if ($rc -eq 0) { Write-Error "PLANTED CONTROL FAILED: bad digest was ACCEPTED"; exit 1 }
+          exit 0
+
+      - name: smoke (one text turn, then the bundled node must answer a recall)
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $env:LOCALAPPDATA "jack\bin\jack.exe"
+          $node = Join-Path $env:LOCALAPPDATA "jack\bin\sage-gui.exe"
+          # The node is a REQUIRED bundle member now. A missing sage-gui.exe is a FAILURE, not an
+          # "UNMEASURED" that exits 0 — otherwise dropping it again would read as a green.
+          if (-not (Test-Path $node)) {
+            throw "WINDOWS SMOKE: no sage-gui.exe at $node - the node arm is UNMEASURED, which is a FAILURE (the pinned node builds for Windows)"
+          }
+
+          # #404: the turn used to run as `(& $bin ... | Out-String)`. Out-String flushes only when
+          # the pipeline ends, so a jack that never returns emits NOTHING to the log and the step's
+          # 8-minute kill leaves no evidence of which invocation blocked. Every jack call now:
+          #   * announces itself with a UTC timestamp BEFORE it starts,
+          #   * writes stdout/stderr to files the child fills as it runs (no Out-String buffering),
+          #   * is bounded, and on expiry prints whatever the partial files hold before failing.
+          # The bound is larger than the step can wait for twice, so the named error always lands.
+          function Invoke-Jack([string]$tag, [string]$argline, [string]$work, [int]$boundSeconds) {
+            $stdout = Join-Path $work "jack-$([guid]::NewGuid().ToString('N')).stdout"
+            $stderr = Join-Path $work "jack-$([guid]::NewGuid().ToString('N')).stderr"
+            Write-Host ("SMOKE CALL [{0}]: {1} {2} @ {3:O}" -f $tag, $bin, $argline, (Get-Date).ToUniversalTime())
+            $p = Start-Process -FilePath $bin -ArgumentList $argline -WorkingDirectory $work `
+                   -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $started = Get-Date
+            $deadline = $started.AddSeconds($boundSeconds)
+            $heartbeat = $started.AddSeconds(30)
+            while (-not $p.HasExited) {
+              if ((Get-Date) -gt $deadline) { break }
+              if ((Get-Date) -gt $heartbeat) {
+                Write-Host ("SMOKE CALL [{0}]: still running {1:N0}s of {2}s @ {3:O}" -f `
+                  $tag, ((Get-Date) - $started).TotalSeconds, $boundSeconds, (Get-Date).ToUniversalTime())
+                $heartbeat = (Get-Date).AddSeconds(30)
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $p.HasExited) {
+              # Print the evidence BEFORE the kill: a tree-kill can itself block, and then the log
+              # would hold the announcement and nothing else.
+              Write-Host ("SMOKE BLOCKED [{0}]: jack still running {1:N0}s after launch (bound {2}s) @ {3:O}; partial output follows" -f `
+                $tag, ((Get-Date) - $started).TotalSeconds, $boundSeconds, (Get-Date).ToUniversalTime())
+              foreach ($f in @(@{n = "stdout"; p = $stdout }, @{n = "stderr"; p = $stderr })) {
+                $body = ""
+                try { if (Test-Path $f.p) { $body = (Get-Content $f.p -Raw -ErrorAction SilentlyContinue) } }
+                catch { $body = "<unreadable: $($_.Exception.Message)>" }
+                if ([string]::IsNullOrEmpty($body)) { $body = "<empty - jack wrote nothing before it was killed>" }
+                Write-Host ("SMOKE BLOCKED [{0}] partial {1} ({2} chars):" -f $tag, $f.n, $body.Length)
+                Write-Host $body
+              }
+              try { $p.Kill($true) } catch { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+              throw "[$tag] jack did not return within ${boundSeconds}s: $bin $argline"
+            }
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            $o = ""
+            $e = ""
+            if (Test-Path $stdout) { $o = (Get-Content $stdout -Raw -ErrorAction SilentlyContinue) }
+            if (Test-Path $stderr) { $e = (Get-Content $stderr -Raw -ErrorAction SilentlyContinue) }
+            Write-Host ("SMOKE CALL [{0}]: exited {1} after {2:N1}s @ {3:O}" -f $tag, $p.ExitCode, $elapsed, (Get-Date).ToUniversalTime())
+            if (-not [string]::IsNullOrEmpty($e)) { Write-Host ("--- [{0}] jack stderr ---" -f $tag); Write-Host $e }
+            return @{ Out = $o; Err = $e; Rc = $p.ExitCode }
+          }
+
+          function Invoke-Turn([string]$mode, [string]$tag) {
+            $work = Join-Path $env:RUNNER_TEMP "turn-$tag"
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            $portFile = Join-Path $work "port"
+            $rounds = Join-Path $work "rounds.txt"
+            $argv = @(".github/model-stub/stub_model.py", $portFile, $rounds)
+            if ($mode -eq "tool") { $argv += "tool" }
+            $stub = Start-Process -FilePath python -ArgumentList $argv -PassThru -NoNewWindow
+            try {
+              $deadline = (Get-Date).AddSeconds(30)
+              while (-not (Test-Path $portFile)) {
+                if ((Get-Date) -gt $deadline) { throw "[$tag] the stub model never published its port" }
+                Start-Sleep -Milliseconds 200
+              }
+              $env:JACK_CONFIG_DIR = Join-Path $work "home\.jack"
+              $env:JACK_BASE_URL = "http://127.0.0.1:" + ((Get-Content $portFile -Raw).Trim())
+              $env:JACK_MODEL = "smoke-model"
+              $env:JACK_API_KEY = "smoke"
+              $env:JACK_SAGE_BIN = $node
+              $trust = Invoke-Jack "$tag trust-workspace" "--trust-workspace" $work 60
+              if ($trust.Rc -ne 0) { throw "[$tag] jack --trust-workspace exited $($trust.Rc)" }
+              $turn = Invoke-Jack "$tag turn" '--print --output-format json "Windows CI smoke turn."' $work 200
+              $out = $turn.Out + $turn.Err
+              Write-Host "--- [$tag] jack output ---"
+              Write-Host $out
+              if ($turn.Rc -ne 0) { throw "[$tag] the turn exited $($turn.Rc)" }
+              if (-not (Test-Path $rounds)) { throw "[$tag] LOG POINT 1 MISSING - the stub model saw no request" }
+              $seen = (Get-Content $rounds -Raw).Trim()
+              Write-Host "SMOKE LOG POINT 1 [$tag]: $seen"
+              return @{ Out = $out; Rounds = $seen }
+            } finally {
+              Stop-Process -Id $stub.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $text = Invoke-Turn "text" "text"
+          if ($text.Rounds -notmatch "ROUND 1 ") { throw "LOG POINT 1 MISSING - no 'ROUND 1' reached the stub" }
+          if ($text.Out -notmatch "smoke turn complete") { throw "LOG POINT 2 MISSING - the assistant text never reached jack's output" }
+          Write-Host "SMOKE LOG POINT 2 [text]: smoke turn complete"
+
+          $tool = Invoke-Turn "tool" "tool"
+          if ($tool.Rounds -notmatch "ROUND 2 ") {
+            throw "NODE ARM FAILED - after the sage_recall tool call the model saw no follow-up request, so Jack's own node did not answer"
+          }
+          Write-Host "WINDOWS SMOKE: turn=PASS node=PASS (the recall tool returned to the model: ROUND 2)"
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-windows-x86_64-${{ matrix.os }}
+          path: |
+            jack-windows-x86_64.zip
+            jack-windows-x86_64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,17 @@
+# jack-context — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically.
+
+[package]
+name = "jack-context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's context-window pipeline (spec §5): token estimation (§15.6) and the accounting thresholds (§5.1). A pure, dep-light leaf with no call site yet."
+
+[dependencies]
+# The wire-neutral content-block + usage types the estimator runs over. A dep-light leaf.
+jack-provider.workspace = true
+serde_json.workspace = true

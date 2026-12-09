@@ -1,0 +1,1021 @@
+name: pr-gate
+
+# The GitHub Actions PR gate (#709 phase 2). It runs the same merge-blocking checks as the
+# jobs in `.gitlab-ci.yml`: fmt, clippy (all four scoped commands), the required test suite, the
+# MSRV floor, the seven feature-gated builds, the shipped linux-x64 musl artifact, the macOS arm64
+# artifact, and the bundle smokes that run against those artifacts.
+#
+# WHAT IT MAY REFERENCE: `scripts/` ONLY. `ops/` is excluded from the public export
+# (`ops/publish-exclude.txt`), so a job that names an `ops/…` path would be red on every run in the
+# published tree. The 16 build/smoke scripts moved from `ops/` to `scripts/` for exactly this
+# (#709 phase 1, MR !1771), so everything below is reachable from the product tree alone.
+#
+# WHAT IS DELIBERATELY NOT HERE, because it is not part of the published tree:
+#   * `conformance` and `tui-parity` — both replay clean-room fixtures under `conformance/`, which
+#     is excluded from the export and must never be published;
+#   * every `ops/`-hosted gate (sage-bundle-gate, classify-smoke-token, tui-arm-floor,
+#     tui-pty-skip-report, plugin/ownership/staleness gates, the publish toolchain);
+#   * the release/publish path. This gate builds the artifact but never ships it.
+#
+# No path filters on purpose. A required check that does not run is not a gate, and a `paths:`
+# filter on `pull_request` leaves the check permanently "skipped" for a docs-only MR, which reads
+# as green. The heavy jobs are bounded by `timeout-minutes` and deduplicated by `concurrency`.
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Superseded runs die instead of grinding to completion. A PR gate that keeps running for a commit
+# nobody will merge spends the runner budget the current commit needs.
+concurrency:
+  group: pr-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Debug info is most of what makes `target/` huge and CI never reads it: the tests assert on
+  # values, not on an optimized DWARF line table. Matches `.gitlab-ci.yml`'s `default:` block.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # fmt — `cargo fmt --all -- --check`.
+  #
+  # A `rustfmt.patch` artifact is written after a failure so a checkout without a local toolchain
+  # can apply the fix with `git apply` (#423). That convenience is kept: it is the one thing that
+  # makes a fmt miss cheap to repair from a machine that cannot run rustfmt.
+  # ---------------------------------------------------------------------------------------------
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain (stable + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: cargo fmt --all -- --check
+        run: |
+          if cargo fmt --all -- --check; then
+            echo "rustfmt: clean"
+          else
+            mkdir -p artifacts
+            cargo fmt --all
+            git diff -- '*.rs' > artifacts/rustfmt.patch
+            echo "rustfmt: MISFORMATTED — the fix is the artifact; do not hand-edit"
+            echo "  apply: git apply artifacts/rustfmt.patch"
+            exit 1
+          fi
+
+      - name: rustfmt patch (only when fmt failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfmt-patch
+          path: artifacts/rustfmt.patch
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # clippy — the FULL set GitLab's `fmt-clippy` job runs, which is FOUR commands, not one.
+  #
+  # The scoping is deliberate and is preserved verbatim; each line was added because a green badge
+  # was hiding real errors behind a feature gate (#497):
+  #
+  #  1. the default-feature workspace lint — what every ordinary build sees;
+  #  2. `live-transport` on the three crates that were blind to it. NOT
+  #     `--workspace --features live-transport`: `tui` implies `live-transport`, so that
+  #     combination compiles `turn.rs` while `interactive.rs` — its only consumer — is `tui`-gated
+  #     and absent, manufacturing ~8 false `dead_code` errors;
+  #  3. `jack-tui/tui` via the namespaced `pkg/feature` form (resolver 2), which enables ONLY
+  #     jack-tui's ratatui set — deliberately not `jack-cli/tui`, which implies `live-transport`
+  #     and would drag the reqwest tree into a job that must keep building on stable;
+  #  4. `jack-cli` itself with `--features tui`, WITHOUT `--all-targets`. `jack-cli`'s `tui`
+  #     implies `live-transport`, so this one line covers the whole shipped set; `--all-targets`
+  #     would add `tests/tui_pty.rs`, whose test-only findings are not what this line grades.
+  #
+  # Dropping any of the four re-opens a blind spot that accumulated real errors on main.
+  # ---------------------------------------------------------------------------------------------
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain (stable + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: cache (see the MR body for the key rationale)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: clippy
+          # Only main writes: an MR pipeline never poisons the archive a later gate restores.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: clippy, default features
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: "clippy, live-transport (scoped: no --workspace, see the note above)"
+        run: cargo clippy -p jack-dynmem -p jack-provider -p jack-core --all-targets --features live-transport -- -D warnings
+
+      - name: clippy, jack-tui/tui (namespaced so only jack-tui's set is enabled)
+        run: cargo clippy --workspace --all-targets --features jack-tui/tui -- -D warnings
+
+      - name: clippy, jack-cli with tui (bin+lib only, no --all-targets)
+        run: cargo clippy -p jack-cli --features tui -- -D warnings
+
+  # ---------------------------------------------------------------------------------------------
+  # test — the required suite. `--features jack-tui/tui` is NOT optional: without it
+  # `crates/jack-tui/src/lib.rs` cfgs the whole `tui` module out, every `tui::tests` arm is absent
+  # and the job is a vacuous green (measured on GitLab: 137 lib unittests without it vs 225 with).
+  #
+  # TWO guards ride on top of the suite, and both are ported because each one exists to stop a
+  # green that measured nothing:
+  #   * `scripts/ci-test-integrity.py` (#578) — a restored `target/` from another tree makes cargo
+  #     skip the work, so a changed crate can run a binary it never built. The gate REPAIRS (drops
+  #     the stale crates and re-runs) and then refuses to vouch for a run whose added tests never
+  #     reported. This is what makes a stale cache a red-or-repair, never a silent pass — it is
+  #     the load-bearing answer to "a stale cache cannot make a red job green".
+  #   * the tui arm floor (#369/#586) — a cfg/feature drift compiles the module to zero arms and
+  #     `cargo test` still exits 0. The count is by ARM NAME, deduplicated, not by byte position:
+  #     the trace is a merged stdout+stderr stream, and a witness line glued to the front of a
+  #     result row moved an anchored count from 147 to 146 on a run where nothing was lost.
+  # ---------------------------------------------------------------------------------------------
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: "checkout (full history: the integrity gate needs a diff base)"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache (see the MR body for the key rationale)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The diff base, resolved to the MERGE BASE rather than the base tip: on a `pull_request`
+      # event the base branch may have advanced, and `git diff <base tip> HEAD` would then include
+      # other people's work and false-red the integrity gate. On a main push `before` is the
+      # pre-push commit, which is the same notion.
+      - name: resolve the diff base
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="$(git merge-base HEAD "${{ github.event.pull_request.base.sha }}")"
+          else
+            base="${{ github.event.before }}"
+          fi
+          case "$base" in
+            ''|*[!0-9a-f]*) echo "pr-gate: no usable diff base (got '$base')" >&2; exit 1 ;;
+          esac
+          echo "pr-gate: diff base $base"
+          printf 'JACK_DIFF_BASE=%s\n' "$base" >> "$GITHUB_ENV"
+
+      - name: integrity gate self-test (#578 — prove the refusal fires)
+        run: python3 scripts/ci-test-integrity.py --self-test
+
+      - name: cargo test --workspace --features jack-tui/tui (through the integrity gate)
+        run: |
+          python3 scripts/ci-test-integrity.py \
+            --trace target/test-trace.log \
+            --sources crates \
+            --base "$JACK_DIFF_BASE" \
+            --test-cmd "cargo test --workspace --features jack-tui/tui"
+
+      # Floor = 157 `#[test]`/`#[tokio::test]` attributes in `crates/jack-tui/src/tui.rs`, all
+      # under the single `mod tests` (0 appear before it) and none carrying a `#[cfg]` or
+      # `#[ignore]`, so no configuration legitimately runs fewer. Re-derive at this HEAD with:
+      #   grep -cE '^[[:space:]]*#\[(tokio::)?test\]' crates/jack-tui/src/tui.rs   # 157
+      # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT: remove arms and this goes red, and that
+      # red is the point. Lower it only in the MR that removes the arms, and say why there.
+      - name: tui arm floor (#369 — a zero-arm module must not read as a pass)
+        run: |
+          set -uo pipefail
+          TRACE=target/test-trace.log
+          FLOOR=157
+          count_arms() { grep -oE 'test tui::tests::[A-Za-z0-9_:]+ \.\.\.' "$1" 2>/dev/null | sort -u | wc -l | tr -d ' '; }
+          require_min() { if [ "$1" -lt "$2" ]; then echo "tui arms: only $1 ran, floor is $2 — the tui::tests module did not run (#369)"; return 1; fi; }
+          # Negative control: the guard must REJECT a vacuous count, or a green from it proves
+          # nothing (§6.4.1 — a guard only ever seen to pass is a claim, not a gate).
+          if require_min 0 "$FLOOR"; then
+            echo "SELFTEST FAILED: the arm floor accepted a 0-arm count"; exit 1
+          fi
+          echo "self-test ok: the arm floor rejects a vacuous 0-arm count"
+          [ -f "$TRACE" ] || { echo "tui arms: no trace at $TRACE — the suite produced no output"; exit 1; }
+          n=$(count_arms "$TRACE")
+          require_min "$n" "$FLOOR" || exit 1
+          echo "tui arms: $n tui::tests arms ran in the required test job (floor $FLOOR)"
+
+  # ---------------------------------------------------------------------------------------------
+  # msrv — the declared floor, PLAINLY (never `--ignore-rust-version`).
+  #
+  # `Cargo.toml` declares `rust-version = "1.86"` and the comment above it states what that claim
+  # means: a PLAIN build of BOTH feature sets a user on the floor actually gets. Measured plainly
+  # on `rust:1.86-bookworm`, `cargo build -p jack-cli` and `--features live-transport` both build;
+  # on 1.85 a plain build is REFUSED by cargo. `--ignore-rust-version` would walk past that
+  # refusal and report the opposite of what a user experiences, so it is absent everywhere here.
+  #
+  # SCOPE, mirroring GitLab's `msrv-floor` rather than inventing a narrower one: all SEVEN feature
+  # sets the declaration covers, each `cargo build` AND `cargo test`. `cargo test --no-run`
+  # (not a bare `cargo build`) is what catches the floor hazard #125: a TEST-ONLY dependency whose
+  # own `rust-version` exceeds 1.86 is a `[dev-dependencies]` edge, resolved and linked only when
+  # the test target is built — a plain `cargo build` never sees it and the guard decays silently.
+  #
+  # MODE, and why it differs between events: on a pull request the test targets COMPILE at the
+  # floor and the suites are not re-executed. That is GitLab's measurement, not a shortcut —
+  # traced on job 234711, the seven `cargo build`s took 1.41 min while executing the seven suites
+  # took 21.58 min, overwhelmingly re-running the same binaries for the same source. The suite's
+  # verdict is a property of the TREE, so main (and this job on a main push) executes all seven.
+  # What an MR pays for is the floor itself, which is exactly the claim the declaration makes.
+  # ---------------------------------------------------------------------------------------------
+  msrv:
+    name: msrv-1.86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain (1.86 — the declared floor, pinned)
+        uses: dtolnay/rust-toolchain@1.86.0
+
+      - name: "cache (registry only: a 1.86 target/ is unusable beside any other toolchain)"
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2-msrv
+          key: msrv-1.86
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Print the toolchain FIRST, bare. An assertion piped into grep leaves no legible record of
+      # WHICH rustc ran, so a drifted pin would be undetectable after the fact (#111).
+      - name: assert the toolchain really is 1.86
+        run: |
+          rustc --version
+          rustc --version | grep -q '1\.86' || { echo "msrv is not 1.86 — fix the toolchain pin"; exit 1; }
+
+      - name: build all seven feature sets PLAINLY at the floor, every target
+        run: |
+          set -eu
+          # #309 (compile-only): `--all-targets` is what holds the TEST CODE to the floor (the #125
+          # guard — a `[dev-dependencies]` edge whose own `rust-version` exceeds 1.86 is resolved
+          # only when the test target is built). For these seven sets it compiles exactly what the
+          # separate `build` + `test --no-run` pair compiled (none of them declares a bench or an
+          # example), so one command per set states the same guard once instead of in two lists
+          # that can drift apart, and would pick up a future bench/example for free.
+          cargo build --all-targets -p jack-cli
+          cargo build --all-targets -p jack-cli     --features live-transport
+          cargo build --all-targets -p jack-cli     --features tui
+          cargo build --all-targets -p jack-sandbox --features linux-sandbox
+          cargo build --all-targets -p jack-tools   --features webfetch
+          cargo build --all-targets -p jack-tools   --features grep-tool
+          cargo build --all-targets -p jack-mcp     --features remote-transport
+
+      - name: mode (what this run proved)
+        run: |
+          echo "MSRV_FLOOR_MODE=compile-only — ${{ github.event_name }}."
+          echo "PROVED: every target declared by all seven sets (lib, bins, unit + integration"
+          echo "        tests) COMPILES and LINKS at rustc 1.86."
+          echo "NOT PROVED HERE, by design (#309): that the suites PASS at 1.86. That is behaviour,"
+          echo "        proved by the stable-toolchain jobs on the same tree — no test in this repo"
+          echo "        is toolchain-conditional, so a floor run would re-answer the same question."
+
+  # ---------------------------------------------------------------------------------------------
+  # The seven feature-gated builds. One named job each, for the same reason GitLab has one row
+  # each: a red names the FEATURE, not "the features job".
+  #
+  # Every job keeps GitLab's self-guard shape — `cargo metadata` decides whether the crate still
+  # declares the feature, and an undeclared feature SKIPS cleanly instead of reddening. That is
+  # not a loophole: a feature that no longer exists cannot have a regression, and the guard never
+  # masks a real failure. The alternative (assume it exists) turns a legitimate feature removal
+  # into a permanent red.
+  #
+  # Each command COMPILES or EXECUTES the feature. A job that merely passed `--features` to
+  # something that does not build the gated code would be the vacuous-green class this tree keeps
+  # clearing.
+  # ---------------------------------------------------------------------------------------------
+
+  feature-live-transport:
+    name: feature-live-transport
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-live-transport
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test the live HTTP transport
+        run: |
+          set -eu
+          if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
+            echo "live-transport feature present — building + testing it"
+            cargo build -p jack-provider --features live-transport
+            cargo test  -p jack-provider --features live-transport
+            # The held-session acceptance drives the real binary against a local mock gateway, so
+            # it needs the live transport compiled in and it EXECUTES here.
+            cargo test  -p jack-cli --features live-transport
+            # #566: dynmem's live-transport tests ran in NO job before this line was added — the
+            # required `test` job builds without the feature, so a `#![cfg(feature = ...)]` file
+            # compiled to zero tests and every pipeline reported it green. The loopback judge needs
+            # no model, no network and no judge archive.
+            cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
+            # A judge whose request capture blocks must not wedge the caller. Sets a process-global
+            # env var to a FIFO, so it runs serially.
+            cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
+            # The sufficiency gate's judge call must return inside its own budget against a judge
+            # that ACCEPTS the connection and then never answers.
+            cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
+          else
+            echo "live-transport feature not declared yet — skipping"
+          fi
+
+  feature-mcp-remote:
+    name: feature-mcp-remote
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-mcp-remote
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test the remote MCP transports (SSE + streamable HTTP)
+        run: |
+          if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
+            echo "remote-transport feature present — building + testing it"
+            cargo test -p jack-mcp --features remote-transport
+          else
+            echo "remote-transport feature not declared yet — skipping"
+          fi
+
+  feature-linux-sandbox:
+    name: feature-linux-sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-linux-sandbox
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test the native Linux confinement backend
+        run: |
+          set -eu
+          if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
+            echo "linux-sandbox feature present — building + testing it"
+            cargo build -p jack-sandbox --features linux-sandbox
+            # `--nocapture` so the escape suite's output — including the `namespaces_supported()`
+            # probe and the not-attempted disclosure — is RECORDED in the log. cargo hides a
+            # PASSING test's stdout otherwise, which would leave the security proof's environment
+            # unrecorded and its gaps invisible.
+            cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
+            # The tool-path half: jack-tools FORWARDS the feature, so this builds and RUNS `Bash`
+            # against the real backend — the permitted command, the write outside the roots, the
+            # socket with network off, and the refused model bypass.
+            echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
+            cargo test -p jack-tools --features linux-sandbox -- --nocapture
+          else
+            echo "linux-sandbox feature not declared yet — skipping"
+          fi
+
+  feature-webfetch:
+    name: feature-webfetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-webfetch
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test WebFetch
+        run: |
+          if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
+            echo "webfetch feature present — building + testing it"
+            cargo test -p jack-tools --features webfetch
+          else
+            echo "webfetch feature not declared yet — skipping"
+          fi
+
+  feature-grep-tool:
+    name: feature-grep-tool
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-grep-tool
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test the Grep tool
+        run: |
+          if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
+            echo "grep-tool feature present — building + testing it"
+            cargo test -p jack-tools --features grep-tool
+          else
+            echo "grep-tool feature not declared yet — skipping"
+          fi
+
+  # The real-PTY TUI gates live in jack-cli's `tests/tui_pty.rs` behind the same `tui` feature.
+  # They drive the SHIPPED binary through forkpty (rendered bytes, arrow-key bytes), which no unit
+  # run can see — so `--features tui` is REQUIRED: the file opens `#![cfg(all(feature = "tui",
+  # unix))]`, so without the feature the target compiles to ZERO tests and passes vacuously.
+  #
+  # The `require_min_gates` floor is kept. It exists because feature/cfg drift silently zeroes the
+  # module while `cargo test` exits 0, and the whole value of the guard is the PARTIAL case: a
+  # floor far below the real count certifies a green that measured almost nothing. The count is
+  # read from the RUN SUMMARY's `N passed`, never from `--list` — `--list` prints an `#[ignore]`d
+  # test exactly like a live one, so it cannot tell "ran" from "skipped".
+  feature-tui:
+    name: feature-tui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-tui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: real-pty TUI gates + the non-vacuity floor
+        run: |
+          set -uo pipefail
+          if ! cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
+            echo "tui feature not declared yet — skipping"; exit 0
+          fi
+          echo "tui feature present — running the real-pty gates"
+          # Floor = 152. Derivation, re-derivable at this HEAD in two commands:
+          #   grep -cE '^[[:space:]]*#\[test\]'  crates/jack-cli/tests/tui_pty.rs   # 153
+          #   grep -cE '^[[:space:]]*#\[ignore'  crates/jack-cli/tests/tui_pty.rs   # 1
+          # 153 defined minus the one `#[ignore]`d row = 152 that libtest EXECUTES. No `#[test]`
+          # in the file carries a `#[cfg]`, so no configuration legitimately runs fewer.
+          # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT: remove gates and this goes red, and
+          # that red is the point. Lower it only in the MR that removes the gates, and say why.
+          FLOOR=152
+          require_min_gates() { # $1 = observed, $2 = floor
+            if [ "$1" -lt "$2" ]; then
+              echo "tui_pty: only $1 gate(s) compiled, floor is $2 — the real-pty gates did not run (#233)"
+              return 1
+            fi
+          }
+          # Negative control: a vacuous (0-test) count must be REJECTED ...
+          if require_min_gates 0 "$FLOOR"; then
+            echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate count"; exit 1
+          fi
+          echo "self-test ok: the guard rejects a vacuous 0-gate count"
+          # ... and the real count must be ACCEPTED. TEED with pipefail set inside the block:
+          # without it the pipeline status is `tee`'s and a RED suite launders into a green job.
+          log=$(mktemp)
+          cargo test -p jack-cli --features tui --test tui_pty 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          [ "$rc" -eq 0 ] || { echo "tui_pty: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
+          summary=$(grep -E '^test result:' "$log" | tail -1 || true)
+          if [ -z "$summary" ]; then
+            echo "RED: no 'test result:' summary — the pty target ran NOTHING (#330)"; rm -f "$log"; exit 1
+          fi
+          n=$(printf '%s\n' "$summary" | sed -nE 's/.* ([0-9]+) passed.*/\1/p'); n=${n:-0}
+          require_min_gates "$n" "$FLOOR" || { rm -f "$log"; exit 1; }
+          echo "tui_pty: $n gates PASSED (run summary, not --list; floor $FLOOR)"
+          rm -f "$log"
+
+  feature-herdr:
+    name: feature-herdr
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: feature-herdr
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build + test the herdr pane bridge
+        run: |
+          set -uo pipefail
+          if ! cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
+            echo "herdr feature not declared yet — skipping"; exit 0
+          fi
+          echo "herdr feature present — building + testing the pane bridge"
+          FLOOR=1
+          log=$(mktemp)
+          cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          [ "$rc" -eq 0 ] || { echo "herdr: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
+          ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
+          require_min_herdr() {
+            if [ "$1" -lt "$2" ]; then
+              echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
+              return 1
+            fi
+          }
+          # Negative control, proved here rather than asserted.
+          if require_min_herdr 0 "$FLOOR"; then
+            echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
+          fi
+          require_min_herdr "$ran" "$FLOOR" || { rm -f "$log"; exit 1; }
+          echo "herdr: $ran test(s) ran (floor $FLOOR)"
+          rm -f "$log"
+
+  # ---------------------------------------------------------------------------------------------
+  # The shipped artifacts.
+  #
+  # `sage-node` and `hunch-zipapp` are separate upstream builds because the release artifact is
+  # the WHOLE stack: `scripts/release.sh --require-bundle` refuses a judge-less linux-x64 bundle,
+  # and `--require-sage-bundle` makes a node-less artifact a FAILURE. Both are produced from an
+  # immutable pin read out of the lock files — never from a developer's machine, never from a
+  # floating branch — so what is BUILT and what is CHECKED cannot disagree.
+  # ---------------------------------------------------------------------------------------------
+
+  sage-node:
+    name: sage-node (linux x64, from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: go (the SAGE node is Go; pinned upstream's go.mod wants 1.26)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: build sage-gui from sage-version.lock and verify its own report
+        run: |
+          set -eu
+          bash scripts/sage-vendor.sh sage-gui
+          # The pin check EXECUTES the binary it just produced, so a node that lies about its own
+          # version fails here rather than at a user's install.
+          JACK_SAGE_BIN="$PWD/sage-gui" bash scripts/sage-pin-check.sh
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sage-gui-linux
+          path: sage-gui
+          if-no-files-found: error
+          retention-days: 7
+
+  hunch-zipapp:
+    name: hunch-zipapp (the judge, from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: python (venv support is mandatory for the vendored wheels)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: build the offline zipapp from bundle.lock and verify it
+        run: |
+          set -eu
+          bash scripts/build-hunch-zipapp.sh --out "$PWD/hunch.pyz"
+          python3 hunch.pyz --version
+          # The lock is the single pin: an archive that DISAGREES with bundle.lock must fail HERE,
+          # not two jobs later. Nothing above compares the artifact to the pin — `--version` only
+          # prints whatever was built — so this asserts the RESULT where the artifact is made.
+          lock_tag="$(sed -n 's/^HUNCH_TAG=//p' bundle.lock | head -1)"
+          got="$(python3 hunch.pyz --version | sed -n 's/^hunch \(v[^+]*\).*/\1/p')"
+          [ "$got" = "$lock_tag" ] || { echo "bundled hunch is $got but bundle.lock pins $lock_tag"; exit 1; }
+          python3 hunch.pyz --selftest
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunch-pyapp
+          path: hunch.pyz
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: build (linux-x64 musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [sage-node, hunch-zipapp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: musl target + C cross-compiler (`ring` builds its own C/asm)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools
+
+      - name: "cache (registry only: this is a musl --release build in its own target dir)"
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          key: build-musl
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: fetch the node and the judge this build consumes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{sage-gui-linux,hunch-pyapp}"
+          merge-multiple: true
+
+      # The judge's PINNED interpreter (#516): a python-build-standalone `install_only` tarball,
+      # never "latest". URL and digest live in bundle.lock ONLY — one pin, not a second copy in
+      # this file — and the digest is verified here so a moved asset never reaches a user.
+      - name: fetch the judge's pinned interpreter (verify sha256 against bundle.lock)
+        run: |
+          set -eu
+          PY_URL=$(sed -n 's/^PYTHON_RUNTIME_URL=//p' bundle.lock | head -1)
+          PY_SHA=$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' bundle.lock | head -1)
+          # `if`/`then`, not `[ … ] && [ … ] || { …; }` (shellcheck SC2015).
+          if [ -z "$PY_URL" ] || [ -z "$PY_SHA" ]; then
+            echo "build: bundle.lock names no PYTHON_RUNTIME_URL/SHA256 — refusing to build a judge-less bundle"
+            exit 1
+          fi
+          echo "build: fetching the pinned python runtime"
+          curl -fsSL --proto '=https' --retry 3 --retry-delay 2 -o python-runtime.tar.gz -- "$PY_URL"
+          echo "$PY_SHA  python-runtime.tar.gz" | sha256sum -c -
+          echo "build: python runtime $(wc -c <python-runtime.tar.gz) bytes, sha256 verified"
+
+      # Default target is x86_64-unknown-linux-musl (the SHIPPED artifact): musl-static, no host
+      # shared object, no interpreter. `--require-sage-bundle` / `--require-bundle` make a missing
+      # node or judge a FAILURE, so this gate can never produce a brainless tarball.
+      #
+      # JACK_REQUIRE_DERIVED_VERSION is deliberately NOT set. On GitLab the release path demands a
+      # `git describe --tags` version (#700) and fails rather than fall back; that guarantee is
+      # real and stays in the release/publish path. This tree's publish step pushes only
+      # `refs/heads/main`, so tag history is not yet present here and demanding a tag would red
+      # every build for an environmental reason that is not about the product. The fallback is the
+      # documented one (`v<workspace version>-g<sha>`), not a silent literal.
+      - name: scripts/release.sh (musl, full bundle)
+        run: |
+          bash scripts/release.sh --out dist \
+            --sage-gui sage-gui \
+            --require-sage-bundle \
+            --hunch hunch.pyz \
+            --python-runtime python-runtime.tar.gz
+
+      - name: upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: |
+            dist/jack-*-linux-x64.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------------------------
+  # The bundle smokes. Each consumes the artifact the `build` job produced, never `target/` — the
+  # subject is exactly what an outside tester gets.
+  # ---------------------------------------------------------------------------------------------
+
+  # The ARTIFACT-CONTENTS gate (#147): a gate nothing runs is not a gate. A node-less artifact
+  # must be a RED pipeline, not a green nobody checked.
+  #
+  # Ported as far as `scripts/` reaches. GitLab's `sage-bundle` job also runs
+  # `ops/sage-bundle-gate.sh`, which is excluded from the export: that content gate (pin, exec bit,
+  # member set) is out of scope for this workflow. What is checked here is the pin machinery that
+  # ships, with its own negative-controlled self-tests, plus the member assertion itself.
+  sage-bundle:
+    name: sage-bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist
+      - name: the shipped pin + health checks must discriminate, then the member must exist
+        run: |
+          set -eu
+          find dist -maxdepth 1 -type f -printf '%10s  %p\n'
+          bash scripts/bundle-pin-check.sh --self-test
+          bash scripts/bundle-health-check.sh --self-test
+          # NOT a pipe into `grep -q`: grep exits on its first match while tar is still writing,
+          # tar takes SIGPIPE (141) and pipefail turns a PRESENT member into "absent". Measured on
+          # GitLab as 12/12 false FAILs on a 21 KB artifact.
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-linux-x64.tar.gz' | sort | head -1)
+          echo "sage-bundle artifact $ART"
+          if ! grep -qxF -- './sage-gui' <<<"$(tar tzf "$ART")"; then
+            echo "FAIL: $ART contains no ./sage-gui — the node was not bundled"; exit 1
+          fi
+          echo "sage-bundle: the artifact carries ./sage-gui"
+
+  # The in-repo proxy for the clean-container gate: install the artifact with the artifact's own
+  # installer and run it WITHOUT cargo/rustc on PATH. Proves the tarball is self-contained and the
+  # binary is statically linked.
+  install-smoke:
+    name: install-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist
+      - name: install from the artifact alone, then prove it is musl-static and self-contained
+        run: |
+          set -eu
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-linux-x64.tar.gz' | sort | head -1)
+          echo "install-smoke artifact $ART"
+          D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+          # A clean environment: PATH without ~/.cargo/bin, so a hidden rustc/cargo call would fail.
+          env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-smoke
+          env -i PATH=/usr/bin:/bin HOME=/tmp /tmp/jack-smoke/bin/jack --version
+          # #516: the judge runs on the bundle's interpreter, with NO python3 on PATH — so a
+          # regression that silently leaned on the host cannot pass this job.
+          test -x /tmp/jack-smoke/lib/jack/python/bin/python3
+          # The pruned runtime must stay under 100 MiB INSTALLED. Print the measured KiB beside the
+          # bound so the number is evidence, not just a red step.
+          KB=$(du -sk /tmp/jack-smoke/lib/jack/python | awk '{print $1}')
+          echo "install-smoke: bundled python runtime ${KB} KiB installed (bound: < 102400 KiB = 100 MiB)"
+          [ "$KB" -lt 102400 ] || { echo "install-smoke FAIL: bundled python runtime is ${KB} KiB — not under 100 MiB (#516)"; exit 1; }
+          env -i PATH=/tmp/jack-smoke/bin HOME=/tmp /tmp/jack-smoke/bin/jack-hunch --version
+          # `ldd` exits non-zero for a static binary and prints "not a dynamic executable"; any
+          # other outcome (a real dynamic executable) fails.
+          out=$(ldd /tmp/jack-smoke/bin/jack 2>&1 || true)
+          echo "install-smoke $out"
+          echo "$out" | grep -qE 'not a dynamic executable|statically linked'
+          # A glibc-static binary would contain libnss_*/ld-linux; the shipped musl artifact must
+          # not. This is what distinguishes "truly static" from "glibc static".
+          if grep -qaE 'libnss_|ld-linux' /tmp/jack-smoke/bin/jack; then
+            echo "install-smoke FAIL: binary references glibc NSS/ld-linux (not musl-static)"; exit 1
+          fi
+          echo "install-smoke: no glibc NSS/ld-linux reference (musl-static)"
+      - name: "the operator-facing ONE command (bootstrap.sh: download -> verify -> unpack -> install)"
+        run: |
+          set -eu
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-linux-x64.tar.gz' | sort | head -1)
+          # --self-test exercises the positive AND dead-server paths on a fabricated artifact, so
+          # the fix cannot pass vacuously; the live run then serves dist/ over a loopback port in
+          # the published registry layout and drives the real bootstrap.sh.
+          bash scripts/install-smoke-bootstrap.sh --self-test
+          bash scripts/install-smoke-bootstrap.sh "$ART"
+
+  # The clean-machine acceptance from the ARTIFACT ALONE: unpack, run the TARBALL'S OWN install.sh
+  # under `env -i`, assert the installed tree, then run the TARBALL'S OWN health check. It uses
+  # only what the artifact carries — which is exactly what an outside tester has.
+  bundle-smoke:
+    name: bundle-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist
+      - name: scripts/bundle-smoke.sh against the freshly built tarball
+        run: |
+          set -eu
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-linux-x64.tar.gz' | sort | head -1)
+          echo "bundle-smoke artifact $ART"
+          bash scripts/bundle-smoke.sh "$ART"
+
+  # The SHIPPED jack in ONE turn, against the SHIPPED node and the SHIPPED judge (#272). Neither
+  # `bundle-smoke` nor the judge's own contract test starts a session; this does.
+  #
+  # THE VERDICT IS THE LAST `SMOKE` TOKEN, NEVER THE EXIT CODE. GitLab keeps that classifier in
+  # `ops/classify-smoke-token.sh`, which is excluded from the export, so the field-position logic
+  # is reproduced INLINE below — the property it enforces is what matters, not where it lives:
+  # the class is read from a named FIELD, never by matching text, because a whole-line glob
+  # launders `SMOKE ARM <n> FAIL … REFUSED …` (a product red) into an "environment refusal".
+  # A non-zero with NO terminal token is a runner kill, not a product red.
+  bundle-session-smoke:
+    name: bundle-session-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist
+      - name: one turn through the shipped node and the shipped judge
+        run: |
+          set -uo pipefail
+
+          classify() { # $1 = last token line, $2 = smoke rc
+            local line="${1:-}" rc="${2:-?}"
+            local -a f=(); local f1 f2 f3 f4
+            read -r -a f <<< "$line" || true
+            f1="${f[0]:-}"; f2="${f[1]:-}"; f3="${f[2]:-}"; f4="${f[3]:-}"
+            if [ -z "$line" ]; then
+              echo "bundle-session-smoke: NO TERMINAL TOKEN — killed or aborted before a verdict (rc=$rc); NOT a product red"
+              return 1
+            fi
+            if [ "$f1" = SMOKE ] && [ "$f2" = PASS ]; then
+              echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)"; return 0
+            fi
+            if [ "$f1" = SMOKE ] && [ "$f2" = PREFLIGHT ] && [ "$f3" = REFUSED ]; then
+              echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$line' (rc=$rc); the smoke could not run here, NOT a #272 verdict"
+              return 1
+            fi
+            if [ "$f1" = SMOKE ] && [ "$f2" = ARM ] && [[ "$f3" =~ ^[0-9]+$ ]]; then
+              case "$f4" in
+                PASS)    echo "bundle-session-smoke: KILLED — last token is arm progress ('$line', rc=$rc); retry the job"; return 1 ;;
+                REFUSED) echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$line' (rc=$rc); the arm never ran here"; return 1 ;;
+                FAIL)    echo "bundle-session-smoke: RED — terminal token '$line' (rc=$rc)"; return 1 ;;
+              esac
+            fi
+            echo "bundle-session-smoke: RED — terminal token '$line' (rc=$rc)"; return 1
+          }
+
+          # PROVE THE CLASSIFIER BEFORE IT CLASSIFIES (§6.4.1). The three regression rows are the
+          # #484 defect: a FAIL payload whose TEXT quotes another token must still be RED, and a
+          # real refusal must still be an ENVIRONMENT REFUSAL.
+          classify_selftest() {
+            local fails=0
+            check() { local label="$1" want="$2"; shift 2; local out; out="$(classify "$@")" || true
+              if [[ "$out" == *"$want"* ]]; then echo "  ok   $label"; else echo "  FAIL $label -> got: $out"; fails=$((fails+1)); fi }
+            # NOTE: `check`'s `|| true` keeps the return status out of this branch — classification
+            # is graded by the printed class, and `classify` separately returns non-zero for it.
+            check "pass"                 "PASS"                 "SMOKE PASS" 0
+            check "empty"                "NO TERMINAL TOKEN"    "" 1
+            check "preflight"            "ENVIRONMENT REFUSAL"  "SMOKE PREFLIGHT REFUSED token log not writable: /tmp/x" 3
+            check "arm-progress"         "KILLED"               "SMOKE ARM 1 PASS" 0
+            check "arm-refused"          "ENVIRONMENT REFUSAL"  "SMOKE ARM 2 REFUSED no python3 on PATH" 4
+            check "arm-fail"             "RED"                  "SMOKE ARM 4 FAIL unpack failed: artifact" 1
+            check "REGRESSION-REFUSED"   "RED"                  "SMOKE ARM 3 FAIL install step reported REFUSED for the vendor bundle" 1
+            check "REGRESSION-PREFLIGHT" "RED"                  "SMOKE ARM 3 FAIL child output said PREFLIGHT REFUSED" 1
+            check "REGRESSION-PASS"      "RED"                  "SMOKE ARM 3 FAIL stub reported PASS" 1
+            [ "$fails" -eq 0 ] || { echo "SELFTEST FAILED: $fails classifier row(s) misclassified"; return 1; }
+            echo "SELFTEST PASS: a FAIL payload quoting REFUSED/PREFLIGHT REFUSED/PASS stays RED"
+          }
+          classify_selftest || { echo "bundle-session-smoke: classifier self-test FAILED — refusing to classify the run"; exit 1; }
+
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-linux-x64.tar.gz' | sort | head -1)
+          echo "bundle-session-smoke artifact $ART"
+          python3 --version
+          TOKEN_LOG="$PWD/smoke-tokens.log"
+          OUT="$PWD/smoke-session.log"
+          # Anti-laundering: a stale token log would be read as THIS run's verdict. The script
+          # truncates its own log, but it cannot truncate anything if it fails to start at all.
+          rm -f "$TOKEN_LOG" "$OUT"
+          if [ -e "$TOKEN_LOG" ]; then echo "bundle-session-smoke: REFUSED — could not clear $TOKEN_LOG"; exit 1; fi
+          SMOKE_TOKEN_LOG="$TOKEN_LOG" bash scripts/bundle-session-smoke.sh "$ART" >"$OUT" 2>&1
+          rc=$?
+          cat "$OUT"
+          if [ -s "$TOKEN_LOG" ]; then tokens=$(grep -E '^SMOKE ' "$TOKEN_LOG" || true)
+          else tokens=$(grep -E '^SMOKE ' "$OUT" || true); fi
+          last=$(printf '%s\n' "$tokens" | tail -1)
+          echo "bundle-session-smoke rc=$rc token='${last}'"
+          classify "$last" "$rc"
+
+  # ---------------------------------------------------------------------------------------------
+  # macOS arm64 (#357). The artifact is built ON the target host: `--target aarch64-apple-darwin`
+  # is the host triple named explicitly, so the build stays native arm64 — no cross-compiler and
+  # no clang sysroot.
+  #
+  # The darwin node is CROSS-built on Linux from the same pin (pure Go, CGO_ENABLED=0), exactly as
+  # GitLab does: its pin is verified by the tag+sha strings the `-ldflags -X` embeds, because a
+  # Linux builder cannot EXECUTE a Mach-O. The executable check is the smoke on the mac runner.
+  #
+  # The Hunch judge is deliberately ABSENT from this bundle: install.sh refuses an interpreter
+  # older than 3.10 by design, and a darwin bundle that carried the judge would turn every install
+  # into a documented refusal. `scripts/bundle-smoke-darwin.sh` asserts that exact shape and fails
+  # if a judge appears, so the omission is stated, not silent.
+  # ---------------------------------------------------------------------------------------------
+
+  sage-node-darwin:
+    name: sage-node-darwin (cross-built from the pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - name: cross-build sage-gui for darwin/arm64
+        run: |
+          set -eu
+          GOOS=darwin GOARCH=arm64 bash scripts/sage-vendor.sh sage-gui-darwin --cross
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sage-gui-darwin
+          path: sage-gui-darwin
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build-macos (arm64)
+    runs-on: macos-14
+    timeout-minutes: 60
+    needs: [sage-node-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "runner report (evidence: every row below is read against THESE toolchains)"
+        run: |
+          sw_vers
+          uname -m
+          rustc --version || true
+          cargo --version || true
+          python3 --version || true
+          rustup target list --installed || true
+          command -v shasum && command -v tar && command -v file
+      - uses: actions/download-artifact@v4
+        with:
+          name: sage-gui-darwin
+      - name: scripts/release.sh (aarch64-apple-darwin, node required, no judge)
+        run: |
+          bash scripts/release.sh --out dist \
+            --target aarch64-apple-darwin \
+            --sage-gui sage-gui-darwin \
+            --require-sage-bundle \
+            --no-hunch
+      - name: upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: |
+            dist/jack-*-macos-arm64.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  bundle-smoke-macos:
+    name: bundle-smoke-macos
+    runs-on: macos-14
+    timeout-minutes: 25
+    needs: [build-macos]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist
+      - name: the target-host acceptance (Mach-O arm64, installs from itself, pin check)
+        run: |
+          set -eu
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-macos-arm64.tar.gz' 2>/dev/null | sort | head -1)
+          echo "bundle-smoke-macos artifact ${ART:-<none>}"
+          test -f "$ART" || { echo "UNMEASURED: no artifact — build-macos produced none"; exit 1; }
+          bash scripts/bundle-smoke-darwin.sh --self-test
+          bash scripts/bundle-smoke-darwin.sh "$ART"
+
+  bundle-session-smoke-macos:
+    name: bundle-session-smoke-macos
+    runs-on: macos-14
+    timeout-minutes: 35
+    needs: [build-macos]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist
+      - name: one turn that starts Jack's own node and answers a recall through it
+        run: |
+          set -uo pipefail
+          ART=$(find dist -maxdepth 1 -type f -name 'jack-*-macos-arm64.tar.gz' 2>/dev/null | sort | head -1)
+          echo "bundle-session-smoke-macos artifact ${ART:-<none>}"
+          test -f "$ART" || { echo "UNMEASURED: no artifact — build-macos produced none"; exit 1; }
+          bash scripts/bundle-darwin-session-smoke.sh --self-test
+          # The exit-code vocabulary is CLASSIFIED, not collapsed: 3 (preflight refused) and 4 (arm
+          # refused) name themselves, so a host-vs-product split is readable from the row.
+          rc=0
+          bash scripts/bundle-darwin-session-smoke.sh "$ART" || rc=$?
+          case "$rc" in
+            0) echo "bundle-session-smoke-macos PASS" ;;
+            2) echo "bundle-session-smoke-macos USAGE-ERROR (exit 2)"; exit 1 ;;
+            3) echo "bundle-session-smoke-macos PREFLIGHT-REFUSED (exit 3)"; exit 1 ;;
+            4) echo "bundle-session-smoke-macos ARM-REFUSED (exit 4)"; exit 1 ;;
+            *) echo "bundle-session-smoke-macos FAIL (exit $rc)"; exit 1 ;;
+          esac

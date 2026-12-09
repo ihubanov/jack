@@ -1,0 +1,640 @@
+//! The permission-gated tool-call path (issue #31).
+//!
+//! Wires `jack-perm`'s policy in front of the `jack-tools` registry: a tool call is
+//! **consulted against the permission engine before the tool runs**, and a denial returns
+//! [`Outcome::Denied`] without executing anything. This is the call site where the mapping
+//! `jack-perm::Decision → Outcome` lives, so `jack-core`'s `ToolRunner` seam stays free of a
+//! permission dependency.
+//!
+//! ## Observed contract
+//!
+//! `docs/spec/perm/permission-model.md`: a denied call must **not** execute and must surface a
+//! denial to the model (the observed outcome is a `tool_result` with `is_error: true` carrying
+//! the denial text). A call to a name that is not registered mirrors the observed
+//! "No such tool available: <name>" outcome (`deny-outcomes.json`, `tool-unavailable`).
+//!
+//! ## `Ask`
+//!
+//! `Decision::Ask` requires a human, and this path installs no approver: it **fails closed** —
+//! rendered as a [`Outcome::Denied`] — rather than running unprompted. The interactive TUI does
+//! not reach this branch: it wraps its policy engine so `Ask` escalates to the permission dialog
+//! and the human's answer comes back as `Allow`/`Deny` (`jack-cli`'s `UiEngine`, #247). Only an
+//! unwrapped engine (`-p`, headless) lands here.
+//!
+//! ## The hard SSH egress guard (#426)
+//!
+//! Before the policy engine is consulted, every `Bash` / `Monitor` / `Read` request is judged by
+//! [`jack_perm::SshPolicy`]: a command reaching an SSH destination that is not on the allowlist,
+//! or reading an SSH config file to discover hostnames, is **refused** with [`Outcome::Denied`].
+//! The guard lives here, not in a front-end's engine, so the verdict is reached by the lead, the
+//! interactive TUI, and every sub-agent alike, and it is not bypassed by a permission mode: an
+//! engine that allows everything (including `bypassPermissions`) still gets this refusal. The
+//! allowlist is resolved once, at [`ToolRuntime::new`], from the built-in fleet defaults and
+//! `JACK_SSH_ALLOW_HOSTS` — see `jack_perm::ssh_guard`; [`ToolRuntime::with_ssh_policy`] lets a
+//! caller state the policy directly (tests, embedders).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jack_perm::{
+    Decision, PermissionContext, PermissionEngine, PermissionRequest, SshPolicy, WorkspaceTrust,
+};
+use serde_json::Value;
+
+use crate::{Outcome, ToolContext, ToolSet};
+
+/// A tool registry plus the policy that gates it.
+pub struct ToolRuntime {
+    /// **#885** — shared so a tool WITHHELD at session start can be re-offered once its backend
+    /// comes up, without rebuilding the runtime (and therefore without losing the session's
+    /// engine, workspace root or trust that a rebuild would have to be handed again).
+    ///
+    /// `ToolSet` itself is not cloneable, so the handle is a lock rather than a copy: the session
+    /// builds the set once, hands the runtime the same cell, and a later re-registration is
+    /// visible to every following call.
+    tools: Arc<std::sync::RwLock<ToolSet>>,
+    engine: Arc<dyn PermissionEngine>,
+    workspace_root: PathBuf,
+    trust: WorkspaceTrust,
+    /// #426: the SSH egress/config allowlist, resolved once per runtime.
+    ssh_policy: SshPolicy,
+}
+
+impl ToolRuntime {
+    /// Build a runtime over `tools`, judged by `engine` for the workspace at `workspace_root`.
+    pub fn new(
+        tools: ToolSet,
+        engine: Arc<dyn PermissionEngine>,
+        workspace_root: impl Into<PathBuf>,
+        trust: WorkspaceTrust,
+    ) -> Self {
+        Self {
+            tools: Arc::new(std::sync::RwLock::new(tools)),
+            engine,
+            workspace_root: workspace_root.into(),
+            trust,
+            // #426: resolved once, like `Bash`'s confinement setting, so a turn cannot rewrite
+            // the allowlist mid-session.
+            ssh_policy: SshPolicy::from_process(),
+        }
+    }
+
+    /// Override the SSH-guard policy for this runtime (#426).
+    ///
+    /// Production resolves it from the process environment in [`Self::new`]; tests and
+    /// embedders state it directly so they never race on process-global state. It can only
+    /// narrow or widen the *allowlist* — it is not a switch that disables the guard.
+    #[must_use]
+    pub fn with_ssh_policy(mut self, policy: SshPolicy) -> Self {
+        self.ssh_policy = policy;
+        self
+    }
+
+    /// The registry this runtime dispatches to. A guard, not a borrow: the set can be replaced
+    /// mid-session (#885), so callers must not hold a reference across an await. No `#[must_use]`
+    /// of its own — the guard type already carries one, and clippy rejects the duplicate.
+    pub fn tools(&self) -> std::sync::RwLockReadGuard<'_, ToolSet> {
+        self.tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The same cell, for a caller that must register a tool later (#885's re-offer).
+    #[must_use]
+    pub fn set_handle(&self) -> Arc<std::sync::RwLock<ToolSet>> {
+        Arc::clone(&self.tools)
+    }
+
+    /// Build a runtime over an EXISTING set cell, so the caller keeps the handle (#885).
+    pub fn over_shared(
+        tools: Arc<std::sync::RwLock<ToolSet>>,
+        engine: Arc<dyn PermissionEngine>,
+        workspace_root: impl Into<PathBuf>,
+        trust: WorkspaceTrust,
+    ) -> Self {
+        Self {
+            tools,
+            engine,
+            workspace_root: workspace_root.into(),
+            trust,
+            ssh_policy: SshPolicy::from_process(),
+        }
+    }
+
+    /// Invoke a tool by name, consulting the permission engine first.
+    ///
+    /// - unknown tool → [`Outcome::Error`] (`No such tool available: <name>`);
+    /// - #426 guard refusal → [`Outcome::Denied`] (checked before policy, so no permission mode
+    ///   can bypass it);
+    /// - policy `Deny` / `Ask` → [`Outcome::Denied`] (the tool never runs; an `Ask` lands here
+    ///   only when no approver is installed — the interactive TUI wraps its engine, see above);
+    /// - policy `Allow` → dispatch to the tool.
+    pub async fn invoke(&self, name: &str, input: Value, ctx: &ToolContext) -> Outcome {
+        // The guard is held for the lookup only: a re-registration must not wait on a running
+        // call, and the `Arc<dyn Tool>` it hands back outlives the guard.
+        let Some(tool) = self.tools().get(name) else {
+            return Outcome::error(format!("No such tool available: {name}"));
+        };
+
+        // #426: the hard guard is consulted BEFORE policy. A `bypassPermissions` engine
+        // (allow-all) must not turn egress to an unnamed host into a granted action.
+        if let Err(refusal) = self.ssh_policy.check_request(name, &input) {
+            return Outcome::Denied {
+                reason: refusal.reason().to_string(),
+            };
+        }
+
+        let request = PermissionRequest {
+            // #273: the ask is identified by the model's call id, carried on the context that
+            // every runner constructs. Never `String::new()` here — an empty id would collide
+            // two asks for the same tool.
+            call_id: ctx.call_id.clone(),
+            tool: name.to_string(),
+            input: input.clone(),
+        };
+        let perm_ctx = PermissionContext {
+            workspace_root: self.workspace_root.clone(),
+            trust: self.trust,
+        };
+
+        // #646: a command that names a verification-gate switch in a WRITE position cannot actually
+        // move the gate — the gate was resolved when the agent was built, and this command runs in
+        // a child shell — so the call is NOT refused. It is answered with one plain scope line on
+        // the result (the model believed its `export` took effect; this is the correction) and
+        // counted for the operator. Checked here, at the ONE dispatch point every runner shares, so
+        // the count and the sentence can never disagree about what matched.
+        let tried_the_gate = crate::gate_scope::touches_the_gate(name, &input);
+        if tried_the_gate {
+            crate::gate_scope::record_attempt();
+        }
+
+        let outcome = match self.engine.evaluate(&request, &perm_ctx).await {
+            Decision::Allow => tool.call(input, ctx).await,
+            Decision::Deny { reason } => Outcome::Denied { reason },
+            // No approver here (see module docs) — fail closed rather than run unprompted.
+            Decision::Ask { reason } => Outcome::Denied {
+                reason: format!("{reason} (no interactive approver available; denied)"),
+            },
+        };
+        if tried_the_gate {
+            return crate::gate_scope::with_scope_sentence_outcome(outcome);
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Outcome, Tool, ToolContext, ToolSet};
+    use async_trait::async_trait;
+    use jack_perm::{
+        DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest,
+        WorkspaceTrust,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A tool that records how many times it actually ran.
+    struct Counting {
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for Counting {
+        fn name(&self) -> &str {
+            "Counting"
+        }
+        fn description(&self) -> &str {
+            "records invocations"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Outcome {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Outcome::ok("ran")
+        }
+    }
+
+    /// An engine that returns a fixed decision.
+    struct Fixed(Decision);
+
+    #[async_trait]
+    impl PermissionEngine for Fixed {
+        async fn evaluate(&self, _req: &PermissionRequest, _ctx: &PermissionContext) -> Decision {
+            self.0.clone()
+        }
+        fn dangerous_patterns(&self) -> &[DangerousPattern] {
+            &[]
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "rt".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    fn runtime(decision: Decision, runs: Arc<AtomicUsize>) -> ToolRuntime {
+        let mut set = ToolSet::new();
+        set.register(Arc::new(Counting { runs }));
+        ToolRuntime::new(
+            set,
+            Arc::new(Fixed(decision)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+    }
+
+    /// #273: the request handed to the policy engine must carry the context's call id. This is
+    /// the producer seam — an empty id here is what made every ask indistinguishable downstream.
+    #[tokio::test]
+    async fn permission_request_carries_the_context_call_id() {
+        struct Recording(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl PermissionEngine for Recording {
+            async fn evaluate(
+                &self,
+                request: &PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                self.0.lock().unwrap().push(request.call_id.clone());
+                Decision::Deny {
+                    reason: "recorded".into(),
+                }
+            }
+            fn dangerous_patterns(&self) -> &[DangerousPattern] {
+                &[]
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(Counting {
+            runs: Arc::new(AtomicUsize::new(0)),
+        }));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Recording(seen.clone())),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+        let _ = rt.invoke("Counting", json!({}), &ctx()).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["rt"],
+            "the policy must see the same id the caller put on the ToolContext"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowed_call_runs_the_tool() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let rt = runtime(Decision::Allow, runs.clone());
+        let out = rt.invoke("Counting", json!({}), &ctx()).await;
+        assert_eq!(out, Outcome::ok("ran"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn denied_call_does_not_execute_and_surfaces_the_reason() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let rt = runtime(
+            Decision::Deny {
+                reason: "Permission to use Bash has been denied.".into(),
+            },
+            runs.clone(),
+        );
+        let out = rt.invoke("Counting", json!({}), &ctx()).await;
+        assert_eq!(
+            out,
+            Outcome::Denied {
+                reason: "Permission to use Bash has been denied.".into()
+            }
+        );
+        // The decisive assertion: a denied tool never ran.
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ask_fails_closed_without_running() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let rt = runtime(
+            Decision::Ask {
+                reason: "confirm".into(),
+            },
+            runs.clone(),
+        );
+        let out = rt.invoke("Counting", json!({}), &ctx()).await;
+        assert!(matches!(out, Outcome::Denied { .. }));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_no_such_tool_available() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let rt = runtime(Decision::Allow, runs);
+        let out = rt.invoke("Nope", json!({}), &ctx()).await;
+        match out {
+            Outcome::Error { message } => assert!(message.contains("No such tool available")),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_with_the_bash_tool_denies_and_runs() {
+        // Wire the real Bash tool through the gate: an allowed `printf` runs; the same runtime
+        // under a deny never produces output.
+        let mut set = ToolSet::new();
+        set.register(Arc::new(crate::Bash::new()));
+
+        let allow = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+        let out = allow
+            .invoke("Bash", json!({"command": "printf gated-ok"}), &ctx())
+            .await;
+        assert!(matches!(out, Outcome::Ok { ref content, .. } if content.contains("gated-ok")));
+
+        let mut set2 = ToolSet::new();
+        set2.register(Arc::new(crate::Bash::new()));
+        let deny = ToolRuntime::new(
+            set2,
+            Arc::new(Fixed(Decision::Deny {
+                reason: "denied by rule".into(),
+            })),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+        let out = deny
+            .invoke("Bash", json!({"command": "printf should-not-run"}), &ctx())
+            .await;
+        assert!(matches!(out, Outcome::Denied { .. }));
+    }
+
+    // ---- #426: the hard SSH egress guard ----
+
+    /// A stand-in executor for `Bash` / `Monitor`. It records how many calls reached the tool, so
+    /// an allowed call is visible and a refused one provably never dispatches. Using a stub is
+    /// deliberate: the negative (guard-disabled) arm must not attempt a real connection.
+    struct StubShell {
+        name: &'static str,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for StubShell {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "records shell executions"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> Outcome {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Outcome::ok("stub-shell-ran")
+        }
+    }
+
+    /// The two hosts the guard tests use. The product ships no host names
+    /// (`DEFAULT_ALLOW_HOSTS` is empty), so every allow case is an explicit override — the same
+    /// path an operator takes through `JACK_SSH_ALLOW_HOSTS`.
+    const FIXTURE_HOSTS: [&str; 2] = ["build.example", "ci-mac.example"];
+
+    fn fixture_ssh_policy() -> SshPolicy {
+        SshPolicy::default_allowlist().with_extra_hosts(FIXTURE_HOSTS)
+    }
+
+    fn stub_runtime(name: &'static str) -> (ToolRuntime, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(StubShell {
+            name,
+            runs: runs.clone(),
+        }));
+        let rt = ToolRuntime::new(
+            set,
+            // Allow-all is the `bypassPermissions` posture: the guard must not depend on policy.
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_ssh_policy(fixture_ssh_policy());
+        (rt, runs)
+    }
+
+    /// #426 acceptance: an SSH call to a host outside the allowlist is refused through the real
+    /// runtime, with the actionable message, and the executor is never reached.
+    #[tokio::test]
+    async fn ssh_guard_refuses_an_unallowlisted_host_before_it_runs() {
+        let (rt, runs) = stub_runtime("Bash");
+        let out = rt
+            .invoke(
+                "Bash",
+                json!({"command": "ssh -o BatchMode=yes evil.invalid uptime"}),
+                &ctx(),
+            )
+            .await;
+        let reason = match out {
+            Outcome::Denied { reason } => reason,
+            other => panic!("expected the SSH guard's Denied, got {other:?}"),
+        };
+        assert!(
+            reason.contains("ask the supervisor"),
+            "the refusal must tell the model to ask the supervisor: {reason}"
+        );
+        assert!(
+            reason.contains("evil.invalid"),
+            "the refusal must name the offending host: {reason}"
+        );
+        assert!(
+            reason.contains("not on the allowlist"),
+            "the refusal must say why: {reason}"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "a refused SSH call must never reach the executor"
+        );
+    }
+
+    /// #426: an allowlisted host passes the guard and the call dispatches. The stub never
+    /// connects, so CI cannot hang; the real shells are covered by the classifier's own tests.
+    #[tokio::test]
+    async fn ssh_guard_allows_an_allowlisted_host() {
+        let (rt, runs) = stub_runtime("Bash");
+        for command in [
+            "ssh -G build.example",
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 ci-mac.example true",
+            "scp /tmp/x user@build.example:/tmp/x",
+        ] {
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
+            assert_eq!(
+                out,
+                Outcome::ok("stub-shell-ran"),
+                "an allowlisted destination must not be refused: {command:?}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// #426: the same guard covers `Monitor`, whose command is a shell script, and it is not
+    /// bypassed by an allow-all permission engine.
+    #[tokio::test]
+    async fn ssh_guard_covers_monitor_and_is_not_bypassed_by_allow_all() {
+        let (rt, runs) = stub_runtime("Monitor");
+        let out = rt
+            .invoke(
+                "Monitor",
+                json!({"command": "ssh evil.invalid true", "description": "x"}),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Denied { .. }), "got {out:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// #426: reading an SSH config file is refused through the real `Read` tool path, and the
+    /// config-reading command is refused on the command path.
+    #[tokio::test]
+    async fn ssh_guard_refuses_ssh_config_reads() {
+        // The command path, with a stub executor.
+        let (rt, runs) = stub_runtime("Bash");
+        for command in [
+            "cat ~/.ssh/config",
+            "grep -i '^Host' $HOME/.ssh/config",
+            "bash -c 'cat ~/.ssh/config'",
+            "echo $(cat ~/.ssh/config)",
+        ] {
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
+            let reason = match out {
+                Outcome::Denied { reason } => reason,
+                other => panic!("expected a config refusal for {command:?}, got {other:?}"),
+            };
+            assert!(
+                reason.contains("ask the supervisor"),
+                "config refusal must tell the model to ask the supervisor: {reason}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        // The real `Read` tool, refused before it opens anything.
+        let mut set = ToolSet::new();
+        set.register(Arc::new(crate::Read::new(crate::new_ledger())));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_ssh_policy(fixture_ssh_policy());
+        let out = rt
+            .invoke("Read", json!({"file_path": "~/.ssh/config"}), &ctx())
+            .await;
+        match out {
+            Outcome::Denied { reason } => {
+                assert!(reason.contains("ask the supervisor"), "{reason}");
+                assert!(reason.contains(".ssh/config"), "{reason}");
+            }
+            other => panic!("expected Read of ~/.ssh/config to be denied, got {other:?}"),
+        }
+    }
+
+    /// #426: `Grep` walks hidden files, so a search rooted at `~/.ssh/config` is the same
+    /// config read through a different tool. The tool is behind `grep-tool`, so this arm is too.
+    #[cfg(feature = "grep-tool")]
+    #[tokio::test]
+    async fn ssh_guard_refuses_an_ssh_config_read_through_grep() {
+        let mut set = ToolSet::new();
+        set.register(Arc::new(crate::Grep::new()));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_ssh_policy(fixture_ssh_policy());
+        let out = rt
+            .invoke(
+                "Grep",
+                json!({"pattern": "Host", "path": "~/.ssh/config"}),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Denied { reason } => {
+                assert!(reason.contains("ask the supervisor"), "{reason}");
+                assert!(reason.contains(".ssh/config"), "{reason}");
+            }
+            other => panic!("expected Grep of ~/.ssh/config to be denied, got {other:?}"),
+        }
+    }
+
+    /// #426: a harmless command that merely contains the string "ssh" is not a destination and
+    /// must not be refused — the guard keys on the program, not a substring.
+    #[tokio::test]
+    async fn ssh_guard_does_not_refuse_an_innocuous_command() {
+        let (rt, runs) = stub_runtime("Bash");
+        for command in ["grep -rn ssh src", "git log -- scripts/release.sh"] {
+            let out = rt
+                .invoke("Bash", json!({ "command": command }), &ctx())
+                .await;
+            assert_eq!(
+                out,
+                Outcome::ok("stub-shell-ran"),
+                "must not refuse {command:?}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// #426: the operator/brief override extends the allowlist, and only the listed host changes
+    /// verdict. This is the documented escape hatch, exercised through the runtime.
+    #[tokio::test]
+    async fn ssh_guard_extends_the_allowlist_through_the_policy() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(StubShell {
+            name: "Bash",
+            runs: runs.clone(),
+        }));
+        let extended = SshPolicy::default_allowlist().with_extra_hosts(["new-runner.example"]);
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_ssh_policy(extended);
+        let out = rt
+            .invoke(
+                "Bash",
+                json!({"command": "ssh new-runner.example true"}),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(out, Outcome::ok("stub-shell-ran"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+}

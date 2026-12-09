@@ -1,0 +1,277 @@
+//! The transport seam and the typed SAGE client (spec `docs/spec/sage/sage-client.md` §1–§5).
+//!
+//! ## Why the wire is a trait, not an HTTP call
+//!
+//! Spec §7 pins the *observed* client surface — the `sage_*` tool **request/response** — but
+//! explicitly does **not** pin the wire to the node: `SAGE_API_URL` answers `/health` + `/ui/`,
+//! flat `/v1/recall` is 404, and "the exact RPC [is] not captured". Inventing a REST path here
+//! would be inventing unobserved behavior, so the node call is the [`SageTransport`] seam. A
+//! caller supplies the real transport once the RPC is observed; every test supplies a scripted
+//! one.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::request::{BacklogRequest, RecallRequest, ReflectRequest, RememberRequest, TurnRequest};
+use crate::response::{BacklogResponse, RecallEnvelope, RecallOutcome, StagedRecord};
+
+/// A failure asking SAGE. Crucially, a recall that returns **nothing** is *not* an error — it
+/// is `Ok(RecallOutcome::Empty)`; only a call that could not be completed is [`SageError`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SageError {
+    /// The node could not be reached / the transport failed. **This is the "BROKEN" signal.**
+    #[error("SAGE transport error: {0}")]
+    Transport(String),
+    /// The node answered, but the response did not match the observed shape.
+    #[error("SAGE response for `{tool}` was malformed: {detail}")]
+    Malformed {
+        /// The tool whose response failed to parse.
+        tool: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// The node answered with an explicit rejection/error.
+    #[error("SAGE node rejected `{tool}`: {detail}")]
+    Rejected {
+        /// The tool that was rejected.
+        tool: String,
+        /// The node's error detail.
+        detail: String,
+    },
+    /// #382: the node is **below app-v23**, so it refuses a task submit that carries an
+    /// `idempotency_key` (409 `app-v23-required`). Nothing was signed and nothing committed, so
+    /// the same body without the key is a safe second attempt — and a task create is the only
+    /// caller that has a key to drop.
+    #[error("SAGE node below app-v23 for `{tool}`: {detail}")]
+    AppV23Required {
+        /// The tool that was refused.
+        tool: String,
+        /// The node's error detail.
+        detail: String,
+    },
+    /// The **embedding service** the recall depends on (issue #109) is unreachable or answered
+    /// with an error. This is distinct from [`SageError::Transport`] on purpose: recall cannot
+    /// run without the client-side `POST /v1/embed` (gte-Qwen2, 1536-dim), so a missing embedding
+    /// provider must NOT be reported as "SAGE is down" or a generic recall failure.
+    #[error("SAGE embedding service unavailable at {endpoint} (configure {env}): {detail}")]
+    EmbeddingUnavailable {
+        /// The embed endpoint that failed.
+        endpoint: String,
+        /// The env var(s) that name/configure the embedding endpoint.
+        env: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// Jack is misconfigured (e.g. the node is set but no agent key is readable). Failing loudly
+    /// here is the #106 rule: never fall back to a placeholder the code actually uses.
+    #[error("SAGE configuration error: {0}")]
+    Config(String),
+    /// #436: Jack's **local task store** (`jack-tasks`) could not be read or written. This is
+    /// deliberately distinct from a node transport error — a task never needs the node.
+    #[error("Jack's local task store: {0}")]
+    Store(String),
+}
+
+impl SageError {
+    /// Whether this is the **unreachable/broken** signal (as opposed to a shape error).
+    #[must_use]
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+
+    /// Whether this is specifically the **embedding dependency** failing (#109), as opposed to
+    /// the SAGE node or the request shape.
+    #[must_use]
+    pub fn is_embedding_unavailable(&self) -> bool {
+        matches!(self, Self::EmbeddingUnavailable { .. })
+    }
+}
+
+/// What a verified turn-end commit actually did, split by the **read-back** (#494).
+///
+/// #487 gave every write a read-back; this is the turn-end count derived from it. A submit's 2xx
+/// is not an input to either field: a record the node accepted but its memory gate is holding
+/// `proposed` is [`held`](Self::held), never [`committed`](Self::committed). Counting it as
+/// committed tells the model its facts are durable when they are only pending review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StagedCommit {
+    /// Records the read-back observed `committed`: durable knowledge this turn.
+    pub committed: usize,
+    /// Records the read-back observed held `proposed`: in the store and recallable, but the
+    /// memory gate has not settled them into durable knowledge.
+    pub held: usize,
+}
+
+impl StagedCommit {
+    /// How many staged records landed at all — durable plus held. A held record did land (it is
+    /// recallable); it is simply not settled.
+    #[must_use]
+    pub fn landed(&self) -> usize {
+        self.committed + self.held
+    }
+}
+
+/// The node RPC seam: `call(tool, input) → output`, keyed by the observed `sage_*` tool name.
+///
+/// The tool name and input JSON are the observed client request shape (spec §1); the wire below
+/// it is the caller's. A transport that cannot reach the node returns [`SageError::Transport`],
+/// which is what makes "broken" distinguishable from "empty".
+pub trait SageTransport {
+    /// Perform one round-trip. `tool` is one of the observed `sage_*` names; `input` is the
+    /// serialized request; the return value is the node's response object.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] if the node cannot be reached; [`SageError::Rejected`] if the
+    /// node answers with an error.
+    fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError>;
+
+    /// §13.8 commit: write one record **now**. The harness calls this at verified turn end; the
+    /// model's `sage_remember` tool call never reaches it.
+    ///
+    /// A staging-only transport has nothing to commit, so the default refuses loudly rather than
+    /// pretending a write landed.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when this transport has no commit route.
+    fn commit_remember(&self, _request: &RememberRequest) -> Result<(), SageError> {
+        Err(SageError::Transport(
+            "this SAGE transport stages records only; it has no commit route".into(),
+        ))
+    }
+
+    /// §13.8 commit: write **everything staged this turn**, counted by the read-back (#494).
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure, after the buffer has been drained (a retry must not double-write
+    /// a record that already landed).
+    fn commit_staged(&self) -> Result<StagedCommit, SageError> {
+        Ok(StagedCommit::default())
+    }
+
+    /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
+    fn drop_staged(&self) -> usize {
+        0
+    }
+}
+
+/// A typed SAGE client over a [`SageTransport`].
+#[derive(Debug, Clone)]
+pub struct SageClient<T> {
+    transport: T,
+}
+
+impl<T: SageTransport> SageClient<T> {
+    /// Wrap a transport.
+    pub fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    /// The underlying transport.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    fn call_typed<I, O>(&self, tool: &str, input: &I) -> Result<O, SageError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        let input = serde_json::to_value(input).map_err(|e| SageError::Malformed {
+            tool: tool.to_string(),
+            detail: format!("could not serialize request: {e}"),
+        })?;
+        let out = self.transport.call(tool, &input)?;
+        serde_json::from_value(out).map_err(|e| SageError::Malformed {
+            tool: tool.to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `sage_recall` (spec §2): the raw envelope.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or the envelope is malformed.
+    pub fn recall(&self, request: &RecallRequest) -> Result<RecallEnvelope, SageError> {
+        self.call_typed("sage_recall", request)
+    }
+
+    /// `sage_recall`, classified for the empty-vs-broken contract — see [`RecallOutcome`].
+    ///
+    /// A **failed query** does not reach the error arm: it degrades to an empty outcome whose
+    /// envelope carries `semantic_degraded` and the node's reason (#345).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] iff the recall is **broken** (unreachable node or embedding step); an empty
+    /// store is **not** an error.
+    pub fn recall_outcome(&self, request: &RecallRequest) -> Result<RecallOutcome, SageError> {
+        Ok(RecallOutcome::from_envelope(self.recall(request)?))
+    }
+
+    /// `sage_remember` (spec §3): stage a fact. Returns the observed **staging** result; the
+    /// committed shape is OPEN (§3.2).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or the response is malformed.
+    pub fn remember(&self, request: &RememberRequest) -> Result<StagedRecord, SageError> {
+        self.call_typed("sage_remember", request)
+    }
+
+    /// §13.8 commit of one record at verified turn end (the harness path; not the tool path).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or refuses the write.
+    pub fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.transport.commit_remember(request)
+    }
+
+    /// §13.8 commit of every fact the model staged this turn, counted by the read-back (#494).
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure; the buffer is drained either way.
+    pub fn commit_staged(&self) -> Result<StagedCommit, SageError> {
+        self.transport.commit_staged()
+    }
+
+    /// §13.8 drop of every staged fact (an unverified turn commits nothing).
+    pub fn drop_staged(&self) -> usize {
+        self.transport.drop_staged()
+    }
+
+    /// `sage_reflect` (spec §4): submit a per-task fitness reflection.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable. The response shape is OPEN, so the raw value
+    /// is returned.
+    pub fn reflect(&self, request: &ReflectRequest) -> Result<Value, SageError> {
+        self.call_typed("sage_reflect", request)
+    }
+
+    /// `sage_turn` (spec §1/§6): the mid-turn recall+store cycle.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable. The response shape is OPEN.
+    pub fn turn(&self, request: &TurnRequest) -> Result<Value, SageError> {
+        self.call_typed("sage_turn", request)
+    }
+
+    /// `sage_backlog` (spec §5): open tasks. Since #436 the CLI's transport serves this from
+    /// Jack's local task store; the per-task shape is OPEN, so the raw values are returned.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the store cannot be read.
+    pub fn backlog(&self, request: &BacklogRequest) -> Result<BacklogResponse, SageError> {
+        self.call_typed("sage_backlog", request)
+    }
+}

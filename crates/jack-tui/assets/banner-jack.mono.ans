@@ -1,0 +1,16 @@
+;; jack — the irc startup splash. GENERATED; do not hand-edit — edit banner-jack.gen.sh beside it.
+;; PROVENANCE: ORIGINAL art for Jack (#773), designed 2026-12-03 in the BBS/ANSI idiom — a
+;; brush-script lowercase wordmark, lit top edge, shaded body, cast drop shadow, dither texture and
+;; acid-toxic accent motifs. Not copied or traced from any existing client's logo. The generator
+;; `banner-jack.gen.sh` beside this file is the documented source: it renders this grid, and
+;; `--check` fails CI if the two disagree. Reproduce with: bash banner-jack.gen.sh
+;; 76 columns x 9 rows, mono fallback, attributes only.
+            [1m░░░[0m      [1m░░░░░[0m         [1m░░░░░[0m       [1m░░[0m                         [1m▌[0m
+           [1m░[0m██[0m[2m▓[0m[2m::[0m   [1m░[0m[2m▓[0m   [2m▓[0m[1m░[0m[2m:[0m      [1m░[0m[2m▓[0m [2m::[0m[2m▓[0m[1m░[0m[2m:[0m     [2m▓▓[0m[2m::[0m  [1m░░░[0m   [1m▀[0m    [1m▌[0m    [1m▀[0m     [1m▄[0m
+            [2m▓[0m[2m▒[0m[2m▓[0m[2m::[0m   [2m▓▓[0m   [2m▓▓[0m[2m::[0m     [2m▓▓[0m[2m::[0m   [2m::[0m    [2m▓▓[0m[2m::[0m[1m░░[0m█[0m[2m▓[0m[2m::[0m[1m▄[0m     [1m▄[0m      [1m▄[0m
+            [2m▓[0m█[0m[2m▓[0m[2m::[0m   [2m▓[0m[2m▒[0m[1m░░░[0m█[0m[2m▓[0m[2m::[0m     [2m▓▓[0m[2m::[0m         [2m▓[0m[2m▒[0m[1m░░[0m[2m▒[0m█[0m[2m▓[0m[2m:[0m[1m▀[0m[2m:[0m       [1m▌[0m      [1m▌[0m   [1m▀[0m
+            [2m▓[0m█[0m[2m▓[0m[2m::[0m   [2m▓▓[0m[2m:::[0m[2m▓▓[0m[2m::[0m     [2m▓▓[0m[2m::[0m         [2m▓▓[0m[2m::[0m[2m▓▓[0m[1m▄[0m[1m░[0m[2m:[0m         [1m▀[0m    [1m▀[0m
+      [1m░░[0m    [2m▓▓▓[0m[2m::[0m   [2m▓▓[0m[2m::[0m [2m▓▓[0m[2m::[0m     [2m▓▓[0m[2m::[0m [1m░░[0m      [2m▓▓[0m[2m::[0m[1m▄[0m [2m▓▓[0m[1m░[0m[2m:[0m
+      [2m▓▓[0m[1m░░[0m[1m▄[0m[1m░[0m[2m▓[0m [2m:::[0m   [2m▓▓[0m[1m░░[0m  [2m▓[0m[1m░[0m[2m:[0m      [2m▓[0m[1m░░░[0m[2m▓[0m [2m::[0m   [1m▄[0m[2m▓▓[0m[2m::[0m    [2m:::[0m
+    [1m▄[0m   [2m:::[0m[1m▄[0m[2m:::[0m       [2m::::[0m  [2m::[0m       [2m:::::[0m     [1m▀[0m [2m::[0m
+     [1m▀[0m     [1m▀[0m                                    [1m▄[0m

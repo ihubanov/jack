@@ -1,0 +1,30 @@
+# Terminal-Bench 2.0 hold-out for #592 — 25 tasks, one per line.
+# Chosen from the 40 TB2 tasks that appear nowhere in #592 or #595-#601;
+# proportional stratified sample on difficulty then category. See README.md.
+# Dataset: terminal-bench@2.0 (laude-institute/terminal-bench-2 @ 69671fba).
+
+build-cython-ext
+fix-code-vulnerability
+gcode-to-text
+git-leak-recovery
+headless-terminal
+install-windows-3.11
+make-mips-interpreter
+model-extraction-relu-logits
+modernize-scientific-stack
+mteb-leaderboard
+path-tracing-reverse
+polyglot-rust-c
+query-optimize
+raman-fitting
+regex-log
+rstan-to-pystan
+sam-cell-seg
+sanitize-git-repo
+schemelike-metacircular-eval
+sparql-university
+sqlite-db-truncate
+sqlite-with-gcov
+torch-pipeline-parallelism
+torch-tensor-parallelism
+train-fasttext

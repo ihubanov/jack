@@ -1,0 +1,69 @@
+Jack
+Copyright 2026 The Jack authors
+
+Jack is an independent implementation. Its source code is original to this
+project, and every behavior it implements was established by RUNNING an
+implementation and recording the observation.
+
+Third-party software
+--------------------
+Jack depends on third-party crates recorded in `Cargo.lock`; each carries its own
+license. Before distributing binaries, generate the aggregated dependency notice
+with `cargo about generate` (or an equivalent tool) and ship it alongside this
+file. No third-party notice is reproduced inline here because the dependency set
+is pinned in `Cargo.lock` and changes over time.
+
+Bundled third-party components
+------------------------------
+The release artifact (`jack-<version>-linux-x64.tar.gz`) bundles third-party
+components. Each carries its own licence, shipped under `THIRD-PARTY-LICENSES/`
+inside the artifact; this notice is the travelling attribution, nothing more.
+The pin of record for every component is `bundle.lock` (SAGE's own pin stays in
+`sage-version.lock`).
+
+- **SAGE** (`sage-gui`) — Jack's own memory node. Source:
+  https://github.com/l33tdawg/sage. Apache License 2.0. Copyright its authors.
+  Redistributing a SAGE bundle publicly is subject to confirming the arrangement
+  with its author — this notice satisfies the licence obligation, not that
+  confirmation.
+- **Hunch** (`hunch.pyz`) — the dynamic-memory judge. Source:
+  https://github.com/ihubanov/hunch. MIT License, Copyright (c) 2026 Infosec
+  Consult Ltd. Pinned release `v1.6.2`
+  (commit `5016deb108ad1511794cd75fc63fb83090cdaa14`).
+- **Squire** — a built-in MCP server (optional in the first bundle cut). Source:
+  https://github.com/ihubanov/appium-mcp. Apache License 2.0. Copyright its
+  author.
+- **CPython** (`python-runtime.tar.gz`) — the Hunch judge's own interpreter.
+  Source: https://github.com/astral-sh/python-build-standalone (release
+  `20261026`, CPython `3.12.16`, `x86_64-unknown-linux-gnu` `install_only`).
+  Python Software Foundation License 2.0 (`PSF-2.0`), Copyright the Python
+  Software Foundation. Pinned by full URL + sha256 in `bundle.lock`. Installed
+  under `<prefix>/lib/jack/python`; the licence text travels with the artifact as
+  `THIRD-PARTY-LICENSES/python.LICENSE`, extracted from the runtime's own
+  `python/lib/python3.12/LICENSE.txt`. The runtime is pruned before shipping of
+  the development trees the pure-stdlib Hunch zipapp never imports: the
+  interpreter and every path under it are kept unless the `hunch.pyz --selftest`
+  import trace proves nothing there is loaded. That removes the development
+  trees (test, idlelib, tkinter, turtledemo, ensurepip, lib2to3, headers), the
+  unused tcl/tk runtime, the bundled pip and the redundant
+  `lib/libpython3.12.so` (the interpreter statically links libpython). The PSF
+  licence text is never pruned.
+
+- **SQLite** — the transcript index engine, statically linked through
+  `rusqlite`'s `bundled` feature. Source: https://sqlite.org. **Public domain**
+  (the authors dedicate it to the public domain); no attribution is required, and
+  this line records the provenance anyway. The amalgamation is compiled in, so no
+  file travels beside the binary. See `licensing/third-party/sqlite-NOTICE.txt`.
+- **sqlite-vec** — the `vec0` KNN virtual table inside that same index. Source:
+  https://github.com/asg017/sqlite-vec. Dual-licensed **MIT OR Apache-2.0**,
+  Copyright (c) Alex Garcia; Jack takes the Apache-2.0 half. Statically linked and
+  registered once per process. Full texts travel as
+  `THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-MIT` and
+  `THIRD-PARTY-LICENSES/sqlite-vec-LICENSE-APACHE`; see
+  `licensing/third-party/sqlite-vec-NOTICE.txt`.
+
+Interoperability note
+---------------------
+Jack speaks several wire protocols (a Messages HTTP API, the Model Context
+Protocol, and `herdr-agent-stream/1`). Jack implements each one from its
+published specification.
