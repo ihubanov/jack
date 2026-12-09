@@ -159,6 +159,19 @@ fn serve_gateway(child_model: &'static str, child_delay: Duration) -> String {
                     let _ = sock.flush();
                     return;
                 }
+                // #838: the judge now rides `JACK_BASE_URL`, so its `POST /v1/judge` arrives here
+                // too. Same rule as `/v1/models` above — answer it as the JSON it expects and leave
+                // the lead counter alone. Left unrouted it takes a lead index (shifting every later
+                // answer) AND is answered with an SSE turn that the judge cannot read as a verdict,
+                // so the hunch waits out its whole 20 s timeout before giving up.
+                if text.contains("/v1/judge") {
+                    // No `results` ⇒ no verdict ⇒ the judge stays unreachable, which is what this
+                    // stub is: the gate it drives is switched off here anyway (`JACK_VERIFY_GATE=0`).
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())

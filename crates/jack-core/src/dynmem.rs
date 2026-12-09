@@ -3033,7 +3033,7 @@ mod tests {
         );
 
         let (prefix, tail) = match out {
-            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail),
             other => panic!("the fold must engage above the budget: {other:?}"),
         };
         let rendered: String = prefix

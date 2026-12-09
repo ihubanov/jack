@@ -8151,12 +8151,16 @@ impl LessonFileStore {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
+            // #857: close-on-exec. A child spawned while this scope lock is held would otherwise
+            // inherit the fd and hold the scope past its release (`flock` rides the description).
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .custom_flags(libc::O_CLOEXEC)
                 .open(&path)
                 .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
             // SAFETY: `file` owns a valid fd for the duration of the call.

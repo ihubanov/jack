@@ -1466,6 +1466,116 @@ pub fn is_self_evident(text: &str) -> bool {
         && ABSENCE_MARKERS.iter().any(|needle| lower.contains(needle))
 }
 
+/// **#894 cause 2**: actors outside this turn, and the verbs only they can complete.
+///
+/// Kept separate from [`ABSENCE_MARKERS`]/[`PROCESS_MARKERS`] because the question is different:
+/// not "could a call print this?", but "can THIS TURN settle it?" — and for the shapes below it
+/// cannot, no matter what it runs. Checked together, the two lists form the rule.
+const OUTSIDE_ACTOR_MARKERS: &[&str] = &[
+    "the user ",
+    "the operator ",
+    "user will",
+    "operator will",
+    "awaiting the user",
+    "waiting for the user",
+    "wait for the user",
+    "until the user",
+    "when the user ",
+    "once the user ",
+    "when i say go",
+    "the go is yours",
+    "on your go",
+];
+
+/// What an outside actor is doing, or the state being waited for.
+const DEPENDENCY_MARKERS: &[&str] = &[
+    "will ",
+    "merges",
+    "is merged",
+    "has merged",
+    "gets merged",
+    "is approved",
+    "is accepted",
+    "is reviewed",
+    "says go",
+    "say go",
+    "approves",
+    // The bare stems, because the operator phrasings inflect: "to approve", "to review", "to
+    // merge". Without them a criterion that names the actor still slipped through on its verb.
+    "approve",
+    "review",
+    "merge",
+    "lands",
+    "when ",
+    "once ",
+    "until ",
+    "after the merge",
+];
+
+/// The completion verbs of arm 2: states whose transition belongs to whoever owns the button, and
+/// which therefore name no actor at all. Kept as its own list so the rule below reads as the two
+/// arms it has instead of an inline `||` chain.
+const OUTSIDE_COMPLETIONS: &[&str] = &[
+    "is merged",
+    "merges into",
+    "gets merged",
+    "is approved",
+    "is accepted",
+    "lands",
+    "goes live",
+    "ships",
+    // The MODEL's own offer shape: "I will watch for MR 135 to merge". It names no actor, because
+    // the one watching is the run — but the thing watched is the operator's click, so the offer is
+    // still a future event and must not become a done-criterion.
+    "to merge",
+    "watch for",
+];
+
+/// **#894 cause 2: does this criterion depend on an event this turn cannot itself bring about?**
+///
+/// The measured defect. The model ended with "MR 135 is merged into main" as its open item — true
+/// when it is true, but the thing that makes it true is the operator clicking merge, not any call
+/// the agent can run. The gate refused it five times (`stop-gate: axis=A decision=block reason=Not
+/// verified yet: MR 135 is merged into main. Check it now and show the output.`), and each refusal
+/// bought another `git ls-remote` + `glab mr view`, another restatement, and at the end of the
+/// budget a set of empty replies. A run that did everything it could was recorded unverified for
+/// doing so.
+///
+/// Two arms, and the second exists because the measured text names **no actor** at all:
+///
+/// 1. an [`OUTSIDE_ACTOR_MARKERS`] phrase **and** a [`DEPENDENCY_MARKERS`] word — "the user will
+///    merge X", "waiting for the user to approve";
+/// 2. an outside completion verb alone — "MR 135 is merged into main", "the MR merges", "the
+///    change lands". These are states whose transition belongs to whoever owns the button.
+///
+/// [`MEASURABLE_MARKERS`] still vetoes: "the user will run the tests" names output someone can
+/// print, so it stays checkable, and "MR 135 is merged into main" carries no measurable word and
+/// falls through to the drop. Same direction as [`is_self_evident`] — a missed catch, never a false
+/// refusal, because dropping a criterion can only ever permit an ending.
+///
+/// **Not** a claim that the work is done: the turn already said what it did; this only stops the
+/// gate demanding that it also settle the operator's own decision.
+#[must_use]
+pub fn depends_on_outside_actor(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if MEASURABLE_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    let marked = OUTSIDE_ACTOR_MARKERS
+        .iter()
+        .any(|needle| lower.contains(needle))
+        && DEPENDENCY_MARKERS
+            .iter()
+            .any(|needle| lower.contains(needle));
+    marked
+        || OUTSIDE_COMPLETIONS
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
 /// **#803**: drop every criterion that is self-evident AND cites nothing.
 ///
 /// An uncited self-evident criterion is the unprovable shape; a cited one is left to #600, which
@@ -1482,6 +1592,10 @@ pub fn is_self_evident(text: &str) -> bool {
 pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
     criteria
         .into_iter()
+        // #894 cause 2: an event outside the turn is dropped even when CITED. The citation is
+        // usually the very check the refusal then demands again (`glab mr view` showing `opened`),
+        // so leaving it to #600 keeps the block alive for a state the run cannot change.
+        .filter(|criterion| !depends_on_outside_actor(&criterion.text))
         .filter(|criterion| criterion.evidence.is_some() || !is_self_evident(&criterion.text))
         .collect()
 }
@@ -2594,7 +2708,7 @@ fn check_citations_inner(
             // caller that hands criteria straight to `prove_goal_in` (a test seam, or a future
             // path that skipped the filter) still cannot be refused on one. Inert on the shipped
             // path, where the filter has already dropped these.
-            if is_self_evident(&criterion.text) {
+            if is_self_evident(&criterion.text) || depends_on_outside_actor(&criterion.text) {
                 continue;
             }
             // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
@@ -3517,6 +3631,9 @@ fn prove_goal_inner(
     // "no subtasks were spawned (the cited call was stale)" is not a fact the model can fix by
     // running anything, so it must not block.
     unverified.retain(|item| !is_self_evident(item.text()));
+    // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
+    // never what ends the turn, on any arm that produced it.
+    unverified.retain(|item| !depends_on_outside_actor(item.text()));
     unverified
 }
 
@@ -3679,6 +3796,9 @@ fn prove_goal_in_inner(
     // the coherence push — that gap is a property of the repository, named by the code rather than
     // derived from the model, so it is always provable and must never be filtered here.
     unverified.retain(|item| !is_self_evident(item.text()));
+    // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
+    // never what ends the turn, on any arm that produced it.
+    unverified.retain(|item| !depends_on_outside_actor(item.text()));
     // Coherence is a property of the final repository, not of any one criterion, so it is checked
     // once for the whole run — and NOT gated on `criteria`, because a run that rewrote history has
     // a dangling repository whether or not the deriver found anything to check. That gate was the
@@ -4535,6 +4655,16 @@ impl EvidenceBudget {
     #[must_use]
     pub fn rejections(&self) -> u32 {
         self.rejections
+    }
+
+    /// Spend one rejection **without** consulting the checks.
+    ///
+    /// For the acceptance-surface arm: the loop marks that refusal `evidence_refusal` and hands it
+    /// back on this budget, so it has to spend the same count — but it is built by
+    /// [`surface_gaps`], not by [`Self::check`], so before #892 the count stayed at 0 and a run
+    /// refused only there read `rejection=0 of=3` on every round and could never reach the cap.
+    pub fn note_rejection(&mut self) {
+        self.rejections += 1;
     }
 
     /// Refuse the claim if any of the four checks fires **and** budget remains; otherwise `None`.
@@ -7617,6 +7747,89 @@ mod tests {
             1,
             "a real end-state criterion is still refused on a failed citation"
         );
+    }
+
+    // --- #894 cause 2: an event the operator owns is not a done-criterion for this turn --------
+
+    /// The measured refusal, verbatim: the model's own remark became the thing the gate demanded.
+    /// The run had already checked; what was missing was the operator clicking merge, which no
+    /// further `git ls-remote` can change.
+    #[test]
+    fn the_stop_gate_does_not_block_on_an_event_the_operator_owns() {
+        // The cited call is the very check the refusal demanded again: `glab mr view` showing the
+        // MR still open. Real, successful, fresh — and immovable by the run.
+        let calls = vec![
+            ToolCall::new("Bash", false, "title: do the thing\nstate: opened"),
+            // A second, FAILED call: the control below cites it, so the refusal has something to
+            // refuse on and the test cannot pass by the gate simply going quiet.
+            ToolCall::new("Bash", true, "exit status 1"),
+        ];
+        let criteria = vec![
+            citing("MR 135 is merged into main", Some(0)),
+            citing("The user will merge MR 135 when they are ready", None),
+            citing("Wait for the operator to approve the plan", None),
+        ];
+        assert_eq!(
+            prove_goal(&criteria, &calls),
+            Vec::new(),
+            "a user-owned event must not end the turn unverified: {:#?}",
+            prove_goal(&criteria, &calls)
+        );
+        // The positive control beside it: the SAME log and citation, on a criterion only the run
+        // can settle. Without this the test would pass if the gate simply stopped refusing.
+        assert_eq!(
+            prove_goal(&[citing("the tests pass", Some(1))], &calls).len(),
+            1,
+            "an ordinary end-state criterion on the same failed-ish citation is still refused"
+        );
+    }
+
+    /// The predicate is text-only and fail-closed, so the two directions are asserted directly:
+    /// user-owned phrasings in, everything a call can print out.
+    #[test]
+    fn depends_on_outside_actor_recognises_the_operator_shapes_only() {
+        for text in [
+            "MR 135 is merged into main",
+            "The user will merge MR 135 when they are ready",
+            "Wait for the operator to approve the plan",
+            "the change lands on main",
+            "The PR is approved and merged",
+            "waiting for the user to say go",
+            // The issue's own two texts, verbatim: the model's offer, and the state it waits on.
+            "I will watch for MR 135 to merge",
+            "MR 135 is merged into main",
+        ] {
+            assert!(
+                depends_on_outside_actor(text),
+                "should be user-owned: {text:?}"
+            );
+        }
+        for text in [
+            // Measurable — the run can print the output, so the gate must still hold it.
+            "the tests pass",
+            "no failing tests",
+            "hello.html is served on port 8080",
+            "the exit code is 0",
+            "the branch is pushed",
+        ] {
+            assert!(
+                !depends_on_outside_actor(text),
+                "should NOT be user-owned: {text:?}"
+            );
+        }
+    }
+
+    /// `keep_provable` drops a user-owned criterion even when the deriver CITED it — dropping can
+    /// only ever permit an ending, and the cited call is normally the same check the refusal would
+    /// demand again.
+    #[test]
+    fn keep_provable_drops_a_cited_user_owned_criterion() {
+        let kept = keep_provable(vec![
+            citing("MR 135 is merged into main", Some(0)),
+            citing("the tests pass", None),
+        ]);
+        assert_eq!(kept.len(), 1, "only the checkable one survives: {kept:#?}");
+        assert_eq!(kept[0].text, "the tests pass");
     }
 
     /// The positive control the issue names: a spent budget on a genuinely unprovable item still

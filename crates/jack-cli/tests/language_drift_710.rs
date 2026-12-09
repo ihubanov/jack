@@ -76,6 +76,16 @@ fn recording_provider(first: &'static str) -> (String, Arc<Mutex<Vec<Vec<u8>>>>)
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let body = read_request_body(&mut sock);
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. The index comes from the RECORD vec, so an un-routed judge
+                // both steals index 0 and lands in `records` — where the test reads arms by
+                // position. Answer it as JSON, do not record it, take no index.
+                if String::from_utf8_lossy(&body).contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let n = {
                     let mut all = sink.lock().expect("recording mutex");
                     all.push(body);

@@ -709,6 +709,22 @@ pub trait HistoryItem {
     fn tool_use_ids(&self) -> Vec<&str>;
     /// Ids of any `tool_result` blocks in this item (empty for a plain message).
     fn tool_result_ids(&self) -> Vec<&str>;
+
+    /// The **payloads** of any `tool_result` blocks in this item, in block order (#834).
+    ///
+    /// Deliberately not the same thing as [`Self::tool_result_ids`]. A repeat loop re-issues the
+    /// same call, so every round carries a FRESH id while the output — a `cell_status` block, a
+    /// directory listing, a passing test log — is byte-identical. Keying a dedup on the id would
+    /// therefore dedup nothing; the payload is the only honest key, and "same content" must mean
+    /// an equal payload rather than an equal tool name (two `cell_status` calls on different cells
+    /// are different reads and must both survive).
+    ///
+    /// The default is empty, so an adapter that has not taught this is never "equal" to anything
+    /// and keeps the pre-#834 behaviour (nothing is deduped).
+    fn tool_result_payloads(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether this item is a user turn.
     fn is_user_turn(&self) -> bool;
     /// Best-effort readable text of a user turn; empty (`Cow::Borrowed("")`) when the turn carries
@@ -975,6 +991,123 @@ pub fn tool_round_window_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
     starts.get(keep_from).copied()
 }
 
+/// Drop **whole repeated tool rounds** from the tail, returning how many items were removed (#834).
+///
+/// The measured defect: a lane that starts repeating itself re-issues the call it just made, so the
+/// tail fills with rounds whose `tool_use` id is fresh and whose `tool_result` payload is
+/// byte-identical to the round before it (the incident carried one `cell_status` block twice). The
+/// verbatim tail is what a repeat loop costs most, and the second copy of an identical payload buys
+/// a model that is already looping exactly nothing — so removing it is free information and real
+/// context, and the request shrinks even when the fold's other rules would have kept the round.
+///
+/// Rules, each of which only ever removes something:
+///
+/// * **The unit is the round**, not the result: a `tool_result` is never dropped without the
+///   `tool_use` that answers it, so pair safety is preserved by construction. The run of answers
+///   must be contiguous — an answer further down the tail cannot be dropped as one unit, which is
+///   the same refusal [`trim_tail_to_cap`] makes.
+/// * **Only pure tool-result items** are candidates: an item carrying user text is left alone,
+///   because that item can be the live ask (#417 — the queued-prompt seam appends the operator's
+///   words to the newest result).
+/// * **Equality is the payload, never the tool name** (#834): two `cell_status` calls on different
+///   cells are different reads and must both survive. The `HistoryItem` default returns no
+///   payloads, so an adapter that has not taught [`HistoryItem::tool_result_payloads`] dedups
+///   nothing and keeps the pre-#834 request byte for byte.
+/// * **The floor is respected as a set, not as an index**: the newer copy is the one dropped (the
+///   first occurrence stays in tail order), and the surviving twin must be on the same side of the
+///   #333/#339 floor as the copy being dropped — otherwise the protected window could end up
+///   holding no copy at all once the trim has run.
+///
+/// Runs **before** the cap trim, so the rounds it releases are ones the trim no longer has to
+/// evict, and so a request that dedup shrinks still counts as released.
+pub fn dedup_tool_outputs<T: HistoryItem>(tail: &mut Vec<T>) -> usize {
+    // Fewer than three items is one round at most — nothing can be a repeat of nothing.
+    if tail.len() < 3 {
+        return 0;
+    }
+    let floor = live_step_start(&tail[..])
+        .unwrap_or(tail.len())
+        .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
+    // An item's content key: its payloads joined in block order. Empty for anything that is not a
+    // pure tool result, which is also the "not a candidate" test.
+    let key = |item: &T| -> Option<String> {
+        if !item.user_text().trim().is_empty() {
+            return None;
+        }
+        let payloads = item.tool_result_payloads();
+        if payloads.is_empty() {
+            return None;
+        }
+        Some(payloads.join("\u{1f}"))
+    };
+    // The payloads that already have a surviving copy on each side of the floor. Two sets, not
+    // one: a copy may only be dropped when the window it sits in keeps a copy of its own, so the
+    // protected tail can never be left holding nothing. Seeded from the earlier side as the scan
+    // goes, so the first copy on a side is the one that survives.
+    let mut kept_below: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept_from: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Marked ranges, ascending; removed from the back so the indices stay valid.
+    let mut doomed: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < tail.len() {
+        let use_ids = tail[index].tool_use_ids();
+        if use_ids.is_empty() || !tail[index].user_text().trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        // The contiguous run of items answering this call.
+        let mut end = index + 1;
+        while end < tail.len()
+            && tail[end]
+                .tool_result_ids()
+                .iter()
+                .any(|id| use_ids.contains(id))
+        {
+            end += 1;
+        }
+        // Every answer must be present, pure, and a repeat of a copy that survives on this side of
+        // the floor — the earliers of the run are seeded below, before the round is judged.
+        let mut every_answer_is_a_repeat = end > index + 1;
+        for item in &tail[index + 1..end] {
+            let Some(key) = key(item) else {
+                every_answer_is_a_repeat = false;
+                break;
+            };
+            let seen = if index >= floor {
+                &kept_from
+            } else {
+                &kept_below
+            };
+            if !seen.contains(&key) {
+                every_answer_is_a_repeat = false;
+                break;
+            }
+        }
+        // Never empty the tail: the newest user-side input must survive (#333's final-item rule).
+        if every_answer_is_a_repeat && end < tail.len() {
+            doomed.push((index, end));
+            index = end;
+        } else {
+            let seen = if index >= floor {
+                &mut kept_from
+            } else {
+                &mut kept_below
+            };
+            for item in &tail[index + 1..end] {
+                if let Some(key) = key(item) {
+                    seen.insert(key);
+                }
+            }
+            index = end.max(index + 1);
+        }
+    }
+    let removed: usize = doomed.iter().map(|(start, end)| end - start).sum();
+    for (start, end) in doomed.into_iter().rev() {
+        tail.drain(start..end);
+    }
+    removed
+}
+
 /// Split a message list into `{older, tail}` with **tool-pair safety** and **turn retention**,
 /// keeping the last `keep_tail` items verbatim as a starting point.
 ///
@@ -1171,7 +1304,6 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
 /// The token count of the verbatim tail a fold would keep — measured with the caller's ruler, on
 /// the same [`natural_cut`] boundary [`fold_history`] uses. Diagnostic input for the re-fold
 /// witness line; never a trigger by itself.
-#[must_use]
 pub fn tail_token_count<T: HistoryItem + Clone>(
     history: &[T],
     limits: FoldLimits,
@@ -1257,11 +1389,20 @@ pub enum FoldOutcome<T> {
     /// The request is `[prefix, ...tail]` exactly like [`FoldOutcome::Folded`], but this is not a
     /// new fold: the caller must not count it, log it, or judge it — folds stay far rarer than
     /// steps, and the stable prefix keeps the provider's prompt cache hot.
+    ///
+    /// #834: this arm still **bounds its own tail** (`deduped`/`trimmed` below). "Continued" was
+    /// the unbounded path: a repeat loop grows the tail a step at a time while the regrow allowance
+    /// only expires much later, so the duplicates rode every request in between. It reports what it
+    /// released the same way [`FoldOutcome::Folded`] does, so the wiring can log it.
     Continued {
         /// The stable attachment (the cache's own bytes).
         prefix: T,
         /// The recent turns kept verbatim, growing with each step.
         tail: Vec<T>,
+        /// Items dropped as repeated tool-result payloads by [`dedup_tool_outputs`] (#834).
+        deduped: usize,
+        /// Items dropped to the tail's token cap by [`trim_tail_to_cap`] (#834).
+        trimmed: usize,
     },
     /// The history is folded to `[prefix, ...tail]`, where `prefix` is the stable recalled-memory
     /// attachment (reused verbatim between folds).
@@ -1270,6 +1411,8 @@ pub enum FoldOutcome<T> {
         prefix: T,
         /// The recent turns kept verbatim, led by the live ask (#337).
         tail: Vec<T>,
+        /// Items dropped as repeated tool-result payloads by [`dedup_tool_outputs`] (#834).
+        deduped: usize,
     },
 }
 
@@ -1394,26 +1537,43 @@ pub fn fold_history<T: HistoryItem + Clone>(
     let plan = compute_plan(history, limits, cache, thread, &estimate);
     if plan.continued {
         // #434: a continuing fold — the boundary and the prefix are unchanged, the tail has only
-        // grown with the last steps. No re-cut, no cap trim, no recall. This is the arm that makes
-        // folds far rarer than steps: the request is `[prefix, ...tail]` and stays under the fold
-        // budget until the tail outgrows it, then the next request re-cuts.
+        // grown with the last steps. No re-cut and no recall. This is the arm that makes folds far
+        // rarer than steps: the request is `[prefix, ...tail]` and stays under the fold budget until
+        // the tail outgrows it, then the next request re-cuts. (#834 added the tail's own bounds to
+        // this arm — see below; what still does not happen here is the re-cut.)
         let Some(chosen) = cache.stable_prefix(thread).cloned() else {
             return FoldOutcome::Unchanged(history.to_vec());
         };
-        let tail = pin_live_ask(history, history[plan.cut..].to_vec());
+        // #834: a repeat loop grows the tail faster than the regrow allowance expires, and this arm
+        // is precisely the one that returns early rather than re-cutting — so the duplicate rounds
+        // pile up in the request for as long as the loop runs. Dedup here too, and bound what is
+        // left by the same token cap, or "continued" becomes the unbounded path the operator's
+        // 15,899-message session took. Nothing else about the arm changes: no re-cut, no recall, the
+        // anchored boundary and the prefix bytes stay put.
+        let mut tail = history[plan.cut..].to_vec();
+        let deduped = dedup_tool_outputs(&mut tail);
+        let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+        let tail = pin_live_ask(history, tail);
         return FoldOutcome::Continued {
             prefix: chosen,
             tail,
+            deduped,
+            trimmed,
         };
     }
     let (older, mut tail) = split_at_safe(history, plan.cut);
+    // #834: a repeated tool-result payload buys a looping model nothing, and this tail is what a
+    // repeat loop costs most — so the duplicate rounds go before the cap trim has to evict anything
+    // it might have kept. Pair-safe by construction (the unit is the whole round), floored at the
+    // live step and the read window, and a no-op on a tail with no repeats.
+    let deduped = dedup_tool_outputs(&mut tail);
     // #220's hard cap: the count floor alone lets a few large tool results carry most of the
     // window, so the verbatim tail is also bounded by tokens.
     let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
     // #434: with a token-bounded cut `older` is empty whenever the whole history fits the cap, but
     // the trim may still have released rounds — fold whenever *either* removed something. The old
     // `older.is_empty()` test refused exactly the shape the token cut now produces.
-    if older.is_empty() && trimmed == 0 {
+    if older.is_empty() && trimmed == 0 && deduped == 0 {
         return FoldOutcome::Unchanged(history.to_vec());
     }
     let cached = cache.stable_prefix(thread).cloned();
@@ -1462,6 +1622,7 @@ pub fn fold_history<T: HistoryItem + Clone>(
     FoldOutcome::Folded {
         prefix: chosen,
         tail,
+        deduped,
     }
 }
 
@@ -1487,6 +1648,24 @@ impl HistoryItem for jack_provider::Message {
                 jack_provider::ContentBlock::ToolResult { tool_use_id, .. } => {
                     Some(tool_use_id.as_str())
                 }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #834: the result **payloads**, so a repeat loop can be deduped.
+    ///
+    /// The serialised `content` value is the key, not the tool name and not the id: a looping lane
+    /// re-issues the same call with a fresh id, so ids never match and only the bytes do. The
+    /// `is_error` flag rides the key too — the same text as a passing run and as a failing one is
+    /// two different facts about the file, so they must both survive.
+    fn tool_result_payloads(&self) -> Vec<String> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some(format!("{}|{is_error}", content)),
                 _ => None,
             })
             .collect()
@@ -1945,7 +2124,12 @@ mod tests {
         MetaUserText(&'static str),
         AssistantText(&'static str),
         ToolUse(&'static str),
-        ToolResult(&'static str),
+        /// `(id, payload)`. The shorthand `TItem::ToolResult("r0", "r0")` keeps the two equal, but
+        /// they are separate fields because the shapes #834 must not reintroduce are exactly the
+        /// ones where they disagree: a repeat carries a **fresh id with the same payload** (which
+        /// must dedup), and a re-read carries the **same id with a changed payload** (which must
+        /// survive, or the dedup hides a real result from the model).
+        ToolResult(&'static str, &'static str),
     }
 
     impl HistoryItem for TItem {
@@ -1957,14 +2141,23 @@ mod tests {
         }
         fn tool_result_ids(&self) -> Vec<&str> {
             match self {
-                TItem::ToolResult(id) => vec![*id],
+                TItem::ToolResult(id, _) => vec![*id],
+                _ => vec![],
+            }
+        }
+        /// The payload field, NOT the id. Keying on the id would pass the repeat case only
+        /// because the shorthand makes the two equal — which is why the case below that gives one
+        /// call two different outputs is the one that can tell the two keys apart.
+        fn tool_result_payloads(&self) -> Vec<String> {
+            match self {
+                TItem::ToolResult(_, payload) => vec![(*payload).to_string()],
                 _ => vec![],
             }
         }
         fn is_user_turn(&self) -> bool {
             matches!(
                 self,
-                TItem::UserText(_) | TItem::MetaUserText(_) | TItem::ToolResult(_)
+                TItem::UserText(_) | TItem::MetaUserText(_) | TItem::ToolResult(_, _)
             )
         }
         fn user_text(&self) -> Cow<'_, str> {
@@ -1980,6 +2173,115 @@ mod tests {
 
     fn main_thread() -> ThreadKey {
         ThreadKey::main("sess-1")
+    }
+    /// #834: a repeated tool round is dropped whole; the `tool_use` goes with its `tool_result`,
+    /// so the pair stays safe and the request shrinks. The FIRST copy survives (tail order), and
+    /// the live step after the repeats is untouched.
+    #[test]
+    fn a_repeated_tool_round_is_deduped_whole() {
+        let mut tail = vec![
+            TItem::UserText("read it again and again"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+            TItem::UserText("now report"),
+            // The live step must survive even though it repeats nothing.
+            TItem::AssistantText("reporting"),
+        ];
+        let removed = dedup_tool_outputs(&mut tail);
+        assert_eq!(removed, 4, "two whole repeated rounds go, both items each");
+        assert_eq!(
+            tail,
+            vec![
+                TItem::UserText("read it again and again"),
+                TItem::ToolUse("r0"),
+                TItem::ToolResult("r0", "r0"),
+                TItem::UserText("now report"),
+                TItem::AssistantText("reporting"),
+            ],
+            "the first copy is the one kept"
+        );
+    }
+
+    /// **A changed result is not a repeat.** The same call re-issued and answered differently —
+    /// the file was edited between the two reads, a re-run now fails, a build broke — is new
+    /// INFORMATION, and dropping the later one leaves the model holding the stale version. The
+    /// dedup must key on the payload, never on the call (tool name or id).
+    ///
+    /// This is the case the old fixture could not express: it carried an id only, so the id WAS
+    /// the payload and keying on the id passed by accident. Both ids match and both payloads
+    /// differ here, so an id-keyed dedup drops round 2 and reds on the count.
+    #[test]
+    fn a_changed_result_under_the_same_call_is_kept() {
+        let mut tail = vec![
+            TItem::UserText("edit the file and re-run the tests"),
+            // Round 1 and round 2 are the SAME call (`r0`), with different output.
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "3 passed; 1 failed"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "4 passed; 0 failed"),
+            TItem::UserText("now report"),
+            TItem::AssistantText("reporting"),
+        ];
+        assert_eq!(
+            dedup_tool_outputs(&mut tail),
+            0,
+            "both answers differ, so nothing is a repeat and nothing goes"
+        );
+        assert!(
+            tail.contains(&TItem::ToolResult("r0", "3 passed; 1 failed")),
+            "the earlier output survives"
+        );
+        assert!(
+            tail.contains(&TItem::ToolResult("r0", "4 passed; 0 failed")),
+            "and the changed later one survives — the model needs the newer answer"
+        );
+    }
+
+    /// The complement, so the pair pins the whole rule: the SAME call repeated with a byte-equal
+    /// payload is a repeat even though its id is fresh. Ids never match in the real loop, so
+    /// keying on the id would dedup nothing at all.
+    #[test]
+    fn a_repeat_with_a_fresh_call_id_is_still_deduped() {
+        let mut tail = vec![
+            TItem::UserText("read it again"),
+            TItem::ToolUse("call-1"),
+            TItem::ToolResult("call-1", "the same bytes"),
+            // A fresh `tool_use` id, exactly as a re-issued call gets from the provider.
+            TItem::ToolUse("call-2"),
+            TItem::ToolResult("call-2", "the same bytes"),
+            TItem::UserText("now report"),
+            TItem::AssistantText("reporting"),
+        ];
+        assert_eq!(
+            dedup_tool_outputs(&mut tail),
+            2,
+            "the repeated round goes whole"
+        );
+        assert!(
+            tail.contains(&TItem::ToolResult("call-1", "the same bytes")),
+            "the first copy is the one kept"
+        );
+        assert!(
+            !tail.contains(&TItem::ToolResult("call-2", "the same bytes")),
+            "the duplicate is gone"
+        );
+    }
+
+    /// An ordinary turn — every round a different read — is left byte-identical.
+    #[test]
+    fn distinct_rounds_are_untouched() {
+        let mut tail = vec![TItem::UserText("read the three files")];
+        for id in ["r0", "r1", "r2"] {
+            tail.push(TItem::ToolUse(id));
+            tail.push(TItem::ToolResult(id, id));
+        }
+        let before = tail.clone();
+        assert_eq!(dedup_tool_outputs(&mut tail), 0);
+        assert_eq!(tail, before, "no repeat means no change");
     }
 
     /// 200 unique `'static` tool ids for the long-loop fixtures (`HistoryItem` borrows `&'static
@@ -2000,11 +2302,11 @@ mod tests {
         let mut history = vec![TItem::UserText("read every report and write one summary")];
         for &id in ids.iter().take(40) {
             history.push(TItem::ToolUse(id));
-            history.push(TItem::ToolResult(id));
+            history.push(TItem::ToolResult(id, id));
         }
         history.push(TItem::UserText("write the summary now"));
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 1_000,
+            TItem::ToolResult(_, _) => 1_000,
             _ => 1,
         };
         let limits = FoldLimits {
@@ -2043,7 +2345,7 @@ mod tests {
             tail_token_cap: 8_000,
         };
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 1_000,
+            TItem::ToolResult(_, _) => 1_000,
             _ => 1,
         };
         let mut cache: FoldCache<TItem> = FoldCache::new();
@@ -2051,7 +2353,7 @@ mod tests {
         let (mut folded, mut continued, mut unchanged) = (0, 0, 0);
         for &id in ids.iter().take(30) {
             history.push(TItem::ToolUse(id));
-            history.push(TItem::ToolResult(id));
+            history.push(TItem::ToolResult(id, id));
             let tokens = history.iter().map(&estimate).sum::<usize>();
             match fold_history(
                 &main_thread(),
@@ -2138,7 +2440,7 @@ mod tests {
         let mut tool_history = vec![TItem::UserText("u1")];
         for id in ["t0", "t1", "t2", "t3", "t4", "t5", "t6"] {
             tool_history.push(TItem::ToolUse(id));
-            tool_history.push(TItem::ToolResult(id));
+            tool_history.push(TItem::ToolResult(id, id));
         }
         tool_history.push(TItem::UserText("the ask"));
         let tool_limits = FoldLimits {
@@ -2179,12 +2481,12 @@ mod tests {
         ];
         for id in READS {
             history.push(TItem::ToolUse(id));
-            history.push(TItem::ToolResult(id));
+            history.push(TItem::ToolResult(id, id));
         }
         // Each read costs 5,000 tokens: one alone is over half the cap, and two are over it —
         // exactly the field shape (a 20k-char file read against an 8k-token cap).
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 5_000,
+            TItem::ToolResult(_, _) => 5_000,
             _ => 1,
         };
         let limits = FoldLimits {
@@ -2238,10 +2540,10 @@ mod tests {
             &mut cache,
         ) {
             FoldOutcome::Folded { tail, .. } => {
-                assert!(tail.contains(&TItem::ToolResult("r5")));
+                assert!(tail.contains(&TItem::ToolResult("r5", "r5")));
                 assert_eq!(
                     tail.last(),
-                    Some(&TItem::ToolResult("r6")),
+                    Some(&TItem::ToolResult("r6", "r6")),
                     "fold_history must keep the round in flight"
                 );
             }
@@ -2258,12 +2560,12 @@ mod tests {
         let history = [
             TItem::UserText("read two reports, then write"),
             TItem::ToolUse("f1"),
-            TItem::ToolResult("f1"),
+            TItem::ToolResult("f1", "f1"),
             TItem::ToolUse("f2"),
-            TItem::ToolResult("f2"),
+            TItem::ToolResult("f2", "f2"),
         ];
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 5_000,
+            TItem::ToolResult(_, _) => 5_000,
             _ => 1,
         };
         let limits = FoldLimits {
@@ -2277,8 +2579,8 @@ mod tests {
             1,
             "the leading ask may fold; both reads are the working set and neither may be evicted"
         );
-        assert!(tail.contains(&TItem::ToolResult("f1")));
-        assert!(tail.contains(&TItem::ToolResult("f2")));
+        assert!(tail.contains(&TItem::ToolResult("f1", "f1")));
+        assert!(tail.contains(&TItem::ToolResult("f2", "f2")));
     }
 
     /// #385: the in-turn limits scale with the model's **context window** — the verbatim tail is
@@ -2339,14 +2641,14 @@ mod tests {
         ));
         for id in READS {
             history.push(TItem::ToolUse(id));
-            history.push(TItem::ToolResult(id));
+            history.push(TItem::ToolResult(id, id));
         }
         // 2,500 tokens per read: the eight-round turn is ~20k, the working set the live turn held.
         // The twenty settled rounds before it carry 25k each under the same ruler, so the
         // transcript genuinely stands past the budget once the fold measures it — #434 sizes the
         // cut by tokens, and a history that fits the cap in full is kept whole by design.
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 2_500,
+            TItem::ToolResult(_, _) => 2_500,
             TItem::AssistantText("settled work") => 25_000,
             _ => 1,
         };
@@ -2372,7 +2674,7 @@ mod tests {
             FoldOutcome::Folded { tail, .. } => {
                 for id in READS {
                     assert!(
-                        tail.contains(&TItem::ToolResult(id)),
+                        tail.contains(&TItem::ToolResult(id, id)),
                         "read {id} must reach the model verbatim"
                     );
                 }
@@ -2407,7 +2709,7 @@ mod tests {
         ];
         let limits = FoldLimits::for_window(80_000); // budget 40k, tail cap 20k
         let estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 4_000,
+            TItem::ToolResult(_, _) => 4_000,
             _ => 100,
         };
         let thread = main_thread();
@@ -2419,7 +2721,7 @@ mod tests {
             transcript.push(TItem::UserText("keep going"));
             transcript.push(TItem::AssistantText("working"));
             transcript.push(TItem::ToolUse(id));
-            transcript.push(TItem::ToolResult(id));
+            transcript.push(TItem::ToolResult(id, id));
             let tokens: usize = transcript.iter().map(estimate).sum();
             let (request_tokens, folded) = match fold_history(
                 &thread,
@@ -2430,13 +2732,13 @@ mod tests {
                 Some(TItem::AssistantText("attachment")),
                 &mut cache,
             ) {
-                FoldOutcome::Folded { prefix, tail } => (
+                FoldOutcome::Folded { prefix, tail, .. } => (
                     estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
                     true,
                 ),
                 // A continuing fold (#434) is the same `[prefix, ...tail]` request but is not a
                 // new fold: it must not count toward `first_folded`.
-                FoldOutcome::Continued { prefix, tail } => (
+                FoldOutcome::Continued { prefix, tail, .. } => (
                     estimate(&prefix) + tail.iter().map(estimate).sum::<usize>(),
                     false,
                 ),
@@ -2494,7 +2796,7 @@ mod tests {
         ];
         for id in READS {
             history.push(TItem::ToolUse(id));
-            history.push(TItem::ToolResult(id));
+            history.push(TItem::ToolResult(id, id));
         }
         // Precondition, unchanged by #337: the cut lands on a round boundary and the opened turn
         // moves into `older`. A fix that moved this floor would starve the fold.
@@ -2503,9 +2805,9 @@ mod tests {
             tail.as_slice(),
             &[
                 TItem::ToolUse("r10"),
-                TItem::ToolResult("r10"),
+                TItem::ToolResult("r10", "r10"),
                 TItem::ToolUse("r11"),
-                TItem::ToolResult("r11"),
+                TItem::ToolResult("r11", "r11"),
             ],
             "the cut lands on a round boundary; the pair in flight is whole"
         );
@@ -2539,7 +2841,7 @@ mod tests {
                 );
                 assert_eq!(
                     tail.last(),
-                    Some(&TItem::ToolResult("r11")),
+                    Some(&TItem::ToolResult("r11", "r11")),
                     "the round in flight still closes the tail"
                 );
             }
@@ -2585,7 +2887,7 @@ mod tests {
         let h = [
             TItem::UserText("the ask"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
             TItem::MetaUserText("a folded report"),
         ];
         assert_eq!(live_step_start(&h), Some(1));
@@ -2594,7 +2896,7 @@ mod tests {
             Some(0),
             "the live ask is named by its own predicate, not by the in-flight floor"
         );
-        let only_tool_traffic = [TItem::ToolUse("t1"), TItem::ToolResult("t1")];
+        let only_tool_traffic = [TItem::ToolUse("t1"), TItem::ToolResult("t1", "t1")];
         assert_eq!(live_step_start(&only_tool_traffic), Some(0));
         assert_eq!(live_ask_index(&only_tool_traffic), None);
         let no_request_yet = [TItem::UserText("a"), TItem::UserText("b")];
@@ -2607,10 +2909,10 @@ mod tests {
         let h = [
             TItem::UserText("the intent"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
         ];
         assert_eq!(last_user_text(&h), "the intent");
-        let no_text = [TItem::AssistantText("x"), TItem::ToolResult("t1")];
+        let no_text = [TItem::AssistantText("x"), TItem::ToolResult("t1", "t1")];
         assert_eq!(last_user_text(&no_text), "");
         let multiple = [TItem::UserText("old"), TItem::UserText("new")];
         assert_eq!(last_user_text(&multiple), "new", "the most recent wins");
@@ -2621,10 +2923,10 @@ mod tests {
         let h = [
             TItem::AssistantText("a0"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
             TItem::AssistantText("a3"),
             TItem::ToolUse("t2"),
-            TItem::ToolResult("t2"),
+            TItem::ToolResult("t2", "t2"),
         ];
         // The naive count cut (keep 4) lands at index 2: the tail would start on the `t1` result,
         // orphaned from its `t1` use in `older`.
@@ -2670,7 +2972,7 @@ mod tests {
         let h1 = [
             TItem::UserText("hello"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
         ];
         assert_eq!(resolve_cue(&h1, &thread, &mut cache), "hello");
         assert_eq!(
@@ -2682,7 +2984,7 @@ mod tests {
         let h2 = [
             TItem::AssistantText("attachment-prefix"),
             TItem::ToolUse("t9"),
-            TItem::ToolResult("t9"),
+            TItem::ToolResult("t9", "t9"),
         ];
         assert_eq!(last_user_text(&h2), "");
         assert_eq!(
@@ -2704,7 +3006,7 @@ mod tests {
         let h = [
             TItem::UserText("the live ask"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
         ];
         assert_eq!(resolve_cue(&h, &thread, &mut cache), "the live ask");
         assert_eq!(
@@ -2732,10 +3034,10 @@ mod tests {
             TItem::UserText("build the thing"),
             TItem::AssistantText("ok"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
             TItem::AssistantText("more"),
             TItem::ToolUse("t2"),
-            TItem::ToolResult("t2"),
+            TItem::ToolResult("t2", "t2"),
         ];
         let prefix1 = TItem::AssistantText("attachment-1");
         let out1 = fold_history(
@@ -2748,7 +3050,7 @@ mod tests {
             &mut cache,
         );
         let (folded_prefix, _folded_tail) = match out1 {
-            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail),
             other => panic!("first fold should fold, got {other:?}"),
         };
         assert_eq!(folded_prefix, prefix1);
@@ -2760,7 +3062,7 @@ mod tests {
         // arm is reachable only from this restore shape, never as the path that answers a turn.
         let mut h2 = vec![folded_prefix.clone()];
         h2.push(TItem::ToolUse("t9"));
-        h2.push(TItem::ToolResult("t9"));
+        h2.push(TItem::ToolResult("t9", "t9"));
         assert_eq!(
             last_user_text(&h2),
             "",
@@ -2810,10 +3112,10 @@ mod tests {
             TItem::UserText("build the thing"),
             TItem::AssistantText("ok"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
             TItem::AssistantText("more"),
             TItem::ToolUse("t2"),
-            TItem::ToolResult("t2"),
+            TItem::ToolResult("t2", "t2"),
         ];
         let cached = TItem::AssistantText("ATTACHMENT-CACHED");
         let out1 = fold_history(
@@ -2826,7 +3128,7 @@ mod tests {
             &mut cache,
         );
         let (emitted1, tail) = match out1 {
-            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail),
             other => panic!("first fold should fold, got {other:?}"),
         };
         assert_eq!(emitted1, cached);
@@ -2836,7 +3138,7 @@ mod tests {
         let mut h2 = vec![emitted1.clone()];
         h2.extend(tail.iter().cloned());
         h2.push(TItem::ToolUse("t9"));
-        h2.push(TItem::ToolResult("t9"));
+        h2.push(TItem::ToolResult("t9", "t9"));
         let fresh = TItem::AssistantText("ATTACHMENT-FRESH");
         let out2 = fold_history(
             &thread,
@@ -2872,7 +3174,7 @@ mod tests {
             TItem::AssistantText("a"),
             TItem::AssistantText("b"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
             TItem::AssistantText("c"),
             TItem::UserText("the ask"),
         ];
@@ -2890,7 +3192,7 @@ mod tests {
         let mut tail = vec![TItem::UserText("the ask")];
         for id in ["t0", "t1", "t2", "t3", "t4", "t5"] {
             tail.push(TItem::ToolUse(id));
-            tail.push(TItem::ToolResult(id));
+            tail.push(TItem::ToolResult(id, id));
         }
         tail.push(TItem::UserText("a later ask"));
         let trimmed = trim_tail_to_cap(&mut tail, 2, unit_estimate);
@@ -2909,7 +3211,7 @@ mod tests {
         // whole round, more than the overflow does.
         let mut in_flight = vec![
             TItem::ToolUse("t3"),
-            TItem::ToolResult("t3"),
+            TItem::ToolResult("t3", "t3"),
             TItem::UserText("the ask"),
         ];
         assert_eq!(
@@ -2920,7 +3222,7 @@ mod tests {
         assert_eq!(in_flight.len(), 3, "and it is kept intact");
         // The floor wins over the cap: a pair that IS the whole tail is never consumed down to
         // nothing, so the final item always survives even when it is the result.
-        let mut pair = vec![TItem::ToolUse("t2"), TItem::ToolResult("t2")];
+        let mut pair = vec![TItem::ToolUse("t2"), TItem::ToolResult("t2", "t2")];
         assert_eq!(
             trim_tail_to_cap(&mut pair, 1, unit_estimate),
             0,
@@ -2935,10 +3237,10 @@ mod tests {
             TItem::UserText("the two-line ask"),
             TItem::AssistantText("working"),
             TItem::ToolUse("big"),
-            TItem::ToolResult("big"),
+            TItem::ToolResult("big", "big"),
         ];
         let big_estimate = |m: &TItem| match m {
-            TItem::ToolResult(_) => 40_000,
+            TItem::ToolResult(_, _) => 40_000,
             _ => 1,
         };
         let field_limits = FoldLimits {
@@ -2963,7 +3265,7 @@ mod tests {
                     "the ask survives the cap that keeps the read"
                 );
                 assert!(
-                    tail.contains(&TItem::ToolResult("big")),
+                    tail.contains(&TItem::ToolResult("big", "big")),
                     "the in-flight read stays verbatim"
                 );
             }
@@ -3035,7 +3337,7 @@ mod tests {
             TItem::UserText("hi"),
             TItem::AssistantText("hello"),
             TItem::ToolUse("t1"),
-            TItem::ToolResult("t1"),
+            TItem::ToolResult("t1", "t1"),
         ];
         let out = fold_history(
             &sub,
@@ -3055,8 +3357,9 @@ mod tests {
                 tail: vec![
                     TItem::UserText("hi"),
                     TItem::ToolUse("t1"),
-                    TItem::ToolResult("t1"),
+                    TItem::ToolResult("t1", "t1"),
                 ],
+                deduped: 0,
             }
         );
         // The caches were written — under the SUB key, and nowhere else.

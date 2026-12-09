@@ -32,6 +32,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -167,14 +168,27 @@ fn serve(first: String, planner_reply: String) -> (String, Arc<Mutex<Vec<String>
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        let served = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
+            let served = Arc::clone(&served);
             let first = first.clone();
             let planner_reply = planner_reply.clone();
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. `n == 0` selects the one-shot first turn, so a judge taking
+                // index 0 hands that arm to the judge and the real first call gets the fallback.
+                // Answer it as JSON and take no index.
+                if text.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                let n = served.fetch_add(1, Ordering::SeqCst);
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())

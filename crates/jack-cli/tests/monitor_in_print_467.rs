@@ -153,6 +153,25 @@ fn serve_gateway(script: &'static str, description: &'static str) -> (String, Le
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
+                // #838: the sufficiency judge consults this stub's own base URL. Answer and do NOT
+                // record it: the reply below is chosen by the recorded row's INDEX, so a judge body
+                // counted as row 0 serves `monitor_turn` to the consult and `FIRST_ANSWER` to the
+                // model's first real request — which then carries no tool_use, arms no monitor, and
+                // the whole hold-open contract silently has nothing to hold.
+                //
+                // A judge body is JSON (its payload is `{"checks":…}`); a model turn is SSE, so the
+                // `messages` array is the discriminator. Read from the body, not the request line,
+                // because this suite also consults on the pin judge which posts bare and unprompted.
+                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                    let verdict = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",
+                        verdict.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let index = {
                     let mut rows = log.lock().unwrap();
                     rows.push(body.clone());

@@ -120,6 +120,23 @@ fn serve(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge borrows this arm's own base URL. Answered and NOT counted or
+                // logged — the script is indexed by model call, so a judge that took an index
+                // would serve the next model turn one reply early. Read from the request LINE, so
+                // a prompt merely quoting `/v1/judge` is not mistaken for the judge.
+                let is_judge = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .is_some_and(|path| path.contains("/v1/judge"));
+                if is_judge {
+                    // `{}` is the fail-open "no check answered" reply — the maintenance intent is
+                    // what this test measures, and a judge that answered would change it.
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 let body = text
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())

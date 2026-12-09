@@ -37,6 +37,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -298,6 +299,9 @@ fn read_full_request(sock: &mut TcpStream) -> Vec<u8> {
     buf
 }
 
+/// A judge answer. JSON, not an SSE run.
+const JUDGE_JSON: &str = "{}";
+
 fn respond(sock: &mut TcpStream, body: &str) {
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
@@ -365,8 +369,10 @@ impl Gateway {
         let sink = Arc::clone(&requests);
         let gate = Arc::clone(&allowed);
         std::thread::spawn(move || {
-            for (n, stream) in listener.incoming().enumerate() {
+            let round = Arc::new(AtomicUsize::new(0));
+            for stream in listener.incoming() {
                 let Ok(mut sock) = stream else { break };
+                let round = Arc::clone(&round);
                 let sink = Arc::clone(&sink);
                 let gate = Arc::clone(&gate);
                 std::thread::spawn(move || {
@@ -374,6 +380,15 @@ impl Gateway {
                     if body.is_empty() {
                         return;
                     }
+                    // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                    // arrives here too. It must not take a ROUND: it is not a model request, and
+                    // every later arm reads `requests[n]` by position. Worse, taking a round made
+                    // it wait on the gate for a `release` the test never issues for it.
+                    if String::from_utf8_lossy(&body).contains("/v1/judge") {
+                        respond(&mut sock, JUDGE_JSON);
+                        return;
+                    }
+                    let n = round.fetch_add(1, Ordering::SeqCst);
                     sink.lock().expect("requests mutex").push(body);
                     // Hold this round until the test says the world is ready for it.
                     let (lock, cv) = &*gate;

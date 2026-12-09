@@ -281,6 +281,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-config/src/worktree.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-tasks/src/lib.rs"
         },
         {
@@ -1044,12 +1048,20 @@
           "path": "crates/jack-core/src/verify.rs"
         },
         {
+          "name": "JACK_WAIT_CONVERT",
+          "path": "crates/jack-core/src/poll_nudge.rs"
+        },
+        {
           "name": "JACK_WATCH_MAX",
           "path": "crates/jack-tools/src/watch_output.rs"
         },
         {
           "name": "JACK_WEBSEARCH_HUNCH_PICK",
           "path": "crates/jack-dynmem/src/search_pick.rs"
+        },
+        {
+          "name": "JACK_WORKTREE_ROOT",
+          "path": "crates/jack-config/src/worktree.rs"
         }
       ],
       "layers": {

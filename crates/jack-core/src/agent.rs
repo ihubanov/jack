@@ -402,6 +402,18 @@ pub trait TurnObserver: Send + Sync {
     /// Defaulted to a no-op so existing observers (and `-p`, which does not journal per round)
     /// compile and behave unchanged.
     fn tool_round_complete(&self, _messages: &[Message]) {}
+    /// #878: **drain** hook-supplied `additionalContext` (§8.2) waiting to reach the model.
+    ///
+    /// The loop calls this between rounds and, for every line returned, appends ONE meta
+    /// `hook-context` message AFTER that round's `tool_result`. It is deliberately not returned on
+    /// [`Self::tool_result`]'s own channel: the observed contract is that the tool result stays
+    /// byte-identical and the context arrives as a separate message.
+    ///
+    /// Draining (not peeking) is the contract — a caller must not see the same context twice.
+    /// Defaulted to empty so an observer that carries no hooks compiles and behaves unchanged.
+    fn take_hook_context(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// #277 R2: may the loop release old tool payloads **mid-run**?
     ///
     /// `true` only when this observer has written every completed tool round to durable storage
@@ -576,6 +588,16 @@ pub trait TurnObserver: Send + Sync {
     /// as typed. A renderer echoes it as a user row here, so steering is visible mid-turn instead
     /// of arriving with the follow-up turn. Defaulted to a no-op.
     fn user_message_injected(&self, _text: &str) {}
+
+    /// #891: the same injection, carrying the queued prompt's [`QueuedPrompt::seq`] so a renderer
+    /// can turn the PENDING row it drew at submit time into the user row in place.
+    ///
+    /// Deliberately a second method with a default that forwards to
+    /// [`TurnObserver::user_message_injected`]: every non-pane observer keeps the text-only
+    /// behaviour unchanged, and only the pane implements this one.
+    fn user_message_injected_seq(&self, _seq: u64, text: &str) {
+        self.user_message_injected(text);
+    }
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -1388,6 +1410,13 @@ impl NotificationChannel {
     }
 }
 
+/// #891: the process-wide source of [`QueuedPrompt::seq`]. Monotonic and never reused, so a row
+/// and its delivery agree even when two queued prompts carry identical text.
+fn next_queued_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A user prompt submitted while the agent was **already running** a turn (#252).
 ///
 /// The REPL cannot start a second turn mid-flight, so it deposits the prompt here instead of
@@ -1409,6 +1438,14 @@ pub struct QueuedPrompt {
     /// `InputEvent::Submit` carries only `text`), which is why the dedupe must fall back to the
     /// text — a top-priority brief with no id must still surface.
     pub uuid: Option<String>,
+    /// #891: a monotonic tag, unique within the process and stable across a peek.
+    ///
+    /// The pane draws a prompt as a PENDING row the instant it is queued and turns that same row
+    /// solid when the model receives it. Binding the two by TEXT would be wrong twice over: two
+    /// queued messages can carry identical text, and `coalesce_user_prompts` hands the renderer
+    /// the burst as one blended string, so the delivered text is not what was queued. The seq is
+    /// the identity the row and the delivery agree on; it is never shown or persisted.
+    pub seq: u64,
 }
 
 impl QueuedPrompt {
@@ -1418,7 +1455,14 @@ impl QueuedPrompt {
         Self {
             text: text.into(),
             uuid: None,
+            seq: next_queued_seq(),
         }
+    }
+
+    /// #891: the row-binding tag (see [`QueuedPrompt::seq`]).
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// The per-turn dedupe key: the id when present, else the prompt **text** (`peekKey`).
@@ -3151,6 +3195,14 @@ pub struct Agent {
     /// this agent outlives a run, so a latch kept here would nudge once per SESSION. Armed by
     /// [`Self::with_poll_nudge`] or by its own switch (`JACK_POLL_NUDGE`).
     poll_nudge: crate::poll_nudge::PollNudgeSettings,
+    /// #868 slice 2: how this session arms a watcher, so a refused wait can be CONVERTED into one
+    /// instead of handed back. `None` (a test, an embedder with no tool set) keeps every pre-#868
+    /// path byte-identical: a conversion that cannot be armed degrades to the ordinary denial.
+    ///
+    /// Trait-object rather than a concrete registry because `jack-core` has no `jack-tools`
+    /// dependency — the session implements [`crate::poll_nudge::WaitArmer`] over the registry it
+    /// already owns. Armed by [`Self::with_wait_armer`].
+    wait_armer: Option<Arc<dyn crate::poll_nudge::WaitArmer>>,
     /// #611 Stage 2: the persisted graph the split reads its frontier from. `None` keeps every
     /// pre-#611 path byte-identical — a graph is optional because Stage 1's production journal is
     /// still being wired, and a planner over no graph must decide nothing rather than invent a
@@ -3340,6 +3392,17 @@ pub struct Agent {
     /// fold budget, no recall armed, or the block was narrowed away by the preflight), and the
     /// ledger then reports zeros rather than a stale figure.
     last_shape: Mutex<Option<crate::token_ledger::ShapeFacts>>,
+    /// #834: the **next** request is a degenerate retry's, so it is shaped tighter than the session
+    /// is (see [`crate::token_ledger::tightened_limits`]).
+    ///
+    /// A `bool` rather than a parameter threaded down the call chain because the decision is made in
+    /// the step loop (where the reply was judged degenerate) and is consumed by `stream_turn`, which
+    /// already sits behind [`Self::stream_turn_with_retry`]'s argument list — and unlike the
+    /// per-call effort flags, this one must OUTLIVE the call to reach the next request. Cleared when
+    /// the retry's own call returns a reply, so it covers a transient re-ask of that same request
+    /// and then hands the run back to normal limits: `false` on every ordinary step, so the request
+    /// there is byte-identical to the pre-#834 one.
+    retry_tighten: AtomicBool,
     /// #574: the write seam's **watermark** — how many entries of the resident transcript have
     /// already been offered to the dynmem sink. `record_transcript` used to walk the *whole*
     /// history on *every* model call, and for each not-yet-stored turn it called
@@ -3595,6 +3658,7 @@ impl Agent {
             // #764 item 5: OFF unless the operator armed it (`JACK_POLL_NUDGE`). The arm only
             // annotates one call, so the default is the control arm.
             poll_nudge: crate::poll_nudge::PollNudgeSettings::from_env(),
+            wait_armer: None,
             graph_journal: None,
             graph_execute: None,
             graph_claims: None,
@@ -3635,6 +3699,7 @@ impl Agent {
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
+            retry_tighten: AtomicBool::new(false),
             recorded_upto: AtomicUsize::new(0),
             memory_hold: Mutex::new(crate::memory::HoldEscalation::default()),
             brief: Mutex::new(None),
@@ -3877,6 +3942,15 @@ impl Agent {
     #[must_use]
     pub fn with_poll_nudge(mut self, settings: crate::poll_nudge::PollNudgeSettings) -> Self {
         self.poll_nudge = settings;
+        self
+    }
+
+    /// #868 slice 2: give this agent the session's watcher armer, turning a refused wait into an
+    /// armed watcher plus a turn end. Same test rationale as [`Self::with_poll_nudge`]: a test can
+    /// install a recording armer and assert on what was armed without a live registry.
+    #[must_use]
+    pub fn with_wait_armer(mut self, armer: Arc<dyn crate::poll_nudge::WaitArmer>) -> Self {
+        self.wait_armer = Some(armer);
         self
     }
 
@@ -5204,6 +5278,16 @@ impl Agent {
         // once per run, not once per agent lifetime. Disarmed it answers `None` before touching the
         // matcher, so an install that sets nothing is byte-identical.
         let mut poll_nudge = crate::poll_nudge::PollNudge::new(self.poll_nudge);
+        // #868 slice 2: the change key -> watcher id of every wait already converted this RUN, so
+        // a second identical wait reports the watcher it already has instead of arming another.
+        // Per run like the nudge's latch, and for the same reason: this agent outlives a run.
+        let mut armed_waits: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let convert_waits = self.poll_nudge.convert && self.wait_armer.is_some();
+        // The conversion that ends THIS run, set at the call site and consumed at the round
+        // boundary below: the round's `tool_result` must be in the transcript first, or the
+        // `tool_use` is left unpaired.
+        let mut converted_end: Option<TurnOutcome> = None;
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -5397,6 +5481,14 @@ impl Agent {
         // the same treatment the transport ladder gives one: a bounded number of tries AND a real
         // wait between them, so a recovering gateway is reachable without a tight retry loop.
         let mut empty_retries = 0u32;
+        // #892: how many of those empty replies answered a STOP-GATE REFUSAL. The retry latch above
+        // is bounded per RUN and is spent by the first three empties; after that the gate refuses,
+        // the model answers nothing, and `continue` comes straight back — 80 rounds for 16 minutes
+        // in the report. The refusal budget cannot absorb it: the evidence arm draws on its own
+        // cap and never touches `refusals`, so `refusals >= budget` stayed false and the #804 end
+        // arm below never fired. This is that arm's other half, counted separately so a model that
+        // simply returns nothing ends the run under a small budget of its own.
+        let mut empty_refusals = 0u32;
         // #398: a reply that spelled a tool call as markup in the text channel is dropped after
         // the fragment is stripped (never stored as text). One retry per run; if the model keeps
         // emitting markup, the cleaned turn is kept so the run still ends.
@@ -6406,18 +6498,42 @@ impl Agent {
                 // them on the task ledger, so the ending reports them as "could not verify" rather
                 // than losing the fact that they were demanded and never proved.
                 let budget = self.config.verify.max_refusals.max(1);
-                // #813: `empty_retries >= MAX` (all tries spent) rather than a "was retried" flag.
-                // The steer branch still wins: it is the one arm that ends the run on purpose.
-                if empty_retries >= EMPTY_REPLY_RETRY_MAX
-                    && refusals >= budget
-                    && is_verify_steer(&messages)
+                // **#892**: an empty reply to a refusal spends a round of the empty-reply budget.
+                // Counted here rather than at the refusal site because the fact is the MODEL's
+                // silence, and only this arm sees it. #804's reasons for gating on a spent budget
+                // still hold: nothing ends on the first empty to a refusal.
+                let steer = is_verify_steer(&messages);
+                // #892: every empty turn under an armed gate counts, not only the ones that answer
+                // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
+                // it — so counting only steers would let the run exceed the bound by exactly the
+                // turn that earns the refusal.
+                if steer || self.config.verify.gate {
+                    empty_refusals += 1;
+                }
+                // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
+                // model calls the issue asks for: the claim turn, then `budget` silent ones. The
+                // last of those is always a steer, because the gate refuses the empty before it, so
+                // gating on `steer` cannot end the run on a turn the gate has not judged. #804's
+                // condition below is kept as its own arm (a steer whose refusal budget is spent
+                // ends at once), so nothing that ended before ends later.
+                let silence_spent = steer && empty_refusals >= budget;
+                if silence_spent
+                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget)
                 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
-                         action=end-verify-steer refusals={refusals} of={budget}",
+                         action=end-verify-steer refusals={refusals} of={budget} \
+                         empty_refusals={empty_refusals}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
+                    // #892: the operator has to SEE why the turn stopped, not just the trace.
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the model returned nothing {empty_refusals} time(s) after the gate \
+                             refused; stopping"
+                        ));
+                    }
                     let spent = {
                         let ledger = self.verify_ledger.lock_ok();
                         ledger
@@ -6468,7 +6584,18 @@ impl Agent {
                         usage,
                     });
                 }
-                if empty_retries < EMPTY_REPLY_RETRY_MAX {
+                // #892: a STEERED empty turn takes no retry here. The steer is already the
+                // continuation, so re-sending the generic `[empty-reply]` nudge spends a second
+                // call for the same silence and the loop then costs latch + budget instead of
+                // budget + 1. Returning to the gate instead lets the gate re-refuse (or, at its own
+                // cap, let the turn through), which is one call per round.
+                // #892: under an armed gate the turn goes BACK TO THE GATE rather than taking the
+                // generic retry. Without this the latch spends its three calls before the gate ever
+                // sees an empty turn, so the loop cost budget + latch calls instead of budget + 1.
+                // The steer is the better nudge here for the reason #804 gives: it names what is
+                // unproved, where `[empty-reply]` only re-sends the instruction that was just not
+                // answered. An unarmed gate keeps the latch exactly as it was.
+                if !steer && !self.config.verify.gate && empty_retries < EMPTY_REPLY_RETRY_MAX {
                     // #725: counted where the retry is decided, so the number and the retry cannot
                     // disagree about whether one was spent.
                     self.empty_stream.note_retry();
@@ -6527,14 +6654,26 @@ impl Agent {
                 }
                 // #725: the retry was empty too, so this turn is STRANDED — counted beside the
                 // `action=end` line so the number and the ending are written at one decision point.
-                self.empty_stream.note_stranded();
-                jack_provider::debug::log(&format!(
-                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} \
-                     action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX}",
-                    last_turn.stop_word(),
-                    last_turn.thinking_chars,
-                    last_turn.empty_cause(),
-                ));
+                // #892: only on an UNSTEERED turn. A steered empty turn that is not yet at the end
+                // of the budget goes back to the gate rather than ending here, so it is logged as
+                // `continue` and is not counted as stranded.
+                if steer || self.config.verify.gate {
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=continue \
+                         empty_refusals={empty_refusals} of={budget}",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                } else {
+                    self.empty_stream.note_stranded();
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} \
+                         action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX}",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.empty_cause(),
+                    ));
+                }
             }
 
             // §4.4 (#543): a completed reply that is unusable as an answer is DISCARDED and the model
@@ -6642,13 +6781,33 @@ impl Agent {
                 previous.discarded = true;
                 // D6: the discarded reply is logged with its class and a bounded preview, so it
                 // can be post-mortemed. It is logged, never shown and never stored.
-                jack_provider::debug::log(&format!(
-                    "degenerate-reply round={turns} class={} blocks={} preview={:?} action={}",
-                    class.log_tag(),
-                    turn.blocks.len(),
-                    crate::degenerate::preview(&turn.blocks, 160),
-                    if degenerate_retried { "end" } else { "retry" },
-                ));
+                //
+                // #834: and logged against the request that PRODUCED it — its size, whether it was
+                // fold-shaped, which arm it took and what that arm released, plus the tail. The
+                // incident this fixes left only a class and a preview, so nobody could tell a
+                // window problem ("the request was 300k and unfolded") from a sampling one. The
+                // record is stamped by the request builder and is `default` if the call never got
+                // that far, so every field reads as a stated zero rather than as absent.
+                {
+                    let shape = self.last_shape.lock_ok().clone().unwrap_or_default();
+                    jack_provider::debug::log(&format!(
+                        "degenerate-reply round={turns} class={} blocks={} preview={:?} \
+                         action={} request_tokens={} request_blocks={} folded={} arm={} \
+                         deduped={} trimmed={} tail_items={} tail={:?}",
+                        class.log_tag(),
+                        turn.blocks.len(),
+                        crate::degenerate::preview(&turn.blocks, 160),
+                        if degenerate_retried { "end" } else { "retry" },
+                        shape.request_tokens,
+                        shape.request_blocks,
+                        shape.folded,
+                        shape.fold_outcome,
+                        shape.fold_deduped,
+                        shape.fold_trimmed,
+                        shape.tail_items,
+                        shape.tail_preview,
+                    ));
+                }
                 if degenerate_retried {
                     // The one retry was degenerate too: stop with a visible cause rather than
                     // spend a third call or present an empty success (D4). The reply still does
@@ -6673,9 +6832,16 @@ impl Agent {
                     });
                 }
                 degenerate_retried = true;
+                // #834 the operator's ruling: a Jack session must NEVER need a manual compact or a
+                // fresh session, and re-asking the request that just looped is the surest way to
+                // get the same reply twice. So the retry CHANGES ITS INPUT — the fold tightens
+                // (read in `shape_request_inner`) and the sampling lifts off the loop. Both are
+                // needed: the fold alone can leave a short tail unchanged, and temperature alone
+                // re-rolls the same context. Neither is surfaced to the operator; it stays "retry".
+                self.retry_tighten.store(true, Ordering::Relaxed);
                 if let Some(obs) = observer {
                     obs.notice(&format!(
-                        "{} — discarding the reply and retrying once",
+                        "{} — discarding the reply, tightening the context and retrying once",
                         class.plain_english()
                     ));
                 }
@@ -7282,6 +7448,80 @@ impl Agent {
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
                     let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    // #868 slice 2: the refusal becomes a CONVERSION. Above, the floor refused a
+                    // wait that would have held the turn for minutes or hours; here it is armed as
+                    // a watcher and this run is ended, so the wait costs no context and the wake
+                    // arrives on its own. The denial text still rides the result, so the model reads
+                    // WHY as well as what replaced it.
+                    //
+                    // Keyed by the CHANGE KEY and never by the call: a run that waits the same way
+                    // twice reports the watcher it already has. `converted_end` is consumed at the
+                    // round boundary below — the round's `tool_result` must reach the transcript
+                    // first, or the `tool_use` is left unpaired (#306 S2).
+                    if convert_waits && refused_here && name == "Bash" {
+                        if let Some(command) = input.get("command").and_then(Value::as_str) {
+                            if let Some(conversion) =
+                                crate::poll_nudge::WaitConversion::for_command(command)
+                            {
+                                // The key in a local and the lookup CLONED: an
+                                // `Option<&String>` would keep `armed_waits` borrowed, and the
+                                // `None` arm inserts into it.
+                                let key = conversion.key();
+                                let note = match armed_waits.get(&key).cloned() {
+                                    Some(id) => format!(
+                                        "wait-convert: `{}` is already being watched as `{id}` in \
+                                         this run — the same wait, so no second watcher was armed.",
+                                        conversion.what
+                                    ),
+                                    None => match self.wait_armer.as_ref() {
+                                        Some(armer) => match armer.arm(&conversion) {
+                                            Ok(id) => {
+                                                armed_waits.insert(key, id.clone());
+                                                let note = format!(
+                                                    "wait-convert: this wait did not need the turn. \
+                                                     It is now watched as `{id}` (on `{}`), the turn \
+                                                     ended, and the session is woken with the result \
+                                                     only when it finishes or fails.",
+                                                    conversion.what
+                                                );
+                                                // PUSHED, not replaced: one round can speak
+                                                // two different waits, and the outcome must
+                                                // name every watcher this run armed.
+                                                match converted_end.as_mut() {
+                                                    Some(TurnOutcome::Waiting { runs }) => {
+                                                        runs.push(id)
+                                                    }
+                                                    _ => {
+                                                        converted_end = Some(TurnOutcome::Waiting {
+                                                            runs: vec![id],
+                                                        })
+                                                    }
+                                                }
+                                                note
+                                            }
+                                            // A watcher that could not be armed is the old
+                                            // behaviour, and says so: the model must not be
+                                            // waiting for a wake that will never come.
+                                            Err(err) => format!(
+                                                "wait-convert: could not arm a watcher ({err}), so \
+                                                 this wait still belonged to the turn."
+                                            ),
+                                        },
+                                        None => String::new(),
+                                    },
+                                };
+                                if !note.is_empty() {
+                                    crate::repeat_nudge::append_note(&mut content, &note);
+                                    jack_provider::debug::log(&format!(
+                                        "wait-convert: agent={} tool={name} what={} armed={}",
+                                        self.config.agent_id.as_deref().unwrap_or("main"),
+                                        conversion.what,
+                                        converted_end.is_some(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     // #680 W1: the repeat nudge. A call whose identity (name + canonical input)
                     // already ran this turn, with no real change since, is ANNOTATED — never
                     // blocked — with what that earlier run answered. `stall_effect` is the loop's
@@ -7404,6 +7644,16 @@ impl Agent {
                 // already saw.
                 if let Some(obs) = observer {
                     obs.tool_round_complete(&messages);
+                    // #878: hook-supplied `additionalContext` (§8.2) arrives as its OWN message,
+                    // never appended to the `tool_result` above — the observed reference left the
+                    // result byte-identical and the model saw a separate hook-context message.
+                    for text in obs.take_hook_context() {
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text { text }],
+                            is_meta: true,
+                        });
+                    }
                     // #277 R2: this round is on disk, so the payloads of rounds the fold keeps
                     // only on the wire no longer need to be retained in memory for the rest of a
                     // long turn. Same byte budget and same oldest-first pass as the run-entry
@@ -7489,6 +7739,33 @@ impl Agent {
                 // spend its entire budget: #680's cell shows 92% of `Bash` calls following a
                 // SUCCESSFUL predecessor, which is not error recovery — it is working, repeatedly,
                 // and changing nothing.
+                // #868 slice 2: the converted wait ends the run HERE, at the round boundary and
+                // for exactly the reason the stall arm below does — the round's `tool_result` is
+                // already in the transcript, so every `tool_use` stays paired. Awaited before the
+                // stall arm because a run whose only act was a converted wait is a wait, not a
+                // stall: the ruler would count the refusal as a round that changed nothing.
+                if let Some(outcome) = converted_end.take() {
+                    if let Some(obs) = observer {
+                        obs.notice(
+                            "wait-convert: the turn ended — a watcher will wake the session with \
+                             the result",
+                        );
+                    }
+                    jack_provider::debug::log(&format!(
+                        "wait-convert: ended agent={} turns={turns}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                    ));
+                    return Ok(RunResult {
+                        messages,
+                        outcome,
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
                 if stall_arm == crate::stall_terminate::StallArm::Terminating {
                     let rounds = stall_ruler.consecutive_no_progress();
                     // Deliberately NO message is pushed to the model. The run ends here, so a
@@ -9153,12 +9430,22 @@ impl Agent {
             .request_seq
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        // #834: a degenerate retry also lifts the sampling OFF the loop, because an identical
+        // request at the session's own temperature is the shape that already looped twice. A
+        // degenerate value is stated as a one-off override — never written into the session's
+        // settings — so nothing else about the run moves. `temperature_tenths` is the wire's own
+        // field and both adapters honour it, so this changes the body rather than the intent.
+        //
+        // Both halves of the retry's change live here and in `shape_request_inner`: the fold
+        // tightens what the model reads, this perturbs how it samples. The operator sees neither.
+        let retry_tighten = self.retry_tighten.load(Ordering::Relaxed);
         let options = CallOptions {
             thinking: think_mode,
+            temperature_tenths: retry_tighten
+                .then_some(crate::token_ledger::RETRY_TEMPERATURE_TENTHS),
             effort,
             suppress_effort,
             request_id: Some(request_id),
-            ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
             self.provider.stream_attempt_with(request, attempt, options)
@@ -9170,6 +9457,14 @@ impl Agent {
         let ttfb_ms = api_started.elapsed().as_millis() as u64;
         let outcome = drive(stream, observer).await;
         let api_ms = api_started.elapsed().as_millis() as u64;
+        // #834: the retry is spent once it ANSWERS. Cleared after the outcome rather than before
+        // the send, so a transient or idle-stream retry of this same logical call re-issues the
+        // tightened request instead of silently falling back to the shape that looped. Clearing it
+        // here is what keeps the tightened shape from leaking into the step after the retry: a
+        // retry is one changed request, not a mode the rest of the turn rides.
+        if outcome.is_ok() {
+            self.retry_tighten.store(false, Ordering::Relaxed);
+        }
         // #680: model-call time is summed over the RUN, and per ATTEMPT here — a retried call
         // spent that wall time on the wire too, so counting only the successful attempt would
         // under-report exactly the runs that are slow because they retry.
@@ -9224,8 +9519,28 @@ impl Agent {
         history: &[Message],
     ) -> crate::token_ledger::SentSnapshot {
         let overhead = crate::preflight::measure_fixed_overhead(system, tools, request_messages);
-        // `lock_ok` yields a guard; copy the `Option` out so no lock is held while measuring.
-        let shape = (*self.last_shape.lock_ok()).unwrap_or_default();
+        // `lock_ok` yields a guard; copy the record out so no lock is held while measuring.
+        // #834: the record gained a `String` prose preview, so this is a clone rather than a `Copy`.
+        let shape = (*self.last_shape.lock_ok()).clone().unwrap_or_default();
+        {
+            // #834: stamp the size of the request **as shaped**, here — this is the last point the
+            // assembled list exists as a list, and a degenerate reply has to be logged against the
+            // size of the request that produced it rather than against a later guess. Written back
+            // rather than into the snapshot because the degenerate site reads it from the record.
+            let mut record = self.last_shape.lock_ok();
+            let facts = record.get_or_insert_with(crate::token_ledger::ShapeFacts::default);
+            facts.request_tokens = overhead.total()
+                + crate::token_ledger::tail_tokens(request_messages)
+                + shape.recall
+                + shape.decisions;
+            facts.request_blocks = request_messages
+                .iter()
+                .map(|message| message.content.len() as u64)
+                .sum();
+            // #834: read here, at the request that actually uses it, rather than where the retry
+            // was decided — so the log can never claim a tightening a later step did not get.
+            facts.tightened = self.retry_tighten.load(Ordering::Relaxed);
+        }
         crate::token_ledger::SentSnapshot {
             split: crate::token_ledger::SentSplit {
                 recall: shape.recall,
@@ -10563,6 +10878,13 @@ impl Agent {
         if let Some(language) = self.append_response_language(messages, &mut out) {
             self.append_correction_restate(&language, &mut out);
         }
+        // #838: the last thing before the request leaves. Every branch above is *supposed* to
+        // bound, but that is a claim about each branch, and the failure this issue is about was
+        // measured on the assembled request: 1,048,577 tokens against a 1,048,576-token window,
+        // refused by the provider after the whole turn had already been spent building it. So the
+        // assembled request is measured here, named, and folded harder until it fits — the depth
+        // is a net under the branches, not a substitute for them.
+        out = self.fit_to_window(thread.session_id(), out);
         // #574: close the sampler. It only emits a line when the window's PEAK rose above where the
         // last seam left the process — i.e. when a transient lived and died between seams — so a
         // flat window costs one line, not one per request.
@@ -10570,6 +10892,23 @@ impl Agent {
             probe.finish(crate::dynmem::rss_kb(), windows);
         }
         out
+    }
+
+    /// #838: bound the assembled request under the model window, the last thing before it is sent.
+    ///
+    /// The reserve is withheld first and the request is then cut oldest-first until the remainder
+    /// fits. [`jack_dynmem::bound_without_cue`] does the cutting, because it is the one bound in the
+    /// tree that keeps the live ask and the step in flight whole (#333/#339) — a net that dropped
+    /// the question being asked would trade one failure for a worse one.
+    ///
+    /// A fitting request is returned untouched, so this is inert on every ordinary step. A window
+    /// of `None`/`0` means unmeasured and bounds nothing, matching [`crate::preflight`].
+    fn fit_to_window(&self, sess: &str, out: Vec<Message>) -> Vec<Message> {
+        let window = match self.config.context_window {
+            Some(window) if window > 0 => window,
+            _ => return out,
+        };
+        fit_request_to_window(out, window, self.config.max_tokens, sess)
     }
 
     /// #434 cause 2 (note 23337): move the run of synthesized blocks above the live ask.
@@ -10758,6 +11097,26 @@ impl Agent {
         if ask.is_empty() {
             return;
         }
+        // **#894 cause 1** — has the model ALREADY ANSWERED this ask?
+        //
+        // Deterministic, from the transcript: an assistant row that carries text exists *after* the
+        // ask. That is exactly the difference between the two shapes the fold cannot tell apart.
+        // The measured turn replied "Understood — the go is yours … checking whether it has
+        // merged" and then ran a tool; the tool result came back, the ask was re-seated verbatim as
+        // the newest user text, and the model answered *the same question again* — six near
+        // identical replies for one message, fifteen re-seats of an ask it had already answered.
+        //
+        // A bare `tool_use` is NOT an answer: the model has not said anything yet, it has only
+        // reached for a tool. Requiring text keeps the #416/#434 arms (whose fixtures push a
+        // `tool_use` per round) byte-identical, and keeps a real "reading the file now" turn on the
+        // delivered wording — which is right, because nothing has been reported yet.
+        let answered = transcript[idx + 1..].iter().any(|message| {
+            message.role == Role::Assistant
+                && !message.is_meta
+                && message.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
+                )
+        });
         // The turn is *opening* exactly when the transcript's newest row is the user's own text.
         // Only the log tag differs: both shapes end on the ask.
         let opening = transcript.last().is_some_and(|newest| {
@@ -10843,11 +11202,11 @@ impl Agent {
                     // A folded round after a tool call: this is a RE-SHOW of the instruction the
                     // model already received. The frame rides directly above the verbatim ask so
                     // the model never reads it as a new delivery (#470).
-                    out.push(reseat_already_delivered_frame());
+                    out.push(reseat_frame(answered));
                     out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
-                         already_delivered=true dropped=false blocks_above={}",
+                         already_delivered=true answered={answered} dropped=false blocks_above={}",
                         out.len() - 1
                     ));
                 }
@@ -10858,7 +11217,7 @@ impl Agent {
                 // instruction the turn already carried (a re-show, never a new delivery) — mark it
                 // when this is not the opening request (#470).
                 if !opening {
-                    out.push(reseat_already_delivered_frame());
+                    out.push(reseat_frame(answered));
                 }
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
@@ -11317,6 +11676,7 @@ impl Agent {
     ) -> (Vec<Message>, bool) {
         let Some(recall) = self.recall.as_ref() else {
             self.set_prefix_ids(thread, Vec::new());
+            self.stamp_fold("no-recall", 0, 0, messages);
             return (messages.to_vec(), false);
         };
         let tokens = history_tokens(messages);
@@ -11331,6 +11691,16 @@ impl Agent {
                 .unwrap_or(jack_dynmem::DEFAULT_CONTEXT_WINDOW),
             self.config.max_tokens,
         );
+        // #834: a degenerate retry folds **tighter** — a retry that re-sends the very request that
+        // looped is asking the same shape to fail again, and the operator's ruling is that a Jack
+        // session must never need a manual compact, so the retry has to change its input rather than
+        // re-roll it. Cutting the engage point and the tail cap is the change that needs no sampling
+        // luck. Off the retry the flag is `false`, so an ordinary step keeps exactly these values.
+        let mut limits = if self.retry_tighten.load(Ordering::Relaxed) {
+            crate::token_ledger::tightened_limits(limits).unwrap_or(limits)
+        } else {
+            limits
+        };
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
             // #707: over budget with no cue, the request below is exactly the history, so nothing
             // bounds it and it grows to the window. A fold cannot run — it needs a recalled
@@ -11359,6 +11729,7 @@ impl Agent {
                         tail_tokens,
                         limits.tail_token_cap
                     ));
+                    self.stamp_fold("none-cue-bound", 0, 0, &tail);
                     return (tail, true);
                 }
                 // Bounded nothing: the tail already fits the cap, so the history goes whole. Named
@@ -11387,6 +11758,7 @@ impl Agent {
                 ));
             }
             self.set_prefix_ids(thread, Vec::new());
+            self.stamp_fold("below-or-unfoldable", 0, 0, messages);
             return (messages.to_vec(), false);
         }
         let mut cache = self.fold_cache.lock_ok();
@@ -11548,6 +11920,9 @@ impl Agent {
                     decisions: decisions_tokens,
                     path: recall_path.as_str(),
                     folded: false,
+                    // The rest is stamped by the wrapper (#834) and the fold arms below; the size
+                    // facts are stamped by `sent_snapshot` once the request is assembled.
+                    ..crate::token_ledger::ShapeFacts::default()
                 });
                 // #807: the session's live corrections go AHEAD of everything this attachment
                 // carries, so a correction displaces the claim it replaced instead of competing
@@ -11587,38 +11962,40 @@ impl Agent {
         } else {
             None
         };
-        // A verdict that does not permit shedding keeps the **full history**: no fold, no prefix
-        // delta, no cut context. `Unmeasured` (judge down, timed out, malformed) lands here too —
-        // a check that did not happen is not a pass, and treating it as one is how a silent-shed
-        // pipeline becomes indistinguishable from one with no gate (spec §1). The cache is cleared
-        // so a refused fold leaves no boundary behind for the next request to reuse.
+        // Every verdict now folds (#838). The verdict no longer decides *whether* anything is kept,
+        // it decides **how much**: `Insufficient` widens the live window by one bounded step, and
+        // `Unmeasured` folds at the session's own limits — a check that did not happen must not
+        // withhold context, or a judge that times out on every fold silently disables folding.
         //
-        // The gate's DECISION is logged on both branches. Only the refusing branch used to be
-        // reported, so a run where the gate permitted every fold left no trace that it ran at
-        // all — and an A/B cannot tell "the flag did nothing" from "the flag was off" without
-        // that evidence (conformance/ab/flag-gated, rule 3: an unactivated arm is not a measured
-        // zero). The line names the verdict and the resulting permission, once per judged fold.
+        // #838 measured what "keep full" cost: a 212-message lane went to 1,660 messages and 760k
+        // tokens, and one session reached 1,048,577 tokens and was refused by the provider outright.
+        //
+        // The gate's DECISION is logged on every judged fold, with the limits it left behind — an
+        // A/B cannot tell "the flag did nothing" from "the flag was off" without that evidence
+        // (conformance/ab/flag-gated, rule 3: an unactivated arm is not a measured zero).
         if let Some(kind) = gate_verdict {
-            jack_provider::debug::log(&format!(
-                "jack-fold: #549 gate sid={} verdict={kind:?} permits={}",
-                thread.session_id(),
-                jack_dynmem::verdict_permits_fold(kind)
-            ));
-        }
-        if let Some(kind) = gate_verdict {
-            if !jack_dynmem::verdict_permits_fold(kind) {
-                cache.clear(thread);
-                self.set_prefix_ids(thread, Vec::new());
-                // #295 gap 5, the same reset the unfolded arm does: nothing was folded away, so a
-                // stale count from an earlier request must not survive. Without this the refused
-                // arm reports a folded-history figure it did not fold.
-                self.folded_older.store(0, Ordering::Relaxed);
-                jack_provider::debug::log(&format!(
-                    "jack-fold: #549 gate-kept-full sid={} verdict={kind:?}",
-                    thread.session_id()
-                ));
-                return (messages.to_vec(), false);
+            let widened = (kind == jack_dynmem::SufficiencyVerdictKind::Insufficient)
+                .then(|| {
+                    jack_dynmem::widen_limits(
+                        limits,
+                        self.config
+                            .context_window
+                            .unwrap_or(jack_dynmem::DEFAULT_CONTEXT_WINDOW),
+                        self.config.max_tokens,
+                    )
+                })
+                .flatten();
+            if let Some(widened) = widened {
+                limits = widened;
             }
+            jack_provider::debug::log(&format!(
+                "jack-fold: #549 gate sid={} verdict={kind:?} permits={} budget={} cap={} widened={}",
+                thread.session_id(),
+                jack_dynmem::verdict_permits_fold(kind),
+                limits.budget,
+                limits.tail_token_cap,
+                widened.is_some()
+            ));
         }
         // #333/#339: the tail cap is a target, not a licence to drop the reads the turn is working
         // on. When the kept tail lands above the cap, the overtake is the read window held
@@ -11641,7 +12018,11 @@ impl Agent {
         match jack_dynmem::fold_history(
             thread, messages, tokens, limits, estimate, prefix, &mut cache,
         ) {
-            jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
+            jack_dynmem::FoldOutcome::Folded {
+                prefix,
+                tail,
+                deduped,
+            } => {
                 // #515: bound a single item the tail cap cannot evict. Measured before this: a
                 // folded tail of 11 messages carrying 348,321 tokens against `cap=50000`, because
                 // `trim_tail_to_cap` stops at `tail.len() > 1` and one tool result alone held the
@@ -11736,6 +12117,7 @@ impl Agent {
                 // #807: rendered HERE, on the emitted copy, not in the cache — the cached prefix
                 // stays clean bytes so a later request can render the current ledger over it.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                self.stamp_fold("folded", deduped, 0, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -11745,7 +12127,24 @@ impl Agent {
             // grown with the last steps. Shape the request exactly like a fold, but this is not a
             // fold: no counter, no `FOLD`/`folded` line, no sufficiency judgement. That is what
             // keeps folds far rarer than steps and the provider's prompt cache hot.
-            jack_dynmem::FoldOutcome::Continued { prefix, tail } => {
+            jack_dynmem::FoldOutcome::Continued {
+                prefix,
+                tail,
+                deduped,
+                trimmed,
+            } => {
+                // #834: the continued arm now bounds itself too (it is the arm a repeat loop
+                // rides — the tail regrows a step at a time and the fold never re-cuts until the
+                // regrow allowance expires), so its releases are logged the same way.
+                if deduped > 0 || trimmed > 0 {
+                    jack_provider::debug::log(&format!(
+                        "jack-fold: #834 continued-bounded sid={} deduped={} trimmed={} tail={}",
+                        thread.session_id(),
+                        deduped,
+                        trimmed,
+                        tail.len()
+                    ));
+                }
                 // #515: a continuing fold re-sends the same tail, so the over-cap item would ride
                 // every following request of the turn. The bound is idempotent — an already-elided
                 // message carries the tag and is left alone — so this is a no-op after the first.
@@ -11767,6 +12166,7 @@ impl Agent {
                 // the request where a stale value would otherwise ride on unopposed. The render
                 // replaces any section already in those bytes, so it neither doubles nor goes stale.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
+                self.stamp_fold("continued", deduped, trimmed, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -11963,6 +12363,27 @@ impl Agent {
         let facts = shape.get_or_insert_with(crate::token_ledger::ShapeFacts::default);
         facts.recall += recall;
         facts.decisions += decisions;
+    }
+
+    /// #834: stamp which fold arm this request took, and what that arm released.
+    ///
+    /// The arm is a **closed vocabulary** like [`crate::token_ledger::ShapeFacts::path`] so a log
+    /// reader can count arms rather than parse prose; `deduped`/`trimmed` are the two things a fold
+    /// can drop, and both are reported even when zero so "folded and dropped nothing" is visible.
+    /// The tail figures and the bounded preview come from the tail the arm actually emitted.
+    fn stamp_fold(&self, arm: &'static str, deduped: usize, trimmed: usize, tail: &[Message]) {
+        let mut shape = self.last_shape.lock_ok();
+        let facts = shape.get_or_insert_with(crate::token_ledger::ShapeFacts::default);
+        facts.fold_outcome = arm;
+        facts.fold_deduped = deduped as u64;
+        facts.fold_trimmed = trimmed as u64;
+        facts.tail_items = tail.len() as u64;
+        facts.tail_preview = crate::token_ledger::tail_preview(tail.iter().flat_map(|message| {
+            message.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+        }));
     }
 
     /// #303 S4 / #201: the **read side**, injected on every request, fold or no fold.
@@ -13354,7 +13775,16 @@ impl Agent {
         // Silent on an empty surface: a task naming no endpoint and no rewrite yields no gap, so a
         // task whose acceptance is unstated is never refused by this. Still inert with `done_check`
         // off — nothing here is entered, so the turn path is unchanged.
-        if settings.done_check {
+        // #892: gated on the rejection cap like the execution-evidence pre-checks above, and for the
+        // same reason. This arm marks its refusal `evidence_refusal`, so the loop hands it back on
+        // the evidence budget — but the budget was only ever spent inside `EvidenceBudget::check`,
+        // and this arm is built by `surface_gaps`, so the count stayed at 0 and the cap could never
+        // trip: the trace read `rejection=0 of=3 budget=capped` on every round for ~80 rounds. The
+        // arm now spends the shared count (below) and stops refusing once it is spent. Nothing is
+        // emitted when the cap is reached: the pre-check block above already said `skipped`.
+        if settings.done_check
+            && evidence.rejections() < crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS
+        {
             let no_criteria = match &derived {
                 None => true,
                 Some(criteria) => criteria.is_empty(),
@@ -13367,6 +13797,10 @@ impl Agent {
                 Vec::new()
             };
             if !surface.is_empty() {
+                // #892: spend the shared rejection budget. This refusal goes back to the model on
+                // exactly that budget (it is marked `evidence_refusal`), so the count has to move
+                // here — see the gate above for what it was doing before.
+                evidence.note_rejection();
                 let reason = crate::verify::prove_goal_refusal(&surface);
                 emit(
                     crate::verify::AXIS_VERIFICATION,
@@ -13945,10 +14379,12 @@ impl Agent {
         };
         let mut texts = Vec::new();
         let mut keys = Vec::new();
+        let mut seqs = Vec::new();
         for prompt in queue.peek() {
             let key = prompt.peek_key();
             if surfaced.insert(key.clone()) {
                 keys.push(key);
+                seqs.push(prompt.seq());
                 texts.push(prompt.text);
             }
         }
@@ -13972,8 +14408,8 @@ impl Agent {
             queue.mark_delivered(key);
         }
         if let Some(observer) = observer {
-            for text in &texts {
-                observer.user_message_injected(text);
+            for (seq, text) in seqs.iter().zip(texts.iter()) {
+                observer.user_message_injected_seq(*seq, text);
             }
         }
     }
@@ -15375,6 +15811,64 @@ fn history_tokens(messages: &[Message]) -> usize {
         .sum::<u64>() as usize
 }
 
+/// #838: cut `out` until it fits under `window`, the net under every branch of request assembly.
+///
+/// The output reserve is withheld first and the request is then cut oldest-first. Both halves are
+/// deliberate: the reply has to fit after the prompt, and a request sized to the raw window is one
+/// the provider refuses on the *response* side instead.
+///
+/// The cut is [`jack_dynmem::bound_without_cue`] — the one bound in the tree that keeps the live ask
+/// and the step in flight whole (#333/#339). A net that dropped the question being asked would
+/// trade one failure for a worse one.
+///
+/// A request already inside the bound is returned **untouched and unbounded**, so this costs
+/// nothing on an ordinary step. Tightening happens in doublings because the first cut is the one
+/// that loses least: a request of many small messages needs one pass, and only a request built
+/// around a few enormous items needs more.
+///
+/// The returned request can still exceed `allowed` when the live ask alone does — the bound keeps
+/// it whole by design — so the `--debug` line reports `over` rather than promising a fit.
+fn fit_request_to_window(
+    mut out: Vec<Message>,
+    window: usize,
+    model_max_output: u32,
+    sess: &str,
+) -> Vec<Message> {
+    let reserve = usize::try_from(model_max_output)
+        .unwrap_or(usize::MAX)
+        .min(window / 4);
+    let allowed = window.saturating_sub(reserve);
+    let tokens = history_tokens(&out);
+    if tokens <= allowed {
+        return out;
+    }
+    let estimate = |m: &Message| jack_context::estimate_tokens(&m.content) as usize;
+    let mut cap = (allowed / 4).max(1);
+    loop {
+        let limits = jack_dynmem::FoldLimits {
+            budget: allowed,
+            tail_count: jack_dynmem::DEFAULT_TAIL,
+            tail_token_cap: cap,
+        };
+        match jack_dynmem::bound_without_cue(&out, history_tokens(&out), limits, estimate) {
+            Some(tail) => out = tail,
+            // Nothing left to do: the bound refused (the ask alone is over, or the history is
+            // already under its own budget). The line below still records the outcome.
+            None => break,
+        }
+        if history_tokens(&out) <= allowed || cap >= allowed {
+            break;
+        }
+        cap = cap.saturating_mul(2).min(allowed);
+    }
+    let fitted = history_tokens(&out);
+    jack_provider::debug::log(&format!(
+        "jack-fold: #838 request-fit sid={sess} tokens={tokens} window={window} allowed={allowed} after={fitted} over={}",
+        fitted > allowed
+    ));
+    out
+}
+
 /// #339 / #434 cause 2: append the two per-turn ledgers — reads and actions — to a folded request.
 ///
 /// Both are rebuilt from the live transcript, so each later request of the turn refreshes them, and
@@ -15869,6 +16363,29 @@ user has not repeated it, and nothing below is asking again. Do not count how ma
 instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
 Keep carrying the instruction out, and report only what has actually changed.";
 
+/// **#894 cause 1** — the frame for an ask the model has **already answered** in this turn.
+///
+/// The delivered frame above was not enough on its own. It says "not a new message" and "keep
+/// carrying the instruction out", which is right while the instruction is still outstanding — but
+/// once the model has replied, the ask sitting at the newest user-role seat is the *question again*,
+/// and `keep carrying it out` reads as `answer it again`. The measured turn produced six
+/// near-identical replies for ONE message, each one a fresh answer to an ask it had already
+/// answered, because the verbatim ask reappeared under it after every tool round.
+///
+/// So this frame states the two facts that differ, and nothing else:
+///
+/// * the ask is **answered** — answering it again is the bug, not the task;
+/// * what is wanted now is confined to what the round in flight returned — the model still has to
+///   use the tool result, it just must not restate the whole answer around it.
+///
+/// Deliberately short. It rides on every round of a long turn, so a paragraph here is a paragraph
+/// the model reads forty times.
+const RESEAT_ANSWERED_FRAME: &str = "[harness] The message directly below is this turn's \
+instruction. It is not a new message: the user has not repeated it, and — important — you have \
+ALREADY ANSWERED it in this turn. The ask sits last only so the conversation keeps its shape. Do \
+not answer it again and do not restate the answer you gave: continue the work of the tool round in \
+flight and say only what that round changed.";
+
 /// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
 /// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
 /// encoding sends it to the model exactly like any other message, which is the point.
@@ -15880,6 +16397,23 @@ fn reseat_already_delivered_frame() -> Message {
         }],
         is_meta: true,
     }
+}
+
+/// #894 cause 1: the frame that fits the ask — answered, or still outstanding.
+///
+/// One function so the two re-delivery arms (the folded round and the evicted restore) can never
+/// disagree about which shape they are in.
+fn reseat_frame(answered: bool) -> Message {
+    if answered {
+        return Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: RESEAT_ANSWERED_FRAME.to_string(),
+            }],
+            is_meta: true,
+        };
+    }
+    reseat_already_delivered_frame()
 }
 
 /// #574: one `--debug` line naming the resident size at one step of the post-tool path.
@@ -16999,10 +17533,14 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("scratch");
         let journal = journal_with_readers(2, &dir);
 
-        let execute: crate::graph_workers::GraphExecute =
-            std::sync::Arc::new(|_id: &str, _brief: &str, _writes: Option<Vec<String>>| {
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
                 crate::graph_workers::SubtaskRun::done("read it", 5)
-            });
+            },
+        );
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(probe_tool_round())
@@ -17187,6 +17725,131 @@ mod tests {
                 .all(|m| !(m.role == Role::Assistant && m.content.is_empty())),
             "the ended transcript must stay wire-valid: the CLI reassigns it to `history` and \
              re-sends it on the next turn, where an empty assistant turn is rejected"
+        );
+    }
+
+    /// **#892**: the stop gate refused "done" on the acceptance axis and the model answered every
+    /// steer with an empty stream. Empty replies never reached the refusal budget
+    /// (`rejection=0 of=3` on every round), so the loop could not end: ~80 rounds, 16 minutes.
+    ///
+    /// Two properties are asserted, and they are the issue's own two:
+    ///
+    /// * the turn ENDS instead of looping, and the operator is told why in plain words — an ending
+    ///   count alone is not enough, because the report's complaint is that the stop was silent;
+    /// * at most `budget + 1` model calls are made: the run's refusal budget bounds the correction
+    ///   turns, plus the one turn that ends it. The pre-fix loop had no bound at all.
+    ///
+    /// The `filter-branch` call is what makes axis A refuse: the run rewrote history and showed no
+    /// later `fsck`/clone, so `coherence_gap` is a real surface finding and the refusal is the one
+    /// the operator's session hit. The stub has NO scripts, so every reply is an empty stream —
+    /// the live shape, without a hand-written script list to keep in step with the loop.
+    #[tokio::test]
+    async fn empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget() {
+        fn rewrite_round() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "rewrite-1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"git filter-branch --all"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let budget = crate::verify::DEFAULT_MAX_REFUSALS;
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(rewrite_round())
+                .with_script(Vec::new()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    // The gate AND the done-check: the surface rule only runs under `done_check`,
+                    // and `gate` is what makes the refusal a steer the model must answer.
+                    gate: true,
+                    done_check: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                // The refusal budget is the bound under test; a turn cap would mask it.
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash")],
+            Box::new(AnyCountingRunner(Arc::new(AtomicUsize::new(0)))),
+        );
+        let notices = NoticeObserver(std::sync::Mutex::new(Vec::new()));
+
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Scrub the secret out of the history with git filter-branch.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&notices),
+            )
+            .await
+            .expect("the bounded run completes instead of looping");
+
+        let calls = provider.requests().len();
+        // The first check turn plus at most `budget` steered ones: the turn that earns the refusal
+        // is not a round of the budget, so budget + 1 calls is the ceiling the issue names.
+        assert!(
+            calls <= budget as usize + 1,
+            "an empty reply to a refusal must spend the budget, not loop: {calls} model calls \
+             against a budget of {budget}"
+        );
+        assert!(
+            result.turns <= budget + 1,
+            "the same bound on turns, counted by the run itself: {}",
+            result.turns
+        );
+        // The refusal had to be VISIBLE and answerable, or this row would pass on a gate that
+        // never refused and prove nothing about the steer path.
+        assert!(
+            result.messages.iter().any(|message| {
+                message.is_meta
+                    && message.content.iter().any(|block| {
+                        matches!(block, ContentBlock::Text { text }
+                            if text.contains(VERIFY_STEER_TAIL))
+                    })
+            }),
+            "the gate must have refused and steered at least once"
+        );
+        let shown = notices
+            .0
+            .lock()
+            .ok()
+            .map(|n| n.join("\n"))
+            .unwrap_or_default();
+        assert!(
+            shown.contains("returned nothing"),
+            "the operator has to see WHY the turn stopped, not just count turns: {shown:?}"
+        );
+        assert!(
+            matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "the ending names the budget it ran out of, got {:?}",
+            result.outcome
+        );
+        assert!(
+            !result.verified,
+            "nothing was proved, so the run is not verified"
+        );
+        witness(
+            "WITNESS #892 axis=A empty=every-round calls<=budget+1 end=budget-exhausted \
+             note=shown",
         );
     }
 
@@ -18647,6 +19310,246 @@ mod tests {
              marked already-delivered (#470) — got {out:#?}"
         );
         witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
+    }
+
+    /// **#894 cause 1 — THE ACCEPTANCE GATE.** One user message, one answer, then tool rounds whose
+    /// results do not change it: the ask is still re-seated last (because #434 needs the request to
+    /// end on the user's own text), but it is now marked **already answered** instead of merely
+    /// "already delivered", so the model keeps working the round in flight instead of answering the
+    /// question a second, third and sixth time.
+    ///
+    /// Driven through `request_messages` and asserted on the built request, because that is the
+    /// exact seat the measured turn read: six near-identical replies for one message, each
+    /// preceded by `ask-reseated … already_delivered=true` and followed by the verbatim original
+    /// ask as the newest user text.
+    ///
+    /// **What makes this red before the fix:** the frame above the ask is the delivered one on every
+    /// round, answered or not, so the model is told "keep carrying out the instruction" with the
+    /// question sitting last — which is a fresh prompt.
+    #[test]
+    fn an_answered_ask_is_marked_answered_not_re_delivered() {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-894-answered".into()),
+                // Small window so the fold engages inside the rounds below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(OneHitRecall));
+
+        let live = "Watch main and tell me when the merge lands";
+        // ~14 KB a round: the transcript clears the 8k fold budget by the third round.
+        let read = "filler line that stands in for a large file read\n".repeat(300);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier answer".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+        ];
+
+        // The turn's opening request: a FIRST delivery, so the delivered wording is right here —
+        // nothing has been answered yet.
+        let opening = agent.request_messages(&history);
+        let first = opening.last().expect("the opening request is never empty");
+        assert!(
+            first.is_user_turn() && !first.is_meta && text_of(first) == live,
+            "the opening request still ends on the fresh, verbatim ask (#416 kept)"
+        );
+        let opening_frame = opening.get(opening.len().saturating_sub(2));
+        assert!(
+            opening_frame.is_none_or(|m| text_of(m) != RESEAT_ANSWERED_FRAME),
+            "nothing is answered yet, so the opening request must not claim it is"
+        );
+
+        // The model answers, once.
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "Understood — the go is yours; I will check whether it has merged.".into(),
+            }],
+            is_meta: false,
+        });
+
+        let mut folded_rounds = 0usize;
+        for i in 0..6u32 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "main.log" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+
+            let out = agent.request_messages(&history);
+            let folded = out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            });
+            if !folded {
+                continue;
+            }
+            folded_rounds += 1;
+
+            // #434 is KEPT: still one verbatim copy of the ask, still last.
+            let last = out.last().expect("the folded request is never empty");
+            assert!(
+                last.is_user_turn() && !last.is_meta && text_of(last) == live,
+                "round {i}: the folded request still ends on the live ask (#434 kept)"
+            );
+            let copies = out
+                .iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == live)
+                .count();
+            assert_eq!(copies, 1, "round {i}: exactly one copy of the live ask");
+
+            // #894 is the FIX: the frame above it says the ask is already ANSWERED.
+            let marker = out
+                .get(out.len() - 2)
+                .expect("the frame must sit above the ask on a folded round");
+            assert!(
+                marker.is_meta && text_of(marker) == RESEAT_ANSWERED_FRAME,
+                "round {i}: the ask was answered, so its re-seat must say so or the model answers \
+                 it again (#894) — got {marker:#?}"
+            );
+        }
+
+        assert!(
+            folded_rounds >= 3,
+            "the gate needs 3+ folded rounds to be non-vacuous (got {folded_rounds})"
+        );
+        witness(&format!(
+            "WITNESS #894 arm=answered folded_rounds={folded_rounds} ask=last frame=answered"
+        ));
+    }
+
+    /// #894 — the same decision on the **restore** arm (the fold dropped the ask). The ask must
+    /// still be restored, because #434 outranks the frame, and it is restored marked answered once
+    /// the model has already replied.
+    ///
+    /// The contrast is deliberate: with no answer in the transcript the restore still uses the
+    /// delivered frame, so #470's wording is unchanged for a turn that has said nothing yet.
+    #[test]
+    fn a_restored_ask_is_marked_answered_only_once_the_model_has_replied() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-894-restore".into()),
+                ..Default::default()
+            },
+        );
+        let live = "carry out the ask from the turn's start";
+
+        let shaped = || {
+            vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "<recalled-memory>older context</recalled-memory>".into(),
+                    }],
+                    is_meta: true,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "read-1".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "main.log" }),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "read-1".into(),
+                        content: Value::String("a read result".into()),
+                        tool_use_result: None,
+                        is_error: false,
+                    }],
+                    is_meta: false,
+                },
+            ]
+        };
+
+        let round = |answer: Option<&str>| {
+            let mut transcript = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            }];
+            if let Some(answer) = answer {
+                transcript.push(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: answer.into(),
+                    }],
+                    is_meta: false,
+                });
+            }
+            transcript.extend(shaped());
+            let mut out = shaped();
+            agent.reseat_live_ask(&transcript, "sess-894-restore", true, &mut out);
+            out
+        };
+
+        // Not answered yet: the ask is restored under #470's delivered frame, unchanged.
+        let unanswered = round(None);
+        let last = unanswered.last().expect("the request is never empty");
+        assert!(
+            last.is_user_turn() && !last.is_meta && text_of(last) == live,
+            "the dropped ask is still restored (#434 kept)"
+        );
+        assert_eq!(
+            text_of(unanswered.get(unanswered.len() - 2).expect("marked")),
+            RESEAT_ALREADY_DELIVERED_FRAME,
+            "with nothing answered the restore keeps #470's delivered wording"
+        );
+
+        // Answered: restored all the same, but marked answered.
+        let answered = round(Some("Done reading; here is what main shows."));
+        let last = answered.last().expect("the request is never empty");
+        assert!(
+            last.is_user_turn() && !last.is_meta && text_of(last) == live,
+            "the ask is restored whether or not it was answered"
+        );
+        assert_eq!(
+            text_of(answered.get(answered.len() - 2).expect("marked")),
+            RESEAT_ANSWERED_FRAME,
+            "an answered ask that the fold dropped is restored marked answered (#894)"
+        );
+        witness("WITNESS #894 arm=restore answered=true frame=answered");
     }
 
     /// #470 follow-up (note 25399) — the **frequency + observability** gate. A shaped request that
@@ -27190,7 +28093,7 @@ mod tests {
     }
 
     /// A transcript well past the 16k fold budget, so the gate has a real fold to refuse.
-    fn over_budget_history() -> Vec<Message> {
+    fn over_budget_history_rounds(rounds: usize) -> Vec<Message> {
         let read = "filler line that stands in for a large file read\n".repeat(120);
         let mut history = vec![Message {
             role: Role::User,
@@ -27199,7 +28102,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        for i in 0..12 {
+        for i in 0..rounds {
             let id = format!("read-{i}");
             history.push(Message {
                 role: Role::Assistant,
@@ -27224,7 +28127,50 @@ mod tests {
         history.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: "now summarise the twelve reports".into(),
+                text: "now summarise the reports".into(),
+            }],
+            is_meta: false,
+        });
+        history
+    }
+
+    /// A transcript of **plain text turns**, well past the 16k fold budget.
+    ///
+    /// The verdict test needs the token cap to be the thing that sets the tail's size, and the
+    /// tool-round fixture above cannot show that: `trim_tail_to_cap` stops at `protect_from`, and
+    /// for a read-only history that floor is [`jack_dynmem::tool_round_window_start`] — the recent
+    /// round window — so a 40-round read transcript ties both verdicts at that same floor and the
+    /// widen is invisible. With no `tool_use` in the history that floor is only the live step, and
+    /// the cap decides the tail exactly as it does on the text-only lanes #838 came from.
+    fn over_budget_plain_rounds(rounds: usize) -> Vec<Message> {
+        let filler = "filler line that stands in for a large turn\n".repeat(60);
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "ANCIENT-ASK: the oldest turn in this session".into(),
+            }],
+            is_meta: false,
+        }];
+        for i in 0..rounds {
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("turn {i}: {filler}"),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("settled {i}: {filler}"),
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "now summarise the reports".into(),
             }],
             is_meta: false,
         });
@@ -27264,56 +28210,169 @@ mod tests {
         })
     }
 
-    /// #549 spec §3.1 — the gate driven through **all three** verdicts with the doubles already in
-    /// this module, asserting on the assembled request. No network, no model call.
+    /// A user message of `chars` characters tagged with `tag`, for the #838 window-fit arms.
+    fn filled_user(tag: &str, chars: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{tag} {}", "x".repeat(chars)),
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// #838, the defect itself: a request **over** the window is cut before it is sent.
     ///
-    /// The load-bearing half is the *absent* column. A refused fold's wire bytes differ from a
-    /// legitimately unfolded request only by the stale prefix, so "no `<recalled-memory>` after an
-    /// insufficient or unmeasured verdict" is the assertion that can actually fail; and the oldest
-    /// message (`ANCIENT-ASK`) is the positive half — it must survive a refusal and be released by
-    /// a fold.
+    /// The measured failure was 1,048,577 tokens against a 1,048,576-token window — refused by the
+    /// provider after the whole turn had been spent building it. The assertion is on the fitted
+    /// token figure, not on a message count, because the window is a token budget.
     ///
-    /// **What makes this red:** read the verdict after `fold_history` commits (the #225 shape) and
-    /// the insufficient arm keeps the folded request; treat `None` as consent and the unmeasured
-    /// arm folds; drop the gate and the insufficient arm folds.
+    /// **What makes this red:** delete the `fit_to_window` call from `request_messages`, or let the
+    /// bound refuse without tightening, and the fitted figure stays over the allowance.
     #[test]
-    fn the_sufficiency_gate_keeps_the_full_history_unless_the_judge_says_sufficient() {
-        // (1) SUFFICIENT — the recalled block is present and the fold released the oldest turn.
-        let sufficient =
-            armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&over_budget_history());
+    fn an_over_window_request_is_cut_before_it_is_sent() {
+        // 40 turns of 2,000 characters each: ~20k tokens of history.
+        let history: Vec<Message> = (0..40)
+            .map(|i| filled_user(&format!("ANCIENT-{i}"), 2_000))
+            .collect();
+        let window = 8_000;
+        let out = fit_request_to_window(history, window, 2_000, "sess-838");
+        // The reserve is `min(max_output, window / 4)` = 2,000, so 6,000 tokens are allowed.
+        let allowed = 6_000;
+        let fitted = history_tokens(&out);
+        assert!(
+            fitted <= allowed,
+            "the request must leave under the allowance: {fitted} > {allowed}"
+        );
+        assert!(
+            !out.is_empty(),
+            "cutting must not empty the request — the ask would go with it"
+        );
+        assert!(
+            !carries_ancient(&out),
+            "the oldest turns are what leaves: {fitted} tokens still fit"
+        );
+    }
+
+    /// #838: a request already inside the window is returned **byte-identical**, so the net costs
+    /// nothing on an ordinary step.
+    #[test]
+    fn a_request_inside_the_window_is_untouched() {
+        let history = vec![filled_user("ask", 200), filled_user("more", 200)];
+        let before = history_tokens(&history);
+        let out = fit_request_to_window(history, 200_000, 32_000, "sess-838");
+        assert_eq!(out.len(), 2, "nothing was released");
+        assert_eq!(history_tokens(&out), before, "no byte moved");
+    }
+
+    /// #549 spec §3.1, **as revised by #838** — every verdict folds, and the verdict decides *how
+    /// much of the context rides verbatim* instead of whether anything folds at all.
+    ///
+    /// #549 read both `Insufficient` and `Unmeasured` as "keep the full history". Measured, that is
+    /// not a policy: a 212-message lane ran to 1,660 messages and 760k tokens, and one session
+    /// reached 1,048,577 tokens against a 1,048,576-token window and was refused outright. So the
+    /// three arms now differ by **how wide the kept window is**, which is what these assertions
+    /// measure — the load-bearing half is the *comparison* between arms, not a fold existing.
+    ///
+    /// `Insufficient` must keep strictly **more** than `Sufficient`: the recall could not answer the
+    /// cue, so the widen doubles the engage budget and the tail cap rather than leaving the plain
+    /// limits in place. A widen that never fires leaves the two arms byte-identical and this test
+    /// red — that is the assertion #549's version could no longer make.
+    ///
+    /// **What makes this red:** ignore the verdict (`widen_limits` never consulted), or treat the
+    /// verdict as the old on/off switch and the two lower arms stop folding instead of widening.
+    #[test]
+    fn every_verdict_folds_and_an_insufficient_one_keeps_more() {
+        // Deep plain-text history: the token cap, not the tool-round floor, decides the tail here,
+        // which is what lets the widened ceiling show up as a difference.
+        let history = || over_budget_plain_rounds(40);
+
+        // (1) SUFFICIENT — folds at the plain limits, so the oldest turn is released.
+        let sufficient = armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&history());
         assert!(
             has_recalled_block(&sufficient),
-            "a sufficient verdict must permit the fold: the recalled attachment is carried"
+            "a sufficient verdict still folds: the recalled attachment is carried"
         );
         assert!(
             !carries_ancient(&sufficient),
-            "a committed fold must release the oldest turn; carrying it means nothing folded and \
-             the other assertions here are vacuous"
+            "a fold at the plain limits must release the oldest turn; carrying it means nothing \
+             folded and the comparison below is vacuous"
         );
 
-        // (2) INSUFFICIENT — the full history, unmarked. The oldest turn is still there.
-        let insufficient =
-            armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&over_budget_history());
+        // (2) INSUFFICIENT — folds too, but at the WIDENED limits: it keeps strictly more.
+        let insufficient = armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&history());
         assert!(
-            !has_recalled_block(&insufficient),
-            "an insufficient verdict MUST NOT fold — a recalled block here is the single failure \
-             this page prohibits"
+            has_recalled_block(&insufficient),
+            "an insufficient verdict folds — #838 removed its exemption from folding"
         );
         assert!(
-            carries_ancient(&insufficient),
-            "an insufficient verdict keeps the full context, including the oldest turn"
+            history_tokens(&insufficient) > history_tokens(&sufficient),
+            "an insufficient verdict must keep MORE than a sufficient one: {} vs {} — equal means \
+             the widen never fired and the verdict is being ignored",
+            history_tokens(&insufficient),
+            history_tokens(&sufficient)
+        );
+        assert!(
+            insufficient.len() > sufficient.len(),
+            "the wider window keeps more messages, not just bigger ones"
         );
 
-        // (3) UNMEASURED — identical to insufficient. A check that did not happen is not a pass.
-        let unmeasured =
-            armed_agent(Arc::new(UnreachableJudge)).request_messages(&over_budget_history());
+        // (3) UNMEASURED — folds at the session's own limits. A check that did not happen is not
+        // consent, but it is no longer grounds for withholding the fold: an unloaded judge used to
+        // disable folding entirely and leave only the window to stop the request.
+        let unmeasured = armed_agent(Arc::new(UnreachableJudge)).request_messages(&history());
         assert!(
-            !has_recalled_block(&unmeasured),
-            "None (unreachable/timeout) MUST NOT fold — an unmeasured verdict is not consent"
+            has_recalled_block(&unmeasured),
+            "an unmeasured verdict folds at the plain limits — a judge that never answers must not \
+             switch folding off"
         );
         assert!(
-            carries_ancient(&unmeasured),
-            "an unmeasured verdict keeps the full context"
+            history_tokens(&unmeasured) <= history_tokens(&insufficient),
+            "unmeasured is NOT insufficient: it keeps no more than the widened arm"
+        );
+    }
+
+    /// #838, the production number: an `Insufficient` verdict on the session that actually failed —
+    /// 800 rounds / ~1,600 messages — still comes out **under a hard cap**, not at the size of the
+    /// history.
+    ///
+    /// The arm above proves the widen *fires*; this one proves it stays *bounded* on the size that
+    /// broke. The operator's lane reached 1,048,577 tokens against a 1,048,576-token window and was
+    /// refused by the provider, so "wider" must mean a ceiling, never "keep everything". The cap is
+    /// the ratio the widen itself uses — a request must leave well under the window, so it is
+    /// asserted as a fraction rather than against a token literal the fixture would then own.
+    ///
+    /// **What makes this red:** return the full unfolded history on `Insufficient` (#838's reported
+    /// defect), or widen without a ceiling — the request then grows with the session and the ratio
+    /// assertion fails.
+    #[test]
+    fn an_insufficient_verdict_on_a_1600_message_session_stays_under_the_cap() {
+        const WINDOW: usize = 32_000;
+        let history = over_budget_plain_rounds(800);
+        assert!(
+            history.len() >= 1_600,
+            "the fixture must actually reach the reported size: {} messages",
+            history.len()
+        );
+        let out = armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&history);
+        let fitted = history_tokens(&out);
+        // The widen's ceiling is three quarters of the usable window, and the fold target is a tail
+        // cap beneath it — so the fitted request must land comfortably under the WINDOW itself.
+        // Asserted against the window rather than the tighter ceiling because the recalled
+        // attachment and the ledgers ride on top of the tail and are not part of what widens.
+        // Unfolded, this history is an order of magnitude past the window outright.
+        let cap = WINDOW;
+        assert!(
+            fitted < cap,
+            "an insufficient verdict must stay under the cap, not keep the history: {fitted} >= {cap}"
+        );
+        assert!(
+            !carries_ancient(&out),
+            "the oldest turn is released — carrying it means the widen did not bound anything"
+        );
+        assert!(
+            !out.is_empty(),
+            "bounding must not empty the request — the ask would go with it"
         );
     }
 
@@ -27352,17 +28411,19 @@ mod tests {
         }
     }
 
-    /// #593 — the gate must fail **open** against a judge that accepts and then hangs, and must
-    /// absorb a panicking judge instead of unwinding through the caller.
+    /// #593 — the gate must survive a judge that accepts and then hangs, and absorb a panicking
+    /// judge instead of unwinding through the caller. Both collapse to `Unmeasured`, which under
+    /// #838 folds like any other verdict (see the test above); what is pinned here is that the
+    /// *failure mode* is still `Unmeasured` and still bounded, not that folding is skipped.
     ///
-    /// Both halves are load-bearing, and neither is covered by the all-three-verdicts test above:
-    /// that one uses `UnreachableJudge`, which returns `None` without ever waiting, so a regression
-    /// that re-introduced an unbounded wait would still pass it.
+    /// Neither half is covered by the verdict test above: that one uses `UnreachableJudge`, which
+    /// returns `None` without ever waiting, so a regression that re-introduced an unbounded wait
+    /// would pass it untouched.
     ///
-    /// * The stalling half pins that a judge which waits still yields `Unmeasured` (no fold) inside
-    ///   a bounded time. If someone restores a `join` with no deadline, this case stops returning.
+    /// * The stalling half pins that a judge which waits still resolves inside a bounded time.
+    ///   Restore a `join` with no deadline and this case stops returning.
     /// * The panicking half pins `catch_unwind`. Without it the panic unwinds out of
-    ///   `request_messages` and this test fails — with the fold-cache guard held, which is exactly
+    ///   `request_messages` and the test fails — with the fold-cache guard held, which is exactly
     ///   the poisoning the inline call must not expose.
     #[test]
     fn the_549_gate_fails_open_on_a_stalling_and_a_panicking_judge() {
@@ -27370,14 +28431,15 @@ mod tests {
         let stalling = armed_agent(Arc::new(StallingJudge(std::time::Duration::from_millis(
             150,
         ))))
-        .request_messages(&over_budget_history());
+        .request_messages(&over_budget_history_rounds(40));
         assert!(
-            !has_recalled_block(&stalling),
-            "a judge that accepted the call and never answered must fail open, not consent"
+            has_recalled_block(&stalling),
+            "a judge that accepted the call and never answered folds at the plain limits — the \
+             stall is Unmeasured, not a refusal to fold"
         );
         assert!(
-            carries_ancient(&stalling),
-            "an unmeasured verdict keeps the full context, including the oldest turn"
+            !carries_ancient(&stalling),
+            "the stalled arm folded, so the oldest turn is released"
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
@@ -27385,15 +28447,18 @@ mod tests {
             started.elapsed()
         );
 
+        // The panic must be absorbed, not propagated — reaching the assertion at all is half the
+        // proof, because a leaked unwind fails the call it is made from.
         let panicking =
-            armed_agent(Arc::new(PanickingJudge)).request_messages(&over_budget_history());
+            armed_agent(Arc::new(PanickingJudge)).request_messages(&over_budget_history_rounds(40));
         assert!(
-            !has_recalled_block(&panicking),
-            "a panicked judge must fail open — a consumer that caught nothing must never consent"
+            has_recalled_block(&panicking),
+            "a panicked judge resolves to Unmeasured and folds — a consumer that caught nothing \
+             must never consent, but it must not withhold the fold either"
         );
         assert!(
-            carries_ancient(&panicking),
-            "a panicked judge keeps the full context"
+            !carries_ancient(&panicking),
+            "the panicked arm folded too: the oldest turn is released"
         );
     }
 
@@ -29442,7 +30507,14 @@ mod tests {
             AgentConfig {
                 model: "stub-model".into(),
                 max_turns: Some(2),
-                session_id: Some("sess-515".into()),
+                // #857: the spill is `<config-home>/tool-output/fold-<sess>-<idx>.txt`, and that
+                // directory is SHARED by every process with this HOME, not per-process. A fixed
+                // session id therefore gave two concurrent suites the same filenames, and the
+                // second writer truncates while the first is asserting — the read then found 0
+                // bytes for a 96k payload (`left: 0, right: 96000`, 3/18 under load, 0/50 alone).
+                // A process-unique session keeps this test's filenames its own without touching
+                // the process environment (which the fold itself reads).
+                session_id: Some(format!("sess-515-{}", std::process::id())),
                 context_window: Some(WINDOW),
                 ..Default::default()
             },
@@ -36098,6 +37170,217 @@ mod tests {
             latest_user_task(&messages),
             "do the sweep",
             "the harness's own continuation is skipped, so a refusal cannot re-key its own task"
+        );
+    }
+    /// #868 slice 2: an armer that records what it was asked for, without a registry.
+    #[derive(Default)]
+    struct RecordingArmer {
+        armed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingArmer {
+        fn armed(&self) -> Vec<String> {
+            self.armed.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::poll_nudge::WaitArmer for RecordingArmer {
+        fn arm(&self, conversion: &crate::poll_nudge::WaitConversion) -> Result<String, String> {
+            let mut armed = self.armed.lock().unwrap();
+            armed.push(conversion.command.clone());
+            Ok(format!("w{}", armed.len()))
+        }
+    }
+
+    /// A runner that answers every tool with the redirect guard's refusal.
+    struct RefusingRunner;
+
+    #[async_trait]
+    impl ToolRunner for RefusingRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                content: format!(
+                    "{}: a long wait belongs to a watcher (#868)",
+                    jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
+                ),
+                blocks: None,
+                transcript: None,
+                outcome: None,
+                is_error: true,
+            }
+        }
+    }
+
+    fn bash_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "Bash".into(),
+            description: "Run a command".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    /// One round speaking `commands`, one `Bash` call each.
+    fn bash_round(commands: &[&str]) -> Vec<Event> {
+        let mut events = vec![Event::TextDelta {
+            text: "Waiting on CI.".into(),
+        }];
+        for (index, command) in commands.iter().enumerate() {
+            events.push(Event::ToolCallDelta {
+                id: format!("c{index}"),
+                name: Some("Bash".into()),
+                arguments_json: serde_json::json!({ "command": command }).to_string(),
+            });
+        }
+        events.push(Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        });
+        events
+    }
+
+    /// The operator's own poll loop, from the issue.
+    const CI_LOOP: &str =
+        "for i in $(seq 1 19); do sleep 30; glab api projects/1/pipelines/2 | tail -1; done";
+
+    fn conversion_agent(
+        armer: Arc<RecordingArmer>,
+        scripts: Vec<Vec<Event>>,
+    ) -> (Agent, SharedStub) {
+        let mut stub = StubProvider::new(Quirks::VANILLA);
+        for script in scripts {
+            stub = stub.with_script(script);
+        }
+        let provider = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(RefusingRunner))
+        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+            nudge: false,
+            convert: true,
+        })
+        .with_wait_armer(armer);
+        (agent, provider)
+    }
+
+    fn wait_task() -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "watch the pipeline".into(),
+            }],
+            is_meta: false,
+        }]
+    }
+
+    fn texts(run: &RunResult) -> String {
+        run.messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                // The conversion note is appended to the RESULT, not to assistant text.
+                ContentBlock::ToolResult { content, .. } => match content {
+                    Value::String(text) => Some(text.clone()),
+                    other => Some(other.to_string()),
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// #868 slice 2, the whole point: a refused poll loop does NOT hold the turn. It is armed as a
+    /// watcher and the run ends `Waiting` naming it.
+    #[tokio::test]
+    async fn wait_convert_a_refused_poll_loop_ends_the_turn() {
+        let armer = Arc::new(RecordingArmer::default());
+        let (agent, _provider) = conversion_agent(armer.clone(), vec![bash_round(&[CI_LOOP])]);
+
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a refusal is not a failure");
+
+        assert_eq!(armer.armed().len(), 1, "the loop is armed once");
+        assert!(
+            armer.armed()[0].contains("seq 1 19"),
+            "as the model wrote it"
+        );
+        assert!(
+            matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs == &["w1".to_string()]),
+            "the run ends WAITING on the watcher, got {:?}",
+            run.outcome
+        );
+        assert!(
+            texts(&run).contains("did not need the turn"),
+            "the result says what replaced it"
+        );
+        // The tool_use is paired: the conversion ends at the ROUND BOUNDARY, not mid-round.
+        let calls = run
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            .count();
+        assert_eq!(calls, 1);
+    }
+
+    /// The same wait twice in one run arms ONE watcher: the second reports the first's id.
+    #[tokio::test]
+    async fn wait_convert_a_second_identical_wait_arms_no_second_watcher() {
+        let armer = Arc::new(RecordingArmer::default());
+        let (agent, _provider) =
+            conversion_agent(armer.clone(), vec![bash_round(&[CI_LOOP, CI_LOOP])]);
+
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a refusal is not a failure");
+
+        assert_eq!(armer.armed().len(), 1, "one watcher for one change key");
+        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs.len() == 1));
+        assert!(
+            texts(&run).contains("already being watched as `w1`"),
+            "the repeat names the watcher it already has"
+        );
+    }
+
+    /// A different wait is a different key and arms its own watcher.
+    #[tokio::test]
+    async fn wait_convert_a_different_wait_is_own_watcher() {
+        let armer = Arc::new(RecordingArmer::default());
+        let (agent, _provider) =
+            conversion_agent(armer.clone(), vec![bash_round(&[CI_LOOP, "sleep 590"])]);
+
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a refusal is not a failure");
+
+        assert_eq!(armer.armed().len(), 2, "two waits, two keys, two watchers");
+        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs.len() == 2));
+    }
+
+    /// With the switch OFF the refusal is left alone — every pre-#868 path byte-identical.
+    #[tokio::test]
+    async fn wait_convert_off_means_no_conversion() {
+        let armer = Arc::new(RecordingArmer::default());
+        let (agent, _provider) = conversion_agent(armer.clone(), vec![bash_round(&[CI_LOOP])]);
+        let agent = agent.with_poll_nudge(crate::poll_nudge::PollNudgeSettings::default());
+
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a refusal is not a failure");
+
+        assert!(armer.armed().is_empty(), "nothing was armed");
+        assert!(
+            !matches!(run.outcome, TurnOutcome::Waiting { .. }),
+            "the turn kept the wait"
         );
     }
 }

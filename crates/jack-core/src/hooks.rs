@@ -59,11 +59,31 @@ pub trait HookEmitter: Send + Sync {
     /// control verdict (a `PreToolUse` deny, #388).
     ///
     /// This is the one deliberate exception to the "never block the turn" rule above: a hook that
-    /// is allowed to *refuse* a tool call must finish before that call runs. The default returns
-    /// no outcomes — a sink that only records events (the acceptance recorder, the observer tests)
-    /// keeps its non-blocking posture and never vetoes anything.
-    fn decide(&self, _event: &str, _payload: &Value) -> Vec<HookOutcome> {
+    /// is allowed to *refuse* a tool call must finish before that call runs. The default still
+    /// EMITS, so a sink that only records events (the acceptance recorder, the observer tests)
+    /// keeps its non-blocking posture, is still told about the event, and never vetoes anything.
+    ///
+    /// The `emit` is load-bearing, not belt-and-braces: [`Self::collect`] defaults to this, so
+    /// without it a record-only sink stopped seeing every event moved onto the collected path
+    /// (`SessionStart`, `SubagentStart`) — the seam fired, the recorder was never told, and the
+    /// child-pair tests read a spawn that emitted no `SubagentStart`.
+    fn decide(&self, event: &str, payload: &Value) -> Vec<HookOutcome> {
+        self.emit(event, payload);
         Vec::new()
+    }
+
+    /// Run `event`'s hooks **synchronously** and return every outcome, for an event whose
+    /// `additionalContext` must reach the model (#878).
+    ///
+    /// [`Self::emit`] is fire-and-forget by contract: it returns nothing, so a caller cannot see an
+    /// outcome at all — which is why `additionalContext` was parsed and then dropped on every
+    /// event. This runs the same hooks on the caller's thread instead, and pays the hook's own
+    /// timeout (bounded, and `PostToolUse` context is worth it).
+    ///
+    /// The default delegates to [`Self::decide`], so a sink that only records events needs no new
+    /// code.
+    fn collect(&self, event: &str, payload: &Value) -> Vec<HookOutcome> {
+        self.decide(event, payload)
     }
 }
 
@@ -255,6 +275,27 @@ impl HookEmitter for CommandHookEmitter {
                 "hook {event} dropped: hook queue full ({HOOK_QUEUE_DEPTH} waiting, fail-open)"
             ));
         }
+    }
+
+    fn collect(&self, event: &str, payload: &Value) -> Vec<HookOutcome> {
+        // The same run the pool job above performs, on the caller's thread — `config.emit` is the
+        // synchronous, ordered walk and it already skips the `prompt`/`agent` kinds by name, so a
+        // `PostToolUse` context costs hook subprocesses only, never a model request.
+        if self
+            .config
+            .0
+            .get(event)
+            .is_none_or(|matchers| matchers.is_empty())
+        {
+            return Vec::new();
+        }
+        let outcomes = self.config.emit(event, payload, &self.cwd);
+        for outcome in &outcomes {
+            if let jack_hooks::HookOutcome::Failed { reason } = outcome {
+                jack_provider::debug::log(&format!("hook {event} failed: {reason}"));
+            }
+        }
+        outcomes
     }
 
     fn decide(&self, event: &str, payload: &Value) -> Vec<HookOutcome> {
@@ -622,6 +663,12 @@ pub struct SubagentHookSeam {
     session_id: String,
     transcript_path: String,
     cwd: String,
+    /// #878: `additionalContext` a hook asked to deliver (§8.2), waiting for the seam that owns a
+    /// model-visible message. `emit` is fire-and-forget and `ContextAdded` is not a verdict, so
+    /// nothing downstream read it: the text was parsed and dropped on every event. The queue is
+    /// an `Arc` because the seam is cloned into the background-completion path, and it is drained
+    /// (never peeked) so one delivery cannot re-inject the same context on every round.
+    pending_context: Arc<Mutex<Vec<String>>>,
 }
 
 impl SubagentHookSeam {
@@ -639,7 +686,34 @@ impl SubagentHookSeam {
             session_id: session_id.into(),
             transcript_path: transcript_path.into(),
             cwd: cwd.into(),
+            pending_context: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// #878: hold every `ContextAdded` in `outcomes` for the next model-visible seam (§8.2).
+    ///
+    /// `ContextAdded` is not a verdict: `emit`/`decide` return it, but the lifecycle events are
+    /// fire-and-forget and nothing read the text, so a plugin injecting state silently got
+    /// nothing. Blank text is dropped here rather than becoming an empty reminder row.
+    fn collect_context(&self, outcomes: &[HookOutcome]) {
+        let mut queue = self.pending_context.lock_ok();
+        for outcome in outcomes {
+            if let HookOutcome::ContextAdded { text } = outcome {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    queue.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    /// #878: **drain** the held context — every queued line, oldest first, in one `Vec`.
+    ///
+    /// Draining (rather than peeking) is what keeps delivery once-only: the context belongs to the
+    /// model call it was produced for, and a peek would re-inject it on every later round.
+    #[must_use]
+    pub fn take_context(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_context.lock_ok())
     }
 
     /// Fire `SubagentStart` for a spawn that is about to run.
@@ -651,7 +725,10 @@ impl SubagentHookSeam {
             agent_id,
             agent_type,
         );
-        self.emitter.emit(SUBAGENT_START, &payload);
+        // #878: the child's first context rides the parent's queue — the spawn is synchronous
+        // with the parent's turn, and the parent owns the model-visible seam.
+        let outcomes = self.emitter.collect(SUBAGENT_START, &payload);
+        self.collect_context(&outcomes);
     }
 
     /// Fire `SubagentStop` for a spawn that has joined, carrying the child's final message.
@@ -688,7 +765,10 @@ impl SubagentHookSeam {
             &self.cwd,
             source,
         );
-        self.emitter.emit(SESSION_START, &payload);
+        // #878: `SessionStart` context joins the session's opening context (spec §8.2 on the
+        // reference delivers it to the model; the issue's `-p` arm requires it here too).
+        let outcomes = self.emitter.collect(SESSION_START, &payload);
+        self.collect_context(&outcomes);
     }
 
     /// Fire `UserPromptSubmit` when a user turn is submitted, carrying the prompt.
@@ -718,7 +798,11 @@ impl SubagentHookSeam {
             permission_mode,
             prompt,
         );
-        self.emitter.decide(USER_PROMPT_SUBMIT, &payload)
+        // #878: the prompt's context is collected BEFORE the outcome is returned, so a caller that
+        // also reads the verdict gets both halves from one fire.
+        let outcomes = self.emitter.decide(USER_PROMPT_SUBMIT, &payload);
+        self.collect_context(&outcomes);
+        outcomes
     }
 
     /// Fire `PreToolUse` for a tool call that is about to run.
@@ -742,7 +826,12 @@ impl SubagentHookSeam {
             tool_input,
             tool_use_id,
         );
-        self.emitter.emit(PRE_TOOL_USE, &payload);
+        // #878 review: `emit` is fire-and-forget and returns nothing, so a `PreToolUse`
+        // `additionalContext` had no way out on this spelling either. The event is collected on
+        // this thread instead; the gate — the spelling the turn path actually uses — does the same,
+        // so both entry points deliver.
+        let outcomes = self.emitter.collect(PRE_TOOL_USE, &payload);
+        self.collect_context(&outcomes);
     }
 
     /// **Gate** a tool call on `PreToolUse` (#388): run this event's hooks **synchronously** and
@@ -776,7 +865,13 @@ impl SubagentHookSeam {
             tool_use_id,
         );
         let mut gate = PreToolGate::default();
-        for outcome in self.emitter.decide(PRE_TOOL_USE, &payload) {
+        let outcomes = self.emitter.decide(PRE_TOOL_USE, &payload);
+        // #878 review: `ContextAdded` is NOT a verdict, so the match below sends it to the wildcard
+        // and it was dropped — PreToolUse was the one named event that delivered nothing. Collected
+        // here, before the match, so the context survives whatever the verdict is: a refused call
+        // still reaches the model with the hook's explanation attached.
+        self.collect_context(&outcomes);
+        for outcome in outcomes {
             match outcome {
                 HookOutcome::Blocked { reason } => {
                     // The first deny wins; later hooks cannot un-deny a call.
@@ -828,7 +923,11 @@ impl SubagentHookSeam {
             outcome,
             tool_use_id,
         );
-        self.emitter.emit(POST_TOOL_USE, &payload);
+        // #878: §8.2's measured arm. The text must NOT be appended to the tool result (the
+        // reference left `tool_result` byte-identical), so it is queued for a separate
+        // hook-context message at the round seam.
+        let outcomes = self.emitter.collect(POST_TOOL_USE, &payload);
+        self.collect_context(&outcomes);
     }
 
     /// Fire `Stop` when the session's turn ends, carrying the final assistant message.
@@ -916,6 +1015,13 @@ impl HookTurnObserver {
             denied: Mutex::new(HashSet::new()),
         }
     }
+
+    /// #878: drain the `additionalContext` the seam is holding — the inherent spelling, for a
+    /// caller whose observer is this concrete type rather than a `&dyn TurnObserver`.
+    #[must_use]
+    pub fn take_context(&self) -> Vec<String> {
+        self.seam.take_context()
+    }
 }
 
 impl TurnObserver for HookTurnObserver {
@@ -966,6 +1072,11 @@ impl TurnObserver for HookTurnObserver {
             outcome,
             call_id,
         );
+    }
+
+    /// #878: hand the loop any `additionalContext` a hook queued on the seam, draining it.
+    fn take_hook_context(&self) -> Vec<String> {
+        self.seam.take_context()
     }
 
     /// #364: `-p` draws no UI and prints only the assistant's final text, so a turn-end memory
@@ -1128,6 +1239,162 @@ mod tests {
             denial,
             "the model-visible tool_result must carry the hook's reason: {:?}",
             result.messages
+        );
+    }
+
+    /// #878 acceptance, PostToolUse arm: a hook printing the NESTED `additionalContext` form (§8.2)
+    /// reaches the model **as its own hook-context message**, in a real turn, with the `tool_result`
+    /// left byte-identical.
+    ///
+    /// This is the arm that did not exist: the outcome was parsed and dropped, so the sentinel never
+    /// appeared anywhere in `messages`. The two assertions are deliberately separable — a naive fix
+    /// that appends the text to the tool result would pass the "delivered" half and fail the
+    /// "separate message" half, which is exactly what §8.2 measured on the reference.
+    #[tokio::test]
+    async fn a_post_tool_use_context_reaches_the_model_as_its_own_message() {
+        const SENTINEL: &str = "CTX878-POST";
+        let cwd = temp_dir("post-context");
+        let tool_marker = cwd.join("tool-ran");
+        let command = format!(
+            "cat >/dev/null; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",             \"additionalContext\":\"{SENTINEL}\"}}}}'"
+        );
+        let config = hooks_config(&command, &[POST_TOOL_USE]);
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+        let agent = Agent::new(
+            Box::new(one_tool_scripts()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![bash_tool()],
+            Box::new(MarkerRunner {
+                marker: tool_marker.clone(),
+            }),
+        );
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        let delivered = result.messages.iter().any(|m| {
+            m.is_meta
+                && m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text == SENTINEL))
+        });
+        assert!(
+            delivered,
+            "the hook's additionalContext must reach the model as a meta hook-context message: {:?}",
+            result.messages
+        );
+        let result_content = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => content.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .expect("the call's tool_result is on the transcript");
+        assert_eq!(
+            result_content, TOOL_OUTPUT,
+            "§8.2: the context is its own message; the tool_result itself stays unchanged"
+        );
+    }
+
+    /// #878 review, `PreToolUse` arm: a hook's `additionalContext` on the GATE event reaches the
+    /// model.
+    ///
+    /// This is the event that still delivered nothing after the first pass. `ContextAdded` is not a
+    /// verdict, so the gate's match sent it to the wildcard (`hooks.rs:878`) and a context-only
+    /// `PreToolUse` hook was parsed and dropped exactly as the PostToolUse one had been. The gate is
+    /// a `decide` (it can refuse the call), so this exercises the arm that had the hole.
+    #[tokio::test]
+    async fn a_pre_tool_use_context_reaches_the_model() {
+        const SENTINEL: &str = "CTX878-PRE";
+        let cwd = temp_dir("pre-context");
+        let command = format!(
+            "cat >/dev/null; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\
+             \"additionalContext\":\"{SENTINEL}\"}}}}'"
+        );
+        let config = hooks_config(&command, &[PRE_TOOL_USE]);
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+        let agent = Agent::new(
+            Box::new(one_tool_scripts()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![bash_tool()],
+            Box::new(MarkerRunner {
+                marker: cwd.join("tool-ran"),
+            }),
+        );
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        let delivered = result.messages.iter().any(|m| {
+            m.is_meta
+                && m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text == SENTINEL))
+        });
+        assert!(
+            delivered,
+            "a PreToolUse hook's additionalContext must reach the model as a meta message, exactly \
+             as the other three events now do: {:?}",
+            result.messages
+        );
+    }
+
+    /// #878 acceptance, opening arm: `SessionStart` and `UserPromptSubmit` context is **held** on
+    /// the seam and handed to the caller once, drained — never re-delivered on a later round.
+    #[tokio::test]
+    async fn session_start_and_prompt_context_is_delivered_once_and_drained() {
+        let cwd = temp_dir("open-context");
+        let command = "cat >/dev/null; printf \
+            '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\
+            \"additionalContext\":\"CTX878-OPEN\"}}'";
+        let config = hooks_config(command, &[SESSION_START, USER_PROMPT_SUBMIT]);
+        let seam = seam_with(config, &cwd);
+
+        seam.session_start("startup");
+        assert_eq!(
+            seam.take_context(),
+            vec!["CTX878-OPEN".to_string()],
+            "SessionStart context must be held for the session's opening context"
+        );
+        assert!(
+            seam.take_context().is_empty(),
+            "the queue is DRAINED, so a second caller cannot re-deliver the same context"
+        );
+
+        let _ = seam.user_prompt_submit(None, "hello");
+        assert_eq!(
+            seam.take_context(),
+            vec!["CTX878-OPEN".to_string()],
+            "UserPromptSubmit context takes the same path"
+        );
+    }
+
+    /// #878 control, straight from the spec: the **bare top-level** `{"additionalContext":…}` form
+    /// delivers nothing (§8.2 measured it as a no-delivery), so a fix that also honoured it would
+    /// diverge from the reference.
+    #[tokio::test]
+    async fn a_bare_top_level_additional_context_delivers_nothing() {
+        let cwd = temp_dir("bare-context");
+        let command = "cat >/dev/null; printf '{\"additionalContext\":\"CTX878-BARE\"}'";
+        let seam = seam_with(hooks_config(command, &[SESSION_START]), &cwd);
+        seam.session_start("startup");
+        assert!(
+            seam.take_context().is_empty(),
+            "a bare top-level additionalContext is not the §8.2 form and must deliver nothing"
         );
     }
 

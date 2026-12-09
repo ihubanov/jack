@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-209 switches.
+211 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -247,8 +247,10 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
+| `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
 | `JACK_WATCH_MAX` | #764 | unset | The switch that raises or lowers [DEFAULT_MAX_WATCHERS]. | none | run-ending or operator-only (never default) |
 | `JACK_WEBSEARCH_HUNCH_PICK` | #153 | off | The env names for the search picker switch (§10.2 rule 1): JACK_WEBSEARCH_HUNCH_PICK. | none | experimental |
+| `JACK_WORKTREE_ROOT` | #880 | unset | The one env var that overrides the managed root. | none | run-ending or operator-only (never default) |
 
 ## Proposal
 
@@ -268,7 +270,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (69) — each needs ONE measurement
+### Experimental with no evidence yet (70) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -343,6 +345,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | refusals with no evidence cited |
 | `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
+| `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
 | `JACK_WEBSEARCH_HUNCH_PICK` | search picks judged correct, picker on vs off |
 
 ### Experimental with a measurement recorded (6)
@@ -358,7 +361,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (130)
+### Deliberately never default-on (131)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -496,3 +499,4 @@ the operator supplies the value.
 | `JACK_VERIFY_MAX_REFUSALS` | operator sets the budget |
 | `JACK_VERIFY_PREGATE_TOOLS` | operator supplies a comma-separated tool list |
 | `JACK_WATCH_MAX` | the watcher cap |
+| `JACK_WORKTREE_ROOT` | operator chooses where the managed worktrees live |

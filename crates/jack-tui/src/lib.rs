@@ -450,6 +450,49 @@ pub enum UiEvent {
         /// The injected text, exactly as it was sent to the model.
         text: String,
     },
+    /// #891: a prompt was submitted while a turn was running, and is now QUEUED.
+    ///
+    /// Drawn at once as a pending row — the operator's own text, dimmed, behind a `(queued)`
+    /// marker (a text marker, not colour alone, so a plain terminal reads it too). Before this the
+    /// pane showed only a fixed note saying a message had been taken: not the text, so the
+    /// operator could not see what they had queued, whether they had typed it right, or that it
+    /// was still waiting.
+    ///
+    /// `seq` binds this row to the delivery ([`UiEvent::QueuedDelivered`]) or the drop
+    /// ([`UiEvent::QueuedDropped`]): the row is rewritten in place, never duplicated. It does not
+    /// reuse [`UiEvent::UserTurn`] because that event is also the ordinary turn attribution and
+    /// carries no identity to rebind.
+    QueuedPending {
+        /// The turn this was submitted during.
+        turn: TurnId,
+        /// The binding tag (`QueuedPrompt::seq`).
+        seq: u64,
+        /// The prompt text exactly as submitted.
+        text: String,
+    },
+    /// #891: the model received a queued prompt. Its pending row becomes the ordinary user row —
+    /// the same text, solid, in the same place, so the steer appears on the grid exactly once.
+    QueuedDelivered {
+        /// The turn it was folded into.
+        turn: TurnId,
+        /// The binding tag from [`UiEvent::QueuedPending`].
+        seq: u64,
+        /// The prompt text as it reached the model. For a burst this is the blended block, which
+        /// is why the row cannot be found again by matching the pending text.
+        text: String,
+    },
+    /// #891: the queue was dropped (a cancel) and this pending prompt will not be delivered. The
+    /// row is kept and marked rather than vanishing, so the operator learns it did not go.
+    QueuedDropped {
+        /// The turn that was cancelled.
+        turn: TurnId,
+        /// The binding tag from [`UiEvent::QueuedPending`].
+        seq: u64,
+        /// `true` when this row was folded into an earlier prompt of the same burst, so it DID
+        /// reach the model while its own row never will. The marker says `(merged)` rather than
+        /// `(dropped)`, which would wrongly report it lost.
+        merged: bool,
+    },
     /// A chunk of streamed assistant text. Zero or more per turn.
     AssistantTextDelta {
         /// The turn this belongs to.

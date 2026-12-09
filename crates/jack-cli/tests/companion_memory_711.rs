@@ -171,6 +171,16 @@ fn serve_gateway(write: bool) -> String {
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
+                // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
+                // arrives here too. The script counts BASH calibration rounds, so a judge request
+                // must not take one: it would shift every later round's cue by one and the fill
+                // window this test grades would move with it. Answer it as JSON, take no round.
+                if text.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
                 if text.starts_with("GET ") && text.contains("/v1/models") {
                     let list = serde_json::json!({ "data": [{ "id": MODEL }] }).to_string();
                     let response = format!(

@@ -3434,6 +3434,16 @@ impl TurnObserver for ChildToolObserver {
             .as_ref()
             .is_some_and(|inner| inner.tool_rounds_are_journaled())
     }
+    fn take_hook_context(&self) -> Vec<String> {
+        // #878 review: a child's `PostToolUse` context is held on the child's own gate seam, and the
+        // child loop drains it through THIS observer — so without the forward a sub-agent's context
+        // was queued and never read, while the parent's still worked. Only `inner` holds hooks; the
+        // tree records the transcript and has none.
+        self.inner
+            .as_ref()
+            .map(|inner| inner.take_hook_context())
+            .unwrap_or_default()
+    }
     fn model_retry(&self, detail: &str, attempt: u32, max: u32, wait_ms: u64) {
         if let Some(inner) = self.inner.as_ref() {
             inner.model_retry(detail, attempt, max, wait_ms);

@@ -86,9 +86,20 @@ fn scripted_provider(first: String, later: String) -> (String, Arc<AtomicUsize>)
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
-            let n = counter.fetch_add(1, Ordering::SeqCst);
             let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
+            let got = sock.read(&mut request).unwrap_or(0);
+            // #838: the judge rides the session's own base URL, so its `POST /v1/judge` arrives
+            // here too. The script is keyed on CALL INDEX — `first` on 0, `later` after — so a
+            // judge request must not consume index 0: it would hand the one-shot `first` turn to
+            // the judge and the real first model call would get `later`, so the case under test
+            // would never be exercised. Answer it as JSON and take no index.
+            if String::from_utf8_lossy(&request[..got]).contains("/v1/judge") {
+                let judge = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = sock.write_all(judge.as_bytes());
+                let _ = sock.flush();
+                continue;
+            }
+            let n = counter.fetch_add(1, Ordering::SeqCst);
             let sse: &str = if n == 0 { &first } else { &later };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\

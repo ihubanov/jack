@@ -121,21 +121,45 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 
 /// A loopback gateway: the first request is the `Bash` tool round, every later one is the final
 /// message. Returns the base URL and every request body it saw.
+///
+/// #838 points the judge at this same gateway (`JACK_BASE_URL`) and the stance here is unchanged:
+/// **no judge answers**, which is what makes both arms block on the same evidence rung. A
+/// `POST /v1/judge` is answered with an empty object — no `results`, so the judge reads it as
+/// unreachable — and is deliberately NOT counted against `served`: a judge call must not eat the
+/// scripted `Bash` round, or the arms stop sharing a script and the difference under test is lost.
 fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&bodies);
+    let served = Arc::new(Mutex::new(0usize));
     std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
+        for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
             let first = first.clone();
+            let served = Arc::clone(&served);
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
-                let body = text
-                    .find("\r\n\r\n")
+                let head_end = text.find("\r\n\r\n");
+                let is_judge = head_end
+                    .and_then(|i| text.get(..i))
+                    .is_some_and(|head| head.contains("/v1/judge"));
+                if is_judge {
+                    // Parses as JSON, carries no `results` ⇒ no verdict ⇒ still unreachable.
+                    // Returns before the counter below is touched, so a judge call never takes the
+                    // scripted `Bash` round.
+                    respond(&mut sock, "{}");
+                    return;
+                }
+                let n = {
+                    let mut guard = served.lock().unwrap();
+                    let n = *guard;
+                    *guard += 1;
+                    n
+                };
+                let body = head_end
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
                 let reply = if n == 0 { first } else { sse_text(DONE_TEXT) };

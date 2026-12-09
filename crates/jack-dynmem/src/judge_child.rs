@@ -86,6 +86,34 @@ pub const DEATH_DRAIN_POLLS: usize = 10;
 /// How long each of those re-reads waits before looking again (#815).
 pub const DEATH_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
+/// Upper bound on waiting for the stderr reader to reach EOF before a death is recorded (#857).
+///
+/// [`DEATH_DRAIN_POLLS`] of [`DEATH_DRAIN_POLL`] is only 10 ms, which is generous against a reader
+/// that is already running and nothing like enough on a saturated CI runner, where the reader
+/// thread may not be SCHEDULED for far longer — the record then said `stderr=(none)` for a child
+/// that had screamed forty lines. This is still a bound, so a reader wedged on a pipe that never
+/// closes cannot hold a verdict, and it is only paid on the desync path.
+pub const DEATH_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many times the death diagnostic re-tries `try_wait` waiting for the child to be REAPABLE,
+/// and how long it waits between tries (#857).
+///
+/// The stderr settle and the exit are two different races, and sharing one budget conflated them.
+/// A drained tail says the child has closed its descriptor, which is ordinarily a moment before it
+/// is reapable — but under load the shell can be descheduled between the two for far longer than
+/// the 10 ms the ring is allowed. Sharing that window recorded `exit=still-running` beside a FULLY
+/// drained tail (the CI shape, job 361305) and dropped the exit cause the diagnostic exists to
+/// keep. So the status gets its own, much longer window, and the loop does not break on a settled
+/// tail while the status is still unknown.
+///
+/// Bounded, because this runs inside the gate and a genuinely live child must not hold a verdict:
+/// a child that really is still running (a desync on write mid-request, the ordinary shape) costs
+/// the full window and is then correctly reported `still-running`.
+pub const DEATH_REAP_POLLS: usize = 500;
+
+/// How long each of those re-tries waits before looking again (#857).
+pub const DEATH_REAP_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// The provision manifest's **release lock** (#224).
 ///
 /// Provisioning resolves the latest child release into `ref`; when it could not reach the release
@@ -1104,6 +1132,10 @@ impl LibraryTransport {
         // so a chatty child can never block on a full pipe buffer.
         let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let tail_sink = Arc::clone(&stderr_tail);
+        // #857: signalled only once the loop below has drained to EOF, so a death can WAIT for the
+        // drain to finish instead of guessing from a stable ring length. A dropped sender (EOF, or
+        // the thread dying) reads as done.
+        let (drained_tx, drained_rx) = mpsc::channel();
         let stderr_reader = std::thread::Builder::new()
             .name("jack-judge-child-stderr".to_string())
             .spawn(move || {
@@ -1119,6 +1151,7 @@ impl LibraryTransport {
                         ring.push_back(line);
                     }
                 }
+                let _ = drained_tx.send(());
             });
         if let Err(err) = stderr_reader {
             self.record_spawn_attempt(Some(format!("stderr-thread: {err}")));
@@ -1154,6 +1187,7 @@ impl LibraryTransport {
             stdin,
             lines,
             stderr_tail,
+            drained: drained_rx,
             next_id: 0,
             warm: false,
             consecutive_timeouts: 0,
@@ -1288,7 +1322,8 @@ impl JudgeTransport for LibraryTransport {
             Err(ExchangeFailure::Desync(cause)) => {
                 // #815: name WHY the child died. Without this the field report had `0` verdicts in
                 // every trial and no cause at all — the death is otherwise only ever "desync".
-                let death = death_diagnostic(&mut handle.child, &handle.stderr_tail);
+                let death =
+                    death_diagnostic(&mut handle.child, &handle.stderr_tail, &handle.drained);
                 failure = Some(format!(
                     "verdict: FAILED (desync: {cause}; {death}; child dropped and respawns on the \
                      next call) checks={}",
@@ -1501,34 +1536,62 @@ fn cap_line(line: &str) -> String {
 ///
 /// Built after the child is reaped so `try_wait` can name the code. A still-running child (dropped
 /// on a desync, not exited) reports `still-running` — that shape is the desync cause, not an exit.
-fn death_diagnostic(child: &mut Child, tail: &Mutex<VecDeque<String>>) -> String {
-    // Drain and reap together, then read both. The child is very often still RUNNING when the desync
-    // is discovered — a `desync: write` is usually the write that failed because it was on its way
-    // out — and its stderr reader has almost certainly not drained yet. So neither the exit nor the
-    // tail can be read at the top: gating on a first `try_wait` records `exit=still-running
-    // stderr=(none)` for a child that had already screamed its reason. `try_wait` also reaps, so a
-    // later iteration sees a child that died during the drain. Bounded (10 x 1 ms), because this
-    // runs inside the gate and a wedged reader must not hold a verdict.
+fn death_diagnostic(
+    child: &mut Child,
+    tail: &Mutex<VecDeque<String>>,
+    drained: &mpsc::Receiver<()>,
+) -> String {
+    // Reap, then WAIT FOR THE DRAIN, then read both. The child is very often still RUNNING when the
+    // desync is discovered — a `desync: write` is usually the write that failed because it was on
+    // its way out — and its stderr reader has not drained yet. So neither the exit nor the tail can
+    // be read at the top: gating on a first `try_wait` records `exit=still-running stderr=(none)`
+    // for a child that had already screamed its reason.
+    //
+    // #857: waiting on the reader's OWN done-signal, not on the ring's length going quiet. A ring
+    // that has not grown yet is not a ring that has finished: on a loaded runner the pause between
+    // two reads (DEATH_DRAIN_POLL) was longer than every line of a 40-line burst arriving, so the
+    // two-equal-readings test "settled" on an empty ring and recorded `stderr=(none)` — the exact
+    // signature in the pipeline. The receive below is the reader saying it has drained to EOF; it
+    // returns immediately when the child is already gone, and the timeout only bounds a reader
+    // wedged on a pipe that never closes (which would otherwise hold a verdict indefinitely).
+    //
+    // #857 (the other half): the drain and the EXIT are two different races and must not share a
+    // budget. A drained tail says the child closed its descriptor, ordinarily a moment before it is
+    // reapable — but under load the shell can be descheduled between the two for far longer than
+    // the ring's own window, which recorded `exit=still-running` beside a FULLY drained tail (the
+    // CI shape, job 361305) and dropped the exit cause the diagnostic exists to keep. So the status
+    // gets its own, much longer cap (`DEATH_REAP_POLLS`), and the tail settling is not on its own a
+    // reason to stop while the status is still unknown. Both caps bound this, because it runs
+    // inside the gate: a wedged reader or a genuinely live child must not hold a verdict.
     let mut status: Option<String> = None;
-    let mut settled = 0;
-    let mut previous = usize::MAX;
-    for _ in 0..DEATH_DRAIN_POLLS {
+    let mut tail_done = false;
+    let deadline = std::time::Instant::now() + DEATH_DRAIN_BUDGET;
+    for _ in 0..DEATH_REAP_POLLS {
         if status.is_none() {
             if let Ok(Some(exited)) = child.try_wait() {
                 status = Some(describe_status(exited));
             }
         }
-        let len = tail.lock().map(|ring| ring.len()).unwrap_or(0);
-        if len == previous && status.is_some() {
-            settled += 1;
-            if settled == 2 {
-                break;
+        if !tail_done {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                // The reader's own cap is spent: stop waiting on it, keep the status window going.
+                tail_done = true;
+            } else {
+                // `Ok` is the reader saying it reached EOF; `Disconnected` says it never will, so
+                // both end the wait. Only a timeout means "still draining" and goes round again.
+                match drained.recv_timeout(remaining.min(DEATH_DRAIN_POLL)) {
+                    Ok(()) => tail_done = true,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => tail_done = true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
-        } else {
-            settled = 0;
-            previous = len;
         }
-        std::thread::sleep(DEATH_DRAIN_POLL);
+        // Only once BOTH are settled: the status known and the reader at EOF.
+        if status.is_some() && tail_done {
+            break;
+        }
+        std::thread::sleep(DEATH_REAP_POLL);
     }
     let status = status.unwrap_or_else(|| match child.try_wait() {
         Ok(Some(exited)) => describe_status(exited),
@@ -1601,6 +1664,9 @@ struct ChildHandle {
     /// #815: the child's last few stderr lines, kept so a death can say WHY. Drained from a piped
     /// stderr by its own reader thread; bounded by [`STDERR_TAIL_LINES`].
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// #857: fires when that reader has drained to EOF. A death waits on it after reaping rather
+    /// than sampling the ring length, which settles a straggling drain far too early under load.
+    drained: mpsc::Receiver<()>,
     next_id: u64,
     /// #514: whether this child has answered at least one request. A cold child's exchange gets the
     /// separate spawn budget on top of the judgement budget.
@@ -3962,5 +4028,65 @@ done"#,
         let kept = line.matches("line-").count();
         assert_eq!(kept, STDERR_TAIL_LINES, "bounded to the ring size: {line}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both halves of the four-line diagnostic, driven straight at `death_diagnostic` (#857).
+    ///
+    /// The exchange is racy for this: whether a live child yields `desync: write` or a satisfied
+    /// reader thread depends on when the parent's write lands relative to the child's `exec 0<&-`.
+    /// Calling the diagnostic directly makes the shape deterministic, and lets the test pin BOTH
+    /// sides of it — the longer reaping window must still report a live child as live (it is
+    /// bounded, not "wait for the child"), and must name a dead one's code.
+    #[test]
+    fn the_death_diagnostic_names_a_live_child_and_a_dead_ones_code() {
+        let tail = Mutex::new(VecDeque::new());
+        tail.lock()
+            .unwrap()
+            .push_back("waiting: no LLM endpoint".to_string());
+
+        // #857: the reader's own done-signal. Dropping the sender makes the receiver read
+        // `Disconnected` at once — this test drives the tail by hand, so the drain is already
+        // "done" and only the reap window under test here is left.
+        let (drain_tx, drain_rx) = mpsc::channel::<()>();
+        drop(drain_tx);
+
+        // Live: still running, so no exit to name — and it must not be waited out.
+        let mut live = Command::new("sleep")
+            .arg("30")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let described = death_diagnostic(&mut live, &tail, &drain_rx);
+        let took = started.elapsed();
+        assert!(
+            described.contains("exit=still-running"),
+            "a live child names the shape, not an exit: {described}"
+        );
+        assert!(
+            described.contains("stderr=waiting: no LLM endpoint"),
+            "its reason is still carried: {described}"
+        );
+        // A live child costs the FULL window, so the bound is the window plus scheduling slack —
+        // this is what stops the longer reap from becoming "wait for the child".
+        assert!(
+            took < DEATH_REAP_POLL * 2 * DEATH_REAP_POLLS as u32,
+            "the window stays bounded, took {took:?}"
+        );
+        let _ = live.kill();
+        let _ = live.wait();
+
+        // Dead: reaped here, so the status must be the code rather than `still-running`.
+        let mut dead = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let described = death_diagnostic(&mut dead, &tail, &drain_rx);
+        assert!(
+            described.contains("exit=code 3"),
+            "a dead child names its code: {described}"
+        );
     }
 }
