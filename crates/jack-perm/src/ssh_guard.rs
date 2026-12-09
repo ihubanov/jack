@@ -43,7 +43,16 @@
 //! prefixes (`FOO=1 ssh host`), the transparent wrappers `env`/`timeout`/`nohup`/`command`/
 //! `exec`/`sudo`, `scp src user@host:path` (sources and targets), `rsync -e ssh src host:path`,
 //! `ssh://user@host:22`, bracketed IPv6, `ssh -W host:port`, the `-J`/`ProxyJump` jump chain, and
-//! a shell's inline `-c` script. A command merely
+//! a shell's inline `-c` script.
+//!
+//! ## Heredocs and data among arguments (#779)
+//!
+//! The guard judges the commands that actually RUN, not text that merely looks like one. A heredoc
+//! body is **data**, and is scanned as a command only when the program it is fed to executes it: a
+//! shell, `eval`, or `ssh`/`sftp`/`ssh-keyscan` (a remote command). So a `python3 - <<'PY'` that
+//! writes documentation quoting an `ssh <host>` example is allowed, while `bash <<EOF` is still
+//! inspected. What stays inspected is the argument position of an executor itself —
+//! `bash -c 'ssh evil'` and `$(ssh evil)` run their text. A command merely
 //! **containing** the string "ssh" (`grep -rn ssh src`, `git log -- scripts/release.sh`) is not a
 //! destination and is not refused. An `ssh`/`sftp` invocation whose destination cannot be
 //! proven is refused (default deny), except version/help/query invocations that never connect
@@ -92,6 +101,10 @@ const WRAPPERS: &[&str] = &["env", "timeout", "nohup", "command", "exec", "sudo"
 
 /// Shells whose `-c` argument is an inline script this guard must inspect recursively.
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// Programs that EXECUTE the text handed to them, so a heredoc body fed to one is still a
+/// command to inspect. Shells are in [`SHELLS`]; these are the non-shells (#779).
+const HEREDOC_EXECUTORS: &[&str] = &["ssh", "sftp", "ssh-keyscan", "eval"];
 
 /// Programs that read a file named in their arguments. The list follows the issue's contract
 /// (`cat`/`less`/`more`/`head`/`tail`/`grep`/`strings`/`awk`/`sed`/`xxd`/`od`/`source`) and adds
@@ -237,6 +250,16 @@ impl SshPolicy {
                 "command substitution nests too deeply to inspect",
             ));
         }
+        // A heredoc body is DATA (#779): the tokenizer splits on newlines, so doc text quoting an
+        // `ssh <host>` example would otherwise stand on its own "line" and be judged a command.
+        // Lift the bodies out first, and inspect only those fed to a program that EXECUTES them.
+        let (command, heredocs) = split_heredocs(command);
+        for heredoc in heredocs {
+            if heredoc.executed {
+                self.check_command_at_depth(&heredoc.body, depth + 1)?;
+            }
+        }
+        let command = command.as_str();
         // Command substitution is arbitrary execution this syntactic guard cannot see inside;
         // inspect its body rather than run blind.
         for body in substitution_bodies(command) {
@@ -440,8 +463,10 @@ impl SshRefusal {
         Self {
             reason: format!(
                 "Blocked by the SSH egress guard: {why} (consulted {sources}). Denying by \
-                 default. Do not retry with another spelling — ask the supervisor which host the \
-                 command is meant to reach. Command: {command:?}"
+                 default. If this `ssh` is DATA (text being written into a file, a note or a \
+                 commit message) rather than a command that runs, the host need not be reachable \
+                 and the call is safe to re-issue with the text reformatted; otherwise ask the \
+                 supervisor which host the command is meant to reach. Command: {command:?}"
             ),
         }
     }
@@ -591,6 +616,153 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
         result.push(current);
     }
     result
+}
+
+/// A heredoc lifted out of a command before tokenizing: its body, and whether that body is a
+/// command (fed to an executor) rather than data.
+struct Heredoc {
+    body: String,
+    executed: bool,
+}
+
+/// Remove heredoc bodies from `command`, returning the remaining command text and each body with
+/// its disposition. The `<<DELIM` operator goes too — the body is handled here. Quoted regions are
+/// skipped, so a `<<` inside a string literal is not taken for an operator.
+fn split_heredocs(command: &str) -> (String, Vec<Heredoc>) {
+    let mut kept = String::new();
+    let mut bodies: Vec<Heredoc> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            kept.push(c);
+            if open == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    kept.push(next);
+                }
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                kept.push(c);
+            }
+            '\\' => {
+                kept.push(c);
+                if let Some(next) = chars.next() {
+                    kept.push(next);
+                }
+            }
+            '<' if chars.peek() == Some(&'<') => {
+                chars.next();
+                // `<<-` strips leading TABS from the body and from its terminator.
+                let tabs = if chars.peek() == Some(&'-') {
+                    chars.next();
+                    true
+                } else {
+                    false
+                };
+                while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                    chars.next();
+                }
+                let mut delim = String::new();
+                let mut delim_quote: Option<char> = None;
+                while let Some(&c) = chars.peek() {
+                    if let Some(open) = delim_quote {
+                        chars.next();
+                        if c == open {
+                            delim_quote = None;
+                        } else {
+                            delim.push(c);
+                        }
+                        continue;
+                    }
+                    match c {
+                        '\'' | '"' => {
+                            delim_quote = Some(c);
+                            chars.next();
+                        }
+                        // The delimiter ends at a blank or at the END OF THE LINE: without
+                        // `\n` here the scan runs on into the heredoc body and swallows it.
+                        ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | '>' | '<' => break,
+                        _ => {
+                            delim.push(c);
+                            chars.next();
+                        }
+                    }
+                }
+                // A bare `<<` (and the `<<<` here-string) is not a heredoc: hand it to the
+                // tokenizer.
+                if delim.is_empty() {
+                    kept.push_str("<<");
+                    continue;
+                }
+                // Words after the delimiter on the same line are still command text.
+                while let Some(&c) = chars.peek() {
+                    if c == '\n' {
+                        break;
+                    }
+                    kept.push(c);
+                    chars.next();
+                }
+                let executed = heads_an_executor(&kept);
+                let mut body = String::new();
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    loop {
+                        let mut line = String::new();
+                        let mut closed = false;
+                        loop {
+                            match chars.next() {
+                                Some('\n') | None => break,
+                                Some(ch) => line.push(ch),
+                            }
+                        }
+                        let candidate = if tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if candidate == delim {
+                            closed = true;
+                        } else {
+                            body.push_str(candidate);
+                            body.push('\n');
+                        }
+                        // An unterminated heredoc runs to the end of the command.
+                        if closed || chars.peek().is_none() {
+                            break;
+                        }
+                    }
+                }
+                bodies.push(Heredoc { body, executed });
+            }
+            _ => kept.push(c),
+        }
+    }
+    (kept, bodies)
+}
+
+/// Whether the segment currently open in `kept` hands its heredoc to a program that EXECUTES it.
+fn heads_an_executor(kept: &str) -> bool {
+    let tail = kept
+        .rsplit(['\n', ';', '|', '&'])
+        .next()
+        .unwrap_or_default();
+    let tokens = tokenize(tail);
+    let segs = segments(&tokens);
+    let Some(segment) = segs.last() else {
+        return false;
+    };
+    let Some(index) = command_index(&segment.words) else {
+        return false;
+    };
+    let program = basename(&segment.words[index]);
+    SHELLS.contains(&program) || HEREDOC_EXECUTORS.contains(&program)
 }
 
 /// The index of the command word: skips `VAR=value` assignments and transparent wrappers (and
@@ -1011,6 +1183,70 @@ mod tests {
     fn assert_allowed(command: &str) {
         if let Err(refusal) = policy().check_command(command) {
             panic!("must not refuse {command:?}: {refusal}");
+        }
+    }
+
+    /// #779: a heredoc body handed to a NON-shell is DATA. The KAI incident was exactly this —
+    /// a `python3 - <<'PY'` editing a skill whose Markdown quoted an `ssh <host>` example.
+    #[test]
+    fn heredoc_data_fed_to_an_interpreter_is_not_a_command() {
+        // The reproduction: the python heredoc writes doc text quoting an ssh example.
+        assert_allowed(
+            "python3 - <<'PY'\n\
+             import pathlib\n\
+             pathlib.Path('SKILL.md').write_text(\"Deploy: ssh uat.kai.example 'sudo x'\")\n\
+             PY",
+        );
+        // A runbook written by `cat >` is likewise data.
+        assert_allowed(
+            "cat > docs/runbook.md <<'MD'\n\
+             To deploy:\n\
+             ssh build.kai.example 'make release'\n\
+             MD",
+        );
+        // `<<-` (tab-stripping) and an unquoted delimiter are still heredocs.
+        assert_allowed("node - <<-JS\n\techo('ssh db.kai.example');\n\tJS");
+        assert_allowed("ruby - <<RB\nputs 'ssh cache.kai.example'\nRB");
+    }
+
+    /// The other side: a heredoc the shell RUNS is a command, so its body is still judged.
+    #[test]
+    fn heredoc_fed_to_a_shell_or_ssh_is_still_a_command() {
+        assert_refused_with(
+            "bash <<EOF\nssh evil.example true\nEOF",
+            &["evil.example", "not on the allowlist"],
+        );
+        assert_refused_with(
+            "sh <<'EOF'\necho hi\nssh other.example uptime\nEOF",
+            &["other.example"],
+        );
+        // The remote command on an `ssh` heredoc runs on the far side.
+        assert_refused_with("ssh evil.example <<EOF\nuptime\nEOF", &["evil.example"]);
+        // …while the allowlisted host there is still fine.
+        assert_allowed("bash <<EOF\nssh jetson-agx-orin true\nEOF");
+    }
+
+    /// Data-vs-command is about POSITION: every execution position must keep being judged.
+    #[test]
+    fn execution_positions_are_still_judged() {
+        assert_refused_with("ssh evil.example uptime", &["evil.example"]);
+        assert_refused_with("sh -c 'ssh evil.example true'", &["evil.example"]);
+        assert_refused_with("bash -lc \"ssh evil.example true\"", &["evil.example"]);
+        assert_refused_with("$(ssh evil.example hostname)", &["evil.example"]);
+        assert_refused_with("echo $(ssh evil.example hostname)", &["evil.example"]);
+        assert_refused_with("cd /tmp && ssh evil.example uptime", &["evil.example"]);
+    }
+
+    /// …while the same text in a data position is not a command.
+    #[test]
+    fn ssh_inside_string_literal_data_is_not_a_command() {
+        for command in [
+            "echo 'ssh uat.kai.example sudo x'",
+            "printf '%s\\n' 'ssh uat.kai.example'",
+            "git commit -m 'ssh uat.kai.example is the uat box'",
+            "echo \"run ssh uat.kai.example\" > run.sh",
+        ] {
+            assert_allowed(command);
         }
     }
 

@@ -363,6 +363,13 @@ impl Tool for NotebookEdit {
             crate::edit::refuse_not_read(&self.ledger, &path);
             return Outcome::error(NOT_READ);
         }
+        // #887: the notebook changed on disk since the read. A cell edit is located by
+        // `cell_id`, so a concurrent change can move content under the cell being written just as
+        // an append does for `Edit`.
+        if !ledger::unchanged(&self.ledger, &path) {
+            crate::edit::refuse_stale(&path);
+            return Outcome::error(crate::edit::STALE);
+        }
 
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,

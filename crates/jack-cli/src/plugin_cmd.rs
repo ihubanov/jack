@@ -846,25 +846,42 @@ fn parse_agent_file(path: &std::path::Path) -> Option<AgentFile> {
     let has_fence = lines.next().map(str::trim_end) == Some("---");
     let mut body = String::new();
     if has_fence {
-        let mut closed = false;
-        for line in lines.by_ref() {
-            if line.trim_end() == "---" {
-                closed = true;
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':') {
-                let value = value.trim().trim_matches('"');
-                match key.trim() {
-                    "name" => name = Some(value.to_string()),
-                    "model" => model = Some(value.to_string()),
-                    "description" => description = Some(value.to_string()),
-                    "tools" => tools = parse_tools(value),
-                    _ => {}
+        let lines: Vec<&str> = lines.collect();
+        let close = lines.iter().position(|line| line.trim_end() == "---");
+        if let Some(close) = close {
+            let block = &lines[..close];
+            // #883: the same YAML reader the skill loader uses — a block-scalar description
+            // (`description: >-`) is the identical defect here, and this file had its own copy of
+            // the broken `split_once(':')` reader.
+            match jack_skills::frontmatter::block(block) {
+                Ok(map) => {
+                    name = map.get("name").map(|value| value.trim().to_string());
+                    model = map.get("model").map(|value| value.trim().to_string());
+                    description = map.get("description").cloned();
+                    tools = map.get("tools").and_then(|value| parse_tools(value.trim()));
+                }
+                // Malformed YAML: fall back to the tolerant line reader (a malformed agent file
+                // still loads) and say so, exactly as the skill loader does.
+                Err(reason) => {
+                    jack_provider::debug::log(&format!(
+                        "agent frontmatter: {} is not YAML ({reason}); using the line reader",
+                        path.display()
+                    ));
+                    for line in block {
+                        if let Some((key, value)) = line.split_once(':') {
+                            let value = value.trim().trim_matches('"');
+                            match key.trim() {
+                                "name" => name = Some(value.to_string()),
+                                "model" => model = Some(value.to_string()),
+                                "description" => description = Some(value.to_string()),
+                                "tools" => tools = parse_tools(value),
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if closed {
-            body = lines.collect::<Vec<_>>().join("\n");
+            body = lines[close + 1..].join("\n");
         }
     } else {
         // No fence: the whole file is the body (never an error, the §3 tolerant read).

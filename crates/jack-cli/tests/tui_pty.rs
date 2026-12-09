@@ -16505,6 +16505,53 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
     );
 }
 
+/// GATE 209 (#888) — the LITERAL multi-line brief: no bracketed wrapper, newlines as bytes.
+///
+/// gate203 is literal but single-line, gate208 is multi-line but bracketed. A KAI session driven
+/// by `herdr pane send-text` is BOTH: the brief's newlines reach the pty as plain bytes, so each
+/// one is read as an Enter rather than as literal text. The first line then submits on its own;
+/// every later line is typed into a fresh composer and submits INTO the turn the first line
+/// started. That is the reported shape — "queued" and no turn until a second Enter.
+#[test]
+fn gate209_a_literal_multiline_brief_on_an_idle_session_starts_exactly_one_turn() {
+    let _serial = pty_lock();
+    let (base, _captured, count) = serve_capturing_counted("ACK_888LL");
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(*count.lock().unwrap(), 0, "not an idle session");
+
+    // LITERAL: no `ESC[200~`/`ESC[201~`, and the newlines are real bytes.
+    let brief = "LLHEAD888 first line\nsecond line\nthird line\nLLTAIL888 last line";
+    sess.send(brief.as_bytes());
+    std::thread::sleep(Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    sess.send(b"\r");
+    let submitted = sess.wait_until(|_s| *count.lock().unwrap() >= 1);
+    let grid = sess.grid_text();
+    assert!(
+        submitted,
+        "a literal multi-line brief + one Enter on an IDLE session started no turn ({:?}); \
+         grid:\n{grid}",
+        started.elapsed()
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let turns = *count.lock().unwrap();
+    let grid = sess.grid_text();
+    assert_eq!(
+        turns, 1,
+        "one literal brief + one Enter must run EXACTLY one turn, got {turns} — extra turns mean \
+         the brief's newlines submitted on their own; grid:\n{grid}"
+    );
+    assert!(
+        !grid.contains("queued \u{2014} the model sees it"),
+        "an IDLE brief queued its submit instead of running it (#888):\n{grid}"
+    );
+}
+
 /// GATE 124 (#757, superseding #736's bare-command claim) — `/takeover help` prints the short
 /// help as a BLOCK: one row per entry, not one welded paragraph.
 ///

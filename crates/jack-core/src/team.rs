@@ -151,6 +151,11 @@ pub const UDS_RECEIPT_TIMEOUT_SECS: u64 = 5;
 ///   deadline. Observed against a stock session of the other runtime, whose own listing says
 ///   "official sessions do not acknowledge". Delivery is unverified, not refused.
 /// - [`DeliveryReceipt::Closed`] — written, then the peer closed without replying.
+/// - [`DeliveryReceipt::Queued`] — the other runtime answered `success: true` and said the message
+///   sits **in that session's inbox, not yet read** (#844). This IS a delivery: the send landed and
+///   must not be repeated, but nobody has read it yet, so an acknowledgement is still outstanding.
+///   Collapsing it into [`DeliveryReceipt::Delivered`] loses exactly the "not yet read" fact the
+///   sender needs in order to wait instead of re-sending the same report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryReceipt {
     /// The peer acknowledged the frame.
@@ -159,6 +164,8 @@ pub enum DeliveryReceipt {
     Silent,
     /// The frame was written; the peer closed without a reply.
     Closed,
+    /// Accepted into the peer's inbox and not yet read (#844): delivered, but unread.
+    Queued,
 }
 
 /// The raw peering socket is `jack-peer`; this crate owns the addressing and the observed
@@ -1006,6 +1013,27 @@ impl TeammateBus {
                         // The observed sender-side success result for a `uds:` target
                         // (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the ack is what
                         // makes it `true` — an unreachable socket yields `{"success":false,…}`.
+                        // #844: the other runtime ACCEPTED the message — it is in that session's
+                        // inbox, not yet read. That is a successful send (the bytes landed and a
+                        // re-send would duplicate), but it is not an acknowledgement, so the
+                        // result says both things: `success: true`, and WAIT for the reply that
+                        // will come as a normal cross-session message rather than re-sending.
+                        Ok(DeliveryReceipt::Queued) => ToolOutput {
+                            content: json!({
+                                "success": true,
+                                "receipt": "queued",
+                                "message": format!(
+                                    "“{summary}” → uds:{path}: DELIVERED into that session's inbox, \
+                                     NOT YET READ. It is waiting there; do not send this again. An \
+                                     acknowledgement is outstanding until the peer replies."
+                                ),
+                            })
+                            .to_string(),
+                            blocks: None,
+                            transcript: None,
+                            is_error: false,
+                            outcome: None,
+                        },
                         Ok(DeliveryReceipt::Delivered) => ToolOutput {
                             content: json!({
                                 "success": true,
@@ -1403,6 +1431,8 @@ mod tests {
     struct FakeUds {
         delivered: std::sync::Mutex<Vec<(String, String)>>,
         ok: bool,
+        /// #844: the tracked outcome, when the test scripts one. `None` uses the untracked `ok`.
+        tracked: Option<DeliveryReceipt>,
     }
 
     impl UdsTransport for FakeUds {
@@ -1416,6 +1446,74 @@ mod tests {
                 Err("peer unreachable".into())
             }
         }
+
+        /// #844: record the send and report the scripted receipt, so a queued receipt can be
+        /// exercised through the REAL `send` path instead of only at the parser.
+        fn deliver_tracked(
+            &self,
+            socket_path: &str,
+            text: &str,
+        ) -> Result<DeliveryReceipt, String> {
+            self.delivered
+                .lock_ok()
+                .push((socket_path.to_string(), text.to_string()));
+            match self.tracked {
+                Some(receipt) => Ok(receipt),
+                None if self.ok => Ok(DeliveryReceipt::Delivered),
+                None => Err("peer unreachable".into()),
+            }
+        }
+    }
+
+    /// #844: the reported shape — the official runtime answers `success: true` "in that session's
+    /// inbox, not yet read". That is a DELIVERED send (a re-send would duplicate) that is not yet
+    /// an acknowledgement, and the result must say both: `success: true`, "do not send again".
+    #[test]
+    fn a_queued_receipt_reports_delivered_but_unread_and_does_not_re_send() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+            tracked: Some(DeliveryReceipt::Queued),
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone());
+
+        let out = bus.send(
+            "uds:/run/user/1000/cc-socks/3075622.sock",
+            "report",
+            "BODY-844",
+        );
+        assert!(!out.is_error, "a queued receipt is not a failed delivery");
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["success"], json!(true));
+        assert_eq!(value["receipt"], json!("queued"));
+        let message = value["message"].as_str().unwrap();
+        assert!(
+            message.contains("NOT YET READ") && message.contains("do not send this again"),
+            "the result must say delivered-but-unread and forbid a re-send, got: {message}"
+        );
+        // Exactly one write: the queued receipt is what stops the loop, so a second send here
+        // would be the very duplicate #844 is about.
+        assert_eq!(transport.delivered.lock_ok().len(), 1);
+    }
+
+    /// Only an error is a failed delivery: the two non-error unverified receipts keep `success`
+    /// false exactly as before (#749), so the queued arm cannot be reached by them.
+    #[test]
+    fn the_unverified_receipts_stay_unacknowledged() {
+        for receipt in [DeliveryReceipt::Silent, DeliveryReceipt::Closed] {
+            let transport = std::sync::Arc::new(FakeUds {
+                delivered: std::sync::Mutex::new(Vec::new()),
+                ok: true,
+                tracked: Some(receipt),
+            });
+            let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+                .with_uds_transport(transport);
+            let out = bus.send("uds:/tmp/x.sock", "s", "m");
+            let value: Value = serde_json::from_str(&out.content).unwrap();
+            assert_eq!(value["success"], json!(false));
+            assert_ne!(value["receipt"], json!("queued"));
+        }
     }
 
     #[test]
@@ -1423,6 +1521,7 @@ mod tests {
         let transport = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: true,
+            tracked: None,
         });
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
             .with_uds_transport(transport.clone());
@@ -1449,6 +1548,7 @@ mod tests {
         let down = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: false,
+            tracked: None,
         });
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM).with_uds_transport(down);
         let out = bus.send("uds:/tmp/x.sock", "s", "m");
@@ -1464,6 +1564,7 @@ mod tests {
         let transport = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: true,
+            tracked: None,
         });
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
             .with_uds_transport(transport.clone())
@@ -1496,6 +1597,7 @@ mod tests {
         let transport = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: true,
+            tracked: None,
         });
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
             .with_uds_transport(transport.clone())
@@ -1527,6 +1629,7 @@ mod tests {
         let transport = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: true,
+            tracked: None,
         });
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
             .with_uds_transport(transport.clone())
@@ -1553,6 +1656,7 @@ mod tests {
         let transport = std::sync::Arc::new(FakeUds {
             delivered: std::sync::Mutex::new(Vec::new()),
             ok: true,
+            tracked: None,
         });
         // No `.with_egress` at all — the default construction a bus whose embedder knows only
         // about local peers gets. The engine default is `warn`, so if the policy applied itself
