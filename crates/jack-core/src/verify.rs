@@ -1797,6 +1797,23 @@ fn ci_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<CiOb
         return None;
     }
     let observed = ci_observation(&call.excerpt)?;
+    // **#833**: a RED run is a real answer to "watch the run to completion" — it did complete — but
+    // not to "CI is green", and settling that on red is a false pass. So the bars that ask for a
+    // PASSING outcome reject a red run; a criterion that only asks the run be watched does not.
+    if observed.green == Some(false) && wants_ci_green(&criterion.text) {
+        return None;
+    }
+    // **#833**: the run has to be for the sha the criterion names. A green run for some other
+    // commit says nothing about the head, and a lane re-checking a pipeline usually cites the head
+    // sha, so binding the two is what keeps a stale green from closing the row. Either side may be
+    // silent — many criteria and many CLI outputs name no sha — and only a stated MISMATCH refuses.
+    if let (Some(wanted), Some(observed_sha)) =
+        (criterion_sha(&criterion.text), output_sha(&call.excerpt))
+    {
+        if !shas_match(wanted, observed_sha) {
+            return None;
+        }
+    }
     if let Some(Evidence::Observation {
         measured: Some(measurement),
         ..
@@ -1809,10 +1826,9 @@ fn ci_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<CiOb
             return None;
         }
     }
-    // A pending run settles a WAIT goal; only a conclusion settles a conclusion goal.
-    if observed.state == CiState::Pending {
-        return is_ci_wait(&criterion.text).then_some(observed);
-    }
+    // A pending run is admitted for ANY CI criterion — a wait-shaped one and a conclusion-shaped
+    // one alike — because the answer in both cases is "waiting", not "unproved" (#833 item 2). The
+    // caller converts it to [`Unverified::Waiting`] and names the run instead of asking again.
     Some(observed)
 }
 
@@ -1931,33 +1947,74 @@ fn wants_ci_evidence(text: &str) -> bool {
     CI_GOAL_MARKERS.iter().any(|needle| lower.contains(needle))
 }
 
-/// The phrasings that make the criterion a **wait** — satisfiable by a run that is still going.
-const CI_WAIT_MARKERS: &[&str] = &[
-    "watch",
-    "watched",
-    "wait",
-    "waited",
-    "monitor",
-    "poll",
-    "follow",
-    "track",
-    "to completion",
-    "until",
-    "while",
-    "in progress",
-    "in_progress",
-    "still running",
-    "pending",
-    "queued",
-    "triggered",
-    "dispatched",
-    "started",
+/// The phrasings that ask for a run to have PASSED, so a red one cannot settle them.
+const CI_GREEN_MARKERS: &[&str] = &[
+    "green",
+    "passed",
+    "passes",
+    "passing",
+    "success",
+    "succeeded",
+    "succeeds",
+    "all jobs pass",
+    "all checks pass",
+    "no failures",
+    "0 failing",
 ];
 
-/// Whether the criterion is shaped like a **wait** for a run rather than a conclusion about one.
-fn is_ci_wait(text: &str) -> bool {
+/// Whether the criterion asks for a passing CI outcome (rather than just that the run was watched).
+fn wants_ci_green(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    CI_WAIT_MARKERS.iter().any(|needle| lower.contains(needle))
+    CI_GREEN_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// The git sha a criterion names, if any.
+fn criterion_sha(text: &str) -> Option<&str> {
+    sha_tokens(text).first().copied()
+}
+
+/// The git sha a CI client's output names, if any (`head_sha deadbeef`, `sha: deadbeef`, a bare sha).
+fn output_sha(text: &str) -> Option<&str> {
+    sha_tokens(text).first().copied()
+}
+
+/// The word that marks the token after it as a sha rather than an ordinary word (`head_sha deadbeef`).
+fn names_a_sha(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "sha" | "head_sha" | "sha1" | "commit" | "revision" | "rev" | "ref" | "tree"
+    )
+}
+
+/// Sha-shaped tokens in `text`, in order.
+///
+/// An unkeyed token must carry a DIGIT: without one, an ordinary hex word of 7+ letters (`defaced`,
+/// `accede`) reads as a commit and every criterion containing one would mismatch its run. A token
+/// introduced by [`names_a_sha`] is exempt, because a real sha can be all letters — `deadbeefcafe`
+/// has no digit — and `head_sha deadbeefcafe` says outright what the token is.
+fn sha_tokens(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut previous = "";
+    // `_` and `-` stay inside a token so `head_sha` arrives whole rather than as `head` + `sha`.
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        let shaped =
+            (7..=40).contains(&token.len()) && token.chars().all(|c| c.is_ascii_hexdigit());
+        let keyed = names_a_sha(previous);
+        if shaped && (keyed || token.chars().any(|c| c.is_ascii_digit())) {
+            found.push(token);
+        }
+        if !token.is_empty() {
+            previous = token;
+        }
+    }
+    found
+}
+
+/// Whether two shas are the same commit, comparing as much as the shorter one spells (7+ chars, so a
+/// short sha matches the full one it abbreviates without two unrelated short shas colliding).
+fn shas_match(a: &str, b: &str) -> bool {
+    let width = a.len().min(b.len()).min(40);
+    width >= 7 && a[..width].eq_ignore_ascii_case(&b[..width])
 }
 
 /// **#833**: the still-going run this criterion cites, when its only remaining evidence is that run.
@@ -2867,12 +2924,15 @@ pub enum CiState {
 #[must_use]
 pub fn ci_observation(result: &str) -> Option<CiObservation> {
     let lower = result.to_ascii_lowercase();
-    // A run IDENTIFIER is required: `#12345`, `run/12345`, `runs/12345`, or `run 12345`. Without one
-    // this is an ordinary command result and must stay one.
+    // A run IDENTIFIER is required: `#12345`, `run/12345`, `runs/12345`, `run 12345`, or a GitLab
+    // `/pipelines/12345` URL. Without one this is an ordinary command result and must stay one.
     let has_id = lower
         .match_indices("run")
         .any(|(idx, _)| has_run_id_after(&lower[idx..]))
-        || lower.contains("/runs/");
+        || lower.contains("/runs/")
+        || lower
+            .match_indices("pipeline")
+            .any(|(idx, _)| has_run_id_after(&lower[idx..]));
     if !has_id {
         return None;
     }
@@ -2897,7 +2957,11 @@ pub fn ci_observation(result: &str) -> Option<CiObservation> {
 
 /// Does `text` (starting at the word `run`) carry a run id just after it?
 fn has_run_id_after(text: &str) -> bool {
-    text.strip_prefix("run")
+    // `run`/`runs` and `pipeline`/`pipelines` are the two words a GitHub or GitLab read prints
+    // before the id it names or the URL segment that carries it.
+    ["run", "pipeline"]
+        .iter()
+        .find_map(|word| text.strip_prefix(word))
         .map(|rest| {
             rest.trim_start_matches(['s', ' ', '/', ':', '#', '='])
                 .chars()
@@ -2919,6 +2983,8 @@ fn has_run_id_after(text: &str) -> bool {
 const CI_CONCLUSIONS: &[(&str, bool)] = &[
     ("conclusion\t failure", false),
     ("conclusion: failure", false),
+    ("status: failure", false),
+    ("status: failed", false),
     ("completed\tfailure", false),
     ("✗ failure", false),
     ("× failure", false),
@@ -2929,9 +2995,14 @@ const CI_CONCLUSIONS: &[(&str, bool)] = &[
     ("failed", false),
     ("conclusion\t success", true),
     ("conclusion: success", true),
+    ("status: success", true),
+    ("status: passed", true),
     ("completed\tsuccess", true),
     ("✓ success", true),
     ("passed", true),
+    // Last, because a bare `success` is the loosest word here: a GitLab read prints it as a
+    // `status:` value and a summary line, and an id is already required before this list is read.
+    ("success", true),
 ];
 
 /// CI states that mean "still going" — a WAITING run, not a refusal.
@@ -8742,6 +8813,162 @@ mod tests {
     }
 
     const WAIT: &str = "the CI pipeline run is watched to completion";
+
+    // --- #833 (brief): a green run for the HEAD sha is evidence; red, pending and another sha are not.
+    //
+    // The done-check used to accept no CI result at all, so a lane with a true green pipeline spent
+    // 12-41 "Not verified yet" rounds and then the budget ended the turn. These four pin the four
+    // answers, because accepting CI evidence loosely is just as wrong in the other direction: a red
+    // run, a run still going, and a green run for someone else's commit must not close the row.
+
+    const HEAD: &str = "30e65fe11";
+
+    #[test]
+    fn a_green_run_for_the_head_sha_is_evidence() {
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let calls = vec![ci_call(
+            0,
+            "gh run view 12345",
+            &format!("run 12345\nhead_sha {HEAD}\nconclusion: success"),
+        )];
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        assert!(
+            out.is_empty(),
+            "a green run for the head sha must be evidence: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_red_run_does_not_close_a_green_criterion() {
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let calls = vec![ci_call(
+            0,
+            "gh run view 12345",
+            &format!("run 12345\nhead_sha {HEAD}\nconclusion: failure"),
+        )];
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        assert!(
+            !out.is_empty(),
+            "a RED run must not close a green criterion: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_green_run_for_another_sha_does_not_close() {
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let calls = vec![ci_call(
+            0,
+            "gh run view 12345",
+            "run 12345\nhead_sha deadbeefcafe\nconclusion: success",
+        )];
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        assert!(
+            !out.is_empty(),
+            "a green run for ANOTHER sha must not close the criterion: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_glab_pipeline_url_is_recognised() {
+        // The GitLab shape the lane in the issue actually used — a pipeline URL, not a `gh run`
+        // row. The id detection must not be GitHub-only or this green result stays invisible.
+        let observed = ci_observation(
+            "https://gitlab.example/dreamteam/jack/-/pipelines/12345\nstatus: success",
+        )
+        .expect("a pipeline URL carries an id");
+        assert_eq!(observed.state, CiState::Completed);
+        assert_eq!(observed.green, Some(true));
+    }
+
+    #[test]
+    fn a_glab_url_red_run_does_not_close_a_green_criterion() {
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let calls = vec![ci_call(
+            0,
+            &format!("glab ci get --sha {HEAD}"),
+            &format!(
+                "https://gitlab.example/dreamteam/jack/-/pipelines/12345\nhead_sha {HEAD}\nstatus: failed"
+            ),
+        )];
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        assert!(
+            !out.is_empty(),
+            "a red GitLab pipeline must not close it: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_pending_run_waits_instead_of_refusing() {
+        // A conclusion-shaped criterion ("CI is green for the head sha") — NOT wait-shaped — over a
+        // run that is still going. It is admitted as a waiting run, so the turn ends naming the run
+        // rather than spending a refusal round on something the model cannot change (#833 item 2).
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let calls = vec![ci_call(
+            0,
+            "gh run view 12345",
+            &format!("run 12345\nhead_sha {HEAD}\nstatus: in_progress"),
+        )];
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        match out.as_slice() {
+            [Unverified::Waiting { run, .. }] => {
+                assert_eq!(run, "12345", "the report names the run")
+            }
+            other => panic!("a pending run must be WAITING, not a refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_watched_run_still_closes_on_a_red_conclusion() {
+        // The complement of the green bar: "watched to completion" asks only that it ENDED, so red
+        // is a real answer there and must keep closing.
+        let task = TaskStatement::from_text("watch the CI pipeline run");
+        let calls = vec![ci_call(
+            0,
+            "gh run watch 12345",
+            "run 12345 conclusion: failure",
+        )];
+        assert!(prove_goal_in_waiting(&[asserted(WAIT, 0)], &task, &calls).is_empty());
+    }
+
+    #[test]
+    fn a_short_sha_matches_the_full_one_it_abbreviates() {
+        let long = "30e65fe11a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d";
+        let calls = vec![ci_call(
+            0,
+            "gh run view 12345",
+            &format!("run 12345\nhead_sha {long}\nconclusion: success"),
+        )];
+        let task = TaskStatement::from_text(&format!("CI is green for the head sha {HEAD}"));
+        let out = prove_goal_in_waiting(
+            &[asserted(&format!("CI is green for the head sha {HEAD}"), 0)],
+            &task,
+            &calls,
+        );
+        assert!(
+            out.is_empty(),
+            "a short sha must match the full one it abbreviates: {out:?}"
+        );
+    }
 
     // --- #833 note 44352: a check that RAN and passed is an observation ------------------------
     //
