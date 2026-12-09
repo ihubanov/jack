@@ -14915,10 +14915,15 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
         children: vec![(
             "child-295bg".to_string(),
             vec![
+                // #904: the child's own Bash call is FOREGROUND (`run_in_background` is on the
+                // `Agent` call, not here), so the #868 bare-sleep floor refuses `sleep 300` and
+                // converts the child to a wait that ends in ~1 s instead of holding it live — the
+                // panel then has zero rows at `ctrl+b`, which is a documented no-op. The marker is
+                // this rig's own idiom for a long command the four other such gates already use.
                 GatewayReply::now(tool_use_turn_body(
                     "call-295bg",
                     "Bash",
-                    &serde_json::json!({ "command": "sleep 300" }).to_string(),
+                    &serde_json::json!({ "command": "sleep 300  # jack:allow-shell" }).to_string(),
                 )),
                 GatewayReply::now(text_turn_body("The long command finished.")),
             ],
@@ -19667,7 +19672,9 @@ fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
             vec![GatewayReply::now(tool_use_turn_body(
                 "call-772open",
                 "Bash",
-                &serde_json::json!({ "command": "sleep 300" }).to_string(),
+                // #904: same foreground-child shape as gate102 — without the marker the #868
+                // bare-sleep floor converts this to a wait and the child is gone in ~1 s.
+                &serde_json::json!({ "command": "sleep 300  # jack:allow-shell" }).to_string(),
             ))],
         )],
     });
