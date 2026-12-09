@@ -602,11 +602,17 @@ mod tests {
     /// (`conformance/fixtures/agents/tools-agents.json`), not a hand-written stand-in.
     #[test]
     fn list_peers_uses_the_captured_definition() {
-        let raw = std::fs::read_to_string(concat!(
+        let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/agents/tools-agents.json"
-        ))
-        .expect("the agents tool capture is present");
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 ListPeers capture comparison cannot run; it did NOT pass vacuously"
+            );
+            return;
+        };
         let captured: serde_json::Value = serde_json::from_str(&raw).expect("the capture parses");
         let entry = captured["tools"]
             .as_array()
@@ -625,18 +631,28 @@ mod tests {
 
     /// Every tool name the captured surface carries, so a description that names one is
     /// checked against what this surface advertises.
-    fn captured_tool_names() -> Vec<String> {
-        let raw = std::fs::read_to_string(concat!(
+    /// #897: `None` when the capture is absent (a publish export prunes `conformance/`) — the
+    /// caller reports it and skips instead of panicking on a withheld file.
+    fn captured_tool_names() -> Option<Vec<String>> {
+        let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/tools/tools.json"
-        ))
-        .expect("the full tool capture is present");
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!(
+                "SKIP (#897): {path} is absent (a publish-export tree prunes conformance/), so the \
+                 advertised-vocabulary check cannot run; it did NOT pass vacuously"
+            );
+            return None;
+        };
         let entries: Vec<serde_json::Value> =
             serde_json::from_str(&raw).expect("the capture parses");
-        entries
-            .iter()
-            .filter_map(|entry| entry["name"].as_str().map(str::to_string))
-            .collect()
+        Some(
+            entries
+                .iter()
+                .filter_map(|entry| entry["name"].as_str().map(str::to_string))
+                .collect(),
+        )
     }
 
     /// Whole-word containment: `Read` matches the tool, `Thread` does not.
@@ -681,7 +697,10 @@ mod tests {
         // vocabulary only when the build genuinely lacks it; with the feature on it is advertised
         // and stays in the check.
         let has_grep = set.names().any(|name| name == "Grep");
-        let vocabulary: Vec<String> = captured_tool_names()
+        let Some(captured) = captured_tool_names() else {
+            return;
+        };
+        let vocabulary: Vec<String> = captured
             .into_iter()
             .filter(|name| name != "Grep" || has_grep)
             .collect();

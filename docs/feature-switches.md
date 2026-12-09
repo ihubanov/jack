@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-212 switches.
+214 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -51,6 +51,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_BASH_SCRIPT` | #680 | unset | #680: the environment variable that carries a command's script text into its shell. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_SHIM_PATH` | #827 | unset | #827: the shell-startup-proof copy of the local-build shim directory. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_TMPDIR` | #709 | unset | #709: the shell-startup-proof copy of the scratch dir. | none | run-ending or operator-only (never default) |
+| `JACK_BIN` | #147 | unset | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_COMMIT` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_DATE` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_DIRTY` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
@@ -236,6 +237,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TUI_CLOCK_ZONE` | #758 | local | #758: the zone the display clock renders in — local (the default) or utc, matching the ui.clock setting. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_ELAPSED_MS` | none | unset | The environment variable a capture harness sets to pin the live turn's elapsed time. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_EPOCH` | #758 | unset | #758: the INSTANT the live clock is read at, as an epoch second count. | none | run-ending or operator-only (never default) |
+| `JACK_TUI_TEST_PANIC_INLINE` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_TEST_PANIC_THREAD` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
@@ -363,7 +365,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (131)
+### Deliberately never default-on (133)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -380,6 +382,7 @@ the operator supplies the value.
 | `JACK_BASH_SCRIPT` | carries a command's own script text |
 | `JACK_BASH_SHIM_PATH` | carries the shell shim dir into a child shell |
 | `JACK_BASH_TMPDIR` | carries the scratch dir into a child shell |
+| `JACK_BIN` | a harness knob: pins the binary the SAGE watchdog child runs |
 | `JACK_BUILD_COMMIT` | baked at build time |
 | `JACK_BUILD_DATE` | baked at build time |
 | `JACK_BUILD_DIRTY` | baked at build time |
@@ -496,6 +499,7 @@ the operator supplies the value.
 | `JACK_TUI_CLOCK_ZONE` | selects local or utc rendering |
 | `JACK_TUI_ELAPSED_MS` | a capture harness pins the elapsed time |
 | `JACK_TUI_EPOCH` | a capture harness pins the instant |
+| `JACK_TUI_TEST_PANIC_INLINE` | a test harness knob |
 | `JACK_TUI_TEST_PANIC_THREAD` | a test harness knob |
 | `JACK_VERIFY_MAINTENANCE_PATHS` | operator declares their maintenance paths |
 | `JACK_VERIFY_MAX_REFUSALS` | operator sets the budget |

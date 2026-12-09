@@ -324,3 +324,184 @@ pub fn pid_alive(pid: u64) -> bool {
         Err(_) => false,
     }
 }
+
+/// Point a test's Jack at a STUB node instead of letting it start a real one (#903).
+///
+/// **The leak this prevents.** A test home with no `JACK_SAGE_URL` takes the own-node path:
+/// `sage_node::ensure` starts a real `sage-gui serve`. That start is wrapped in its own
+/// `systemd-run --scope` (`#603`), so the unit is OUTSIDE the test process tree — the test exiting,
+/// a timeout kill, or `remove_dir_all` of the home does not stop it. 1,650 such scopes accumulated
+/// on the build host on 2026-12-09, and their GPU probes wedged the driver.
+///
+/// **Two switches, deliberately, because they stop different things:**
+/// * a URL, so Jack attaches rather than starts (no process at all), and
+/// * [`no_scope_env`] as a belt for the case where a test DOES want its own node: with the scope
+///   off, the node is a child of the test process, so a kill of the process group reaches it.
+///
+/// Callers that genuinely test node starts should NOT set the URL, so they keep exercising the
+/// real path; they still get the scope-off belt so a leak cannot outlive the run.
+pub fn stub_sage_url() -> &'static str {
+    // Documentation-range loopback (TEST-NET-3) that nothing listens on. A test that wants an
+    // answer points at its own stub; this value only has to be SET, so `ensure` is never consulted.
+    "http://127.0.0.1:9"
+}
+
+/// Keep a test-started node in the TEST's process tree instead of a detached systemd scope
+/// (`#903`). Paired with [`stub_sage_url`] for tests that must not start a node at all.
+pub fn no_scope_env(cmd: &mut Command) -> &mut Command {
+    cmd.env("JACK_SAGE_NODE_NO_SCOPE", "1")
+}
+
+/// A guard that stops a SAGE node scope the test outlived, unit name and all (#903).
+///
+/// `Drop` rather than an explicit call at the end of the test body, because the leak is at its
+/// worst on the paths that never reach the end: a panic, a `?`, or a `return` in the middle. A
+/// guard that only ran on success would be absent exactly when a test is failing — and a red run
+/// leaving a node behind then wedges the host for the NEXT run, which is how the count reached
+/// 1,650 rather than staying near the number of failures.
+///
+/// Best-effort throughout: no user systemd manager, or a unit already collected, must not fail a
+/// teardown that has nothing else to do.
+pub struct NodeScopeGuard {
+    home: PathBuf,
+}
+
+impl NodeScopeGuard {
+    /// Guard the node under `home`. Taken BEFORE the node starts, so the guard is in place even if
+    /// the start panics — and the unit is re-read at `Drop`, because a retried start takes a fresh
+    /// name and a guard that cached the first would stop a unit that is already gone.
+    ///
+    /// Takes `&Path`, not `impl Into<PathBuf>`: one caller passes a `PathBuf` and another a
+    /// `Scratch` whose `Deref` makes a `&Path`, and only the concrete parameter gets both. A
+    /// generic parameter would need the wrapper to implement `AsRef<OsStr>` itself, which `Deref`
+    /// alone does not give it.
+    pub fn watch(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+        }
+    }
+
+    /// The unit the sentinel under the guarded home names right now, if any. `None` when the node
+    /// ran unscoped (no unit to stop) or no sentinel was ever written.
+    #[cfg(unix)]
+    pub fn unit(&self) -> Option<String> {
+        // TWO shapes, because the sentinel's location depends on how the home was chosen and the
+        // caller's `home` here is the CONFIG DIR it exported, not the resolved data root. With
+        // `JACK_CONFIG_DIR=<dir>` (what every caller sets) `config_home` IS the dir, so the
+        // sentinel sits at `<dir>/jack-node.json`. With no `JACK_CONFIG_DIR` the dir falls back to
+        // `$HOME/.jack` and `sage_home` appends `sage/`, so it sits at `<dir>/sage/jack-node.json`
+        // instead. Reading only one shape silently guards nothing in the other case — and a guard
+        // that finds no unit and returns `None` looks exactly like a clean run.
+        let sentinel = |p: PathBuf| std::fs::read_to_string(p).ok();
+        let raw = sentinel(self.home.join("jack-node.json"))
+            .or_else(|| sentinel(self.home.join("sage").join("jack-node.json")))?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v.get("scope")?.as_str().map(str::to_string)
+    }
+
+    /// Units belonging to this home discovered WITHOUT the sentinel (#903).
+    ///
+    /// The sentinel is not enough on its own: it lives IN the home, and the leak is at its worst
+    /// exactly where the home is deleted first. `a_tei_remote_reranker_is_probed_in_its_own_dialect`
+    /// ends with `remove_dir_all(&dir)` BEFORE this `Drop` runs, so [`Self::unit`] finds nothing and
+    /// the guard silently stops nothing — measured: 11 scopes survived a full workspace run, all of
+    /// them from this shape.
+    ///
+    /// Found by path instead: a scope's systemd description is the argv it was started with, and
+    /// that argv carries the absolute home. Matching the home string (not the unit hash) needs no
+    /// second implementation of `install_id`, and cannot over-match another test's node because
+    /// every scratch home is unique.
+    #[cfg(unix)]
+    fn units_for_home(&self) -> Vec<String> {
+        let home = self.home.to_string_lossy().to_string();
+        let Ok(out) = Command::new("systemctl")
+            .args([
+                "--user",
+                "list-units",
+                "jack-sage-node-*",
+                "--all",
+                "--no-legend",
+                "--plain",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.contains(&home))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|unit| unit.starts_with("jack-sage-node-") && unit.ends_with(".scope"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NodeScopeGuard {
+    fn drop(&mut self) {
+        // The sentinel is the precise answer and is preferred while the home still exists; the
+        // path scan is the fallback for a test that deleted its home first (see `units_for_home`).
+        let mut units: Vec<String> = self.unit().into_iter().collect();
+        units.extend(self.units_for_home());
+        // The scan generally returns the sentinel's unit too, and `systemctl list-units` orders by
+        // name rather than by discovery, so the duplicate is not necessarily adjacent: sort before
+        // deduping rather than relying on it being so.
+        units.sort();
+        units.dedup();
+        for unit in units {
+            // `stop` takes the whole cgroup at once; `--collect` on the start then unloads it, so
+            // the unit does not linger as a standing excuse for the next run's count.
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", &unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+// Guards this TEST THREAD owns, dropped when the thread ends — which for a `#[test]` is the end
+// of the test, on the panic path too.
+//
+// A thread-local rather than a binding the test body carries: the leak is worst exactly where a
+// body forgets, and a `let _guard = …` in each of a dozen tests is a convention each one has to
+// re-remember — the same "a rule in prose is a hope" argument [`NodeScopeGuard`] avoids for
+// success paths. Because a test binary runs tests on separate threads, one list per thread is
+// also exactly the right scope: closing one test cannot stop another's node.
+//
+// `//` and not `///`: `thread_local!` is a macro, so rustdoc has no item to attach a doc comment
+// to and warns `unused_doc_comments`.
+#[cfg(unix)]
+thread_local! {
+    static THREAD_SCOPES: std::cell::RefCell<Vec<NodeScopeGuard>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Register a guard for `home` on THIS test thread and return the spawned child (#903).
+///
+/// Use in place of `StubChild::new(cmd.spawn()…)` wherever the test lets Jack start its own node.
+/// The child is a [`StubChild`], so the existing kill/wait teardown is unchanged; the guard covers
+/// the node, which the child handle cannot reach once it is in its own scope.
+#[cfg(unix)]
+pub fn spawn_guarded(
+    home: &Path,
+    spawned: std::io::Result<std::process::Child>,
+) -> std::io::Result<StubChild> {
+    let guard = NodeScopeGuard::watch(home);
+    THREAD_SCOPES.with(|s| s.borrow_mut().push(guard));
+    spawned.map(StubChild::new)
+}
+
+/// Register a guard for `home` on this test thread, then hand the child handle back unchanged.
+///
+/// `&Path` for the reason [`NodeScopeGuard::watch`] gives, plus one more: deref coercion covers a
+/// `&PathBuf` AND the `Scratch` wrapper (`Deref<Target = Path>`), so every call site is a plain
+/// `guard_thread(&dir)` whichever of the two `dir` happens to be.
+#[cfg(unix)]
+pub fn guard_thread(home: &Path) {
+    let guard = NodeScopeGuard::watch(home);
+    THREAD_SCOPES.with(|s| s.borrow_mut().push(guard));
+}

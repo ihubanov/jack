@@ -1292,6 +1292,29 @@ enum SageCommand {
         #[command(subcommand)]
         cmd: SageRemoteCommand,
     },
+    // #903: the ORPHAN WATCHDOG. A node runs in its own systemd scope, OUTSIDE the attacher's
+    // process tree, so an exiting or killed Jack never reaches it; a test run, a timeout kill or
+    // an `rm -rf` of the home left 1,650 nodes behind on the build host. This runs detached for
+    // the lifetime of one node and stops it once its owner is gone.
+    // Kept as `//`, not `///`: it is a note to us, not text the vendor-voice gate reads.
+    #[command(hide = true)]
+    Watch {
+        /// The node's install home; the watchdog exits as soon as this is gone
+        #[arg(long)]
+        home: String,
+        /// The Jack pid that started the node, and its start time (defeats pid recycling)
+        #[arg(long)]
+        parent_pid: u32,
+        /// `/proc/<parent_pid>/stat` start time at spawn
+        #[arg(long)]
+        parent_start: Option<String>,
+        /// The scope unit to stop when the owner is gone
+        #[arg(long)]
+        unit: Option<String>,
+        /// The node pid at spawn; the fallback when the sentinel went with the home
+        #[arg(long)]
+        node_pid: Option<u64>,
+    },
 }
 
 // #691: the three provisioning acts. `add` takes the pin from a LIVE handshake and refuses to write
@@ -1742,6 +1765,24 @@ async fn run(cli: Cli) -> ExitCode {
                     ExitCode::from(1)
                 }
             },
+            // #903: the orphan watchdog. Detached by a node START, so it outlives the Jack that
+            // started it; it stops the node once nothing owns it any more — its home gone, its
+            // spawner gone, and no live attacher left on the sentinel (the node is handed to the
+            // next attacher, so the spawner alone is not the owner). Exit 0 having stopped it, or
+            // because it was already gone.
+            SageCommand::Watch {
+                home,
+                parent_pid,
+                parent_start,
+                unit,
+                node_pid,
+            } => sage_node::watch(
+                std::path::Path::new(home),
+                *parent_pid,
+                parent_start.as_deref(),
+                unit.as_deref(),
+                *node_pid,
+            ),
             SageCommand::Join { name } => match sage::SageSurface::join(name.as_deref()) {
                 Ok(lines) => {
                     for line in lines {

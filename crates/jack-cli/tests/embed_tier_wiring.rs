@@ -447,6 +447,7 @@ fn signal(pid: u64, sig: libc::c_int) {
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let _serial = serial();
     let dir = Scratch::new("gpu");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -544,6 +545,7 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
 fn the_configured_remote_is_the_first_tier_from_the_binary() {
     let _serial = serial();
     let dir = Scratch::new("remote");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     // The stub is spawned by a helper, so it is adopted rather than spawned through the guard —
     // either way `Drop` reaps it if an assertion fails before the explicit stop below.
@@ -602,6 +604,7 @@ fn the_configured_remote_is_the_first_tier_from_the_binary() {
 fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
     let _serial = serial();
     let dir = Scratch::new("judge-cpu");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -702,6 +705,7 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
 fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
     let _serial = serial();
     let dir = Scratch::new("teardown-marker");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = dir.spawn("jack", &mut base_command(&dir, &node));
     let _snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
@@ -747,6 +751,7 @@ fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
 fn a_keyword_only_install_skips_memory_stack_provisioning() {
     let _serial = serial();
     let dir = Scratch::new("keyword-only");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
     let jack = dir.spawn("jack", &mut base_command(&dir, &node));
@@ -795,6 +800,7 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
 fn a_keyword_only_install_never_starts_the_reranker_downloads() {
     let _serial = serial();
     let dir = Scratch::new("keyword-rerank");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
     let mut cmd = base_command(&dir, &node);
@@ -852,6 +858,7 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
 fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
     let _serial = serial();
     let dir = Scratch::new("keyword-opt-in");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
     let mut cmd = base_command(&dir, &node);
@@ -917,6 +924,7 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
 fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_record() {
     let _serial = serial();
     let dir = Scratch::new("precedence");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -1029,6 +1037,7 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
 fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
     let _serial = serial();
     let dir = Scratch::new("pdeathsig");
+    common::guard_thread(&dir);
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
