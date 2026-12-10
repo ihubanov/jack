@@ -1294,9 +1294,16 @@ it is — the keep would have been shipped switched off.
 
 **The receipt had to change with it.** `TurnCommit::receipt` (`crates/jack-core/src/memory.rs:139`)
 reached its `committed > 0` arm before its `!verified && dropped > 0` arm, so a turn that kept three
-facts and dropped two would have reported the stored count and swallowed the loss; and the drop
+facts and dropped two would have reported the landed count and swallowed the loss; and the drop
 arm's text claimed *"none of them cited…"* for a zero `committed`. The drop arm now precedes the
-stored arm and names whichever halves are non-zero. A VERIFIED turn's wording is untouched.
+landing arm and names whichever halves are non-zero. A VERIFIED turn's wording is untouched.
+
+**The kept half does not say "stored".** `memory-receipt` slices the `held` branch as everything
+from `self.held > 0` to `self.committed > 0`, so the new arm sits INSIDE it and its wording is
+graded as held-branch text. `stored {kept} grounded fact(s)` redded the gate: a held write must
+never be read as stored. The mixed branch now says `kept {kept} grounded fact(s)`, and the comment
+above the arm says "landed"/"nothing landed" rather than "stored"/"nothing was stored" — the comment
+is in the same slice and a source scan does not honour `//`. The behavioural test pins `kept 3 …`.
 
 **Not observed.** Whether the node itself ever rejects a `grounded` submit differently from an
 ungrounded one — the flag is Jack-side and is not sent on the wire. Also unmeasured: any recall

@@ -202,8 +202,8 @@ impl TurnCommit {
         }
         // #919: on an unverified turn BOTH counts can be non-zero now — the grounded facts land
         // and only the ungrounded ones are dropped. This arm therefore comes before the plain
-        // `committed` one, which would otherwise report a stored count and swallow the loss, and
-        // it no longer claims "nothing was stored" when something was.
+        // `committed` one, which would otherwise report only the landed count and swallow the
+        // loss, and it no longer claims "nothing landed" when something did.
         if !verified && self.dropped > 0 {
             return Some(match self.committed {
                 0 => format!(
@@ -213,7 +213,7 @@ impl TurnCommit {
                     self.dropped
                 ),
                 kept => format!(
-                    "memory: stored {kept} grounded fact(s) and dropped {} — this turn did not \
+                    "memory: kept {kept} grounded fact(s) and dropped {} — this turn did not \
                      verify, so only facts backed by something the turn read or ran were kept. \
                      Re-state anything else that must persist.",
                     self.dropped
@@ -1375,7 +1375,7 @@ mod tests {
             .receipt(false, None)
             .expect("a mixed write must leave a receipt");
         assert!(
-            receipt.contains("stored 3 grounded fact(s)"),
+            receipt.contains("kept 3 grounded fact(s)"),
             "the kept half is named: {receipt}"
         );
         assert!(
