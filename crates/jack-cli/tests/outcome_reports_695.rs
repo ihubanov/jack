@@ -49,7 +49,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -195,15 +195,42 @@ fn scratch_home(label: &str) -> PathBuf {
     std::fs::canonicalize(&home).expect("canonical scratch home")
 }
 
-/// Record the stub as Jack's OWN node: `<home>/sage/jack-node.json`.
+/// The `starttime` (field 22) of `/proc/<pid>/stat`, read the way the CLI reads it.
 ///
-/// No `starttime` is written, which the ownership check reads as liveness-only — the pid is this
-/// test process, which is alive for the whole run, and the stub answers on the recorded address.
-fn write_sentinel(home: &Path, addr: &str) {
+/// Fields are taken after the LAST `)`, because `comm` may itself contain spaces and parens.
+fn proc_starttime(pid: u32) -> u64 {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read stat");
+    let rest = raw.rsplit_once(')').expect("stat has a comm field").1;
+    rest.split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse().ok())
+        .expect("starttime is field 22")
+}
+
+/// Record the stub as Jack's OWN node: `<home>/sage/jack-node.json`, naming a STAND-IN process.
+///
+/// The pid must NOT be this test process (#920). On teardown the CLI stops "the node" by the pid the
+/// sentinel records, and the record used to carry `std::process::id()` with no `starttime` and no
+/// `comm`. Liveness alone matched, so the SIGTERM landed on the harness itself: the run reported all
+/// four ACKs and then died `signal: 15`, which CI read as a test failure.
+///
+/// So a real `sleep` stands in for the node and carries the full identity a real sentinel has —
+/// pid, start time and name. The node is then genuinely a different process from the harness, and
+/// the teardown signals it instead. The `Child` is returned for the caller to stop.
+fn write_sentinel(home: &Path, addr: &str) -> Child {
+    let mut stand_in = Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("spawn a stand-in node process");
+    let pid = stand_in.id();
     let dir = home.join("sage");
     std::fs::create_dir_all(&dir).expect("sage home");
     let sentinel = serde_json::json!({
-        "pid": std::process::id(),
+        "pid": pid,
+        "starttime": proc_starttime(pid),
+        // `/proc/<pid>/comm` is what `ps`/`top` show, truncated to 15 bytes by the kernel. `sleep`
+        // fits, so the CLI's recorded-name comparison matches it as-is.
+        "comm": "sleep",
         "addr": addr,
         "attachers": [],
     });
@@ -212,6 +239,7 @@ fn write_sentinel(home: &Path, addr: &str) {
         serde_json::to_vec(&sentinel).expect("sentinel is JSON"),
     )
     .expect("write sentinel");
+    stand_in
 }
 
 /// `<home>/projects/<slug>/<id>.graph.ndjson`, exactly as `SessionStore` derives it.
@@ -309,7 +337,9 @@ fn drive(
 ) -> Vec<Request> {
     let home = scratch_home(label);
     let (addr, seen) = stub_node();
-    write_sentinel(&home, &addr);
+    // The stand-in the sentinel names, so the teardown has something other than the harness to
+    // signal. Reaped at the end of this arm either way.
+    let mut stand_in = write_sentinel(&home, &addr);
     write_journal(&home, with_witness);
 
     // The model gateway: one plain text turn, so the run ends after a single round.
@@ -388,6 +418,12 @@ fn drive(
     let out = child.wait_with_output().expect("collect jack output");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let requests = (*seen.lock().unwrap()).clone();
+    // Reap the stand-in: `wait` also proves the CLI left it alone, since a stopped stand-in returns
+    // its SIGTERM status here rather than needing the `kill` below.
+    if matches!(stand_in.try_wait(), Ok(None)) {
+        let _ = stand_in.kill();
+    }
+    let _ = stand_in.wait();
     // Every arm must have actually reached the node, or "no outcome reports" would be a run that
     // never got its surface. The sentinel/enroll traffic is the proof the wire was live.
     assert!(
