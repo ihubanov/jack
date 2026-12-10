@@ -309,7 +309,7 @@ impl Home {
     /// pid, start time and name. The node is then genuinely a different process from the harness and
     /// the teardown signals it instead. The `Child` is handed back for the caller to reap.
     fn write_sentinel(&self, addr: &str) -> std::process::Child {
-        let mut stand_in = Command::new("sleep")
+        let stand_in = Command::new("sleep")
             .arg("300")
             .spawn()
             .expect("spawn a stand-in node process");
