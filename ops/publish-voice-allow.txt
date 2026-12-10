@@ -127,6 +127,17 @@ crates/jack-cli/tests/plugins_741.rs	        dir.join(".claude-plugin").join("pl
 crates/jack-cli/tests/plugins_741.rs	    assert!(widget.join(".claude-plugin").join("plugin.json").is_file());	Test assertion (#741): proves install COPIED the manifest into the cache, so the source tree was only read (section 4); jack-cli has no lib target, so tests/ cannot import MANIFEST_DIR (#242 ruling 2).
 
 # ---------------------------------------------------------------------------------------------
+# crates/jack-cli/tests/plugins_912.rs - the #912 plugin-root fixture: the same class as the
+# cli.rs / skills_502.rs / tui_pty.rs / plugins_741.rs entries above. The literal is the on-disk
+# manifest directory name, written into a scratch root the test builds (twice: a `dir` root for the
+# catalog case, a `root` root for the counting-hook case, so the two pairs are distinct lines).
+# jack-cli has no lib target, so tests/ cannot import MANIFEST_DIR / PLUGIN_FILE.
+crates/jack-cli/tests/plugins_912.rs	    fs::create_dir_all(dir.join(".claude-plugin")).expect("manifest dir");	Test fixture (#912): creates a plugin root's manifest directory so the dedupe case reads a real payload; jack-cli has no lib target, so tests/ cannot import MANIFEST_DIR (#242 ruling 2).
+crates/jack-cli/tests/plugins_912.rs	        dir.join(".claude-plugin").join("plugin.json"),	Test fixture (#912): writes the manifest inside that directory - the plugin-root shape every fixture in this class builds; jack-cli has no lib target, so tests/ cannot import PLUGIN_FILE (#242 ruling 2).
+crates/jack-cli/tests/plugins_912.rs	        fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");	Test fixture (#912): creates the SECOND plugin root, whose counting hook proves two sources of the same agent are deduped; jack-cli has no lib target, so tests/ cannot import MANIFEST_DIR (#242 ruling 2).
+crates/jack-cli/tests/plugins_912.rs	            root.join(".claude-plugin").join("plugin.json"),	Test fixture (#912): writes the manifest of that second root; rustfmt puts it one level deeper, so the `dir` pin above cannot cover it (#242 ruling 2).
+
+# ---------------------------------------------------------------------------------------------
 # scripts/hunch-zipapp-main.py — the bundled judge's environment contract (#709 p2: moved
 # out of the excluded ops/, so it now SHIPS and its wire names must be pinned like the rest).
 scripts/hunch-zipapp-main.py	    "ANTHROPIC_BASE_URL",	The `ANTHROPIC_*` env var the bundled hunch library reads and Jack STRIPS before it judges (#224/#272/#455) — an external contract identifier, not prose (ruling 2); the same names `crates/jack-dynmem` already ships
