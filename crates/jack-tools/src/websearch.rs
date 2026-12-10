@@ -4945,7 +4945,9 @@ mod tests {
     ///
     /// The reply strings above carry no `Connection` header. Without one an HTTP/1.1 client may
     /// keep the socket and send its next request on it, but every mock here closes after replying —
-    /// so the reuse lands on a dead socket.
+    /// so the reuse lands on a dead socket. Gated with the three mocks that call it, all of which
+    /// are `webfetch`-only, so `clippy -D warnings` is clean on both sides of the feature.
+    #[cfg(feature = "webfetch")]
     fn close_connection(reply: String) -> String {
         reply.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
     }
