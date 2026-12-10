@@ -285,6 +285,30 @@ pub struct VerificationSettings {
     /// The waiver covers the REFUSAL only. Derivation, the surface check and the evidence checks all
     /// still run, so a turn that ends waiting is reported unverified — never falsely verified.
     pub waiting_end: bool,
+    /// **#918: in a headless run, a reply that asks the operator is continued rather than ending.**
+    /// `JACK_VERIFY_WAITING_HEADLESS`, **ON in an install**.
+    ///
+    /// [`Self::waiting_end`] above is right for a reader who can answer, but nobody is attached to a
+    /// `-p` run: the task ends on the question and stops. Measured: a Terminal-Bench task with an
+    /// 8 h budget ended after 8 minutes on "Should I continue straight through to the file?" and
+    /// never wrote its answer file, while the same task with the switch under it turned off ran 18
+    /// turns and wrote it.
+    ///
+    /// With this on the waiting exit takes the best stated reading and continues, recording the
+    /// assumption, bounded by [`crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS`]. Interactive
+    /// runs are untouched — this is a separate switch rather than a change to `waiting_end`'s
+    /// meaning precisely so the operator's benchmark harness can drop this without also throwing
+    /// away #906.
+    ///
+    /// **This switch is NOT downstream of `waiting_end`** (#918 part 2). The first cut read the
+    /// reply only when `waiting_end` was set, so `waiting_on_user` stayed false under
+    /// `JACK_VERIFY_WAITING_END=0` and the arm could not fire. That is exactly the operator's
+    /// benchmark configuration, so the arm was dormant in the runs it exists for and the reported
+    /// `end_turn` was still accepted. The read is now armed by EITHER switch
+    /// (`crates/jack-core/src/agent.rs`), and the two keys guard different things: `waiting_end`
+    /// governs the interactive waiver, this one the headless continuation. Dropping either leaves
+    /// the other working; with both off nothing is read, as before.
+    pub waiting_headless: bool,
 }
 
 impl Default for VerificationSettings {
@@ -305,6 +329,7 @@ impl Default for VerificationSettings {
             maintenance_paths: Vec::new(),
             ci_waiting: false,
             waiting_end: false,
+            waiting_headless: false,
         }
     }
 }
@@ -324,6 +349,9 @@ impl VerificationSettings {
             // #906: ON in an install, by the same rule: the defect is refusals spent on a turn
             // that was right to wait. `JACK_VERIFY_WAITING_END=0` restores the old verdict.
             waiting_end: true,
+            // #918: ON in an install, same rule again. `JACK_VERIFY_WAITING_HEADLESS=0` is the
+            // benchmark harness's arm, and it costs nothing interactive — the arm is headless-gated.
+            waiting_headless: true,
             ..Self::default()
         }
     }
@@ -417,6 +445,11 @@ impl VerificationSettings {
         // default above is what makes it on for a shipped binary.
         if let Some(waiting) = get("JACK_VERIFY_WAITING_END") {
             settings.waiting_end = truthy(&waiting);
+        }
+        // #918: the headless half. Its own key rather than reusing the one above, so the operator's
+        // benchmark harness can drop the headless arm WITHOUT losing #906's interactive fix.
+        if let Some(waiting) = get("JACK_VERIFY_WAITING_HEADLESS") {
+            settings.waiting_headless = truthy(&waiting);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -6274,6 +6307,36 @@ mod tests {
             _ => None,
         });
         assert!(!off.waiting_end, "the operator off switch wins");
+    }
+
+    #[test]
+    fn the_headless_waiting_continuation_is_on_in_an_install_and_off_in_a_library_default() {
+        // #918, the same #833 rule as the row above: the defect — a `-p` task ending on a question
+        // nobody can answer — bites in an install, so an install arms it. It is its OWN key rather
+        // than part of `JACK_VERIFY_WAITING_END` so the benchmark harness can drop the headless arm
+        // without also throwing away #906's interactive fix.
+        assert!(VerificationSettings::install_default().waiting_headless);
+        assert!(VerificationSettings::from_get(|_| None).waiting_headless);
+        assert!(!VerificationSettings::default().waiting_headless);
+        let off = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_WAITING_HEADLESS" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(!off.waiting_headless, "the operator off switch wins");
+        // Independent of the other key in both directions: dropping one must not drop the other.
+        let only_end = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_WAITING_END" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(
+            only_end.waiting_headless,
+            "an interactive off switch leaves the headless arm armed"
+        );
+        assert!(
+            off.waiting_end,
+            "and the headless off switch leaves the interactive one armed: `from_get` starts \
+             from the install default, so only its own key can drop it"
+        );
     }
 
     #[test]

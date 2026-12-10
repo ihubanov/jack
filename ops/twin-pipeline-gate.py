@@ -37,6 +37,9 @@ evidence with no race.
   * a `schedule` pipeline — board-sync and friends run on a schedule by design.
   * a branch with NO MR pipeline for its sha — a branch whose MR does not exist yet is ALLOWED a
     pipeline (`web` / `api` / `schedule`); that is the escape hatch #367 preserved, not a defect.
+  * a SKIPPED branch pipeline (`ci.skip`, status `skipped`, no jobs run) beside its MR pipeline —
+    it cost the runner nothing, so it is not a second payment for the commit (#921). A sha needs a
+    branch pipeline that actually ran before it is a twin.
 
 ## The second failure: ZERO pipelines (#204)
 
@@ -214,8 +217,25 @@ def is_branch_pipeline(row):
     return not is_default_branch(row)
 
 
+def is_skipped(row):
+    """True for a pipeline that ran no jobs at all. `ci.skip` collapses it to status `skipped`."""
+    return row.get("status") == "skipped"
+
+
+def ran_no_jobs(rows):
+    """True when EVERY row here is skipped — i.e. the pair paid the runner nothing for it."""
+    return all(is_skipped(r) for r in rows)
+
+
 def find_twins(rows, default=DEFAULT_BRANCH):
-    """[(sha, [branch rows], [mr rows])] for every sha carrying BOTH a branch and an MR pipeline."""
+    """[(sha, [branch rows], [mr rows])] for every sha carrying BOTH a branch and an MR pipeline.
+
+    A branch pipeline counts only if it actually RAN. A `ci.skip` push collapses to status
+    `skipped` and executes no jobs, so pairing it with the MR pipeline charges the runner twice for
+    one commit on paper and once in fact — the gate went RED on exactly that (#921). The skipped
+    row is dropped from the pair, so a sha left with no live branch pipeline is not a twin; if the
+    same sha also carries a real branch pipeline, that one still pairs.
+    """
     by_sha = {}
     for row in rows:
         sha = row.get("sha")
@@ -226,9 +246,13 @@ def find_twins(rows, default=DEFAULT_BRANCH):
             slot["mr"].append(row)
         elif is_branch_pipeline(row):
             slot["branch"].append(row)
-    return [(sha, slot["branch"], slot["mr"])
-            for sha, slot in sorted(by_sha.items())
-            if slot["branch"] and slot["mr"]]
+    pairs = []
+    for sha, slot in sorted(by_sha.items()):
+        # Drop the skipped rows: they ran no jobs and are the arm #921 rules out.
+        live = [r for r in slot["branch"] if not is_skipped(r)]
+        if live and slot["mr"]:
+            pairs.append((sha, live, slot["mr"]))
+    return pairs
 
 
 def _describe(rows):
@@ -384,6 +408,17 @@ def self_test():
     ok &= _check("schedule pipeline on a branch with no MR is NOT a twin",
                  one([{"id": 1, "sha": "e" * 40, "ref": "feat/y", "source": "schedule",
                        "status": "success"}, mr_row])[0] == EXIT_PASS)
+    # #921: a skipped branch pipeline ran NO jobs, so pairing it with the MR is not a twin.
+    ok &= _check("a SKIPPED branch pipeline + its MR is NOT a twin (#921)",
+                 one([{"id": 1, "sha": base_sha, "ref": "feat/skipped", "source": "push",
+                       "status": "skipped"}, mr_row])[0] == EXIT_PASS)
+    # The pair must still RED when the same sha ALSO carries a branch pipeline that really ran:
+    # the skip only excuses its own row, not the commit.
+    ok &= _check("a skipped branch + a RUN branch + its MR is still a twin",
+                 one([{"id": 1, "sha": base_sha, "ref": "feat/skipped", "source": "push",
+                       "status": "skipped"},
+                      {"id": 3, "sha": base_sha, "ref": "feat/skipped", "source": "push",
+                       "status": "failed"}, mr_row])[0] == EXIT_RED)
     ok &= _check("a branch + MR pair on a DIFFERENT sha is NOT a twin",
                  one([{"id": 1, "sha": "b" * 40, "ref": "feat/z", "source": "push",
                        "status": "success"}, mr_row])[0] == EXIT_PASS)

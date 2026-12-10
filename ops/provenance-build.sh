@@ -9,11 +9,18 @@
 # hand-written index. CI runs this and fails if the committed rollups drift.
 #
 #   ops/provenance-build.sh              # regenerate the committed rollups in place (the CI job)
-#   ops/provenance-build.sh --self-test  # prove the gates are LOAD-BEARING (#118). Three RED shapes:
+#   ops/provenance-build.sh --self-test  # prove the gates are LOAD-BEARING (#118). Four RED shapes:
 #                                        #   drift      — a committed rollup disagrees with its fragments
 #                                        #   under-publish — an area dir with no committed rollup
 #                                        #   over-publish  — a committed rollup with no area dir
+#                                        #   truncation — an area whose fragments cannot be enumerated
+#                                        #                (empty or unreadable); the rollup must be
+#                                        #                REFUSED, not rewritten to 0 bytes
 #                                        #   Same discipline as ops/publish-gate.sh --self-test.
+#   The truncation arm is why the header now says four. It is the sharpest of them: the old code
+#   could truncate a rollup to 0 bytes at rc=0 and still pass every other line here, including the
+#   one certifying the drift-check is load-bearing, because the planted drift row was regenerated
+#   straight back to empty. regen now enumerates before it redirects and refuses instead.
 #
 # Why --self-test exists (#118): the `provenance` job had executed 5 times and PASSED every time, so
 # "keep the rollup committed because the drift-check protects us" was a claim, not a gate (plan

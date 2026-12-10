@@ -277,6 +277,30 @@ pub const FORWARD_INTENT_CONTINUE_ASKED: &str = "You ended by asking the user so
      stopped. If the answer would change what you do next, stop here and wait for it — do NOT \
      proceed on your own. Otherwise do the work now.";
 
+/// The continuation handed to a **headless** run whose reply ended by asking the operator (#918).
+///
+/// Nobody is attached to a `-p` run, so #906's waiting-end rule ends the task on the question
+/// alone: a Terminal-Bench run with an eight-hour budget stopped after eight minutes on "Should I
+/// continue straight through to the file?" and never wrote its answer file. Neither arm above
+/// covers it — `forward_intent` is gated on `!headless`, and the narration arm needs a future-work
+/// phrase this reply does not carry.
+///
+/// So this text names why the operator's silence is not an answer, and gives the model the one
+/// thing it can do: take the best reading and say which reading it took, so the choice is
+/// recoverable from the reply rather than silent.
+pub const WAITING_HEADLESS_CONTINUE: &str = "[no-operator] Your last reply ended by asking a \
+     question, but this run is headless: nobody is attached to answer it, so do not wait. Take the \
+     best reading of what you asked and carry on with the work. State the assumption you took \
+     plainly, then emit the tool call.";
+
+/// How many questions a **headless run** may be continued past before the turn ends waiting.
+///
+/// Two, and the budgets do not overlap: [`MAX_CONTINUATIONS`] is spent by a turn that ANNOUNCES
+/// work with no call, this one only by a turn that ENDS on a question. The shapes are disjoint, so
+/// a run using both stays bounded instead of spiralling. Unlike [`INTERACTIVE_MAX_CONTINUATIONS`]
+/// this budget is the RUN's — a headless run has no further user turn in which a fresh one begins.
+pub const HEADLESS_WAITING_MAX_CONTINUATIONS: u32 = 2;
+
 /// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
 /// plan the model owes.
 ///
