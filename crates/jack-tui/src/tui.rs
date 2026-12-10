@@ -17698,8 +17698,10 @@ mod tests {
         unbound.unbind_composer(ComposerKey::ToggleBackgroundTasks);
         ui.set_keymap(unbound);
         let bar = bar_of(frame(&ui));
+        // The chip must close straight after the text. A bare `(` on the row is no test: the mode
+        // cell `bob(+jack)` carries one whether or not a key is drawn.
         assert!(
-            bar.contains("run: 1 sh") && !bar.contains('('),
+            bar.contains("run: 1 sh]"),
             "an unbound action draws the field without a key:\n{bar:?}"
         );
     }
