@@ -3306,6 +3306,49 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// #914: `kill_now` takes the group down while the guard is still LEASHED, and the later
+    /// `Drop` then finds nothing left to kill.
+    ///
+    /// Nothing else exercises this: every other path either drops the guard (which already kills)
+    /// or `disarm`s it first, so the explicit stop was reached only by code no test ran. Both
+    /// halves matter — the group must be gone, and the call must not depend on dropping.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_now_reaps_the_group_while_still_armed() {
+        use std::os::unix::process::CommandExt;
+
+        // `sh -c 'sleep 60 & wait'` forks, so the member that has to die is a CHILD of the leader:
+        // killing the leader alone would look identical against a plain `sleep 60`.
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & wait")
+            .process_group(0)
+            .spawn()
+            .expect("spawn a forking shell in its own group");
+        let group = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !group_has_live_member(group) {
+            assert!(
+                Instant::now() < deadline,
+                "the forked member never appeared (group {group})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let owner = GroupGuard::new(group);
+        owner.kill_now();
+        wait_for_group_exit(group);
+        assert!(
+            !group_has_live_member(group),
+            "kill_now left a live member in the group (group {group})"
+        );
+
+        // Still armed, so this Drop kills a group that is already gone: ESRCH is not an error.
+        drop(owner);
+        let _ = child.wait();
+    }
+
     #[tokio::test]
     async fn runs_a_command_and_returns_stdout() {
         let out = Bash::new()
