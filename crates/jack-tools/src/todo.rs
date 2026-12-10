@@ -551,10 +551,17 @@ mod tests {
     use crate::{Outcome, Tool, ToolContext};
     use std::path::PathBuf;
 
-    /// A private directory for one test, removed when the guard drops (#900). Unique per process
-    /// AND per call, so tests running in parallel never share a journal.
-    fn scratch(name: &str) -> crate::scratch::ScratchDir {
-        crate::scratch::ScratchDir::scratch(&format!("jack-todo-{name}"))
+    /// A private directory for one test. Unique per process AND per call, so tests running in
+    /// parallel never share a journal.
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("jack-todo-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
     }
 
     fn ctx() -> ToolContext {

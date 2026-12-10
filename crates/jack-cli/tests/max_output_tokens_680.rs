@@ -27,8 +27,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-mod common;
-
 /// The cap an undeclared deployment keeps — `AgentConfig::DEFAULT_MAX_TOKENS`.
 const SHIPPED_DEFAULT: u64 = 32_000;
 /// Where the one cap retry stops: the shipped default doubled.
@@ -176,23 +174,33 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A per-test scratch config home under the target directory, removed on drop (so a failing or
-/// killed test leaves nothing behind, #644) by `common::ScratchDir`.
-fn scratch_home(label: &str) -> common::ScratchDir {
+/// killed test leaves nothing behind, #644).
+struct ScratchHome {
+    path: PathBuf,
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn scratch_home(label: &str) -> ScratchHome {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = common::ScratchDir::new(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("jack-680cap-{}-{label}-{seq}", std::process::id())),
-    );
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("jack-680cap-{}-{label}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
-        .env("JACK_CONFIG_DIR", home.path())
-        .env("HOME", home.path())
-        .current_dir(home.path())
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
         .status()
         .expect("run the trust step");
     assert!(status.success(), "recording trust must succeed");
-    home
+    ScratchHome { path: home }
 }
 
 /// One headless run against `scripted`, declaring `cap` when given and leaving the variable out
@@ -215,13 +223,13 @@ fn run_once(label: &str, gateway: &Scripted, cap: Option<&str>) -> std::process:
     ]);
     command
         .env("JACK_BASE_URL", &gateway.base_url)
-        .env("JACK_CONFIG_DIR", home.path())
-        .env("HOME", home.path())
+        .env("JACK_CONFIG_DIR", &home.path)
+        .env("HOME", &home.path)
         // The scripted provider has no judge, so the shipped gate default would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
         .env_remove("JACK_SAGE_URL")
         .env_remove("JACK_EMBED_URL")
-        .current_dir(home.path())
+        .current_dir(&home.path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 

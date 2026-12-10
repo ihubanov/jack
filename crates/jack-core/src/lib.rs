@@ -146,10 +146,6 @@ pub mod language_pin;
 // judge call — all through the debug sink, all after the step they name has returned, so this module
 // can never change when a step runs, how long it waits, or what the run exits with.
 pub mod exit_stage;
-// #829: WHY a run ended, recorded at the first point it is knowable — a `jack-exit: cause=` line
-// and a per-session record the next start reports once. The stage timings above say where the exit
-// spent its time; this says what started it. Both are observation only.
-pub mod exit_reason;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;

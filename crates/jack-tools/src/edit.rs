@@ -416,9 +416,29 @@ mod tests {
 
     /// A scratch file this test owns, removed when the test ends — on the panic path too, so a
     /// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
-    /// disk). Now the crate-wide guard (#900), whose `Deref`/`AsRef` keep the call sites reading
-    /// as a plain path, exactly as the `PathBuf` they used before did.
-    use crate::scratch::ScratchFile;
+    /// disk). `Deref`/`AsRef` keep the call sites reading as a plain path, exactly as the `PathBuf`
+    /// they used before did.
+    struct ScratchFile(PathBuf);
+
+    impl std::ops::Deref for ScratchFile {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for ScratchFile {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     fn ctx() -> ToolContext {
         ToolContext {
@@ -436,10 +456,10 @@ mod tests {
     }
 
     fn file(name: &str, contents: &str) -> ScratchFile {
-        let path = ScratchFile::new(&format!("jack-edit-{name}"));
+        let path = std::env::temp_dir().join(format!("jack-edit-{}-{name}", std::process::id()));
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
-        path
+        ScratchFile(path)
     }
 
     #[tokio::test]
@@ -1047,9 +1067,9 @@ mod tests {
         let sink = crate::debug_sink::test_config_dir().join("debug");
         std::fs::create_dir_all(&sink).unwrap();
         // Guarded, so the file is removed on the panic path too. The sink DIRECTORY is shared by
-        // the three #504 tests in this crate and goes on the last release (see
-        // [`crate::debug_sink::test_config_dir_release`]).
-        let log = ScratchFile::at(sink.join(format!("jack-edit-{}.txt", std::process::id())));
+        // the three #504 tests in this crate and is deliberately left in place (see
+        // [`crate::debug_sink::test_config_dir`]): removing it here would race the other two.
+        let log = ScratchFile(sink.join(format!("jack-edit-{}.txt", std::process::id())));
         std::fs::write(&log, "[DEBUG] the record of what this session did\n").unwrap();
 
         let ledger = new_ledger();
@@ -1073,7 +1093,6 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "[DEBUG] the record of what this session did\n" // untouched
         );
-        crate::debug_sink::test_config_dir_release();
     }
 
     #[test]

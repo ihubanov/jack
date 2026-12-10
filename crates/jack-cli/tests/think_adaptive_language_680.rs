@@ -13,12 +13,11 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-mod common;
 
 /// The model name the scripted gateway routes on. Any name works — the gateway scripts every turn.
 const MODEL: &str = "stub-680-lever-b";
@@ -211,34 +210,44 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
 // The arm runner
 // --------------------------------------------------------------------------------------------
 
-// The per-arm scratch home is `common::ScratchDir`: it removes the dir on drop, panic path included
-// (#644), and `JACK_KEEP_SCRATCH=1` keeps it for inspection (#900).
+/// A per-arm scratch home, removed on the panic path too (#644).
+struct ScratchHome {
+    path: PathBuf,
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// A fresh, TRUSTED scratch home. Unique per arm: tests in a binary run concurrently (#605).
 ///
 /// A fresh directory is untrusted by design (#188), and an untrusted cwd refuses the session before
 /// any provider is reached — so the trust is recorded the way a user records it, with the same
 /// binary. The turn then must run FROM that directory, because trust is recorded per-directory.
-fn scratch_home(label: &str) -> common::ScratchDir {
+fn scratch_home(label: &str) -> ScratchHome {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = common::ScratchDir::new(std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "jack-680-lb-{label}-{}-{seq}-{nanos}",
         std::process::id()
-    )));
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
-        .env("JACK_CONFIG_DIR", dir.path())
-        .env("HOME", dir.path())
-        .current_dir(dir.path())
+        .env("JACK_CONFIG_DIR", &dir)
+        .env("HOME", &dir)
+        .current_dir(&dir)
         .status()
         .expect("run the trust step");
     assert!(status.success(), "recording trust must succeed");
-    dir
+    ScratchHome { path: dir }
 }
 
 /// One `stream-json` user frame, as the benchmark adapter writes it on stdin.
@@ -293,7 +302,7 @@ fn run_arm(label: &str, think: Option<&str>, language: Option<&str>, session: &s
     // `<response-language>` directive on the continuation — the very block that made the lever
     // inert, so without it this test would grade a shape that does not occur in the field.
     if let Some(lang) = language {
-        let dir = home.path().join(".jack");
+        let dir = home.path.join(".jack");
         std::fs::create_dir_all(&dir).expect("project settings dir");
         std::fs::write(
             dir.join("settings.json"),
@@ -335,8 +344,8 @@ fn run_arm(label: &str, think: Option<&str>, language: Option<&str>, session: &s
     .env("JACK_MODEL", MODEL)
     // A stubbed gateway needs a credential-shaped value but never checks it.
     .env("JACK_API_KEY", "sk-680-lever-b-witness")
-    .env("JACK_CONFIG_DIR", home.path())
-    .env("HOME", home.path())
+    .env("JACK_CONFIG_DIR", &home.path)
+    .env("HOME", &home.path)
     // The scripted provider has no judge, so the shipped gate default would fail closed here; the
     // graph pilot would add its own consults and could spend a turn this arm does not script.
     .env("JACK_VERIFY_GATE", "0")
@@ -357,7 +366,7 @@ fn run_arm(label: &str, think: Option<&str>, language: Option<&str>, session: &s
     .env_remove("JACK_REASONING_AGENT")
     // #680's own terminator would end the run for a different reason, before the marker.
     .env_remove("JACK_STALL_TERMINATE")
-    .current_dir(home.path())
+    .current_dir(&home.path)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());

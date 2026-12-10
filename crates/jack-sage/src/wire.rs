@@ -334,10 +334,14 @@ pub const REPLACES_ENV: &str = "JACK_SAGE_REPLACES";
 /// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
 #[must_use]
 pub fn replaces_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    // #824: default ON (#456 won its A/B: current_recall 0.136 -> 0.545, p=0.012), so an explicit
+    // falsy spelling is the opt-out. An unset, empty or unrecognised value stays on.
+    !raw.map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
-/// Whether the REPLACES supersession arm is enabled (`JACK_SAGE_REPLACES`), default OFF.
+/// Whether the REPLACES supersession arm is enabled (`JACK_SAGE_REPLACES`), default **ON**.
 #[must_use]
 pub fn replaces_enabled() -> bool {
     replaces_enabled_from(std::env::var(REPLACES_ENV).ok().as_deref())
@@ -3311,8 +3315,6 @@ impl HttpSageTransport {
                 replacement_reason: None,
                 evidence_id: None,
                 evidence_source: None,
-                // Distilled lessons are read off the turn's own record, so they count as grounded.
-                grounded: true,
             };
             match self.pre_validate(&remember, memory_type)? {
                 PreVerdict::Accepted => {}
@@ -3468,9 +3470,6 @@ impl HttpSageTransport {
         schedule: &[Duration],
     ) -> Result<Value, SageError> {
         let body = self.submit_body(request)?;
-        // #909: the domain this body carries, kept here as well so a refusal can NAME it. Same
-        // function `submit_body` uses, so the two cannot disagree about what was asked for.
-        let domain = self.write_domain(request);
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -3486,13 +3485,6 @@ impl HttpSageTransport {
             // the list is the node's own, so it is quoted, never reconstructed.
             if let Some(line) = Self::submit_ignored_fields_line(tool, &parsed) {
                 jack_provider::debug::log(&line);
-            }
-            // #909: the companion does not own the domain this write targeted. Checked before the
-            // generic classifier because ownership is a governance fact — neither a retry nor a
-            // fallback path changes it, so the refusal must reach the caller as its own named
-            // error, not a bare `Rejected` the model can only read as a transient submit failure.
-            if let Some(refused) = domain_claim_error(tool, status, &parsed, &domain) {
-                return Err(refused);
             }
             match classify_submit(status, &parsed) {
                 // 2xx, not indeterminate (or an empty/200 body): the write committed.
@@ -4023,45 +4015,6 @@ impl SageTransport for HttpSageTransport {
     fn drop_staged(&self) -> usize {
         self.take_staged().len()
     }
-
-    /// #919: commit the GROUNDED half of the buffer and drop the rest.
-    ///
-    /// Split out of [`Self::commit_staged`] rather than a variant of it: `commit_staged` is the
-    /// verified turn end and must keep submitting everything, so a grounded fact is never the
-    /// reason an ungrounded one is withheld on a turn that DID verify.
-    fn commit_grounded_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
-        let pending = self.take_staged();
-        let (grounded, ungrounded): (Vec<_>, Vec<_>) =
-            pending.into_iter().partition(|r| r.grounded);
-        let mut counts = crate::client::StagedCommit {
-            ungrounded_dropped: ungrounded.len(),
-            ..crate::client::StagedCommit::default()
-        };
-        let mut first_error: Option<SageError> = None;
-        for request in &grounded {
-            match self.commit_now(request) {
-                Ok(readback) => match readback.confirmation() {
-                    crate::write_audit::Confirmation::Held => counts.held += 1,
-                    _ => counts.committed += 1,
-                },
-                Err(err) => {
-                    let unreachable = err.is_transport() || err.is_embedding_unavailable();
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                    // Same rule as the verified path: a node that is not there fails every
-                    // remaining record the same way, so do not pay the submit deadline per record.
-                    if unreachable {
-                        break;
-                    }
-                }
-            }
-        }
-        match first_error {
-            None => Ok(counts),
-            Some(err) => Err(err),
-        }
-    }
 }
 
 /// The agent-enrollment RPC (`POST /v1/agent/register`, present in the captured recall
@@ -4069,374 +4022,6 @@ impl SageTransport for HttpSageTransport {
 /// and the board answered 403 for the signing identity (#322). Enrollment is how a non-Root
 /// identity becomes eligible for the open-task API.
 pub const REGISTER_PATH: &str = "/v1/agent/register";
-
-/// #909: the companion's own identity. It echoes `home_domain` and `profile`, and is where the
-/// governance delegation pair (`validator_id`, `governance_domain`) can be read when the node
-/// publishes it.
-pub const AGENT_ME_PATH: &str = "/v1/agent/me";
-/// #909: the authoritative ownership answer (`{"domains":[…],"scope":"authoritative_current_owner"}`).
-/// A companion may WRITE to a domain it does not own only with a grant, and gets
-/// `foreign_write_restricted` even then; only ownership makes `submit` work.
-pub const OWNED_DOMAINS_PATH: &str = "/v1/agent/me/domains/owned";
-/// #909: create a domain. The node accepts this with the **Root** key only (403 with a companion
-/// key), and the domain is born owned by Root — which is why a repair must reassign it afterwards.
-pub const DOMAIN_REGISTER_PATH: &str = "/v1/domain/register";
-/// #909: the governance proposal that carries a `domain_reassign` operation.
-pub const GOVERNANCE_PROPOSE_PATH: &str = "/v1/governance/propose";
-/// #909: apply an accepted proposal — the supported way to move a domain's owner.
-pub const DOMAIN_REASSIGN_PATH: &str = "/v1/domain/reassign";
-/// #909: the ceiling for ONE governance request. The repair is best-effort inside a session start,
-/// so every step is short; an unreachable or slow governance surface degrades instead of holding
-/// startup.
-pub const OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// #909: the domain the companion must OWN — the base every split domain hangs off, so owning it
-/// gives the leaves write authority through SAGE's `ResolveAppV23OwningAncestor`.
-///
-/// It is [`split_base_domain`] deliberately, not [`AGENT_DOMAIN`]: with `JACK_SAGE_DOMAIN` set that
-/// override is the domain Jack actually writes to, so that is the one that has to be owned.
-#[must_use]
-pub fn agent_domain() -> String {
-    split_base_domain()
-}
-
-/// What one ownership check/repair concluded (#909).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DomainOwnership {
-    /// The companion already owns the domain: nothing was written.
-    AlreadyOwned,
-    /// The domain was registered and reassigned to the companion, and the re-read confirms it.
-    Repaired,
-    /// The repair could not complete. `stage` names where it stopped (a stable word: `read`,
-    /// `register`, `governance`, `propose`, `reassign`, `verify`), `reason` carries the node's own
-    /// answer. Callers warn ONCE and keep the session working — a governance step needs a proposal
-    /// cooldown (~46 blocks on the observed node), so "not yet" is not a failure.
-    Degraded {
-        /// The step that stopped the repair.
-        stage: &'static str,
-        /// The node's answer, or the transport reason, quoted.
-        reason: String,
-    },
-}
-
-/// `value` as a JSON string literal (quoted and escaped).
-fn quote_json(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_default()
-}
-
-/// Standard base64 **with** padding — the encoding the governance proposal's `payload` uses.
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(char::from(ALPHABET[((n >> 18) & 63) as usize]));
-        out.push(char::from(ALPHABET[((n >> 12) & 63) as usize]));
-        out.push(if chunk.len() > 1 {
-            char::from(ALPHABET[((n >> 6) & 63) as usize])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(ALPHABET[(n & 63) as usize])
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// The `payload` of a `domain_reassign` proposal (#909): the base64 of the app-v26 reassign body.
-///
-/// `ExpectedOwnerID` is the CURRENT owner (Root, right after the register) — the node refuses the
-/// proposal without it, because that is what makes the operation safe against a concurrent move.
-#[must_use]
-pub fn reassign_payload(domain: &str, new_owner_id: &str, expected_owner_id: &str) -> String {
-    let plain = format!(
-        concat!(
-            r#"{{"Domain":{},"NewOwnerID":{},"ParentDomain":"","ProposalID":"","#,
-            r#""OpenToShared":false,"ExpectedOwnerID":{}}}"#
-        ),
-        quote_json(domain),
-        quote_json(new_owner_id),
-        quote_json(expected_owner_id)
-    );
-    base64_encode(plain.as_bytes())
-}
-
-/// One signed request, returning the node's status and body. Every failure — signing, transport, a
-/// non-2xx — keeps the node's own bytes so the caller can classify them.
-fn signed_exchange(
-    endpoint: &str,
-    signer: &SageSigner,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Result<(u16, String), String> {
-    let url = format!("{endpoint}{path}");
-    let signed = signer
-        .sign(method, signed_path(&url), body)
-        .map_err(|e| format!("sign {method} {path}: {e}"))?;
-    let headers = vec![
-        ("Content-Type".to_string(), "application/json".to_string()),
-        ("X-Agent-Id".to_string(), signed.agent_id),
-        ("X-Nonce".to_string(), signed.nonce),
-        ("X-Timestamp".to_string(), signed.timestamp.to_string()),
-        ("X-Signature".to_string(), signed.signature),
-    ];
-    let declared: Vec<String> = jack_sandbox::egress::host_of(endpoint)
-        .into_iter()
-        .collect();
-    let refs: Vec<&str> = declared.iter().map(String::as_str).collect();
-    if jack_sandbox::egress::check_allowing(&url, &refs) == jack_sandbox::egress::Egress::Blocked {
-        return Err(format!("the egress guard blocks {url}"));
-    }
-    let response = crate::http::request_timeout(&url, method, &headers, body, OWNERSHIP_TIMEOUT);
-    response
-        .map(|response| (response.status, response.body_text()))
-        .map_err(|e| format!("{method} {path}: {e}"))
-}
-
-/// One owned-domain answer (#909). Pure, so the rule is a test rather than something only a live
-/// node can exercise.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnershipAnswer {
-    /// The domain is listed as owned.
-    Owned,
-    /// The node answered with a readable list that does NOT carry the domain.
-    NotOwned,
-    /// The answer could not be read as an owned-domain list; the body is quoted.
-    Unreadable(String),
-}
-
-/// Classify a `GET /v1/agent/me/domains/owned` answer (#909).
-///
-/// `scope` is ignored on purpose: the route already answers only the authoritative current owner,
-/// so a body with a `domains` array is the whole truth whether or not it names that scope.
-#[must_use]
-pub fn classify_owned_domains(status: u16, body: &str, domain: &str) -> OwnershipAnswer {
-    if !(200..300).contains(&status) {
-        return OwnershipAnswer::Unreadable(format!("HTTP {status}: {}", body.trim()));
-    }
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return OwnershipAnswer::Unreadable(format!("unreadable body: {}", body.trim()));
-    };
-    let Some(listed) = value.get("domains").and_then(Value::as_array) else {
-        return OwnershipAnswer::Unreadable(format!("no domains list: {}", body.trim()));
-    };
-    if listed
-        .iter()
-        .filter_map(Value::as_str)
-        .any(|held| held == domain)
-    {
-        OwnershipAnswer::Owned
-    } else {
-        OwnershipAnswer::NotOwned
-    }
-}
-
-/// Classify a `POST /v1/domain/register` answer (#909). `409` is a domain that already exists —
-/// convergence, not a refusal, because the repair only needs the domain to exist under SOME owner.
-pub fn classify_domain_register(status: u16, body: &str) -> Result<(), String> {
-    match status {
-        200..=202 | 409 => Ok(()),
-        other => Err(format!("HTTP {other}: {}", body.trim())),
-    }
-}
-
-/// The `proposal_id` out of an accepted governance proposal (#909). Pure.
-///
-/// # Errors
-///
-/// The node's status + body when the proposal was not accepted, or when an accepted body names no
-/// id (nothing to reassign with).
-pub fn classify_proposal(status: u16, body: &str) -> Result<String, String> {
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {}", body.trim()));
-    }
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("proposal_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| format!("HTTP {status} with no proposal_id: {}", body.trim()))
-}
-
-/// Classify a `POST /v1/domain/reassign` answer (#909). Pure.
-pub fn classify_reassign(status: u16, body: &str) -> Result<(), String> {
-    match status {
-        200..=202 | 409 => Ok(()),
-        other => Err(format!("HTTP {other}: {}", body.trim())),
-    }
-}
-
-/// The governance delegation pair (`validator_id`, `governance_domain`) anywhere in the node's own
-/// identity answer (#909). Pure.
-///
-/// The pair is node state (which validator is Jack's, and under which delegation domain it acts),
-/// so it is read rather than hardcoded. `None` means the node did not publish it — the repair then
-/// degrades with one warning instead of guessing a validator.
-#[must_use]
-pub fn governance_targets(body: &str) -> Option<(String, String)> {
-    fn dig(value: &Value, key: &str) -> Option<String> {
-        match value {
-            Value::Object(map) => map
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| map.values().find_map(|nested| dig(nested, key))),
-            Value::Array(items) => items.iter().find_map(|nested| dig(nested, key)),
-            _ => None,
-        }
-    }
-    let value: Value = serde_json::from_str(body).ok()?;
-    Some((
-        dig(&value, "validator_id")?,
-        dig(&value, "governance_domain")?,
-    ))
-}
-
-/// #909: make sure the companion agent OWNS `domain`, creating and reassigning it when it does not.
-///
-/// The defect this repairs: Jack's writes carry that domain, and SAGE refuses them
-/// `403 domain_claim_restricted` (`retryable:false`) when nobody owns it. A companion **profile**
-/// cannot claim an unowned domain (`ResolveAppV23OwningAncestor` finds no owner), and a grant is not
-/// enough either — a companion gets `foreign_write_restricted` on any domain it does not own. So the
-/// only supported fix is the governance one: register the domain as the **Root** key, propose a
-/// `domain_reassign`, apply it, then re-read the owned list as proof.
-///
-/// Idempotent: an already-owned domain makes NO request beyond the read. Every step is one attempt
-/// (a proposal is cooldown-bound, so a second immediately is pointless) and never fails the caller.
-#[must_use]
-pub fn ensure_agent_domain_owned(
-    endpoint: &str,
-    domain: &str,
-    companion_seed: &[u8],
-    root_seed: &[u8],
-) -> DomainOwnership {
-    let degrade = |stage: &'static str, reason: String| DomainOwnership::Degraded { stage, reason };
-    let Ok(companion) = SageSigner::from_seed(companion_seed) else {
-        return degrade(
-            "read",
-            "the companion key is not a 32-byte Ed25519 seed".into(),
-        );
-    };
-    let Ok(root) = SageSigner::from_seed(root_seed) else {
-        return degrade(
-            "read",
-            "the node's operator key is not a 32-byte Ed25519 seed".into(),
-        );
-    };
-    // 1. Owned already? Then this is a no-op and nothing beyond this read is written.
-    match signed_exchange(endpoint, &companion, "GET", OWNED_DOMAINS_PATH, &[]) {
-        Ok((status, body)) => match classify_owned_domains(status, &body, domain) {
-            OwnershipAnswer::Owned => return DomainOwnership::AlreadyOwned,
-            OwnershipAnswer::NotOwned => {}
-            OwnershipAnswer::Unreadable(reason) => return degrade("read", reason),
-        },
-        Err(reason) => return degrade("read", reason),
-    }
-    // 2. The delegation pair is node state; without it there is no proposal to address.
-    let (validator_id, governance_domain) =
-        match signed_exchange(endpoint, &companion, "GET", AGENT_ME_PATH, &[]) {
-            Ok((_, body)) => match governance_targets(&body) {
-                Some(pair) => pair,
-                None => {
-                    return degrade(
-                        "governance",
-                        format!(
-                            "{AGENT_ME_PATH} names no validator_id/governance_domain, so no \
-                             proposal can be addressed: {}",
-                            body.trim()
-                        ),
-                    )
-                }
-            },
-            Err(reason) => return degrade("governance", reason),
-        };
-    // 3. Register it as Root: the domain must exist (and be owned by Root) before it can be moved.
-    let register_body = format!(r#"{{"name":{}}}"#, quote_json(domain));
-    match signed_exchange(
-        endpoint,
-        &root,
-        "POST",
-        DOMAIN_REGISTER_PATH,
-        register_body.as_bytes(),
-    ) {
-        Ok((status, body)) => {
-            if let Err(reason) = classify_domain_register(status, &body) {
-                return degrade("register", reason);
-            }
-        }
-        Err(reason) => return degrade("register", reason),
-    }
-    // 4. Propose the reassign to the companion, against the CURRENT owner (the Root we just were).
-    let payload = reassign_payload(domain, companion.agent_id(), root.agent_id());
-    let propose_body = json!({
-        "validator_id": validator_id,
-        "governance_domain": governance_domain,
-        "operation": "domain_reassign",
-        "target_id": domain,
-        "reason": "make the Jack companion own its own memory domain (#909)",
-        "payload": payload,
-    })
-    .to_string();
-    let proposal_id = match signed_exchange(
-        endpoint,
-        &root,
-        "POST",
-        GOVERNANCE_PROPOSE_PATH,
-        propose_body.as_bytes(),
-    ) {
-        Ok((status, body)) => match classify_proposal(status, &body) {
-            Ok(id) => id,
-            Err(reason) => return degrade("propose", reason),
-        },
-        Err(reason) => return degrade("propose", reason),
-    };
-    // 5. Apply it.
-    let reassign_body = json!({
-        "domain": domain,
-        "new_owner_id": companion.agent_id(),
-        "proposal_id": proposal_id,
-        "expected_owner_id": root.agent_id(),
-    })
-    .to_string();
-    match signed_exchange(
-        endpoint,
-        &root,
-        "POST",
-        DOMAIN_REASSIGN_PATH,
-        reassign_body.as_bytes(),
-    ) {
-        Ok((status, body)) => {
-            if let Err(reason) = classify_reassign(status, &body) {
-                return degrade("reassign", reason);
-            }
-        }
-        Err(reason) => return degrade("reassign", reason),
-    }
-    // 6. The proof is the node's own re-read, never the fact that we posted.
-    match signed_exchange(endpoint, &companion, "GET", OWNED_DOMAINS_PATH, &[]) {
-        Ok((status, body)) => match classify_owned_domains(status, &body, domain) {
-            OwnershipAnswer::Owned => DomainOwnership::Repaired,
-            other => degrade(
-                "verify",
-                format!("still not owned after the reassign: {other:?}"),
-            ),
-        },
-        Err(reason) => degrade("verify", reason),
-    }
-}
 
 /// What the node said about enrolling this signing identity (#322).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4651,29 +4236,6 @@ fn classify_board_refusal(status: u16, body: &str) -> SageError {
         tool: "sage_backlog".into(),
         detail,
     }
-}
-
-/// Does a submit answer say the companion does **not own** the domain it targeted (#909)?
-///
-/// Keyed on the structured `reason_code`, never on the prose: the same words appear in the
-/// `remedy` of every write refusal, and only the code says which refusal this is. Observed
-/// verbatim: `403 {"reason_code":"domain_claim_restricted", …}`.
-fn domain_claim_refused(status: u16, body: &Value) -> bool {
-    status == 403
-        && body.get("reason_code").and_then(Value::as_str) == Some("domain_claim_restricted")
-}
-
-/// The #909 ownership refusal as its own error, `None` when this answer is something else.
-///
-/// Separate from [`classify_submit`] because only this layer knows the domain the body carried:
-/// the warning the CLI raises off it must name the domain that was actually refused, not a guess
-/// at the configured one. `domain` is the exact value `submit_body` put on the wire.
-fn domain_claim_error(tool: &str, status: u16, body: &Value, domain: &str) -> Option<SageError> {
-    domain_claim_refused(status, body).then(|| SageError::DomainClaimRestricted {
-        tool: tool.into(),
-        domain: domain.to_string(),
-        detail: format!("HTTP {status}: {body}"),
-    })
 }
 
 /// Does a register answer say the principal is awaiting approval? The pinned node answers
@@ -5031,110 +4593,6 @@ mod egress_tests {
 
         let other = classify_board_refusal(500, "boom");
         assert!(other.to_string().contains("HTTP 500: boom"), "got {other}");
-    }
-
-    /// #909: a `403 reason_code=domain_claim_restricted` is the ownership refusal, and it must
-    /// arrive as its own error NAMING the refused domain — the write failed, the session will keep
-    /// failing, and the operator needs to know which domain to fix.
-    #[test]
-    fn a_domain_claim_refusal_is_named_with_its_domain() {
-        // The exact body captured live against the pinned node.
-        let body: Value = serde_json::from_str(
-            r#"{"detail":"This memory write is blocked by effective access policy.","reason_code":"domain_claim_restricted","remedy":"Submit to a domain this agent already owns, or ask a local administrator to assign or reassign a non-shared domain; this profile cannot claim an unowned domain.","retryable":false,"status":403,"title":"Memory write access denied","type":"https://sage.dev/errors/domain-write-denied"}"#,
-        )
-        .expect("the captured refusal is JSON");
-        assert!(domain_claim_refused(403, &body));
-
-        let err = domain_claim_error("sage_remember", 403, &body, "stranger.agents.facts")
-            .expect("a restricted claim must be its own error");
-        assert_eq!(
-            err.domain_claim_restricted(),
-            Some("stranger.agents.facts"),
-            "the refused domain is carried structurally"
-        );
-        let text = err.to_string();
-        for needle in [
-            "stranger.agents.facts",
-            "JACK_SAGE_DOMAIN",
-            "administrator",
-            "Permanent for this session until restart",
-        ] {
-            assert!(text.contains(needle), "must name `{needle}`: {text}");
-        }
-        assert!(
-            matches!(err, SageError::DomainClaimRestricted { .. }),
-            "it must be its own variant, not a bare Rejected: {err:?}"
-        );
-    }
-
-    /// #909 control: a 403 for some OTHER reason stays an ordinary answer, so the generic
-    /// `Fail`/`GrantMissing` wording cannot regress. The discriminator is the structured
-    /// `reason_code` — the prose shared by every write refusal decides nothing — and a
-    /// `domain_claim_restricted` body on a non-403 is not the claim either.
-    #[test]
-    fn an_ordinary_403_is_not_a_domain_claim_refusal() {
-        // `missing_write_grant` is the one ordinary 403 the submit classifier DOES single out
-        // (#210): "you may not write this domain" is a different fact from the #909 claim
-        // refusal, and already has its own class and fallback. The other two are ordinary
-        // failures. What all three share — and what this test is actually about — is that none of
-        // them is the CLAIM, so none may reach `DomainClaimRestricted`.
-        for (body, expected) in [
-            (
-                json!({"reason_code": "missing_write_grant", "status": 403}),
-                SubmitClass::GrantMissing,
-            ),
-            (
-                json!({"detail": "This memory write is blocked by effective access policy.", "status": 403}),
-                SubmitClass::Fail,
-            ),
-            (
-                json!({"reason_code": "principal_pending_review", "status": 403}),
-                SubmitClass::Fail,
-            ),
-        ] {
-            assert!(!domain_claim_refused(403, &body), "{body}");
-            assert_eq!(domain_claim_error("sage_remember", 403, &body, "d"), None);
-            // The submit classifier still owns these, unchanged by #909.
-            assert_eq!(classify_submit(403, &body), expected);
-        }
-        let claim = json!({"reason_code": "domain_claim_restricted"});
-        assert_eq!(domain_claim_error("sage_remember", 500, &claim, "d"), None);
-    }
-
-    /// #909: the refusal reaches the CALLER as its own error from the real submit path, carrying
-    /// the domain the body actually asked for — not a guess at the config's. This is the wiring
-    /// check: without it the classifier above could be correct and never reached.
-    ///
-    /// A claim refusal is a governance fact, so it must not be retried either: one scripted answer
-    /// is all the server is given, and a second attempt would block.
-    #[test]
-    fn a_refused_submit_returns_the_domain_it_asked_for() {
-        let refused = http_response(
-            "403 Forbidden",
-            r#"{"detail":"This memory write is blocked by effective access policy.","reason_code":"domain_claim_restricted","status":403}"#,
-        );
-        let (endpoint, seen) = serve_scripted(vec![refused]);
-        let t = transport(&endpoint);
-        let mut request = RememberRequest::new("a fact");
-        request.domain = Some("stranger.agents.facts".into());
-
-        let err = t
-            .submit_with_schedule(&request, &[Duration::ZERO])
-            .expect_err("a refused write must not report success");
-        assert_eq!(
-            err.domain_claim_restricted(),
-            Some("stranger.agents.facts"),
-            "the error must name the refused domain, got: {err}"
-        );
-        assert!(
-            !err.is_transport(),
-            "a refusal is an answer, not a dead node: {err}"
-        );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "a claim refusal is not retried"
-        );
     }
 
     /// #364: the lane decision is the NODE's own stamp on the embed it just produced. A body
@@ -6255,94 +5713,6 @@ mod egress_tests {
         assert_eq!(counts.landed(), 0, "nothing is left to commit: {counts:?}");
     }
 
-    /// #919: an unverified turn keeps what the model GROUNDED and drops only the rest.
-    ///
-    /// The measured loss: eight grounded findings died with one failed verify. Grounding does not
-    /// depend on the turn's verdict — the check ran either way — so the grounded half is submitted
-    /// and the asserted-with-nothing half is what gets dropped.
-    #[test]
-    fn an_unverified_turn_commits_the_grounded_records_only() {
-        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
-        let t = transport(&endpoint);
-        stage(
-            &t,
-            RememberRequest {
-                grounded: true,
-                ..RememberRequest::new("grounded")
-            },
-        );
-        stage(
-            &t,
-            RememberRequest {
-                grounded: true,
-                ..RememberRequest::new("also grounded")
-            },
-        );
-        stage(&t, RememberRequest::new("merely asserted"));
-
-        let counts = t.commit_grounded_staged().unwrap();
-
-        assert_eq!(
-            counts.committed, 2,
-            "both grounded records landed: {counts:?}"
-        );
-        assert_eq!(
-            counts.ungrounded_dropped, 1,
-            "only the ungrounded one is dropped: {counts:?}"
-        );
-        let submits: Vec<String> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| request_path(r) == SUBMIT_PATH)
-            .cloned()
-            .collect();
-        assert_eq!(submits.len(), 2, "one submit per GROUNDED record");
-        assert!(
-            t.staged.lock().unwrap().is_empty(),
-            "the buffer is drained: a dropped record is never resubmitted later"
-        );
-    }
-
-    /// #919: a turn with nothing grounded sends nothing and reports the whole buffer dropped —
-    /// the pre-#919 behaviour, still reachable when the model cited nothing.
-    #[test]
-    fn an_unverified_turn_with_no_grounding_drops_everything() {
-        let t = transport("http://127.0.0.1:1");
-        stage(&t, RememberRequest::new("asserted"));
-        let counts = t.commit_grounded_staged().unwrap();
-        assert_eq!(counts.committed, 0, "nothing was grounded: {counts:?}");
-        assert_eq!(counts.ungrounded_dropped, 1);
-    }
-
-    /// #919: a grounded record is marked client-side only — it must not appear in the submit body,
-    /// or the node would see a field it never agreed to.
-    #[test]
-    fn grounded_never_reaches_the_submit_body() {
-        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
-        let t = transport(&endpoint);
-        stage(
-            &t,
-            RememberRequest {
-                grounded: true,
-                ..RememberRequest::new("grounded")
-            },
-        );
-        t.commit_grounded_staged().unwrap();
-        let submits: Vec<String> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| request_path(r) == SUBMIT_PATH)
-            .cloned()
-            .collect();
-        assert_eq!(
-            request_body(submits[0].as_str()).get("grounded"),
-            None,
-            "the marker is client-side, like `evidence_source`"
-        );
-    }
-
     // ---- #238: the signing-key fence on the write path -----------------------------------------
 
     /// [`serve_write_node`] with one content the node **refuses** (a 500, the `Fail` class): every
@@ -6560,20 +5930,6 @@ mod egress_tests {
     /// A vector for [`EMBED_PATH`] on the node-embed lane.
     fn embed_answer() -> String {
         http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
-    }
-
-    /// A 2xx submit answer carrying a fresh id — what a node says to a write it took.
-    fn accepted_submit() -> String {
-        http_response("200 OK", r#"{"memory_id":"m1"}"#)
-    }
-
-    /// #919: push a record straight onto the staging buffer, so a test can set a field the
-    /// `sage_remember` JSON input does not carry (`grounded`).
-    fn stage(t: &HttpSageTransport, request: RememberRequest) {
-        t.staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(request);
     }
 
     /// A query answer whose single result is `id` with status `committed`.
@@ -7483,14 +6839,28 @@ mod egress_tests {
         assert!(err.to_string().contains("non-empty"), "{err}");
     }
 
-    /// The flag parser accepts the same truthy spellings as the other Jack switches.
+    /// #824: the arm is default ON, so unset and unrecognised values keep it on and the falsy
+    /// spellings are the opt-out.
     #[test]
-    fn the_replaces_flag_reads_the_truthy_spellings() {
-        for truthy in ["1", "true", "TRUE", "yes", " 1 "] {
-            assert!(replaces_enabled_from(Some(truthy)), "{truthy:?}");
+    fn the_replaces_flag_defaults_on_and_reads_the_falsy_spellings() {
+        for on in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("unrecognised"),
+        ] {
+            assert!(replaces_enabled_from(on), "{on:?}");
         }
-        for falsy in [None, Some("0"), Some("false"), Some("")] {
-            assert!(!replaces_enabled_from(falsy), "{falsy:?}");
+        for off in [
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("FALSE"),
+        ] {
+            assert!(!replaces_enabled_from(off), "{off:?}");
         }
     }
 

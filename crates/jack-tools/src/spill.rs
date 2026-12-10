@@ -134,7 +134,8 @@ mod tests {
     /// marker carries a bounded preview rather than the whole payload.
     #[test]
     fn an_oversized_result_is_spilled_with_a_path_and_a_bounded_preview() {
-        let dir = crate::scratch::ScratchDir::scratch("jack-544-spill");
+        let dir = std::env::temp_dir().join(format!("jack-544-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         // 200 KiB of text: well over the threshold, with a recognisable head.
         let big = format!("HEAD-MARKER\n{}", "x".repeat(200 * 1024));
 
@@ -168,6 +169,7 @@ mod tests {
             "the marker is bounded — it is not the payload: {} bytes",
             marker.len()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A small result is returned byte-for-byte: no file, no marker, no behaviour change.
@@ -181,7 +183,8 @@ mod tests {
     /// `<config-home>`: over the threshold comes back as the path marker, not the payload.
     #[test]
     fn bound_spills_an_oversized_result_to_the_given_directory() {
-        let dir = crate::scratch::ScratchDir::scratch("jack-544-bound");
+        let dir = std::env::temp_dir().join(format!("jack-544-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let big = format!("HEAD\n{}", "y".repeat(200 * 1024));
 
         let marker = bound_into(Some(&dir), "Bash", "call-9", big.clone());
@@ -202,6 +205,7 @@ mod tests {
             "bounded marker, not the payload: {} bytes",
             marker.len()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With nowhere to write, the result is still CUT and still says so — it does not silently

@@ -253,17 +253,23 @@ impl Tool for ConfigTool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A unique directory per test, removed when the guard drops (#900).
-    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
-        crate::scratch::ScratchDir::scratch(&format!("jack-config-579-{tag}"))
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A unique directory per test. No `tempfile` dev-dependency in this crate, and a shared name
+    /// would let two `cargo test` processes collide.
+    fn scratch(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("jack-config-579-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
     }
 
     /// Layers pinned to scratch paths, with `files` written under the user layer only.
-    fn tool_with(
-        tag: &str,
-        user_contents: Option<&str>,
-    ) -> (ConfigTool, crate::scratch::ScratchDir) {
+    fn tool_with(tag: &str, user_contents: Option<&str>) -> (ConfigTool, PathBuf) {
         let dir = scratch(tag);
         let user = dir.join("settings.json");
         if let Some(text) = user_contents {

@@ -3532,7 +3532,6 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert!(!target.exists(), "the refused command still ran");
-        crate::debug_sink::test_config_dir_release();
     }
 
     /// The root both #880 tests below pin. One value for both, so their `set_var` calls cannot

@@ -50,31 +50,6 @@ pub enum SageError {
         /// The node's error detail.
         detail: String,
     },
-    /// #909: the node refused the write because this companion does **not own** the memory base
-    /// domain it targeted (`403 reason_code=domain_claim_restricted`).
-    ///
-    /// The refusal is permanent for the session: ownership is a governance fact, so neither a
-    /// retry nor a later turn changes it — an entire overnight session wrote nothing and each
-    /// attempt refunded as a bare [`SageError::Rejected`] whose domain the model never saw.
-    ///
-    /// The message therefore carries the refused domain AND the two remedies, so a caller that
-    /// adds nothing still tells the operator what to change. It stays an `Err` (and the CLI lifts
-    /// exactly one session notice out of it), so the write is never reported as landed.
-    #[error(
-        "SAGE node refused `{tool}`: the companion does not own the domain {domain}, so this \
-         write was NOT stored and every further write to it will be refused. Fix: set \
-         JACK_SAGE_DOMAIN to a domain this companion owns, or have a local administrator \
-         assign/reassign the domain to the companion. Permanent for this session until restart. \
-         The node said: {detail}"
-    )]
-    DomainClaimRestricted {
-        /// The tool that was refused.
-        tool: String,
-        /// The exact domain the refused write targeted.
-        domain: String,
-        /// The node's own refusal body, verbatim.
-        detail: String,
-    },
     /// The **embedding service** the recall depends on (issue #109) is unreachable or answered
     /// with an error. This is distinct from [`SageError::Transport`] on purpose: recall cannot
     /// run without the client-side `POST /v1/embed` (gte-Qwen2, 1536-dim), so a missing embedding
@@ -111,19 +86,6 @@ impl SageError {
     pub fn is_embedding_unavailable(&self) -> bool {
         matches!(self, Self::EmbeddingUnavailable { .. })
     }
-
-    /// The refused domain when this is the #909 ownership refusal, `None` otherwise.
-    ///
-    /// The CLI raises its one session notice off this, so the once-per-process guard can be
-    /// driven without re-parsing the message, and a caller that only wants the cause is not
-    /// left string-matching the prose.
-    #[must_use]
-    pub fn domain_claim_restricted(&self) -> Option<&str> {
-        match self {
-            Self::DomainClaimRestricted { domain, .. } => Some(domain),
-            _ => None,
-        }
-    }
 }
 
 /// What a verified turn-end commit actually did, split by the **read-back** (#494).
@@ -139,10 +101,6 @@ pub struct StagedCommit {
     /// Records the read-back observed held `proposed`: in the store and recallable, but the
     /// memory gate has not settled them into durable knowledge.
     pub held: usize,
-    /// #919: staged records a **non-verifying** turn discarded because the model grounded them in
-    /// nothing — it cited neither the check that passed nor a source it had read. A grounded
-    /// record is committed even here; only these are dropped.
-    pub ungrounded_dropped: usize,
 }
 
 impl StagedCommit {
@@ -197,16 +155,6 @@ pub trait SageTransport {
     /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
     fn drop_staged(&self) -> usize {
         0
-    }
-
-    /// #919: the **unverified** turn end — commit only what the model grounded and drop the rest.
-    ///
-    /// A turn that failed to verify used to discard its whole staging buffer, so facts the model
-    /// had actually established (a path it read, a check that passed) died with it. Grounding is
-    /// independent of the turn's own verdict: the check ran whether or not the goal proved out.
-    /// Returns how many ungrounded records were dropped.
-    fn commit_grounded_staged(&self) -> Result<StagedCommit, SageError> {
-        Ok(StagedCommit::default())
     }
 }
 
@@ -296,16 +244,6 @@ impl<T: SageTransport> SageClient<T> {
     /// §13.8 drop of every staged fact (an unverified turn commits nothing).
     pub fn drop_staged(&self) -> usize {
         self.transport.drop_staged()
-    }
-
-    /// #919: the unverified turn end — commit the grounded staged facts, drop the rest, and
-    /// report the counts.
-    ///
-    /// # Errors
-    ///
-    /// The first submit failure; the buffer is drained either way.
-    pub fn commit_grounded_staged(&self) -> Result<StagedCommit, SageError> {
-        self.transport.commit_grounded_staged()
     }
 
     /// `sage_reflect` (spec §4): submit a per-task fitness reflection.

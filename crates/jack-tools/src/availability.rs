@@ -85,13 +85,21 @@ mod tests {
 
     #[test]
     fn npx_is_found_only_when_it_is_really_on_path() {
-        // Removed on drop, so a PASS now leaves nothing in the temp dir either (#900).
-        let dir = crate::scratch::ScratchDir::scratch("jack-680-npx");
+        let dir = std::env::temp_dir().join(format!(
+            "jack-680-npx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
         let path = dir.to_string_lossy().to_string();
         assert!(!npx_on_path(Some(&path)), "an empty dir holds no npx");
 
         let fake = dir.join(NPX_NAMES[0]);
         std::fs::write(&fake, b"").expect("write a stand-in npx");
         assert!(npx_on_path(Some(&path)), "a real file is found");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

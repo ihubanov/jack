@@ -1568,16 +1568,6 @@ fn main() -> ExitCode {
     let signal_join_start = std::time::Instant::now();
     sage_node::await_signal_shutdown();
     jack_core::exit_stage::log_exit("signal-join", signal_join_start);
-    // #829: say WHY this run ended — the `jack-exit: cause=` line and, when the cause is known,
-    // the per-session record the next start reports once. Placed LAST on the exit path and after
-    // the signal join, so a signalled exit writes it on the watcher's behalf rather than racing
-    // it, and deliberately unbounded: two small writes, and a teardown must not wait on them.
-    //
-    // `Unknown` writes nothing, so an ordinary cause-less exit leaves no "unknown" record behind.
-    // The scope-kill check runs first: a cgroup kill is the one cause with no signal to record, so
-    // the comparison is the only way it can ever be named.
-    jack_core::exit_reason::detect_scope_kill();
-    jack_core::exit_reason::emit_recorded();
     code
 }
 

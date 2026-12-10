@@ -135,6 +135,7 @@ use jack_sage::rerank_server::{
     RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
     MANAGED_PORT, READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
+use jack_sage::AGENT_DOMAIN;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -942,45 +943,7 @@ fn signal_is_peer_owned(sig: libc::c_int) -> bool {
 /// signal handler may call neither. It runs in the watcher thread that [`install_shutdown_teardown`]
 /// starts. Also called by the TUI's own signal path (which restores the terminal in its handler and
 /// must not re-raise before the node is down).
-///
-/// #829: the unix arm now installs the `SA_SIGINFO` [`record_fatal_signal_info`] instead, so on a
-/// build WITHOUT the `tui` feature (nothing else calls it) and off Windows this entry has no user
-/// and `dead_code` fires. Windows keeps it for the console-control handler, which has no `siginfo`.
-#[cfg(any(feature = "tui", windows))]
 pub(crate) extern "C" fn record_fatal_signal(sig: libc::c_int) {
-    jack_core::exit_reason::record_signal(sig, None);
-    FATAL_SIGNAL.store(sig, Ordering::SeqCst);
-}
-
-/// #829: the `SA_SIGINFO` half of the same handler — which also carries the SENDER.
-///
-/// Without it every `SIGTERM` read identically, so a `timeout` firing, a reaper cutting seven
-/// lanes and a closed window all looked the same in the log. The pid comes from `siginfo` and is
-/// kept only when it is positive: a kernel-generated signal leaves the field 0, and pid 0 means
-/// "no such process" rather than a sender.
-///
-/// A `SIGHUP`/`SIGTERM` whose parent is GONE (so we have been reparented to init) is recorded as
-/// [`jack_core::exit_reason::Cause::ParentDeath`] instead of a bare signal: that is the difference
-/// between "somebody asked" and "the window closed under us", and it is the shape the fleet saw.
-///
-/// Stores only, like the plain entry above, so it stays async-signal-safe — `getppid` included.
-pub(crate) extern "C" fn record_fatal_signal_info(
-    sig: libc::c_int,
-    info: *mut libc::siginfo_t,
-    _ctx: *mut libc::c_void,
-) {
-    // SAFETY: the kernel hands a valid, non-null `siginfo_t` to a `SA_SIGINFO` handler and every
-    // read here is a plain field access; `getppid` is on POSIX's async-signal-safe list.
-    let sender = if info.is_null() {
-        None
-    } else {
-        Some(unsafe { (*info).si_pid() }).filter(|pid| *pid > 0)
-    };
-    if unsafe { libc::getppid() } == 1 && matches!(sig, libc::SIGHUP | libc::SIGTERM) {
-        jack_core::exit_reason::record(jack_core::exit_reason::Cause::ParentDeath);
-    } else {
-        jack_core::exit_reason::record_signal(sig, sender);
-    }
     FATAL_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
@@ -1021,22 +984,12 @@ pub(crate) fn install_shutdown_teardown() {
 
 /// Arm the terminating-signal handlers the watcher above reacts to. The handler must only RECORD
 /// (an async-signal-safe store); every platform entry point below satisfies that.
-///
-/// #829: `sigaction` rather than `signal`, because `SA_SIGINFO` is what makes the signaller's pid
-/// reach the handler — `signal` installs the one-argument form, so every `SIGTERM` read
-/// identically. `sigemptyset` is on the async-signal-safe list and this runs before any thread can
-/// be signalled, so the extra setup is still safe here.
 #[cfg(unix)]
 fn arm_termination_handlers() {
-    // SAFETY: `record_fatal_signal_info` only stores into atomics (plus `getppid`), which is
-    // async-signal-safe, and each `sigaction` call is given a fully-initialised `sigaction`.
+    // SAFETY: `record_fatal_signal` only stores into an atomic, which is async-signal-safe.
     unsafe {
         for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = record_fatal_signal_info as *const () as libc::sighandler_t;
-            action.sa_flags = libc::SA_SIGINFO;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(sig, &action, std::ptr::null_mut());
+            libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
         }
     }
 }
@@ -1553,10 +1506,8 @@ fn node_operator_key_path(home: &Path) -> PathBuf {
 }
 
 // The companion agent's home domain in the genesis-only bootstrap (#335) is
-// `jack_sage::split_base_domain()`: the node grants only that ONE domain, others need a Root-signed
-// grant, and the split leaves are built on the same string, so it lives in one place. It is the
-// split BASE, not the `AGENT_DOMAIN` constant, because `JACK_SAGE_DOMAIN` wins on every write
-// (#909) — granting the constant while writing the override left the written domain unowned.
+// `jack_sage::AGENT_DOMAIN`: the node grants only that ONE domain, others need a Root-signed
+// grant, and the split leaves are built on the same string, so it lives in one place.
 
 /// The companion's clearance in the genesis-only bootstrap (#335; the node accepts 0-4).
 const VENDORED_AGENT_CLEARANCE: &str = "1";
@@ -2573,68 +2524,6 @@ fn performs_first_init(home: &Path) -> bool {
     !node_genesis_path(home).exists()
 }
 
-/// #909: make sure the companion agent owns the domain Jack writes to — `jack.agents`, or
-/// `JACK_SAGE_DOMAIN` when set (that it is `split_base_domain()` is the whole point).
-///
-/// Without ownership SAGE refuses every write to the domain `403 domain_claim_restricted` with
-/// `retryable:false`: a companion PROFILE cannot claim an unowned domain, and a grant is not enough
-/// (a non-owned domain answers `foreign_write_restricted`). The repair is the supported governance
-/// path in [`jack_sage::ensure_agent_domain_owned`], signed with the node's Root key — the only key
-/// the node accepts for domain registration and governance.
-///
-/// Idempotent and bounded: an owned domain costs one read and nothing else, and every step inside
-/// the repair has its own short deadline. A repair that cannot complete warns ONCE and leaves the
-/// session working, because the alternative (failing startup) is worse than a refused write the
-/// operator can see.
-fn ensure_agent_domain_owned(home: &Path) {
-    /// One warning per process: the call site can re-enter, and a governance cooldown would print
-    /// the same thing on every pass.
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    let warn = |reason: &str| {
-        WARNED.call_once(|| {
-            eprintln!(
-                "warning: the Jack companion does not own its memory domain `{}`, so SAGE will \
-                 refuse every memory write with `domain_claim_restricted` (permanent, not \
-                 retryable). The automatic repair did not complete: {reason}",
-                jack_sage::agent_domain()
-            );
-        });
-    };
-    // The node address comes from Jack's own sentinel; nothing to repair against without one.
-    let Some(addr) = sentinel_addr(home) else {
-        return;
-    };
-    let companion = companion_key_path(home);
-    let root = node_operator_key_path(home);
-    let (Ok(companion_seed), Ok(root_seed)) = (std::fs::read(&companion), std::fs::read(&root))
-    else {
-        // A pre-#335 home, or a node that has not minted its Root key yet. Nothing to sign with;
-        // say so once rather than on every pass.
-        warn(&format!(
-            "needs both the companion key at {} and the node's Root key at {}",
-            companion.display(),
-            root.display()
-        ));
-        return;
-    };
-    let endpoint = format!("http://{addr}");
-    match jack_sage::ensure_agent_domain_owned(
-        &endpoint,
-        &jack_sage::agent_domain(),
-        &companion_seed,
-        &root_seed,
-    ) {
-        jack_sage::DomainOwnership::AlreadyOwned => {}
-        jack_sage::DomainOwnership::Repaired => eprintln!(
-            "jack: the SAGE companion now owns `{}` (it did not, which refused every write)",
-            jack_sage::agent_domain()
-        ),
-        jack_sage::DomainOwnership::Degraded { stage, reason } => {
-            warn(&format!("stopped at `{stage}` — {reason}"))
-        }
-    }
-}
-
 /// The ownership sentinel: written when Jack starts the node, recording its pid + address.
 fn sentinel(home: &Path) -> PathBuf {
     home.join("jack-node.json")
@@ -3557,16 +3446,6 @@ pub(crate) fn ensure() -> Result<String, String> {
     // claims either, because the check-then-attach region above is still fully serialised; the
     // reranker writers below re-read the sentinel before they insert only their own key.
     drop(_held);
-    // #909: the companion must OWN the domain Jack writes to, on a fresh node (where the genesis
-    // bootstrap covers it, so this is the no-op arm) AND on an attach to a node born before the fix
-    // (where nobody owns it and EVERY write is refused `domain_claim_restricted`, permanently).
-    // Runs with the lock released and DETACHED, never failing the startup. Detached because a node
-    // that does not answer the ownership read costs it the full `OWNERSHIP_TIMEOUT`; on a fresh
-    // node the genesis bootstrap already covered the domain, so the read is a no-op with nothing
-    // to order the reranker behind. Inline, that wait hid the reranker status read from a session
-    // that had already attached (the #448 keyword-only test grades exactly that status read).
-    let ownership_home = home.clone();
-    std::thread::spawn(move || ensure_agent_domain_owned(&ownership_home));
     // #505 / #436 S1: whichever reranker this node serves.
     //
     // * **Jack's GPU server** — spawned before the node, which was handed the env triple. Its
@@ -8919,14 +8798,8 @@ fn spawn_command(
     // node's genesis, not `config.yaml`: the node only honours this while the chain has no
     // genesis, and a node that already has one never gets it again.
     if performs_first_init(home) {
-        // #909: the home domain is `split_base_domain()`, not the constant, so an operator's
-        // `JACK_SAGE_DOMAIN` reaches the genesis grant. With the hardcoded constant the bootstrap
-        // granted `jack.agents` while every write carried the override, which nobody owned.
         cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
-            .env(
-                "SAGE_VENDORED_AGENT_HOME_DOMAIN",
-                jack_sage::split_base_domain(),
-            )
+            .env("SAGE_VENDORED_AGENT_HOME_DOMAIN", AGENT_DOMAIN)
             .env("SAGE_VENDORED_AGENT_CLEARANCE", VENDORED_AGENT_CLEARANCE);
     }
     // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
@@ -11063,10 +10936,7 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
-            Some(std::ffi::OsStr::new(
-                jack_sage::split_base_domain().as_str()
-            )),
-            "the bootstrap grants the domain Jack actually writes to (#909)"
+            Some(std::ffi::OsStr::new(AGENT_DOMAIN))
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_CLEARANCE").as_deref(),
@@ -11087,46 +10957,6 @@ mod tests {
         assert_ne!(
             genesis_admin, companion_id,
             "the genesis initial_admin must differ from the companion agent id"
-        );
-
-        let _ = std::fs::remove_dir_all(home.parent().unwrap());
-    }
-
-    /// #909: the genesis bootstrap grants `split_base_domain()`, NOT the `AGENT_DOMAIN` constant, so
-    /// an operator who names a domain with `JACK_SAGE_DOMAIN` sees that domain granted at genesis.
-    ///
-    /// The neighbouring #335 test asserts the env equals `split_base_domain()` as well, but it also
-    /// passes on the pre-#909 code whenever the variable is unset — there the constant IS the base
-    /// domain, so the two implementations are indistinguishable. Only an override separates them,
-    /// which makes this the arm that is red on main.
-    #[test]
-    fn the_genesis_bootstrap_carries_the_jack_sage_domain_override() {
-        let home = temp_home("domain-override").join("sage");
-        private_dir(&home).unwrap();
-        ensure_companion_key(&home).unwrap();
-
-        let previous = std::env::var("JACK_SAGE_DOMAIN").ok();
-        std::env::set_var("JACK_SAGE_DOMAIN", "ops.facts");
-        let cmd = spawn_command(
-            Path::new("/nonexistent/sage-gui"),
-            &home,
-            test_ports(),
-            RERANK_MAX_CANDIDATES_CPU,
-            None,
-            judge_server::JUDGE_MODEL,
-            None,
-        );
-        let granted = env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN");
-        // Restore before asserting, so a failure cannot leak the override into the next test.
-        match previous {
-            Some(old) => std::env::set_var("JACK_SAGE_DOMAIN", old),
-            None => std::env::remove_var("JACK_SAGE_DOMAIN"),
-        }
-
-        assert_eq!(
-            granted.as_deref(),
-            Some(std::ffi::OsStr::new("ops.facts")),
-            "the genesis grant must follow JACK_SAGE_DOMAIN, not the AGENT_DOMAIN constant"
         );
 
         let _ = std::fs::remove_dir_all(home.parent().unwrap());

@@ -1320,9 +1320,6 @@ pub fn stop_reason_str(reason: StopReason) -> &'static str {
         StopReason::StopSequence => "stop_sequence",
         StopReason::ToolUse => "tool_use",
         StopReason::Interrupted => "interrupted",
-        // #919: a distinct wire word, so a consumer reading `stop_reason` tells a spent allowance
-        // from a defective run (`"error"`).
-        StopReason::BudgetExhausted => "budget_exhausted",
         StopReason::Error => "error",
     }
 }
