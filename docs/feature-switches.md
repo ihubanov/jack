@@ -34,11 +34,6 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
-## FAILING
-
-- 1 row(s) carry a `why` the never-default section needs: JACK_VERIFY_DECLARED_UNMET
-- JACK_VERIFY_DECLARED_UNMET: evidence path `unattended` does not exist
-
 ## The switches
 
 220 switches.
@@ -249,7 +244,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TUI_TEST_PANIC_THREAD` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
-| `JACK_VERIFY_DECLARED_UNMET` | #303 | none | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | unattended runs continued past their own "still unmet" vs ended, on vs off | run-ending or operator-only (never default) |
+| `JACK_VERIFY_DECLARED_UNMET` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_DONE_CHECK` | #646 | off | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_GATE` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_GOAL_KINDS` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
@@ -283,7 +278,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (74) — each needs ONE measurement
+### Experimental with no evidence yet (75) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -354,6 +349,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_TOOL_DESC_CAP` | prompt bytes saved against tool-selection errors |
 | `JACK_TRANSCRIPT_DENSE` | recall hit rate, dense vs sparse transcript |
 | `JACK_VERIFY_CONFIRM` | wrong verifications caught by the confirm pass |
+| `JACK_VERIFY_DECLARED_UNMET` | unattended runs continued past their own "still unmet" vs ended, on vs off |
 | `JACK_VERIFY_DONE_CHECK` | premature 'done' turns caught |
 | `JACK_VERIFY_GATE` | unverified turn ends reaching the operator |
 | `JACK_VERIFY_GOAL_KINDS` | goal types judged correct per kind |
@@ -378,7 +374,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (136)
+### Deliberately never default-on (135)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -516,7 +512,6 @@ the operator supplies the value.
 | `JACK_TUI_EPOCH` | a capture harness pins the instant |
 | `JACK_TUI_TEST_PANIC_INLINE` | a test harness knob |
 | `JACK_TUI_TEST_PANIC_THREAD` | a test harness knob |
-| `JACK_VERIFY_DECLARED_UNMET` | run-ending or operator-only (never default) |
 | `JACK_VERIFY_MAINTENANCE_PATHS` | operator declares their maintenance paths |
 | `JACK_VERIFY_MAX_REFUSALS` | operator sets the budget |
 | `JACK_VERIFY_PREGATE_TOOLS` | operator supplies a comma-separated tool list |
