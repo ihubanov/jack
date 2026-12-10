@@ -28,7 +28,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+// A one-crate error type would be a new dependency for two failure modes (an operator typo and an
+// IO error), both of which print as a single line; `String` carries them without the crate.
+type Result<T> = std::result::Result<T, String>;
 
 /// The profiles the bundle carries. One today; the list is why `config profile <name>` can refuse
 /// an unknown name by naming the alternatives.
@@ -80,19 +82,21 @@ pub(crate) fn active() -> Option<String> {
 pub(crate) fn write(config_home: &Path, name: &str) -> Result<PathBuf> {
     let text = match text(name) {
         Some(text) => text,
-        None => bail!(
-            "no profile named `{name}` — the bundle carries: {}",
-            PROFILES.join(", ")
-        ),
+        None => {
+            return Err(format!(
+                "no profile named `{name}` — the bundle carries: {}",
+                PROFILES.join(", ")
+            ))
+        }
     };
-    std::fs::create_dir_all(config_home)?;
+    std::fs::create_dir_all(config_home).map_err(|e| e.to_string())?;
     let path = config_home.join(PROFILE_FILE);
     let body = format!(
         "{text}\n# The profile this file was installed from. `jack vitals` reads this to name it:\n\
          # a switch that differs from it is reported there (`settings-profile`).\n\
          export {PROFILE_ENV}={name}\n"
     );
-    std::fs::write(&path, body)?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
     // Readable by the operator only, like the `env` file the install guides create: the pairs hold
     // no secrets today, and a profile that later gains one must not start world-readable.
     #[cfg(unix)]

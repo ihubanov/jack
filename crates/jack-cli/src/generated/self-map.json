@@ -644,6 +644,10 @@
           "path": "crates/jack-provider/src/lib.rs"
         },
         {
+          "name": "JACK_PROFILE",
+          "path": "crates/jack-cli/src/config.rs"
+        },
+        {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },

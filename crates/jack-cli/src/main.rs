@@ -1374,6 +1374,13 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`vitals` acts; refused_reason is never called with TopSubcommand::Vitals")
         }
+        TopSubcommand::Config { .. } => {
+            // #88: `config` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called, so reaching here means the dispatch order regressed.
+            unreachable!(
+                "`config` acts; refused_reason is never called with TopSubcommand::Config"
+            )
+        }
         TopSubcommand::Skills { .. } => {
             // #739: `skills` is Jack's OWN command and it ACTS — `run()` handles it before this is
             // ever called. Reaching here means the dispatch order regressed.
