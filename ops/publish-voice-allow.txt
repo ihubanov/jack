@@ -211,4 +211,3 @@ scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihuban
 .b2-note.md	Verification, one cargo at a time on jetson-agx-orin, per-branch target dir:	batch-2 fix note — names the verification host `jetson-agx-orin`
 .b2run.sh	# Batch-2 verification on the Jetson. Mirrors the CI jobs: fmt, four clippy legs,	batch-2 verification helper — names the verification host `jetson-agx-orin`
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Test fixture (#902): writes a plugin root manifest directory, the on-disk format name Jack reads (same as tests/cli.rs).
-crates/jack-skills/bundled/init/SKILL.md	Look for `CLAUDE.md` and `AGENTS.md` first. If one exists it is the project's real instruction file	The adopt-before-you-write rule names those two files; the names cannot be reworded (#849)

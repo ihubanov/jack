@@ -10,10 +10,10 @@ know before touching it. Read the code first; every line must be earned by somet
 
 ## Adopt before you write
 
-Look for `CLAUDE.md` and `AGENTS.md` first. If one exists it is the project's real instruction file
-and already read by sessions — **adopt it** (write nothing, or add a `JACK.md` that points at it)
-instead of producing a second file that can disagree and win. Only write `JACK.md` when neither
-exists.
+Look for `AGENTS.md` or the project's own instruction file first. If one exists it is the
+project's real instruction file and already read by sessions — **adopt it** (write nothing, or add
+a `JACK.md` that points at it) instead of producing a second file that can disagree and win. Only
+write `JACK.md` when neither exists.
 
 ## What earns a line
 
