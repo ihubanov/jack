@@ -1615,21 +1615,33 @@ fn spawn_background(
         // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
         // signals the group, and this poll then sees it empty.
         // #775: the same distinction the foreground path draws — a death is not a missing code.
-        let status = child.wait().ok();
-        let exit_code = status.as_ref().and_then(|s| s.code());
-        #[cfg(unix)]
-        let signal = status.as_ref().and_then(|s| s.signal());
-        #[cfg(not(unix))]
-        let signal: Option<i32> = None;
+        //
+        // #913: the launcher is reaped with `try_wait`, never `wait`. A command may be ONE
+        // long-lived shell (a heartbeat loop, a `tail -f`), and `wait` then blocks for the whole
+        // job — the sampler below would only start once the log was already finished, so it could
+        // never see it grow and reported no progress at all. The group poll, not the reaping,
+        // decides the job is over (#463).
+        let mut status: Option<std::process::ExitStatus> = None;
         // #913: a background job produces no model call and no tool call — its only sign of life is
         // its log growing. Without a stamp the registry's `last_activity_at` stayed at `register`
         // and the stall predicate flagged a healthy watcher at the 300 s default, while that job's
         // log was still receiving a heartbeat line every 90 s. The size is compared on a coarser
         // cadence than the 50 ms liveness poll: one `stat` a second is nothing, and the stall
         // budget is measured in minutes.
-        let mut last_len = std::fs::metadata(&probe_path).map_or(0, |meta| meta.len());
+        //
+        // The baseline is ZERO, not the size at this point: the log was freshly truncated by
+        // `File::create` before the fork, so zero is the job's true starting size. Reading the
+        // metadata HERE instead would adopt whatever the shell had already written as the baseline,
+        // and a fast first line (`echo PROGRESS-FIRST`) then lands before the sampler's first tick
+        // and is never counted as growth — the test's whole premise.
+        let mut last_len = 0u64;
         let mut since_check = 0u8;
-        while group_has_live_member(group) {
+        loop {
+            // Reap without blocking. The launcher's status is kept for the completion, and a
+            // forked tree it left behind keeps the loop turning.
+            if status.is_none() {
+                status = child.try_wait().ok().flatten();
+            }
             std::thread::sleep(Duration::from_millis(50));
             since_check += 1;
             if since_check >= 20 {
@@ -1640,7 +1652,25 @@ fn spawn_background(
                     background.progressed(&job_id);
                 }
             }
+            // Over only when the launcher is reaped AND nothing in its group is still alive.
+            if status.is_some() && !group_has_live_member(group) {
+                break;
+            }
         }
+        // One last sample. A job's final write usually lands between two ticks — the shell echoes
+        // and exits well inside the sampling second — so without this the last line a job ever
+        // wrote is the one growth never stamped, and a short-lived writer reads as silent. The
+        // size is taken even when the file has gone, and `last_len` is not consulted: this sample
+        // exists to record the end state, and a no-growth tick here stamps nothing.
+        let final_len = std::fs::metadata(&probe_path).map_or(last_len, |meta| meta.len());
+        if final_len != last_len {
+            background.progressed(&job_id);
+        }
+        let exit_code = status.as_ref().and_then(|s| s.code());
+        #[cfg(unix)]
+        let signal = status.as_ref().and_then(|s| s.signal());
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
         live_groups()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1989,6 +2019,16 @@ fn run(
                 match action {
                     crate::observe::Action::Continue => {}
                     _ => {
+                        // The answer may have arrived after the child had ALREADY exited. The
+                        // loop asks the judge on a schedule, so on a loaded runner the answer can
+                        // land in the window between the child's exit and this iteration's exit
+                        // check, and a bare kill would then report "stopped after 2s" for a call
+                        // that in fact finished and wrote its output. Reap first: a child that is
+                        // gone keeps its own exit and its own stdout, and only a still-running one
+                        // is killed by the judgement.
+                        if let Ok(Some(status)) = child.try_wait() {
+                            break Some(status);
+                        }
                         let _ = child.kill();
                         #[cfg(unix)]
                         kill_group(group);
@@ -3188,9 +3228,18 @@ mod tests {
                 )
                 .await;
             let elapsed = started.elapsed();
+            // The descendant `cat` blocks forever on a FIFO nobody writes, so an UNBOUNDED drain
+            // would hang on it. Two independent witnesses, neither a hand-picked second: the
+            // outcome must be `Ok` (asserted below — the shell's own 20 s `timeout` firing would
+            // come back as an error), and the call must finish inside the product's OWN budget for
+            // this path — the drain grace plus the group-exit wait. The allowance on top is for
+            // fork, shell startup and thread scheduling, which is all a loaded runner can add and
+            // none of it is the drain's own behaviour.
+            let budget = PIPE_DRAIN_GRACE + GROUP_EXIT_WAIT + Duration::from_secs(3);
             assert!(
-                elapsed < Duration::from_secs(5),
-                "the drain is bounded even though the descendant `cat` inherited the pipe: {elapsed:?}"
+                elapsed < budget,
+                "the drain is bounded even though the descendant `cat` inherited the pipe: \
+                 {elapsed:?}, budget {budget:?}"
             );
             match out {
                 Outcome::Ok { data, .. } => {
@@ -4475,6 +4524,7 @@ mod tests {
         after: Duration,
         action: crate::observe::Action,
         looks: std::sync::atomic::AtomicUsize,
+        completed: std::sync::atomic::AtomicUsize,
     }
 
     impl Slow {
@@ -4483,11 +4533,18 @@ mod tests {
                 after,
                 action,
                 looks: std::sync::atomic::AtomicUsize::new(0),
+                completed: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
         fn looks(&self) -> usize {
             self.looks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Looks that have RETURNED. Read as a causal witness that needs no clock: if this is
+        /// still 0 when the call is back, the call did not wait for the judgement.
+        fn completed(&self) -> usize {
+            self.completed.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -4495,6 +4552,8 @@ mod tests {
         fn look(&self, _request: &crate::observe::ObserveRequest) -> crate::observe::Action {
             self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(self.after);
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.action.clone()
         }
     }
@@ -4534,11 +4593,17 @@ mod tests {
             other => panic!("a late judgement ended a call that had finished: {other:?}"),
         }
         // The look really was taken (the case is not vacuous), and the call still returned without
-        // waiting for it: a synchronous look could not return inside its own thinking time.
+        // waiting for it. Asserted on the observer's own counters rather than on the clock: a raw
+        // `elapsed < judge_takes` compares two wall clocks, so on a loaded CI runner it reds for
+        // scheduling alone even when the code is right. `completed == 0` is the causal statement —
+        // the judgement had NOT returned, so nothing but asynchrony can explain the call being
+        // back — and it stays true however much the runner stalls the threads.
         assert_eq!(observer.looks(), 1, "the scheduled look was never taken");
-        assert!(
-            elapsed < judge_takes,
-            "the call waited for the judge: {elapsed:?} (the judge takes {judge_takes:?})"
+        assert_eq!(
+            observer.completed(),
+            0,
+            "the call returned only after the judge, so the look was not asynchronous \
+             (waited {elapsed:?}, judge takes {judge_takes:?})"
         );
     }
 
