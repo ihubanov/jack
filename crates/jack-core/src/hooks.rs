@@ -1426,7 +1426,9 @@ mod tests {
             .flat_map(|m| m.content.iter())
             .filter_map(|block| match block {
                 ContentBlock::ToolResult {
-                    content, is_error: true, ..
+                    content,
+                    is_error: true,
+                    ..
                 } => content.as_str().map(str::to_owned),
                 _ => None,
             })
