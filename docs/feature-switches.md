@@ -119,6 +119,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_JUDGE_MODEL` | #153 | unset | The env name for the judge model override: JACK_JUDGE_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_JUDGE_PROVIDER_AUTO` | #562 | off | The env name for the automatic Hunch judge-provider selection (#562 piece B): JACK_JUDGE_PROVIDER_AUTO. | none | experimental |
 | `JACK_JUDGE_URL` | #221 | unset | The env name for the judge endpoint (#221/#224): JACK_JUDGE_URL. | none | run-ending or operator-only (never default) |
+| `JACK_KEEP_SCRATCH` | #900 | unset | The scratch-directory drop guard for this crate's tests (#900). | #900 | run-ending or operator-only (never default) |
 | `JACK_KNOWLEDGE_CUTOFF` | #187 | unset | JACK_KNOWLEDGE_CUTOFF — a direct knowledge-cutoff value for the session (P-13). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE` | #187 | unset | JACK_LANGUAGE — a configured non-default response language (P-14). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE_DRIFT_REDO` | #806 | off | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | experimental |
@@ -251,7 +252,6 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_WAITING_END` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_VERIFY_WAITING_HEADLESS` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
 | `JACK_WATCH_MAX` | #764 | unset | The switch that raises or lowers [DEFAULT_MAX_WATCHERS]. | none | run-ending or operator-only (never default) |
 | `JACK_WEBSEARCH_HUNCH_PICK` | #153 | off | The env names for the search picker switch (§10.2 rule 1): JACK_WEBSEARCH_HUNCH_PICK. | none | experimental |
@@ -275,7 +275,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (73) — each needs ONE measurement
+### Experimental with no evidence yet (72) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -352,7 +352,6 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
 | `JACK_VERIFY_WAITING_END` | refusal rounds spent on a turn that correctly ended waiting, on vs off |
-| `JACK_VERIFY_WAITING_HEADLESS` | turns ended on a question in a headless run that could have continued, on vs off |
 | `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
 | `JACK_WEBSEARCH_HUNCH_PICK` | search picks judged correct, picker on vs off |
 
@@ -369,7 +368,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (133)
+### Deliberately never default-on (134)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -425,6 +424,7 @@ the operator supplies the value.
 | `JACK_JUDGE_MODE` | selects how the judge is reached |
 | `JACK_JUDGE_MODEL` | value knob: unset means no override |
 | `JACK_JUDGE_URL` | value knob: unset means no override |
+| `JACK_KEEP_SCRATCH` | a debugging arm: keeping every scratch dir would refill the temp dir |
 | `JACK_KNOWLEDGE_CUTOFF` | a knowledge-cutoff value |
 | `JACK_LANGUAGE` | the response language |
 | `JACK_LESSONS_DIR` | value knob: unset means no override |

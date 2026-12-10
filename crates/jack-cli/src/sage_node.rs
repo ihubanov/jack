@@ -310,35 +310,6 @@ const NODE_SCOPE_MEMORY_MAX: &str = "8G";
 #[cfg(unix)]
 const NODE_SCOPE_MEMORY_MAX_ENV: &str = "JACK_SAGE_NODE_MEMORY_MAX";
 
-/// How much of the cap the scope's `memory.high` is set to — three quarters (#916).
-///
-/// `memory.high` is the SOFT limit: the kernel reclaims there and `MemoryMax` stays the hard wall
-/// that OOM-kills. Without it the scope only ever reclaims AT the cap, so it runs to the wall and
-/// starts swapping first — and under zswap every swapped page is re-compressed and charged back
-/// into `memory.kernel`, which is a bucket `memory.stat` attributes to no leaf key. Measured on the
-/// operator host: 5.595 GB of a 8.165 GB `memory.current` sat in that unexplained kernel bucket and
-/// the scope's own `memory.zswap.current` matched it to within 10 kB. A `high` below the cap makes
-/// the kernel reclaim before it swaps, so the compressed copy stops growing into the wall.
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_HIGH_NUMERATOR: u64 = 3;
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_HIGH_DENOMINATOR: u64 = 4;
-
-/// The scope's `MemoryZSwapMax` as a share of the cap — half (#916).
-///
-/// The tightest lever on the mechanism above: it caps the compressed-page charge ITSELF rather than
-/// only reacting to it. Half the cap still leaves the brain room to be compressed while resident,
-/// and once the bound is reached zswap writes pages back to the swap device and they leave the
-/// cgroup. Needs systemd ≥ 254, where the property and the per-cgroup zswap accounting landed.
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_ZSWAP_MAX_NUMERATOR: u64 = 1;
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_ZSWAP_MAX_DENOMINATOR: u64 = 2;
-
-/// The first systemd that accepts `MemoryZSwapMax` (#916).
-#[cfg(unix)]
-const MEMORY_ZSWAP_MAX_MIN_VERSION: u32 = 254;
-
 /// Operator override for [`NODE_SCOPE_OOM_POLICY`].
 #[cfg(unix)]
 const NODE_SCOPE_OOM_POLICY_ENV: &str = "JACK_SAGE_NODE_OOM_POLICY";
@@ -8443,7 +8414,6 @@ fn node_scope_unit_name(home: &Path) -> String {
 /// `Some(v)` sets it, `None` keeps the removal — the `env_remove`s are as load-bearing as the
 /// `env`s.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn scope_command(
     payload: &Command,
     bin: &Path,
@@ -8451,8 +8421,6 @@ fn scope_command(
     cap: &str,
     oom: &str,
     oom_supported: bool,
-    high: Option<&str>,
-    zswap_max: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--user")
@@ -8473,15 +8441,6 @@ fn scope_command(
     }
     if cap != "none" {
         cmd.arg(format!("--property=MemoryMax={cap}"));
-        // #916: reclaim BELOW the wall rather than only at it, and bound the compressed-page
-        // charge that made the scope swap into the wall in the first place. Both are dropped with
-        // the cap (`none`) and when the size does not parse, so they can never exceed `MemoryMax`.
-        if let Some(high) = high {
-            cmd.arg(format!("--property=MemoryHigh={high}"));
-        }
-        if let Some(zswap_max) = zswap_max {
-            cmd.arg(format!("--property=MemoryZSwapMax={zswap_max}"));
-        }
     }
     // `--` closes the options: everything after it is the payload's argv, so a payload argument
     // that happens to start with a dash can never be read as a `systemd-run` flag.
@@ -8594,48 +8553,6 @@ fn scope_binary(
 /// Everything decided here is either a pure file/`PATH` fact or the injected `bus_present`; the
 /// only environment reads left are the operator overrides, which a test simply does not set.
 #[cfg(unix)]
-/// A systemd size (`8G`, `512M`, `1073741824`) as bytes, or `None` for anything else (#916).
-///
-/// Deliberately narrow: only the suffixes `node_scope_command` and its operator override can
-/// produce are understood (K/M/G/T, binary, as systemd reads them), plus a bare byte count. An
-/// unparsable cap yields no derived property at all rather than a guessed one — a wrong
-/// `memory.high` ABOVE `memory.max` is rejected by systemd and would cost the whole scope.
-#[cfg(unix)]
-fn size_bytes(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
-    let last = trimmed.chars().last()?;
-    let scale: u64 = match last.to_ascii_uppercase() {
-        'K' => 1024,
-        'M' => 1024 * 1024,
-        'G' => 1024 * 1024 * 1024,
-        'T' => 1024_u64.pow(4),
-        // A suffix letter this parser does not know is a refusal, not a bare number: `8X` must not
-        // read as 8 bytes.
-        other if other.is_ascii_alphabetic() => return None,
-        _ => 1,
-    };
-    let digits = if scale == 1 {
-        trimmed
-    } else {
-        &trimmed[..trimmed.len() - 1]
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()?.checked_mul(scale)
-}
-
-/// A derived share of `cap`, as a systemd size string, or `None` when `cap` is unparsable or
-/// `none` (#916).
-#[cfg(unix)]
-fn share_of(cap: &str, numerator: u64, denominator: u64) -> Option<String> {
-    let bytes = size_bytes(cap)?;
-    if bytes == 0 {
-        return None;
-    }
-    Some((bytes / denominator * numerator).to_string())
-}
-
 fn node_scope_command_with(
     payload: &Command,
     _home: &Path,
@@ -8655,34 +8572,7 @@ fn node_scope_command_with(
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| NODE_SCOPE_OOM_POLICY.to_string());
-    // Both are derived from the CAP, so an operator override that lowers or raises the cap keeps
-    // them proportional, and `cap = none` drops them with it. `-1` as the zswap share when the
-    // property is unsupported is the same "not emitted" signal `oom_policy_supported` uses.
-    let high = share_of(
-        &cap,
-        NODE_SCOPE_MEMORY_HIGH_NUMERATOR,
-        NODE_SCOPE_MEMORY_HIGH_DENOMINATOR,
-    );
-    let zswap_max = systemd_version()
-        .is_some_and(|v| v >= MEMORY_ZSWAP_MAX_MIN_VERSION)
-        .then(|| {
-            share_of(
-                &cap,
-                NODE_SCOPE_MEMORY_ZSWAP_MAX_NUMERATOR,
-                NODE_SCOPE_MEMORY_ZSWAP_MAX_DENOMINATOR,
-            )
-        })
-        .flatten();
-    let mut command = scope_command(
-        payload,
-        &bin,
-        unit,
-        &cap,
-        &oom,
-        oom_policy_supported(),
-        high.as_deref(),
-        zswap_max.as_deref(),
-    );
+    let mut command = scope_command(payload, &bin, unit, &cap, &oom, oom_policy_supported());
     if let Some(dir) = inferred_xdg_runtime_dir() {
         command.env("XDG_RUNTIME_DIR", dir);
     }
@@ -9995,8 +9885,6 @@ mod tests {
             "8G",
             "continue",
             true,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         // `get_envs` yields `(&OsStr, Option<&OsStr>)`, and the `None` half is MEANINGFUL (an
         // explicit `env_remove`), so neither side can be flattened to a bare `String`: that would
@@ -10068,8 +9956,6 @@ mod tests {
             "8G",
             "continue",
             true,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -10087,10 +9973,6 @@ mod tests {
                 "--collect",
                 "--property=OOMPolicy=continue",
                 "--property=MemoryMax=8G",
-                // #916: reclaim below the wall (3/4 of the cap) and bound the compressed-page
-                // charge (1/2), so the scope stops swapping into `MemoryMax`.
-                "--property=MemoryHigh=6442450944",
-                "--property=MemoryZSwapMax=4294967296",
                 // `--` closes systemd-run's own options: everything after is payload argv. The
                 // payload's PROGRAM is an argument to systemd-run (systemd-run is the program we
                 // exec), then the payload's own args follow — `Command::get_args` excludes the
@@ -10121,8 +10003,6 @@ mod tests {
             "none",
             "continue",
             true,
-            None,
-            None,
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -10136,75 +10016,6 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--property=OOMPolicy=continue"));
         assert!(argv.iter().any(|a| a == "--scope"));
         assert!(argv.iter().any(|a| a == "--"));
-    }
-
-    /// #916: the size parser is what the derived properties rest on, and it must be STRICT. A cap
-    /// it misreads would put `MemoryHigh` above `MemoryMax`, which systemd rejects — costing the
-    /// whole scope, not just the property.
-    #[cfg(unix)]
-    #[test]
-    fn the_size_parser_reads_systemd_sizes_and_refuses_the_rest() {
-        assert_eq!(size_bytes("8G"), Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(size_bytes("512M"), Some(512 * 1024 * 1024));
-        assert_eq!(size_bytes("8g"), Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(size_bytes("1073741824"), Some(1_073_741_824));
-        assert_eq!(size_bytes(" 1K "), Some(1024));
-        // Refusals: an empty suffix body, a non-number, a bare suffix, and an unknown suffix.
-        assert_eq!(size_bytes("G"), None);
-        assert_eq!(size_bytes(""), None);
-        assert_eq!(size_bytes("eight"), None);
-        assert_eq!(size_bytes("8X"), None);
-        assert_eq!(size_bytes("8 G"), None);
-    }
-
-    /// #916: `none` and an unparsable cap yield NO derived share — never a guessed one.
-    #[cfg(unix)]
-    #[test]
-    fn a_share_is_derived_only_from_a_parsable_cap() {
-        assert_eq!(
-            share_of("8G", 3, 4).as_deref(),
-            Some("6442450944"),
-            "three quarters of an 8G cap, in bytes"
-        );
-        assert_eq!(share_of("8G", 1, 2).as_deref(), Some("4294967296"));
-        assert_eq!(share_of("none", 3, 4), None);
-        assert_eq!(share_of("8X", 3, 4), None);
-        // A zero cap would derive zero, which systemd rejects as a limit.
-        assert_eq!(share_of("0G", 3, 4), None);
-    }
-
-    /// #916: both derived properties stay proportional to an OVERRIDDEN cap, and drop with `none`.
-    /// The shares are computed from the cap rather than hardcoded, so a 4G box still gets a `high`
-    /// below its own wall instead of one sized for an 8G default.
-    #[cfg(unix)]
-    #[test]
-    fn the_derived_limits_follow_an_overridden_cap() {
-        let payload = Command::new("/nonexistent/sage-gui");
-        let wrapped = scope_command(
-            &payload,
-            Path::new("/usr/bin/systemd-run"),
-            "jack-sage-node-0000000000000001.scope",
-            "4G",
-            "continue",
-            true,
-            share_of("4G", 3, 4).as_deref(),
-            share_of("4G", 1, 2).as_deref(),
-        );
-        let argv: Vec<String> = wrapped
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(argv.iter().any(|a| a == "--property=MemoryMax=4G"));
-        assert!(
-            argv.iter().any(|a| a == "--property=MemoryHigh=3221225472"),
-            "high must be 3/4 of the OVERRIDDEN cap, got {argv:?}"
-        );
-        assert!(argv
-            .iter()
-            .any(|a| a == "--property=MemoryZSwapMax=2147483648"));
-        // The high must sit strictly below the wall, or it reclaims nothing.
-        let high = share_of("4G", 3, 4).expect("parsable");
-        assert!(size_bytes(&high).expect("numeric") < 4 * 1024 * 1024 * 1024);
     }
 
     /// #749: on a systemd that refuses `OOMPolicy` on `--scope` the property must be ABSENT —
@@ -10272,8 +10083,6 @@ mod tests {
             "8G",
             "continue",
             false,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         let argv: Vec<String> = wrapped
             .get_args()

@@ -308,8 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn matches_and_sorts_newest_first() {
-        let dir = std::env::temp_dir().join(format!("jack-glob-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::scratch("jack-glob");
         // Write f first, then g, so g is newer.
         std::fs::write(dir.join("f.txt"), "f").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -328,7 +327,6 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #625: equal mtimes are broken by PATH ASCENDING, so the order is total.
@@ -342,9 +340,7 @@ mod tests {
     /// path tie-break can produce the expected sequence.
     #[tokio::test]
     async fn equal_mtimes_are_ordered_by_path() {
-        let dir = std::env::temp_dir().join(format!("jack-glob-tie-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::scratch("jack-glob-tie");
         // Written c, a, b — so neither creation order nor a coincidental readdir order is ascending.
         for name in ["c.txt", "a.txt", "b.txt"] {
             std::fs::write(dir.join(name), name).unwrap();
@@ -377,13 +373,11 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
     async fn no_match_is_an_empty_result() {
-        let dir = std::env::temp_dir().join(format!("jack-glob-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::scratch("jack-glob-empty");
         let out = Glob
             .call(
                 json!({ "pattern": "*.nomatch", "path": dir.to_str().unwrap() }),
@@ -397,7 +391,6 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -437,8 +430,7 @@ mod tests {
     /// silently widened the match set would trade one false result for another.
     #[tokio::test]
     async fn a_build_cache_is_pruned_and_a_star_does_not_cross_a_separator() {
-        let dir = std::env::temp_dir().join(format!("jack-glob-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::scratch::ScratchDir::scratch("jack-glob-prune");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::create_dir_all(dir.join("target/debug")).unwrap();
         std::fs::create_dir_all(dir.join(".cargo-target/debug")).unwrap();
@@ -496,6 +488,5 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

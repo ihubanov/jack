@@ -531,19 +531,17 @@ fn format_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::ScratchDir;
     use crate::{Outcome, Tool, ToolContext};
 
     /// Build the exact fixture tree the spec §2/§3 observed: `f.txt`, `g.txt`, `.hidden.txt`,
-    /// `sub/s.txt`, and a `.gitignore`d `ignored.txt` (all containing the word `alpha`).
-    fn fixture_tree() -> ToolContext {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "jack-grep-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// `sub/s.txt`, and a `.gitignore`d `ignored.txt` (all containing the word `alpha`), together
+    /// with the guard that removes it at the end of the test (#900).
+    ///
+    /// The guard is RETURNED rather than dropped, because the `ToolContext` only carries a path: a
+    /// caller that bound just the context would have the directory removed before it ran anything.
+    fn fixture_tree() -> (ScratchDir, ToolContext) {
+        let dir = ScratchDir::scratch("jack-grep");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(
@@ -555,9 +553,9 @@ mod tests {
         std::fs::write(dir.join(".hidden.txt"), "hidden alpha\n").unwrap();
         std::fs::write(dir.join("sub/s.txt"), "alpha in sub\n").unwrap();
         std::fs::write(dir.join("ignored.txt"), "alpha ignored\n").unwrap();
-        ToolContext {
-            workspace_root: dir.clone(),
-            cwd: dir,
+        let ctx = ToolContext {
+            workspace_root: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
             call_id: "g".into(),
             allowed_roots: Vec::new(),
             output: None,
@@ -566,7 +564,8 @@ mod tests {
             cancelled: None,
             scratch_tmpdir: None,
             shim_path: None,
-        }
+        };
+        (dir, ctx)
     }
 
     async fn run(input: Value, ctx: &ToolContext) -> Outcome {
@@ -590,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_mode_respects_gitignore_and_includes_hidden() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(json!({ "pattern": "alpha" }), &ctx).await;
         match out {
             Outcome::Ok { content, data } => {
@@ -617,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn glob_whitelist_reincludes_gitignored_file() {
         // Spec §3: an explicit glob widened the set to include the .gitignore'd file.
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(json!({ "pattern": "alpha", "glob": "*.txt" }), &ctx).await;
         match out {
             Outcome::Ok { data, .. } => {
@@ -637,7 +636,7 @@ mod tests {
 
     #[tokio::test]
     async fn count_mode_has_the_trailing_summary_and_num_matches() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(json!({ "pattern": "alpha", "output_mode": "count" }), &ctx).await;
         match out {
             Outcome::Ok { content, data } => {
@@ -656,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_mode_is_file_line_match() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(
             json!({ "pattern": "alpha", "output_mode": "content" }),
             &ctx,
@@ -684,17 +683,15 @@ mod tests {
     /// a coincidence rather than the order being proved.
     #[tokio::test]
     async fn results_render_in_a_total_order_and_offset_pages_that_order() {
-        let dir = std::env::temp_dir().join(format!("jack-grep-order-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::scratch("jack-grep-order");
         // Deliberately not creation-ordered, and every file matches, so any ordering shows up.
         std::fs::write(dir.join("mv-c.txt"), "alpha c1\nalpha c2\n").unwrap();
         std::fs::write(dir.join("mv-a.txt"), "no\nalpha a2\n").unwrap();
         std::fs::write(dir.join("mv-b.txt"), "alpha b1\n").unwrap();
 
         let ctx = ToolContext {
-            workspace_root: dir.clone(),
-            cwd: dir.clone(),
+            workspace_root: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
             call_id: "grep-order".into(),
             allowed_roots: Vec::new(),
             output: None,
@@ -740,13 +737,11 @@ mod tests {
             ["mv-c.txt:1:alpha c1", "mv-c.txt:2:alpha c2"],
             "offset pages the ordered sequence, not the walk order: {content:?}"
         );
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
     async fn missing_pattern_is_an_error() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         assert!(matches!(run(json!({}), &ctx).await, Outcome::Error { .. }));
     }
 
@@ -755,7 +750,7 @@ mod tests {
     /// search.
     #[tokio::test]
     async fn head_limit_caps_the_output_and_says_how_much_it_withheld() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(
             json!({ "pattern": "alpha", "output_mode": "content", "head_limit": 2 }),
             &ctx,
@@ -787,7 +782,7 @@ mod tests {
     /// `head_limit: 0` is the schema's documented "unlimited" escape hatch.
     #[tokio::test]
     async fn head_limit_zero_means_unlimited_and_marks_nothing() {
-        let ctx = fixture_tree();
+        let (_dir, ctx) = fixture_tree();
         let out = run(
             json!({ "pattern": "alpha", "output_mode": "content", "head_limit": 0 }),
             &ctx,
@@ -817,8 +812,7 @@ mod tests {
     /// with `set_len` so the test costs no disk I/O for its size.
     #[tokio::test]
     async fn a_build_cache_is_pruned_and_its_binary_is_never_read() {
-        let dir = std::env::temp_dir().join(format!("jack-grep-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = ScratchDir::scratch("jack-grep-prune");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join(".cargo-target/debug/incremental")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
@@ -835,8 +829,8 @@ mod tests {
         std::fs::write(dir.join("target/decoy.txt"), "alpha decoy\n").ok();
 
         let ctx = ToolContext {
-            workspace_root: dir.clone(),
-            cwd: dir.clone(),
+            workspace_root: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
             call_id: "grep-prune".into(),
             allowed_roots: Vec::new(),
             output: None,
@@ -906,8 +900,6 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #574: the byte budget stops a walk that would otherwise read the whole tree, and says so.
@@ -971,9 +963,7 @@ mod tests {
     /// show up in the control arm.
     #[test]
     fn a_real_walk_stops_at_the_byte_cap_and_reports_itself_incomplete() {
-        let dir = std::env::temp_dir().join(format!("jack-grep-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::scratch("jack-grep-cap");
         const FILES: usize = 6;
         for i in 0..FILES {
             std::fs::write(
@@ -1026,7 +1016,5 @@ mod tests {
             FILES,
             "every file matches `alpha`, so all {FILES} must be found when uncapped"
         );
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

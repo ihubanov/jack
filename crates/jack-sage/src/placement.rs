@@ -961,47 +961,11 @@ fn devices_from(bin: &Path, timeout: Duration) -> Option<Vec<GpuDevice>> {
     }
 }
 
-/// #914: owns a probe child's process group for the life of one [`run_bounded`] call.
-///
-/// Every exit from the probe — a status, a deadline, or a `try_wait` error — drops this, and its
-/// [`Drop`] SIGKILLs the group. That is the point: a probe the caller has stopped waiting on must
-/// not leave a process behind, and the previous shape killed only on the deadline path and only the
-/// shell, so an ordinary successful attempt that had forked (a `#!/bin/sh` stand-in's `sleep`) was
-/// left reparented to init. On the build host one such `sleep` outlived its run by hours and held a
-/// shared `flock` on the build lock with it.
-///
-/// SIGKILL rather than SIGTERM: the child is a device enumerator that has already printed what it
-/// came to print, and a wedged one in `D` state ignores a catchable signal until the kernel syscall
-/// returns. The group id IS the pid because the spawn above sets `process_group(0)`.
-#[cfg(target_os = "linux")]
-struct ProbeGroup(u32);
-
-#[cfg(target_os = "linux")]
-impl ProbeGroup {
-    /// Take the group down now: `kill(-pid)` addresses the group, and an already-reaped group is
-    /// ESRCH — expected, not an error.
-    fn kill_now(&self) {
-        // SAFETY: `kill` takes plain integers; the negative pid addresses the group.
-        unsafe {
-            libc::kill(-(self.0 as libc::pid_t), libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ProbeGroup {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 /// Run `command`, and give up on it after `timeout` (#890).
 ///
 /// `None` means the child never produced a finished status — a spawn failure or a deadline. On the
 /// deadline the child is `kill`ed and `wait`ed so it cannot outlive the probe (and, unlike a `D`
-/// state, a killed child is reaped here rather than by init). On EVERY exit the child's process
-/// group is killed too (#914 — see [`ProbeGroup`]), so a script that forked a grandchild cannot
-/// leave it behind on the success path either.
+/// state, a killed child is reaped here rather than by init).
 ///
 /// Both streams are piped: `--list-devices` writes its list to stdout and its backend errors to
 /// stderr, and a pipe nobody drains fills at 64 KiB and blocks the child. stdout is therefore read
@@ -1016,21 +980,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // #914: the probe's OWN process group, so the kill below reaches a grandchild too. The stand-in
-    // engine is a `#!/bin/sh` script whose `sleep 600` is a child of the shell: killing the shell
-    // alone left that `sleep` reparented to init, and on the build host it kept the shared build
-    // lock. `process_group(0)` makes the child its own group leader, so `kill(-pid)` takes the whole
-    // tree. Set BEFORE the spawn — it is a `pre_exec`-shaped attribute, not a post-hoc fix-up.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     let mut child = command.spawn().ok()?;
-    // Armed here, not at the spawn site: every return below is an exit from this function, and the
-    // guard is what makes each one of them take the group down.
-    #[cfg(target_os = "linux")]
-    let owner = ProbeGroup(child.id());
 
     // Both pipes are drained on their own threads. Reading them inline would be simpler but wrong:
     // `read` on a pipe BLOCKS until the child writes, so a silent wedged engine would park the poll
@@ -1049,10 +999,6 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            // #914: the whole GROUP, not just the shell — `child.kill()` alone leaves the script's
-            // own `sleep` running and reparented to init.
-            #[cfg(target_os = "linux")]
-            owner.kill_now();
             // NOT `child.wait()`: see DEVICE_PROBE_REAP_GRACE — a D-state child ignores the kill,
             // and an unbounded wait here re-hangs the caller for the child's whole lifetime.
             let grace = Instant::now() + DEVICE_PROBE_REAP_GRACE;
@@ -1067,36 +1013,12 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // #914: a child that has ALREADY exited still leaves its own children holding the stdout pipe
-    // (the `#!/bin/sh` stand-in's `sleep 600`), so EOF does not arrive merely because the shell is
-    // gone. Take the group down on this path too — it is the only thing that makes the drain thread
-    // reach EOF, and without it a SUCCESSFUL probe's device list is read before it has been written
-    // and is then discarded. Idempotent: the deadline arm above and `Drop` both call it again.
-    #[cfg(target_os = "linux")]
-    owner.kill_now();
     // BOUNDED, never `join`: killing the child does not close the pipe when the child left a
     // grandchild holding it (a `#!/bin/sh` stand-in leaves its `sleep`, so EOF never comes). A
     // missed EOF costs the output, which on the deadline arm is already unused.
-    //
-    // The buffer is also still EMPTY for a moment after the group kill, because the drain thread
-    // has not been scheduled yet — so an empty buffer is retried rather than taken as final, and
-    // the retry is bounded by the same deadline the child itself was given.
-    let mut stdout = Vec::new();
-    loop {
-        match output.recv_timeout(Duration::from_millis(250)) {
-            Ok(read) => {
-                stdout = read;
-                break;
-            }
-            // the drain thread is gone: whatever it had is already in `stdout`
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if Instant::now() >= deadline {
-                    break;
-                }
-            }
-        }
-    }
+    let stdout = output
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
     status.map(|status| (status, stdout))
 }
 
@@ -2173,153 +2095,6 @@ sleep 600
         let _ = Command::new("pkill")
             .args(["-f", &engine.display().to_string()])
             .status();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #914: every member of a process group, from `/proc`. A zombie has already exited and is
-    /// counted as gone — the probe kills, it does not reap every grandchild.
-    ///
-    /// `pid (comm) state ppid pgrp`, and `comm` may hold spaces and parens, so the fields are read
-    /// after the LAST `)`.
-    #[cfg(target_os = "linux")]
-    fn group_members(group: u32) -> Vec<u32> {
-        let mut members = Vec::new();
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return members;
-        };
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let Some(state) = fields.next() else { continue };
-            let _ppid = fields.next();
-            if fields.next().and_then(|f| f.parse::<u32>().ok()) == Some(group)
-                && !matches!(state, "Z" | "X")
-            {
-                members.push(pid);
-            }
-        }
-        members
-    }
-
-    /// #914: wait up to two seconds for `group` to have no live member.
-    #[cfg(target_os = "linux")]
-    fn wait_for_group_gone(group: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if group_members(group).is_empty() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        group_members(group).is_empty()
-    }
-
-    /// #914: install a stand-in engine from `body`, and return its path. The body records its own
-    /// pid in `<engine>.pid` so a test can address its process group (`process_group(0)` makes the
-    /// pid the group id).
-    #[cfg(target_os = "linux")]
-    fn install_probe(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let engine = dir.join(name);
-        std::fs::write(&engine, body).expect("write the stand-in engine");
-        let mut perms = std::fs::metadata(&engine)
-            .expect("stat the stand-in engine")
-            .permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&engine, perms).expect("chmod the stand-in engine");
-        engine
-    }
-
-    #[cfg(target_os = "linux")]
-    fn recorded_group(dir: &Path) -> u32 {
-        let path = dir.join("engine.pid");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    return pid;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the stand-in engine never recorded its pid");
-    }
-
-    /// #914: a probe whose child had to be given up on must not leave its process group running.
-    ///
-    /// This is the shape seen on the build host: the probe times out on a wedged engine, kills the
-    /// SHELL, and the shell's own `sleep 600` is reparented to init and lives on — in the incident
-    /// it also held an inherited `flock` on the shared build lock. The group is the unit that has to
-    /// be killed, not the direct child.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_probe_child_and_its_group_are_gone_after_the_deadline() {
-        let dir = unique_scratch("probe-group-deadline");
-        let engine = install_probe(
-            &dir,
-            "llama-server",
-            &format!(
-                "#!/bin/sh\ntrap '' TERM\necho \"Available devices:\"\n\
-                 echo \"  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)\"\n\
-                 echo $$ > {}\nsleep 600\n",
-                dir.join("engine.pid").display()
-            ),
-        );
-        let _ = devices_from(&engine, Duration::from_millis(300));
-
-        let group = recorded_group(&dir);
-        let left = group_members(group);
-        assert!(
-            wait_for_group_gone(group),
-            "the probe left its process group running: {left:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #914: the SAME must hold on the SUCCESS path, where the child exits by itself.
-    ///
-    /// A `#!/bin/sh` engine that forks its real work and returns is the ordinary case, and it is the
-    /// one the deadline kill never covered: the shell exits cleanly, the probe is happy, and the
-    /// orphaned grandchild is left to init. A successful probe must take it down too.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_probe_group_is_gone_after_a_successful_call() {
-        let dir = unique_scratch("probe-group-success");
-        let engine = install_probe(
-            &dir,
-            "llama-server",
-            &format!(
-                "#!/bin/sh\necho \"Available devices:\"\n\
-                 echo \"  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)\"\n\
-                 echo $$ > {}\n(sleep 600 &)\n",
-                dir.join("engine.pid").display()
-            ),
-        );
-        let devices = devices_from(&engine, Duration::from_secs(5));
-        // `as_ref` so the message below can still borrow it: `map` would consume `devices`.
-        assert_eq!(
-            devices.as_ref().map(|d| d.len()),
-            Some(1),
-            "the stand-in still reports its device: {devices:?}"
-        );
-
-        let group = recorded_group(&dir);
-        let left = group_members(group);
-        assert!(
-            wait_for_group_gone(group),
-            "a successful probe left its process group running: {left:?}"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

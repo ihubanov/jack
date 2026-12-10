@@ -622,39 +622,22 @@ mod tests {
         root
     }
 
-    /// Read the tool capture at RUNTIME, not `include_str!`: the publish export prunes
-    /// `conformance/` (the captures carry the recorded reference wire tokens), so a compile-time
-    /// embed made the exported tree's test binaries unbuildable (#242, #304). `None` means ABSENT
-    /// and the caller reports it and skips — never a vacuous pass.
-    fn capture() -> Option<std::collections::BTreeMap<String, Value>> {
-        let path = format!(
+    fn capture() -> std::collections::BTreeMap<String, Value> {
+        let raw = std::fs::read_to_string(format!(
             "{}/../../conformance/fixtures/tools/tools.json",
             env!("CARGO_MANIFEST_DIR")
-        );
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(_) => {
-                eprintln!(
-                    "SKIP (#304): {path} is absent (a publish-export tree prunes conformance/), so \
-                     this capture-pinned test cannot run; it did NOT pass vacuously"
-                );
-                return None;
-            }
-        };
+        ))
+        .expect("the tool capture is present");
         let entries: Vec<Value> = serde_json::from_str(&raw).expect("the capture parses");
-        Some(
-            entries
-                .into_iter()
-                .filter_map(|entry| Some((entry["name"].as_str()?.to_string(), entry)))
-                .collect(),
-        )
+        entries
+            .into_iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?.to_string(), entry)))
+            .collect()
     }
 
     #[test]
     fn both_schemas_are_the_capture() {
-        let Some(observed) = capture() else {
-            return;
-        };
+        let observed = capture();
         for (name, definition) in [
             (TEAM_CREATE_TOOL_NAME, team_create_tool_definition()),
             (TEAM_DELETE_TOOL_NAME, team_delete_tool_definition()),
@@ -715,9 +698,7 @@ mod tests {
             }
             out
         };
-        let Some(observed) = capture() else {
-            return;
-        };
+        let observed = capture();
         for (name, shipped) in [
             (TEAM_CREATE_TOOL_NAME, TEAM_CREATE_TOOL_DESCRIPTION),
             (TEAM_DELETE_TOOL_NAME, TEAM_DELETE_TOOL_DESCRIPTION),

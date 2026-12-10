@@ -108,41 +108,6 @@ pub fn scan_slug(slug_dir: &Path, source_slug: &str) -> Vec<SessionEntry> {
     out
 }
 
-/// #896: remove a transcript and the sidecars beside it, from an arbitrary (source) tree.
-///
-/// The store's own [`jack_core::session::SessionStore::delete`] serves `/resume`, which knows the
-/// config home and can refuse a live holder. The `jack takeover session` picker lists ANOTHER
-/// install's tree, where no process of ours holds anything, so it removes by path instead: the
-/// transcript, its `.lock`, and the `.reports.ndjson` / `.graph.ndjson` siblings that are keyed by
-/// the same id.
-///
-/// The transcript must exist first, so a mistyped id cannot report success on nothing.
-///
-/// # Errors
-///
-/// [`std::io::Error`] if the transcript is missing or cannot be removed.
-// `tui`-gated like its only caller: this exists FOR the picker — `takeover::session_pick` calls it
-// from inside its interactive arm — so a default-feature build has no use for it and `-D warnings`
-// rejects it as dead code. It stays a free function rather than inlining into that arm so the
-// transcript-plus-sidecars rule stays separately testable.
-#[cfg(feature = "tui")]
-pub fn delete_files(path: &Path) -> std::io::Result<()> {
-    if !path.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("no transcript at {}", path.display()),
-        ));
-    }
-    let stem = path.with_extension("");
-    fs::remove_file(path)?;
-    // Best-effort: a sidecar that is already gone (or that a race removed) is not a failure —
-    // the transcript the operator confirmed is the one that had to go.
-    for sidecar in [".lock", ".reports.ndjson", ".graph.ndjson"] {
-        let _ = fs::remove_file(format!("{}{sidecar}", stem.display()));
-    }
-    Ok(())
-}
-
 /// The un-inspected entry for one transcript — the shared half of [`scan`] and [`scan_slug`].
 fn entry_for(path: &Path, id: &str, source_slug: &str) -> SessionEntry {
     let meta = fs::metadata(path).ok();

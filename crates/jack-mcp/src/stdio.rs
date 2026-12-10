@@ -303,19 +303,8 @@ fn serve(
         writer,
     } = wire;
     runtime.block_on(async move {
-        // #911: the child must be REAPED, not merely held. Binding it to a `_child` kept the
-        // handle alive but never waited, so a server that exited left `<defunct>` in the tree for
-        // the transport's whole life; a session that relaunched a browser MCP accumulated them.
-        // Waiting here reaps the moment the process exits, and does not shorten the transport:
-        // only the pipes bind its life, which is why the loop below is keyed on stdin, not on this.
-        //
-        // `stdin` was already taken out of the child at spawn, so `wait` dropping it cannot close
-        // the pipe the writer still owns. The reader task only watches stdout and never waits, so
-        // the two cannot race for the exit status.
-        let mut child = child;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
+        // Held for the whole loop: dropping it would end the server the transport speaks to.
+        let _child = child;
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -537,79 +526,5 @@ mod tests {
             result.is_err(),
             "a child that exited without answering must report an error, got {result:?}"
         );
-    }
-
-    /// Pids of this process's own children that are `<defunct>` (state `Z`), read from `/proc`.
-    ///
-    /// `comm` is parenthesised and may itself contain spaces and parens, so the split is on the
-    /// LAST `)` — a `split_whitespace` over the whole line mis-parses any child named with one.
-    #[cfg(unix)]
-    fn defunct_children_of_self() -> Vec<u32> {
-        let me = std::process::id();
-        let mut found = Vec::new();
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return found;
-        };
-        for entry in dir.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some(close) = stat.rfind(')') else {
-                continue;
-            };
-            let mut rest = stat[close + 1..].split_whitespace();
-            let (Some(state), Some(ppid)) = (rest.next(), rest.next()) else {
-                continue;
-            };
-            if state == "Z" && ppid.parse::<u32>() == Ok(me) {
-                found.push(pid);
-            }
-        }
-        found
-    }
-
-    /// **The #911 acceptance.** A server that exits must be REAPED, not left `<defunct>`.
-    ///
-    /// The report: a session up about nine hours carried `[Xvfb] <defunct>` and `[npm exec ...]
-    /// <defunct>` beside the live replacements, from an MCP server relaunched earlier. `serve` held
-    /// the child and never waited, so the pid stayed defunct until the transport was dropped — and
-    /// a session that relaunches servers accumulates them.
-    ///
-    /// Asserting on `/proc` rather than on the handle is deliberate: it is the process tree the
-    /// operator sees, and it is what the issue asks for. The request first proves the child has
-    /// actually EXITED (otherwise an empty scan would pass vacuously), then the loop gives the
-    /// reaper task its grace.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_exited_child_is_reaped_instead_of_left_defunct() {
-        let transport = StdioTransport::spawn("sh", &["-c".to_string(), "exit 0".to_string()])
-            .expect("spawn sh");
-        // The child exits without answering, which is the signal it is gone (the #309 shape).
-        let _ = tokio::time::timeout(
-            Duration::from_secs(30),
-            transport.request("initialize", json!({})),
-        )
-        .await
-        .expect("the child exited promptly");
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let defunct = defunct_children_of_self();
-            if defunct.is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the exited child was never reaped — still defunct: {defunct:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
     }
 }

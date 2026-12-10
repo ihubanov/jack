@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn a_directory_named_target_is_pruned_but_a_file_named_target_is_not() {
-        let dir = std::env::temp_dir().join(format!("jack-scan-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::scratch("jack-scan");
         fs::create_dir_all(dir.join("target")).unwrap();
         fs::write(dir.join("target/keep.txt"), "text").unwrap();
         fs::write(dir.join("target"), "not a dir").ok(); // only if the name were a file

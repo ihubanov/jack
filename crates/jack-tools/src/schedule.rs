@@ -511,19 +511,9 @@ fn add_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    fn scratch(tag: &str) -> PathBuf {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "jack-schedule-tool-626-{}-{tag}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::scratch(&format!("jack-schedule-tool-626-{tag}"))
     }
 
     fn ctx() -> ToolContext {
@@ -569,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_adds_lists_and_removes() {
         let home = scratch("roundtrip");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
 
         let added = tool
             .call(
@@ -602,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_loops_until_a_stop_condition() {
         let home = scratch("loop");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
 
         let without = tool
             .call(
@@ -649,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn a_self_paced_loop_is_reported_as_such() {
         let home = scratch("loop-paced");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let added = tool
             .call(
                 json!({
@@ -673,8 +663,8 @@ mod tests {
     #[tokio::test]
     async fn list_marks_another_sessions_schedule_held_and_cancel_leaves_it_alone() {
         let home = scratch("owner");
-        let mine = ScheduleTool::with_config_home(&home).with_owner("mine", "/work/mine");
-        let theirs = ScheduleTool::with_config_home(&home).with_owner("theirs", "/work/theirs");
+        let mine = ScheduleTool::with_config_home(&*home).with_owner("mine", "/work/mine");
+        let theirs = ScheduleTool::with_config_home(&*home).with_owner("theirs", "/work/theirs");
 
         ok_text(
             &mine
@@ -707,7 +697,7 @@ mod tests {
             "cancel must spare the other session: {left}"
         );
         // A caller with no session owns nothing, so `cancel` says so instead of pretending.
-        let anon = ScheduleTool::with_config_home(&home);
+        let anon = ScheduleTool::with_config_home(&*home);
         assert!(
             err_text(&anon.call(json!({"action": "cancel"}), &ctx()).await).contains("no session")
         );
@@ -717,7 +707,8 @@ mod tests {
     /// scheduled" from "the call failed".
     #[tokio::test]
     async fn schedule_lists_an_empty_store_in_words() {
-        let tool = ScheduleTool::with_config_home(scratch("empty"));
+        let home = scratch("empty");
+        let tool = ScheduleTool::with_config_home(&*home);
         let out = tool.call(json!({"action": "list"}), &ctx()).await;
         assert_eq!(ok_text(&out), "no schedules");
     }
@@ -726,7 +717,8 @@ mod tests {
     /// named refusals rather than a silently picked default.
     #[tokio::test]
     async fn schedule_requires_exactly_one_interval() {
-        let tool = ScheduleTool::with_config_home(scratch("interval"));
+        let home = scratch("interval");
+        let tool = ScheduleTool::with_config_home(&*home);
         let both = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5,"inMinutes":5}),
@@ -756,7 +748,8 @@ mod tests {
     /// A blank prompt would fire an empty turn, so it is refused here rather than at fire time.
     #[tokio::test]
     async fn schedule_refuses_a_blank_prompt() {
-        let tool = ScheduleTool::with_config_home(scratch("blank"));
+        let home = scratch("blank");
+        let tool = ScheduleTool::with_config_home(&*home);
         let out = tool
             .call(json!({"action":"add","prompt":"  ","inMinutes":5}), &ctx())
             .await;
@@ -768,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_names_the_unknown_id_and_the_known_ones() {
         let home = scratch("unknown");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         tool.call(json!({"action":"add","prompt":"p","inMinutes":5}), &ctx())
             .await;
         let out = tool
@@ -784,7 +777,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_reports_the_cap_and_the_list_counts_against_it() {
         let home = scratch("cap");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5,"maxFires":4}),
@@ -809,7 +802,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_defaults_the_cap_and_ignores_it_on_a_one_shot() {
         let home = scratch("capdefault");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let repeat = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5}),
@@ -838,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_refuses_a_cap_above_the_ceiling_and_raises_one_below_the_floor() {
         let home = scratch("capbounds");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let high = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5,"maxFires":500}),
@@ -861,7 +854,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_reports_the_stored_expiry_not_the_short_one_asked_for() {
         let home = scratch("expiry-short");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         // One minute's expiry on a five-minute period: the first fire is at 5, so the stored bound
         // is stretched past it and the report must say so rather than "1m".
         let now = schedule_store::now_ms();
@@ -893,7 +886,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_reports_the_expiry_and_lists_it() {
         let home = scratch("expiry");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5,"expiresInMinutes":30}),
@@ -918,7 +911,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_arms_the_row_for_the_owning_session() {
         let home = scratch("owner");
-        let tool = ScheduleTool::with_config_home(&home).with_owner("x-downloads", "/work/abcd");
+        let tool = ScheduleTool::with_config_home(&*home).with_owner("x-downloads", "/work/abcd");
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5}),
@@ -938,7 +931,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_without_an_owner_stores_an_ownerless_row() {
         let home = scratch("noowner");
-        let tool = ScheduleTool::with_config_home(&home);
+        let tool = ScheduleTool::with_config_home(&*home);
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5}),
