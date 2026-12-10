@@ -847,6 +847,7 @@ mod tests {
                 "fewer-permission-prompts",
                 &["transcript", "read-only", "allowlist", "prompt"],
             ),
+        ];
         for (name, skill_axes) in axes {
             assert!(
                 bundled_names().contains(name),
