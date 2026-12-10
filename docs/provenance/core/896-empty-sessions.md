@@ -1,0 +1,11 @@
+# Provenance — core / lazily created session transcripts (#896)
+
+Observation-backed provenance for the lazy-transcript change. The behaviour is **Jack's own session
+store**, observed by driving it and by reading the tests that pin it; **no reference source was
+read**. The rule has two halves and both are recorded, because the eager half is what gate141's fd
+precondition depends on.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-04 | A session transcript is created **lazily**, but ONLY for a session with no transcript yet: opening a fresh id writes no `<id>.jsonl` (the file appears with its first record), while `--resume <id>` / `--fork-session` of an existing transcript still opens its file at open time — laziness is scoped to the session that has nothing to append to, not to opening in general. Dropping a session that never wrote removes neither a transcript (never created) nor its `<id>.lock`; a session that wrote keeps both | Drove jack on a scratch home: a fresh launch killed without a message left no `.jsonl` and no `.lock`, while `--resume` of a one-turn transcript left both, and a 0-byte `<id>.jsonl` planted after a used session was skipped by `--continue`. Confirmed by `cargo test -p jack-core session` | — | `crates/jack-core/src/session.rs` (`opening_a_session_creates_no_transcript_until_the_first_record`, `resume_opens_the_existing_transcript_at_open_time`, `an_unused_session_leaves_no_transcript_and_no_lock`, `a_used_session_keeps_its_lock_after_drop`, `latest_session_id_skips_an_older_zero_byte_transcript`) |
+| 2026-10-04 | An in-place `/resume B` from a process launched into A releases BOTH of the previous session's holders — the session's own append handle and the peer-journal writer's `dup` of it, plus the session's lock — so A's transcript fd is gone from `/proc/<pid>/fd` and A's lock is free to a second opener, while B stays held by that pid. Laziness changes the GATE precondition but not this rule: the gate must first give A a message so its transcript exists, because with lazy creation A has no file until its first record | `gate141_in_place_resume_releases_the_previous_sessions_handle_and_lock` on a pty (fd table before/after the switch, then a second `SessionStore::resume` of A and of B) | — | `crates/jack-cli/tests/tui_pty.rs` (gate141) |

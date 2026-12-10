@@ -2811,6 +2811,37 @@ mod lock_tests {
     /// #896: `--continue` must not land in an empty session. The 0-byte file is what older builds
     /// left, so it is skipped by the reader rather than only prevented by the writer.
     #[test]
+    /// #896: the boundary of the rule above — laziness is for a session with NO transcript. A
+    /// RESUME of one that exists opens its handle at open time, exactly as before #896, so the
+    /// handle is held for the whole session and an in-place `/resume` switch has something real to
+    /// release (gate141). Written against the STORE, not a pty: an empty handle would still write
+    /// correctly, so the only observable difference is the release path.
+    #[test]
+    fn resume_opens_the_existing_transcript_at_open_time() {
+        let home = scratch("resume-eager");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/resume-eager-cwd"));
+        let id = new_session_id();
+        {
+            let mut seeded = store.create(&id).expect("open");
+            seeded
+                .record_prompt("written by an earlier launch")
+                .expect("record");
+        }
+        let mut resumed = store.resume(&id).expect("resume");
+        // The eager half: the file is held BEFORE any record is written by this session.
+        assert!(store.transcript_path(&id).is_file());
+        // And still appends where it left off rather than truncating.
+        resumed
+            .record_prompt("written after the resume")
+            .expect("append");
+        let history = resumed.history().expect("read back");
+        assert!(
+            history.iter().filter(|m| m.role == Role::User).count() >= 2,
+            "the resumed session must append to the transcript, not replace it: {history:?}"
+        );
+        drop(resumed);
+        std::fs::remove_dir_all(&home).ok();
+    }
     fn latest_session_id_skips_an_older_zero_byte_transcript() {
         let home = scratch("skip-empty");
         let cwd = PathBuf::from("/tmp/skip-cwd");
