@@ -22356,6 +22356,9 @@ mod tests {
     /// working, so exactly `VERIFICATION_BUDGET` calls execute per window and the run continues
     /// through every window before it settles. On TB4 the run stopped at 40 with the failing check
     /// still unrun; this test now pins the continuation, not just the refusal.
+    // The env lock is a test-only window held deliberately across the await: the variables it
+    // guards must stay ours for the whole run, not just the setup.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verification_child_that_hits_the_tool_budget_ends_budget_exhausted() {
         struct CheckForever;
@@ -22464,6 +22467,8 @@ mod tests {
     /// This stub does what a converging verifier does — keeps checking past the window and then
     /// passers — so on the old tree the run ends `BudgetExhausted` at exactly 40 while here it ends
     /// on its own report. That is the "continue instead of ending" the issue asks for.
+    // Same deliberate hold as the test above: the env window must span the await.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verifier_that_converges_past_the_budget_completes_instead_of_ending() {
         const CHECKS: usize = crate::read_budget::VERIFICATION_BUDGET + 10;
