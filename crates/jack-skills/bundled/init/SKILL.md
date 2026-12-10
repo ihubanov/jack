@@ -1,6 +1,6 @@
 ---
 name: init
-description: Write the project's instruction file (JACK.md) from the codebase — build and test commands, layout, conventions — or adopt an existing CLAUDE.md or AGENTS.md instead of duplicating it.
+description: Write the project's instruction file (JACK.md) from the codebase — build and test commands, layout, conventions — or adopt the instruction file a project already carries instead of duplicating it.
 ---
 
 # Init — the instructions file a fresh session needs
