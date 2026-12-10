@@ -968,12 +968,21 @@ impl Session {
             _ => (None, None),
         };
 
-        // #896: NO file is created here. A launch that is exited without typing would otherwise
-        // leave a 0-byte `<id>.jsonl` for ever, and the resume list fills with `(empty session)`
-        // rows. The handle is opened by the first record instead (see `write_line`). A resume or
-        // fork of an EXISTING transcript keeps whatever bytes it already has — the path exists and
-        // the first append targets it either way.
-        let file = Arc::new(Mutex::new(None));
+        // #896: a session with NO transcript leaves no file behind here. A launch that is exited
+        // without typing would otherwise leave a 0-byte `<id>.jsonl` for ever, and the resume list
+        // fills with `(empty session)` rows. That handle is opened by the first record instead (see
+        // `write_line`).
+        //
+        // A RESUME or fork of an EXISTING transcript is the other half, and it stays EAGER: the
+        // handle is opened here, so the session holds its fd for its whole life. Laziness must not
+        // spread to it — an in-place `/resume` releases the old session's fd and lock to make the
+        // old session openable elsewhere (#763), and a handle that was never opened leaves nothing
+        // to release (gate141).
+        let file = Arc::new(Mutex::new(if path.is_file() {
+            Some(OpenOptions::new().append(true).open(&path)?)
+        } else {
+            None
+        }));
         let permission_mode = std::env::var("JACK_PERMISSION_MODE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -2811,6 +2820,23 @@ mod lock_tests {
     /// #896: `--continue` must not land in an empty session. The 0-byte file is what older builds
     /// left, so it is skipped by the reader rather than only prevented by the writer.
     #[test]
+    fn latest_session_id_skips_an_older_zero_byte_transcript() {
+        let home = scratch("skip-empty");
+        let cwd = PathBuf::from("/tmp/skip-cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let empty = new_session_id();
+        let used = new_session_id();
+        {
+            let mut session = store.create(&used).expect("open");
+            session.record_prompt("real work").expect("record");
+        }
+        // Written SECOND, so its mtime is the newest — mtime alone would pick it.
+        std::fs::write(store.transcript_path(&empty), b"").unwrap();
+        assert!(store.is_empty(&empty));
+        assert_eq!(store.latest_session_id().as_deref(), Some(used.as_str()));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     /// #896: the boundary of the rule above — laziness is for a session with NO transcript. A
     /// RESUME of one that exists opens its handle at open time, exactly as before #896, so the
     /// handle is held for the whole session and an in-place `/resume` switch has something real to
@@ -2840,22 +2866,6 @@ mod lock_tests {
             "the resumed session must append to the transcript, not replace it: {history:?}"
         );
         drop(resumed);
-        std::fs::remove_dir_all(&home).ok();
-    }
-    fn latest_session_id_skips_an_older_zero_byte_transcript() {
-        let home = scratch("skip-empty");
-        let cwd = PathBuf::from("/tmp/skip-cwd");
-        let store = SessionStore::new(home.clone(), cwd);
-        let empty = new_session_id();
-        let used = new_session_id();
-        {
-            let mut session = store.create(&used).expect("open");
-            session.record_prompt("real work").expect("record");
-        }
-        // Written SECOND, so its mtime is the newest — mtime alone would pick it.
-        std::fs::write(store.transcript_path(&empty), b"").unwrap();
-        assert!(store.is_empty(&empty));
-        assert_eq!(store.latest_session_id().as_deref(), Some(used.as_str()));
         std::fs::remove_dir_all(&home).ok();
     }
 
