@@ -1110,11 +1110,20 @@ impl Tool for WebSearch {
                     // fixed default: with no `SETTING` that endpoint is Jack's own bundled browser,
                     // started on a free local port, so printing a fixed tunnel address here would
                     // send the operator looking at a port nothing is listening on.
+                    //
+                    // #907's third defect is the sentence after the reason: search is DOWN, and the
+                    // model must not go and invent a backend. After a bare failure a model said
+                    // "using the local SearXNG directly" and tried a `localhost:8484` that nothing
+                    // in Jack, the operator config or the project ever named.
                     Self::log_record(&record);
                     return Outcome::error(format!(
-                        "WebSearch: could not reach its browser server at {} ({detail}). With no \
-                         {SETTING} set, Jack starts and runs that server itself; set {SETTING} to \
-                         use a Squire already running somewhere you control.",
+                        "WebSearch: search is UNAVAILABLE — its browser server did not answer at \
+                         {} ({detail}). With no {SETTING} set, Jack starts and runs that server \
+                         itself; set {SETTING} to use a Squire already running somewhere you control.\n\
+                         Do not go looking for another search endpoint, and do not guess one: there \
+                         is no SearXNG, no other port and no fallback backend here. Either use \
+                         WebFetch on a canonical URL you already know, or tell the user search is \
+                         down and why.",
                         self.host.endpoint()
                     ));
                 }
@@ -1275,6 +1284,13 @@ pub struct SquireHost {
     /// opened is still in front of the solver when it is asked to solve that page's captcha.
     #[cfg(feature = "webfetch")]
     session: Arc<Mutex<Option<String>>>,
+    /// The **MCP** handshake state (#907), not a browser session.
+    ///
+    /// Squire never accepted session-less calls: a `tools/call` without an `Mcp-Session-Id` answers
+    /// `400 No valid session ID provided`. Kept from `initialize` and sent on every later request,
+    /// and dropped again when the server disowns it so the next call re-initializes.
+    #[cfg(feature = "webfetch")]
+    mcp: tokio::sync::Mutex<McpHandshake>,
     /// Set once the page has confirmed it sees no headless tells (#555), so the probe runs once per
     /// host rather than on every engine. A refusal is deliberately not cached: it returns early.
     #[cfg(feature = "webfetch")]
@@ -1293,6 +1309,38 @@ pub struct SquireHost {
 /// **Confirmed by the live host run, not by this crate**: the roster is `crates/jack-cli/builtin/
 /// squire-tools.json`, and §11.3 records that the `playwright_*` family has no
 /// `playwright_get_page_source`, so extraction goes through `playwright_evaluate`.
+/// The MCP session header (#907): the id `initialize` issues and every later request must carry.
+#[cfg(feature = "webfetch")]
+const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
+
+/// The protocol version Jack speaks on the wire.
+#[cfg(feature = "webfetch")]
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// How far the MCP transport has been set up with the server (#907).
+#[cfg(feature = "webfetch")]
+#[derive(Debug)]
+enum McpHandshake {
+    /// Nothing has been agreed yet; the next request starts with `initialize`.
+    Uninitialized,
+    /// The handshake completed. `None` is a **stateless** server: it answered without issuing an
+    /// id and accepts session-less calls, so nothing is sent. That case is the operator stopgap
+    /// (`FASTMCP_STATELESS=true`), and re-initializing per call there would be pure overhead.
+    Ready(Option<String>),
+}
+
+/// Whether the server disowned the session and the call should be retried once after a fresh
+/// `initialize` (#907).
+///
+/// A 404 is the specified "session gone" signal. Squire's FastMCP answers a **400** with `No valid
+/// session ID provided` instead, so both count, and the text is matched narrowly so an unrelated
+/// 400 is not retried into a duplicate initialize.
+#[must_use]
+#[cfg(feature = "webfetch")]
+fn session_was_disowned(status: u16, body: &str) -> bool {
+    status == 404 || (status == 400 && body.to_lowercase().contains("session id"))
+}
+
 #[cfg(feature = "webfetch")]
 const TOOL_CREATE_SESSION: &str = "create_session";
 
@@ -1511,6 +1559,8 @@ impl SquireHost {
             #[cfg(feature = "webfetch")]
             session: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
+            mcp: tokio::sync::Mutex::new(McpHandshake::Uninitialized),
+            #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
@@ -1527,6 +1577,8 @@ impl SquireHost {
             bundled: tokio::sync::Mutex::new(None),
             #[cfg(feature = "webfetch")]
             session: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "webfetch")]
+            mcp: tokio::sync::Mutex::new(McpHandshake::Uninitialized),
             #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
             #[cfg(feature = "webfetch")]
@@ -1873,16 +1925,80 @@ impl SquireHost {
     }
 
     /// One JSON-RPC request over the MCP HTTP framing, returning its `result`.
+    ///
+    /// **The handshake is not optional (#907).** Squire never accepted session-less calls — its
+    /// FastMCP default is `stateless: false` — so a bare `tools/call` answers `400 No valid session
+    /// ID provided`, which Jack reported as an unreachable browser. This speaks the transport as
+    /// specified: `initialize`, then `notifications/initialized`, then every later request carrying
+    /// the `Mcp-Session-Id` the server issued. A server that disowns the session (404, or a session
+    /// complaint) gets exactly one re-initialize rather than a failed search.
     async fn rpc(
         &self,
         client: &reqwest::Client,
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let endpoint = self.resolve_endpoint().await?;
+        let mut reinitialized = false;
+        loop {
+            let session = self.ensure_session(client, &endpoint).await?;
+            let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            let mut request = client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .json(&frame);
+            if let Some(session) = &session {
+                request = request.header(MCP_SESSION_HEADER, session);
+            }
+            let response = request.send().await.map_err(|e| e.to_string())?;
+            let status = response.status();
+            let body = response.text().await.map_err(|e| e.to_string())?;
+            if !reinitialized && session_was_disowned(status.as_u16(), &body) {
+                reinitialized = true;
+                *self.mcp.lock().await = McpHandshake::Uninitialized;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {} ({})", status.as_u16(), first_line(&body)));
+            }
+            let value = reply_value(&body)?;
+            if let Some(error) = value.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                return Err(message.to_string());
+            }
+            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    /// The MCP session id, running `initialize` first when the transport is not set up.
+    ///
+    /// Returns `None` for a **stateless** server: the operator stopgap runs Squire with
+    /// `FASTMCP_STATELESS=true`, which completes the handshake without issuing an id and accepts
+    /// session-less calls, so there is nothing to send — and re-initializing on every call would be
+    /// pure overhead. `Ready(None)` records exactly that.
+    async fn ensure_session(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+    ) -> Result<Option<String>, String> {
+        let mut held = self.mcp.lock().await;
+        if let McpHandshake::Ready(session) = &*held {
+            return Ok(session.clone());
+        }
+        let frame = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "jack", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
         let response = client
-            .post(&endpoint)
+            .post(endpoint)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .json(&frame)
@@ -1890,19 +2006,35 @@ impl SquireHost {
             .await
             .map_err(|e| e.to_string())?;
         let status = response.status();
+        let issued = response
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response.text().await.map_err(|e| e.to_string())?;
         if !status.is_success() {
-            return Err(format!("HTTP {}", status.as_u16()));
+            return Err(format!(
+                "the browser server refused the MCP handshake: HTTP {} ({})",
+                status.as_u16(),
+                first_line(&body)
+            ));
         }
-        let value = reply_value(&body)?;
-        if let Some(error) = value.get("error") {
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            return Err(message.to_string());
+        // The notification has no id and expects 202; a server that wants it rejects later calls
+        // outright, so its own failure is reported rather than skipped.
+        if let Some(session) = &issued {
+            let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            client
+                .post(endpoint)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header(MCP_SESSION_HEADER, session)
+                .json(&notification)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
         }
-        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+        *held = McpHandshake::Ready(issued.clone());
+        Ok(issued)
     }
 
     /// `tools/call` for `name`, with `arguments`; a tool-reported error is a `String`.
@@ -2900,6 +3032,300 @@ mod tests {
                 );
                 assert!(message.contains(SETTING), "names the setting: {message}");
                 assert!(!message.contains("No results"), "{message}");
+            }
+            other => panic!("an unreachable host is an error: {other:?}"),
+        }
+    }
+
+    /// A real HTTP server that behaves like Squire's FastMCP transport (#907): any request without
+    /// an `Mcp-Session-Id` is `400 No valid session ID provided`; `initialize` issues one.
+    ///
+    /// Spawned on a thread rather than mocked at the `reqwest` seam, because the defect WAS a wire
+    /// detail — the client sent a bare `tools/call` — and a mock would let the same mistake pass.
+    #[cfg(feature = "webfetch")]
+    fn fake_session_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let tool_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&tool_calls);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut len = 0usize;
+                let mut session = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end();
+                    // header names are case-insensitive and hyper sends them lowercased
+                    let (name, value) = match line.split_once(':') {
+                        Some((name, value)) => (name.to_ascii_lowercase(), value.trim()),
+                        None => (String::new(), ""),
+                    };
+                    if name == "mcp-session-id" {
+                        session = Some(value.to_string());
+                    }
+                    if name == "content-length" {
+                        len = value.parse().unwrap_or(0);
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                use std::io::Read;
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&body).to_string();
+                let is_initialize = body.contains("\"initialize\"");
+                let reply = if is_initialize {
+                    // The specified shape: the id comes back on the response, not in the body.
+                    let head = "HTTP/1.1 200 OK\r\nMcp-Session-Id: sess-1\r\n\
+                                content-type: application/json\r\ncontent-length: {n}\r\n\r\n";
+                    let payload =
+                        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}})
+                            .to_string();
+                    head.replace("{n}", &payload.len().to_string()) + &payload
+                } else if session.as_deref() != Some("sess-1") {
+                    let payload = json!({"jsonrpc":"2.0","id":1,
+                        "error":{"code":-32000,"message":"Bad Request: No valid session ID provided"}})
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else if body.contains("notifications/initialized") {
+                    "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
+                } else {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{"content":[
+                        {"type":"text","text":"# ok\n\n- [A](https://example.com/a) — alpha"}]}})
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                stream.write_all(reply.as_bytes()).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/sse"), tool_calls)
+    }
+
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn the_client_handshakes_and_keeps_the_session_id_on_every_call() {
+        // THE #907 regression. Measured on the wire against a healthy Squire: Jack sent
+        // `tools/call` with no `initialize`, no `Mcp-Session-Id` and no
+        // `notifications/initialized`, and the server answered `400 No valid session ID provided`,
+        // which Jack reported as "could not reach its browser server". A server that rejects every
+        // session-less request must still yield results.
+        let (endpoint, tool_calls) = fake_session_server();
+        let host = SquireHost::with_endpoint(&endpoint);
+        // `new_session` reads the id out of a `create_session` message; drive the transport
+        // directly so the test is about the handshake, not Squire's browser.
+        let client = reqwest::Client::new();
+        let value = host
+            .rpc(
+                &client,
+                "tools/call",
+                json!({"name":"create_session","arguments":{}}),
+            )
+            .await
+            .expect("a session-less request must be handshaken, not rejected");
+        assert!(
+            value.get("content").is_some(),
+            "the hand-written reply reached the caller: {value:?}"
+        );
+        assert_eq!(
+            tool_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one accepted tools/call, i.e. the retry loop did not spin"
+        );
+        // The id is held, so a second call reuses the handshake rather than starting a new one.
+        host.rpc(&client, "tools/call", json!({"name":"x","arguments":{}}))
+            .await
+            .expect("the held session is reused");
+        let session = host.mcp.lock().await;
+        match &*session {
+            McpHandshake::Ready(Some(id)) => assert_eq!(id, "sess-1"),
+            other => panic!("the handshake must hold the issued id: {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_stateless_server_is_used_without_an_id_and_not_re_initialized() {
+        // The operator stopgap (#907): Squire run with `FASTMCP_STATELESS=true` completes the
+        // handshake but issues no id, and accepts session-less calls. That must keep working —
+        // treating "no id" as a failure would break the documented workaround.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let initializes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&initializes);
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end();
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        len = value.trim().parse().unwrap_or(0);
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                use std::io::Read;
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&body).to_string();
+                let reply = if body.contains("\"initialize\"") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // No `Mcp-Session-Id` at all: stateless.
+                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else if body.contains("notifications/initialized") {
+                    "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
+                } else {
+                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{"content":[
+                        {"type":"text","text":"# ok\n\n- [A](https://example.com/a) — alpha"}]}})
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                stream.write_all(reply.as_bytes()).ok();
+            }
+        });
+        let host = SquireHost::with_endpoint(format!("http://127.0.0.1:{port}/sse"));
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            host.rpc(&client, "tools/call", json!({"name":"x","arguments":{}}))
+                .await
+                .expect("a stateless server answers without an id");
+        }
+        assert_eq!(
+            initializes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a stateless handshake is held as Ready(None), not redone per call"
+        );
+        assert!(matches!(*host.mcp.lock().await, McpHandshake::Ready(None)));
+    }
+
+    #[test]
+    #[cfg(feature = "webfetch")]
+    fn a_disowned_session_is_retried_once_but_an_unrelated_400_is_not() {
+        // A 404 is the specified "session gone" signal; Squire's FastMCP answers a 400 with the
+        // session wording instead. Both must re-initialize, and nothing else may.
+        assert!(session_was_disowned(404, ""));
+        assert!(session_was_disowned(
+            400,
+            "Bad Request: No valid session ID provided"
+        ));
+        assert!(!session_was_disowned(400, "Bad Request: malformed JSON"));
+        assert!(!session_was_disowned(500, "No valid session ID provided"));
+    }
+
+    #[test]
+    #[cfg(feature = "webfetch")]
+    fn the_node_floor_is_22_and_it_is_checked_not_assumed() {
+        // #907's first defect: Squire crashes on Node 20 with `ERR_REQUIRE_ESM`, and that used to
+        // read as a 300 s timeout. The check runs before the spawn.
+        use crate::bundled_squire::{node_is_new_enough, node_major};
+        assert_eq!(node_major("v20.15.0"), Some(20));
+        assert_eq!(node_major("v22.12.0"), Some(22));
+        assert!(node_is_new_enough("v22.12.0"));
+        assert!(node_is_new_enough("v26.1.0"));
+        assert!(!node_is_new_enough("v20.15.0"), "the reported version");
+        assert!(!node_is_new_enough("v18.20.4"));
+        assert!(
+            !node_is_new_enough("not-a-version"),
+            "unreadable is too old"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "webfetch")]
+    fn the_old_node_error_names_the_version_the_floor_and_the_way_out() {
+        let msg = crate::bundled_squire::old_node_error("v20.15.0", "node");
+        assert!(msg.contains("v20.15.0"), "names what was found: {msg}");
+        assert!(msg.contains("22"), "names the floor: {msg}");
+        assert!(msg.contains("PATH"), "says how to fix it: {msg}");
+        assert!(
+            msg.contains("ERR_REQUIRE_ESM"),
+            "explains the symptom: {msg}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "webfetch")]
+    fn a_dead_child_reports_its_status_and_stderr_at_once() {
+        // #907's second defect: the crash is carried in the message instead of being swallowed
+        // until the 300 s budget runs out.
+        let msg = crate::bundled_squire::child_died_error(
+            "http://127.0.0.1:18400/sse",
+            "exit status: 1",
+            "Error [ERR_REQUIRE_ESM]: require() of ES Module",
+        );
+        assert!(msg.contains("exit status: 1"), "names the status: {msg}");
+        assert!(msg.contains("ERR_REQUIRE_ESM"), "carries stderr: {msg}");
+        assert!(
+            msg.contains("http://127.0.0.1:18400/sse"),
+            "names the endpoint: {msg}"
+        );
+        // A silent death still says so rather than ending the sentence at a comma.
+        let silent = crate::bundled_squire::child_died_error("http://x/sse", "exit 9", "  ");
+        assert!(silent.contains("nothing on stderr"), "{silent}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_says_search_is_down_and_forbids_guessing_an_endpoint() {
+        // #907's third defect: after a bare failure the model invented a local SearXNG. The result
+        // must say search is unavailable and that no other backend exists here.
+        let host = quick(Answer::Unreachable {
+            detail: "connection refused".to_string(),
+        });
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        match tool.call(json!({ "query": "rust" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("UNAVAILABLE"),
+                    "states it plainly: {message}"
+                );
+                assert!(
+                    message.contains("SearXNG"),
+                    "names the backend the model invented: {message}"
+                );
+                assert!(
+                    message.contains("Do not go looking"),
+                    "tells it not to guess: {message}"
+                );
+                assert!(
+                    message.contains("WebFetch"),
+                    "names the one legal fallback: {message}"
+                );
             }
             other => panic!("an unreachable host is an error: {other:?}"),
         }

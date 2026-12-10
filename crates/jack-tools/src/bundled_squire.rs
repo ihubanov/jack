@@ -86,7 +86,9 @@ pub const PORT_RANGE: std::ops::Range<u16> = 18_400..18_500;
 /// a display leaked past the server would accumulate one Xvfb per search.
 #[derive(Debug)]
 pub struct BundledSquire {
-    child: Child,
+    /// The child Jack started, or `None` for a server that was already answering (#907's operator
+    /// stopgap): there is nothing to kill when someone else owns it.
+    child: Option<Child>,
     endpoint: String,
     /// Held, never read — that is the whole point of the field.
     ///
@@ -111,7 +113,21 @@ impl BundledSquire {
     fn shutdown(&mut self) {
         // `kill` only, no `wait`: the goal is that no server outlives Jack, and a blocking wait on
         // an unresponsive child would hang the drop. A reaped zombie is the OS's business here.
-        self.child.kill().ok();
+        // An adopted server has no child — it is somebody else's process, and killing it would
+        // take down the operator's own unit — so there is nothing to do.
+        if let Some(child) = self.child.as_mut() {
+            child.kill().ok();
+        }
+    }
+
+    /// A handle for a server that was already answering, so nothing is spawned (#907 stopgap).
+    #[cfg(feature = "webfetch")]
+    fn adopted(endpoint: String) -> Self {
+        Self {
+            child: None,
+            endpoint,
+            display: None,
+        }
     }
 }
 
@@ -208,6 +224,102 @@ pub fn start_timeout_error(endpoint: &str, waited: Duration) -> String {
     )
 }
 
+/// The lowest Node major Squire runs on (#907).
+///
+/// Node 20 refuses the release outright — `ERR_REQUIRE_ESM: require() of ES Module .../uuid/
+/// dist-node/index.js` — because Squire requires an ESM dependency from CJS, which is only legal
+/// from Node 22. Upstream's real floor is `^20.19 || ^22.12 || >=24`, but a 20.15 host is exactly
+/// the machine this was reported on, so the check is stated as the major it is: 22.
+pub const NODE_FLOOR_MAJOR: u32 = 22;
+
+/// The error when the Node that would run the child is too old (#907).
+///
+/// Names the version found, the floor, and both ways out. This is the defect's second half: the
+/// crash used to be invisible, so the operator saw a 300 s timeout and a note about first runs
+/// instead of "your Node is 20".
+#[must_use]
+pub fn old_node_error(found: &str, node: &str) -> String {
+    format!(
+        "WebSearch needs Node.js {NODE_FLOOR_MAJOR} or newer to run its bundled browser server, but \
+         the Node it would launch is {found} ({node}). Squire fails on older Node with \
+         `ERR_REQUIRE_ESM`, which reads as an unreachable server rather than a version problem. \
+         Put a Node {NODE_FLOOR_MAJOR}+ first on PATH, or install Node {NODE_FLOOR_MAJOR}+."
+    )
+}
+
+/// Parse a `node --version` reply (`v22.12.0`) into its major, or `None` when unreadable.
+#[must_use]
+pub fn node_major(version: &str) -> Option<u32> {
+    version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+}
+
+/// Whether a `node --version` reply meets [`NODE_FLOOR_MAJOR`]. Unreadable is too old: the floor
+/// is a guarantee, and a version that cannot be read is not one.
+#[must_use]
+pub fn node_is_new_enough(version: &str) -> bool {
+    node_major(version).is_some_and(|major| major >= NODE_FLOOR_MAJOR)
+}
+
+/// The error when the child exited before it answered (#907).
+///
+/// Carries the exit status and the tail of its stderr, so the real cause (`ERR_REQUIRE_ESM`, a
+/// missing module, a port clash) reaches the model instead of being swallowed until the timeout.
+#[must_use]
+pub fn child_died_error(endpoint: &str, status: &str, stderr_tail: &str) -> String {
+    let detail = if stderr_tail.trim().is_empty() {
+        "it printed nothing on stderr".to_string()
+    } else {
+        format!("its last stderr lines were:\n{stderr_tail}")
+    };
+    format!(
+        "WebSearch's bundled browser server at {endpoint} exited before it answered ({status}); \
+         {detail}"
+    )
+}
+
+/// The environment the child is spawned with.
+///
+/// **The session's own `PATH`, not a fixed or login-shell one (#907).** The reported machine had a
+/// session PATH resolving Node 26 (nvm) while a default PATH resolved `/usr/local/bin/node` at
+/// v20.15, so a launcher that resolves Node its own way starts the child on the wrong one. Asking
+/// the profile shell is what makes this the *same* PATH the Bash tool and the Squire stdio MCP use,
+/// which the issue measures as working in the very same session.
+#[cfg(feature = "webfetch")]
+fn session_path() -> Option<String> {
+    let shell = crate::bash::profile_shell();
+    let output = Command::new(&shell)
+        .args(["-lic", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
+/// The `node` that `path` resolves, and the version it reports.
+///
+/// `None` when no `node` is found; an unreadable version comes back as the empty string so the
+/// caller reports "too old" rather than "missing".
+#[cfg(feature = "webfetch")]
+fn node_version_on(path: Option<&str>) -> Option<String> {
+    let mut command = Command::new("node");
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command.output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Whether `npx` is on PATH.
 ///
 /// Delegates to [`crate::availability::npx_on_path`] rather than keeping a second copy: since #680
@@ -242,8 +354,27 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
             return Err(below_floor_error(pinned));
         }
     }
-    if !has_npx(std::env::var("PATH").ok().as_deref()) {
+    // The session's own PATH, resolved once and used for every question below and for the spawn
+    // itself (#907): probing one PATH and spawning with another is exactly how a present Node 26
+    // became a `/usr/local/bin/node` v20 child. Falls back to the process PATH when the profile
+    // shell cannot be asked.
+    let path = session_path().or_else(|| std::env::var("PATH").ok());
+    // The operator stopgap (#907): a Squire already answering on the probed port — the documented
+    // workaround is a user unit there — is used as it is, rather than starting a second one and
+    // colliding on the same port.
+    if let Some(endpoint) = probe_existing(PORT_RANGE.start).await {
+        return Ok(BundledSquire::adopted(endpoint));
+    }
+    if !has_npx(path.as_deref()) {
         return Err(missing_npx_error());
+    }
+    // #907's second defect: Node 20 crashes the release with `ERR_REQUIRE_ESM`, and that used to
+    // surface only as a 300 s timeout. Checked BEFORE the spawn so the reason is immediate and
+    // says what the version is.
+    if let Some(found) = node_version_on(path.as_deref()) {
+        if !node_is_new_enough(&found) {
+            return Err(old_node_error(&found, "node"));
+        }
     }
     // Skip a port something already answers on. The real bind check happens in the child; this
     // only avoids the obviously-taken ones so the common case does not pay a failed start.
@@ -281,48 +412,141 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     let display: Option<crate::browser_display::PrivateDisplay> = None;
     let mut command = Command::new("npx");
     command.args(args_for(version, port));
+    if let Some(path) = &path {
+        command.env("PATH", path);
+    }
     if let Some(display) = &display {
         command.env("DISPLAY", display.display());
     }
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        // Piped, not null (#907): a child that dies has a reason, and the reason is on stderr.
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             format!("WebSearch could not start its bundled browser server (`npx`): {e}")
         })?;
     let mut server = BundledSquire {
-        child,
+        child: Some(child),
         endpoint,
         display,
     };
-    await_ready(&server.endpoint).await?;
+    let stderr = server
+        .child
+        .as_mut()
+        .and_then(|child| child.stderr.take())
+        .map(StderrTail::spawn);
+    await_ready(&mut server, stderr.as_ref()).await?;
     // The startup consumed part of the budget, so keep the handle only once it works: a start that
     // never answered is dropped here, which kills the child.
-    server.child.try_wait().ok();
+    if let Some(child) = server.child.as_mut() {
+        child.try_wait().ok();
+    }
     Ok(server)
 }
 
-/// Wait until `endpoint` answers an MCP `initialize`, or the budget runs out.
+/// A background drain of a child's stderr, keeping only the last [`STDERR_TAIL`] lines.
+///
+/// Piped stderr has to be read or a chatty child blocks on a full pipe, but the readiness loop
+/// cannot await a read and the probe at the same time — so the drain is a plain thread and the tail
+/// is whatever has landed by the time the child is known to be gone.
 #[cfg(feature = "webfetch")]
-async fn await_ready(endpoint: &str) -> Result<(), String> {
+struct StderrTail(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>);
+
+/// How many of the child's last stderr lines a failure carries.
+#[cfg(feature = "webfetch")]
+const STDERR_TAIL: usize = 20;
+
+#[cfg(feature = "webfetch")]
+impl StderrTail {
+    fn spawn(stderr: std::process::ChildStderr) -> Self {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::with_capacity(STDERR_TAIL),
+        ));
+        let sink = std::sync::Arc::clone(&lines);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let mut sink = sink.lock().expect("stderr tail lock");
+                if sink.len() == STDERR_TAIL {
+                    sink.pop_front();
+                }
+                sink.push_back(line);
+            }
+        });
+        Self(lines)
+    }
+
+    fn tail(&self) -> String {
+        self.0
+            .lock()
+            .expect("stderr tail lock")
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The endpoint of a server already answering an MCP `initialize` on `port`, if any (#907).
+///
+/// This is the operator stopgap: a persistent user unit running a current Squire there must be
+/// used rather than raced by a second server on the same port.
+#[cfg(feature = "webfetch")]
+async fn probe_existing(port: u16) -> Option<String> {
+    let endpoint = format!("http://127.0.0.1:{port}/sse");
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(3))
         .build()
-        .map_err(|e| format!("WebSearch could not build an HTTP client: {e}"))?;
-    let started = Instant::now();
-    let frame = serde_json::json!({
+        .ok()?;
+    let answered = client
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&initialize_frame())
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    answered.then_some(endpoint)
+}
+
+/// The MCP `initialize` frame.
+#[cfg(feature = "webfetch")]
+fn initialize_frame() -> serde_json::Value {
+    serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
             "clientInfo": { "name": "jack", "version": env!("CARGO_PKG_VERSION") }
         }
-    });
+    })
+}
+
+/// Wait until `server` answers an MCP `initialize`, the budget runs out, or the child dies.
+///
+/// The child's death is checked every probe (#907). A crash used to be indistinguishable from a
+/// slow first install, so a Node 20 crash read as "did not answer within 300s"; now the exit status
+/// and the stderr tail are returned the moment they happen.
+#[cfg(feature = "webfetch")]
+async fn await_ready(
+    server: &mut BundledSquire,
+    stderr: Option<&StderrTail>,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("WebSearch could not build an HTTP client: {e}"))?;
+    let started = Instant::now();
+    let frame = initialize_frame();
     while started.elapsed() < START_TIMEOUT {
         let answered = client
-            .post(endpoint)
+            .post(&server.endpoint)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .json(&frame)
@@ -333,9 +557,22 @@ async fn await_ready(endpoint: &str) -> Result<(), String> {
         if answered {
             return Ok(());
         }
+        if let Some(child) = server.child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                // Give the drain a moment to land the last lines: the child is reaped, the reader
+                // thread is not necessarily finished with the pipe.
+                tokio::time::sleep(PROBE_INTERVAL).await;
+                let tail = stderr.map(StderrTail::tail).unwrap_or_default();
+                return Err(child_died_error(
+                    &server.endpoint,
+                    &status.to_string(),
+                    &tail,
+                ));
+            }
+        }
         tokio::time::sleep(PROBE_INTERVAL).await;
     }
-    Err(start_timeout_error(endpoint, START_TIMEOUT))
+    Err(start_timeout_error(&server.endpoint, START_TIMEOUT))
 }
 
 #[cfg(test)]
