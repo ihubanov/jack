@@ -29,8 +29,24 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/ci-watch/SKILL.md"),
     },
     BundledSkill {
+        name: "fewer-permission-prompts",
+        body: include_str!("../bundled/fewer-permission-prompts/SKILL.md"),
+    },
+    BundledSkill {
+        name: "keybindings",
+        body: include_str!("../bundled/keybindings/SKILL.md"),
+    },
+    BundledSkill {
+        name: "orchestrate",
+        body: include_str!("../bundled/orchestrate/SKILL.md"),
+    },
+    BundledSkill {
         name: "peers",
         body: include_str!("../bundled/peers/SKILL.md"),
+    },
+    BundledSkill {
+        name: "remember",
+        body: include_str!("../bundled/remember/SKILL.md"),
     },
     BundledSkill {
         name: "review",
@@ -41,7 +57,15 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/security-review/SKILL.md"),
     },
     BundledSkill {
+        name: "skillify",
+        body: include_str!("../bundled/skillify/SKILL.md"),
+    },
+    BundledSkill {
         name: "team",
         body: include_str!("../bundled/team/SKILL.md"),
+    },
+    BundledSkill {
+        name: "update-config",
+        body: include_str!("../bundled/update-config/SKILL.md"),
     },
 ];

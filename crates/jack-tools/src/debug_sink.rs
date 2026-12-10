@@ -53,37 +53,10 @@ const DEBUG_DIR: &str = "debug";
 /// `std::sync::MutexGuard` across an `.await` in an async test is `clippy::await_holding_lock`.)
 #[cfg(test)]
 pub(crate) fn test_config_dir() -> PathBuf {
-    let dir = SINK_DIR
-        .get_or_init(|| crate::scratch::ScratchDir::scratch(SINK_LEAF_900))
-        .path()
-        .to_path_buf();
-    SINK_LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("jack-504-guard-{}", std::process::id()));
     std::env::set_var(jack_config::CONFIG_DIR_KEYS[0], &dir);
     dir
 }
-
-/// Give up the shared sink tree [`test_config_dir`] handed out, removing it when this was the last
-/// live user (#900).
-///
-/// Counting is what makes an early release safe: the tests run as parallel threads, so one that
-/// finished while a sibling was still asserting must not take the sibling's sink away.
-#[cfg(test)]
-pub(crate) fn test_config_dir_release() {
-    if SINK_LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-        if let Some(dir) = SINK_DIR.get() {
-            let _ = std::fs::remove_dir_all(dir.path());
-        }
-    }
-}
-
-/// The one sink tree all three refusal tests share, and how many are still using it (#900).
-#[cfg(test)]
-static SINK_DIR: std::sync::OnceLock<crate::scratch::ScratchDir> = std::sync::OnceLock::new();
-#[cfg(test)]
-static SINK_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// The leaf [`test_config_dir`] builds its guard from, so the release removes the same tree.
-#[cfg(test)]
-const SINK_LEAF_900: &str = "jack-504-guard";
 
 /// The environment variable that moves the sink, mirroring `jack_config::CONFIG_DIR_KEYS`.
 /// Read through `jack_config` (never re-implemented here) so the guard and the writer can never

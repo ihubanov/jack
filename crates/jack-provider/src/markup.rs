@@ -60,39 +60,6 @@ struct Tag {
     end: usize,
 }
 
-/// Consume a DeepSeek `DSML` namespace prefix at `i` — `|DSML|` in EITHER bar spelling — and
-/// return the index just past the following whitespace (#417).
-///
-/// The bars are the model's own namespace delimiter: U+FF5C `\u{FF5C}` on the wire, and plain
-/// ASCII `|` when something in the chain transliterates it. Spaces are accepted on BOTH sides of
-/// the namespace because the observed form carries one (`|DSML| parameter`) while the tag name is
-/// attached on the other (`<|DSML|parameter`), and a transliterating proxy is free to normalise
-/// either. Case is folded: the model writes `DSML`, a proxy may not.
-///
-/// Narrow by construction — it only fires when a bar, a `dsml` and another bar are all present —
-/// so an ordinary `<invoke>` never pays for it.
-fn skip_dsml_namespace(text: &str, start: usize) -> Option<usize> {
-    fn bar(text: &str, at: usize) -> Option<usize> {
-        let ch = text[at..].chars().next()?;
-        matches!(ch, '|' | '\u{FF5C}').then_some(at + ch.len_utf8())
-    }
-    fn spaces(text: &str, mut at: usize) -> usize {
-        while matches!(text[at..].chars().next(), Some(' ' | '\t')) {
-            at += 1;
-        }
-        at
-    }
-    let mut i = bar(text, start)?;
-    i = spaces(text, i);
-    if !text[i..].get(..4)?.eq_ignore_ascii_case("dsml") {
-        return None;
-    }
-    i = spaces(text, i + 4);
-    i = bar(text, i)?;
-    // The space BEFORE the tag name belongs to this spelling, so it is skipped here.
-    Some(spaces(text, i))
-}
-
 /// Parse a recognised markup tag starting at `start` (which must be a `<`). Returns `None` if
 /// this is not a tag (or not one of [`KNOWN`]) — the caller then treats the `<` as text.
 fn parse_tag(text: &str, start: usize) -> Option<Tag> {
@@ -108,11 +75,6 @@ fn parse_tag(text: &str, start: usize) -> Option<Tag> {
     // Optional namespace prefix; both `<invoke …>` and `<antml:invoke …>` are accepted.
     if text[i..].starts_with("antml:") {
         i += "antml:".len();
-    }
-    // #417: and the DSML namespace in any spelling, so a complete call written that way becomes a
-    // real call with executable arguments instead of unparseable prose.
-    if let Some(after) = skip_dsml_namespace(text, i) {
-        i = after;
     }
     let name_start = i;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -326,11 +288,22 @@ fn parse_narrated_marker(text: &str, start: usize) -> Option<NarratedMarker> {
     // the namespace between U+FF5C bars — `<\u{FF5C}DSML\u{FF5C} parameter …>`,
     // `</\u{FF5C}DSML\u{FF5C} invoke>`. The bars are not ASCII, so without this the name scan
     // consumes zero chars, the token is refused, and the whole reply reads as prose.
-    // The space before the name is skipped inside the helper, scoped to that spelling on purpose:
-    // a general skip would let `<antml: invoke>` parse where it never did before — widening a fix
-    // whose whole value is narrowness. `< invoke>` already parsed at base, via the skip above.
-    if let Some(after) = skip_dsml_namespace(text, i) {
-        i = after;
+    const BAR: char = '\u{FF5C}';
+    if let Some(rest) = text[i..].strip_prefix(BAR) {
+        if rest.len() >= 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"dsml")
+            && rest[4..].starts_with(BAR)
+        {
+            i += BAR.len_utf8() + "DSML".len() + BAR.len_utf8();
+            // The namespace spelling carries a space before the name: `|DSML| parameter`. Scoped
+            // to the BAR spelling on purpose: a general skip would let `<antml: invoke>` (a space
+            // right after the `antml:` prefix) parse where it never did before — widening a fix
+            // whose whole value is narrowness. `< invoke>` already parsed at base, via the
+            // unconditional post-`<` skip above.
+            while bytes.get(i) == Some(&b' ') || bytes.get(i) == Some(&b'\t') {
+                i += 1;
+            }
+        }
     }
     let name_start = i;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -517,97 +490,6 @@ mod tests {
         assert!(!is_bare_marker_reply(
             "This reply carries a <\u{FF5C}DSML\u{FF5C} parameter> marker."
         ));
-    }
-
-    /// #417 regression: the fullwidth-bar DSML form from the 0.2.2960 report, byte-for-byte, must
-    /// become a REAL call with executable arguments — not prose, and not merely a "marker only"
-    /// reply that gets retried. `parse_tag` learned the namespace for this: without it the call
-    /// could never execute and the retry would hand the same shape back.
-    #[test]
-    fn the_fullwidth_dsml_form_parses_into_a_real_call() {
-        let text = "<\u{FF5C}DSML\u{FF5C} invoke name=\"bash\">\
-                    <\u{FF5C}DSML\u{FF5C} parameter name=\"command\">ls -l</\u{FF5C}DSML\u{FF5C} parameter>\
-                    </\u{FF5C}DSML\u{FF5C} invoke>";
-        let scan = scan(text);
-        assert_eq!(scan.calls.len(), 1, "the call must be recovered: {scan:?}");
-        assert_eq!(scan.calls[0].name, "bash");
-        assert_eq!(scan.calls[0].input["command"], "ls -l");
-        assert_eq!(scan.cleaned, "");
-        assert!(!scan.malformed);
-    }
-
-    /// #417: the same namespace with the bars TRANSLITERATED to ASCII, which a proxy in the chain
-    /// can produce. Byte comparison against U+FF5C alone would miss it.
-    #[test]
-    fn the_ascii_bar_dsml_form_parses_identically() {
-        let text = "<|DSML| invoke name=\"bash\"><|DSML| parameter name=\"command\">ls -l</|DSML| parameter></|DSML| invoke>";
-        let scan = scan(text);
-        assert_eq!(
-            scan.calls.len(),
-            1,
-            "ASCII bars must parse the same: {scan:?}"
-        );
-        assert_eq!(scan.calls[0].input["command"], "ls -l");
-    }
-
-    /// #417: spaces on either side of the namespace, and a lower-case `dsml`. The observed wire
-    /// form has a space before the NAME; a normalising proxy is free to add one anywhere.
-    #[test]
-    fn namespace_spacing_and_case_are_tolerated() {
-        for text in [
-            "<| DSML | invoke name=\"bash\"><| DSML | parameter name=\"x\">1</| DSML | parameter></| DSML | invoke>",
-            "<|dsml|invoke name=\"bash\"><|dsml|parameter name=\"x\">1</|dsml|parameter></|dsml|invoke>",
-        ] {
-            let scan = scan(text);
-            assert_eq!(scan.calls.len(), 1, "spacing/case must parse: {text:?}");
-            assert_eq!(scan.calls[0].input["x"], "1");
-        }
-    }
-
-    /// #417: the PARTIAL form — a truncated call whose parts never close. It must be flagged
-    /// malformed (so the turn retries with a correction) and must not leak its payload as prose.
-    #[test]
-    fn a_truncated_dsml_call_is_malformed_and_not_shown() {
-        let text = "<\u{FF5C}DSML\u{FF5C} parameter name=\"command\">ls -l";
-        let scan = scan(text);
-        assert!(scan.malformed, "a truncated DSML call is a fault: {scan:?}");
-        assert!(scan.calls.is_empty());
-        assert_eq!(scan.cleaned, "");
-    }
-
-    /// #417: the broken form — an opener with no close at all. Unbalanced, so it is SHOWN rather
-    /// than withheld (a shown fragment beats a swallowed answer).
-    #[test]
-    fn a_broken_dsml_opener_stays_visible() {
-        let text = "<|DSML| invoke name=\"bash\">ls -l";
-        assert!(!is_bare_marker_reply(text));
-    }
-
-    /// #417: a namespace cut short must answer `None`, never panic — the helper now runs on every
-    /// `<` from `parse_tag`, so these are the shapes a truncated stream actually ends on.
-    #[test]
-    fn a_truncated_namespace_is_refused_without_panicking() {
-        for text in [
-            "<|",
-            "<|D",
-            "<|DSM",
-            "<|DSML",
-            "<|DSML|",
-            "<|DSML| ",
-            "<\u{FF5C}DSML",
-        ] {
-            let scan = scan(text);
-            assert!(scan.calls.is_empty(), "{text:?} is not a call: {scan:?}");
-            let _ = is_bare_marker_reply(text);
-        }
-    }
-
-    /// #417: both spellings of a bare marker fragment are marker-only.
-    #[test]
-    fn both_bar_spellings_are_marker_only_alone() {
-        assert!(is_bare_marker_reply("</\u{FF5C}DSML\u{FF5C} invoke>"));
-        assert!(is_bare_marker_reply("</|DSML| invoke>"));
-        assert!(is_bare_marker_reply("\n<|DSML| calls>\n</|DSML| calls>\n"));
     }
 
     #[test]

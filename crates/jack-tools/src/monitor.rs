@@ -1030,8 +1030,17 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> crate::scratch::ScratchDir {
-        crate::scratch::ScratchDir::scratch(&format!("jack-monitor-{tag}"))
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-monitor-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
     }
 
     /// The `--debug` capture shared by every row in this test binary (#491).
@@ -1175,7 +1184,7 @@ mod tests {
         // Release the script: it prints its last line and exits.
         std::fs::write(&gate, b"go").expect("release the script");
 
-        let recorder = Recorder::new(dir.to_path_buf()).0;
+        let recorder = Recorder::new(dir.clone()).0;
         let closed = recorder.wait_for_exit(&events, Duration::from_secs(10));
         let recorded = events.lock().map(|e| e.clone()).unwrap_or_default();
         assert!(closed, "no terminal event within 10s: {recorded:?}");
@@ -1263,7 +1272,7 @@ mod tests {
 
         // Let the command finish; the watch must observe the real exit and carry the last line.
         std::fs::write(&gate, b"go").expect("release the script");
-        let recorder = Recorder::new(dir.to_path_buf()).0;
+        let recorder = Recorder::new(dir.clone()).0;
         assert!(
             recorder.wait_for_exit(&events, Duration::from_secs(10)),
             "no terminal event after the command exited"
@@ -1285,6 +1294,7 @@ mod tests {
         }
         assert_eq!(delivered.matches("FIRST").count(), 1, "{recorded:?}");
         assert_eq!(delivered.matches("SECOND").count(), 1, "{recorded:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The script's whole output is written to the path the tool result names, so the lead can
@@ -1309,7 +1319,7 @@ mod tests {
             .as_str()
             .expect("outputPath")
             .to_string();
-        let closed = Recorder::new(dir.to_path_buf())
+        let closed = Recorder::new(dir.clone())
             .0
             .wait_for_exit(&events, Duration::from_secs(10));
         assert!(closed, "no terminal event arrived within 10s");
@@ -1339,7 +1349,7 @@ mod tests {
         else {
             panic!("expected the call to be accepted");
         };
-        let closed = Recorder::new(dir.to_path_buf())
+        let closed = Recorder::new(dir.clone())
             .0
             .wait_for_exit(&events, Duration::from_secs(10));
         assert!(closed, "the timed-out job must still close");
@@ -1543,7 +1553,7 @@ mod tests {
         // Release the script; its last line can now only be the terminal residue.
         std::fs::write(&gate, b"go").expect("release the script");
         assert!(
-            Recorder::new(dir.to_path_buf())
+            Recorder::new(dir.clone())
                 .0
                 .wait_for_exit(&events, Duration::from_secs(10)),
             "no terminal event within 10s"
@@ -1590,6 +1600,7 @@ mod tests {
             "the mid-stream window and the residue are two lines for {id}, got {windows}: {:?}",
             capture.lines()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The advertised description is the capture's, byte for byte — the gate and the drift test
