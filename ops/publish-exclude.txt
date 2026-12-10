@@ -25,12 +25,8 @@
 # ---------------------------------------------------------------------------------------------
 # The dev fleet's own tooling (roles, hooks, board skills) — operator-decided EXCLUDE (#106).
 .claude-local/
-# Lane scratch left in the tree: the `.<tag>*.sh` batch/verify helpers beside `.907-`/`.914-`.
-.b2-note.md
-.b2run.sh
-.jes835.sh
-.jesclip.sh
-.jesmerge.sh
+# Lane scratch (the `.<tag>*.sh` batch/verify helpers beside the tracked `.907-`/`.914-`) is now
+# UNTRACKED, so it never reaches the export and needs no entry here.
 
 # The publishing TOOLCHAIN and every internal gate/shift-log. Not product (#201, #242): these
 # scripts hold internal values BY CONSTRUCTION (a redactor holds its find/replace pairs, the

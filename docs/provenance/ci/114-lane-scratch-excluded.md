@@ -14,8 +14,23 @@ section for exactly this material — "The dev fleet's own tooling ... operator-
 (#106)". Leaving them on the export surface would mean either neutering host paths that are
 useful precisely because they name this fleet's host, or maintaining a second list.
 
-The fix is the exclusion, not a rewrite: the scripts keep their real values, and the words they
-carry (`jetson`, `/tmp/jack-fleet`) are the same ones the leak guard's own pattern already lists.
+The first fix was the exclusion, not a rewrite: the scripts keep their real values, and the words
+they carry (`jetson`, `/tmp/jack-fleet`) are the same ones the leak guard's own pattern already
+lists.
+
+## Superseded: they were then REMOVED, so the exclusion went stale
+
+The supervisor's instruction was to get the scratch files out of the branch entirely, which is the
+stronger fix — an excluded file is still tracked and still diffs. So all five were `git rm --cached`
+and added to `.git/info/exclude` (local, so the dev loop cannot re-add them), and their three voice
+pins in `ops/publish-voice-allow.txt` went with them: every one of the five names carries `jetson`,
+so those pins had nothing left to excuse.
+
+That turned the five `ops/publish-exclude.txt` entries into stale entries. `ops/publish-gate.sh`
+has an arm for exactly this and refused the export with one line per file — `FAIL: stale exclusion
+entry (no such file in source)` ×5, gate RED — because the exclusion list is judged against the
+tracked set and an entry naming a file that is no longer there is dead weight the next reader would
+trust. All five entries are gone; the section comment stays, saying the material is now untracked.
 
 ## The sibling case is NOT the same
 
