@@ -832,7 +832,10 @@ mod tests {
             ("remember", &["fact", "memory", "scope", "recall"]),
             ("skillify", &["procedure", "skill", "session", "verify"]),
             ("orchestrate", &["subagent", "fan", "concurren", "verify"]),
-            ("update-config", &["settings", "hooks", "permission", "scope"]),
+            (
+                "update-config",
+                &["settings", "hooks", "permission", "scope"],
+            ),
             ("keybindings", &["key", "rebind", "tui", "context"]),
             (
                 "fewer-permission-prompts",
@@ -864,7 +867,11 @@ mod tests {
     fn the_config_and_allowlist_skills_keep_their_safety_rules() {
         let set = discover_bundled();
         let config = set.get("update-config").expect("update-config parses");
-        for layer in [".jack/settings.local.json", ".jack/settings.json", "settings.json"] {
+        for layer in [
+            ".jack/settings.local.json",
+            ".jack/settings.json",
+            "settings.json",
+        ] {
             assert!(
                 config.body.contains(layer),
                 "the body must name the `{layer}` scope"
