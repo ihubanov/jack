@@ -200,18 +200,31 @@ impl TurnCommit {
                 self.held, self.held
             ));
         }
+        // #919: on an unverified turn BOTH counts can be non-zero now — the grounded facts land
+        // and only the ungrounded ones are dropped. This arm therefore comes before the plain
+        // `committed` one, which would otherwise report only the landed count and swallow the
+        // loss, and it no longer claims "nothing landed" when something did.
+        if !verified && self.dropped > 0 {
+            return Some(match self.committed {
+                0 => format!(
+                    "memory: dropped {} staged fact(s) — this turn did not verify and none of them \
+                     cited a check that ran or a path that was read. Re-state anything that must \
+                     persist.",
+                    self.dropped
+                ),
+                kept => format!(
+                    "memory: kept {kept} grounded fact(s) and dropped {} — this turn did not \
+                     verify, so only facts backed by something the turn read or ran were kept. \
+                     Re-state anything else that must persist.",
+                    self.dropped
+                ),
+            });
+        }
         if self.committed > 0 {
             return Some(format!(
                 "memory: stored {} fact(s) on the node. They are durable — a later turn, \
                  including one after `--continue`, will find them by recall.",
                 self.committed
-            ));
-        }
-        if !verified && self.dropped > 0 {
-            return Some(format!(
-                "memory: dropped {} staged fact(s) — this turn did not verify, so nothing was \
-                 stored. Re-state anything that should persist.",
-                self.dropped
             ));
         }
         None
@@ -1343,6 +1356,43 @@ mod tests {
             .expect("a dropped write must leave a receipt");
         assert!(receipt.contains("dropped 2 staged fact(s)"), "{receipt}");
         assert!(!receipt.contains("held="), "{receipt}");
+    }
+
+    /// #919: an unverified turn can now BOTH keep grounded facts and drop ungrounded ones, so the
+    /// receipt has to say both. Before the fix this arm sat behind the `committed` one, so the
+    /// stored count swallowed the loss and the wording claimed "nothing was stored" — false once
+    /// grounding was honoured.
+    #[test]
+    fn an_unverified_turn_reports_both_what_it_kept_and_what_it_dropped() {
+        let mixed = TurnCommit {
+            committed: 3,
+            dropped: 2,
+            held: 0,
+            held_verdicts: Vec::new(),
+            unjudged: 0,
+        };
+        let receipt = mixed
+            .receipt(false, None)
+            .expect("a mixed write must leave a receipt");
+        assert!(
+            receipt.contains("kept 3 grounded fact(s)"),
+            "the kept half is named: {receipt}"
+        );
+        assert!(
+            receipt.contains("dropped 2"),
+            "and the lost half, or the loss is silent: {receipt}"
+        );
+        assert!(
+            !receipt.contains("nothing was stored"),
+            "facts DID land on this turn: {receipt}"
+        );
+
+        // A VERIFIED turn is unchanged: the plain stored wording, no drop tail.
+        let receipt = mixed
+            .receipt(true, None)
+            .expect("a stored write leaves a receipt");
+        assert!(receipt.contains("stored 3 fact(s)"), "{receipt}");
+        assert!(!receipt.contains("dropped"), "{receipt}");
     }
 
     fn tool_use(id: &str, name: &str, input: serde_json::Value) -> Message {
