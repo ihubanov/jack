@@ -334,10 +334,14 @@ pub const REPLACES_ENV: &str = "JACK_SAGE_REPLACES";
 /// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
 #[must_use]
 pub fn replaces_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    // #824: default ON (#456 won its A/B: current_recall 0.136 -> 0.545, p=0.012), so an explicit
+    // falsy spelling is the opt-out. An unset, empty or unrecognised value stays on.
+    !raw.map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
-/// Whether the REPLACES supersession arm is enabled (`JACK_SAGE_REPLACES`), default OFF.
+/// Whether the REPLACES supersession arm is enabled (`JACK_SAGE_REPLACES`), default **ON**.
 #[must_use]
 pub fn replaces_enabled() -> bool {
     replaces_enabled_from(std::env::var(REPLACES_ENV).ok().as_deref())
@@ -6835,14 +6839,28 @@ mod egress_tests {
         assert!(err.to_string().contains("non-empty"), "{err}");
     }
 
-    /// The flag parser accepts the same truthy spellings as the other Jack switches.
+    /// #824: the arm is default ON, so unset and unrecognised values keep it on and the falsy
+    /// spellings are the opt-out.
     #[test]
-    fn the_replaces_flag_reads_the_truthy_spellings() {
-        for truthy in ["1", "true", "TRUE", "yes", " 1 "] {
-            assert!(replaces_enabled_from(Some(truthy)), "{truthy:?}");
+    fn the_replaces_flag_defaults_on_and_reads_the_falsy_spellings() {
+        for on in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("unrecognised"),
+        ] {
+            assert!(replaces_enabled_from(on), "{on:?}");
         }
-        for falsy in [None, Some("0"), Some("false"), Some("")] {
-            assert!(!replaces_enabled_from(falsy), "{falsy:?}");
+        for off in [
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("FALSE"),
+        ] {
+            assert!(!replaces_enabled_from(off), "{off:?}");
         }
     }
 

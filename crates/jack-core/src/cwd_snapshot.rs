@@ -76,8 +76,11 @@ use std::time::SystemTime;
 /// Follows `JACK_SANDBOX`'s shape in `jack-tools` (`Bash`'s command confinement, #428): one
 /// setting, read once at session start, a pure truthiness function over the raw value. The
 /// polarity is the **same** as `JACK_SANDBOX`'s and the **opposite** of stage 1's
-/// `JACK_SCRATCH_TMPDIR`: this mechanism is new, its output has never been A/B'd, and the acting
-/// half it feeds (the judge, then the move) is off until that A/B. So unset means **off**.
+/// `JACK_SCRATCH_TMPDIR`.
+///
+/// **Unset now means ON** (#824). The stage-2 half was opt-in only because the acting half it
+/// feeds was unproven; arm B of the stage-3 A/B could not even produce a measurement without it,
+/// so it ships on and the flag survives as the opt-out.
 pub const CWD_SNAPSHOT_ENV: &str = "JACK_CWD_SNAPSHOT";
 
 /// The default cap on directory entries examined by one snapshot.
@@ -106,10 +109,10 @@ pub const SCRATCH_ROOT_PREFIX: &str = "jack-";
 /// answer one question: does this session run this code, or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CwdSnapshotSetting {
-    /// No snapshot is taken and no walk happens. **This is the default.**
-    #[default]
+    /// No snapshot is taken and no walk happens. Reached only by an explicit falsy value.
     Off,
-    /// An explicit truthy `JACK_CWD_SNAPSHOT` turned the observation on.
+    /// The observation runs. **This is the default.**
+    #[default]
     On,
 }
 
@@ -120,26 +123,25 @@ impl CwdSnapshotSetting {
         matches!(self, CwdSnapshotSetting::On)
     }
 
-    /// The setting's own truthiness rule, over any `JACK_CWD_SNAPSHOT` value.
+    /// The setting's own rule, over any `JACK_CWD_SNAPSHOT` value.
     ///
-    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves
-    /// it off**, which is the pre-#604 stage-2 path — no walk, no line, no behaviour change. The
-    /// default is off because the acting half this list feeds is off until its A/B, and an
-    /// always-on walk of the cwd on every turn is not free (`DEFAULT_MAX_ENTRIES` entries, and a
-    /// cwd carrying a build directory reaches it).
+    /// #824: the default is ON, so an explicit falsy spelling is the opt-out — case-insensitive
+    /// `0`/`false`/`no`/`off` — and **unset, empty, or an unrecognised value leaves it on**. The
+    /// walk is bounded by [`DEFAULT_MAX_ENTRIES`], so the cost of the default is capped; turning it
+    /// off is the way to skip the walk entirely.
     ///
     /// Pure, so the rule is unit-testable without mutating — or racing on — the process
     /// environment.
     #[must_use]
     pub fn from_value(value: Option<&str>) -> Self {
-        let enabled = value
+        let off = value
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-        if enabled {
-            CwdSnapshotSetting::On
-        } else {
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
+        if off {
             CwdSnapshotSetting::Off
+        } else {
+            CwdSnapshotSetting::On
         }
     }
 
@@ -664,26 +666,28 @@ mod tests {
         SnapshotConfig::new(root.to_path_buf())
     }
 
-    // ---- the flag: default off, truthy spellings on (pure; no process env is touched) ----
+    // ---- the flag: default on, falsy spellings opt out (pure; no process env is touched) ----
 
-    /// The default must be OFF: the acting half this list feeds is off until its A/B, so the
-    /// observation is opt-in, not something every session pays for.
+    /// The default must be ON (#824): the stage-3 A/B could not produce a measurement without it,
+    /// so it ships on. Unset and unrecognised values stay on; only an explicit falsy turns it off.
     #[test]
-    fn the_flag_defaults_off_when_unset() {
-        assert_eq!(
-            CwdSnapshotSetting::from_value(None),
-            CwdSnapshotSetting::Off
-        );
-        assert!(!CwdSnapshotSetting::from_value(None).is_on());
-        assert_eq!(CwdSnapshotSetting::default(), CwdSnapshotSetting::Off);
-        // The pre-#604-stage-2 path for every value that is not an explicit yes.
-        for value in [
-            "", "  ", "0", "false", "no", "off", "maybe", "2", "-1", "enabled",
-        ] {
+    fn the_flag_defaults_on_when_unset() {
+        assert_eq!(CwdSnapshotSetting::from_value(None), CwdSnapshotSetting::On);
+        assert!(CwdSnapshotSetting::from_value(None).is_on());
+        assert_eq!(CwdSnapshotSetting::default(), CwdSnapshotSetting::On);
+        for value in ["", "  ", "maybe", "2", "-1", "enabled"] {
+            assert_eq!(
+                CwdSnapshotSetting::from_value(Some(value)),
+                CwdSnapshotSetting::On,
+                "`{value}` must leave the observation on"
+            );
+        }
+        // The opt-out, in every spelling the operator might reach for.
+        for value in ["0", "false", "no", "off", "FALSE", "  Off  "] {
             assert_eq!(
                 CwdSnapshotSetting::from_value(Some(value)),
                 CwdSnapshotSetting::Off,
-                "`{value}` must leave the observation off"
+                "`{value}` must turn the observation off"
             );
         }
     }

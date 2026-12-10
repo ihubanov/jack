@@ -11,8 +11,8 @@ each switch either a promotion case or the measurement that would earn it one.
 `default` is what a run gets when the variable is unset, read off the switch's own
 definition comment. `evidence` is a located A/B result, issue note or field
 measurement, or `none` — and `none` is the honest answer far more often than a
-guess. **No default is flipped by this table**: the operator picks the promotion
-list from the proposal at the bottom.
+guess. A `proven` row reading `on` is already flipped to default-on (#824); every
+other row stays opt-in until it has the measurement named beside it.
 
 States, exactly these four:
 
@@ -72,8 +72,8 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_COMPANION_STEER` | #711 | off | The switch for #711 S3, the companion's steer stage: JACK_COMPANION_STEER. | none | experimental |
 | `JACK_CONFIG_DIR` | #741 | unset | Variables a hook command may reference and still resolve under Jack. | none | run-ending or operator-only (never default) |
 | `JACK_CONTEXT_WINDOW` | #235 | unset | The dynmem fold's live wiring — the request-side recall source (slice 2), the store-write seam (slice 3, #235), and the read-side recall scope (slice… | none | run-ending or operator-only (never default) |
-| `JACK_CWD_JUDGE` | #604 | off | The environment variable that turns the deliverable judge and the move on (#604 stage 3). | conformance/ab/cwd-judge/RESULTS.md | proven (propose default-on) |
-| `JACK_CWD_SNAPSHOT` | #604 | off | The environment variable that turns the cwd snapshot on (#604 stage 2). | conformance/ab/cwd-judge/RESULTS.md | proven (propose default-on) |
+| `JACK_CWD_JUDGE` | #604 | on | The environment variable that turns the deliverable judge and the move on (#604 stage 3). | conformance/ab/cwd-judge/RESULTS.md | proven (propose default-on) |
+| `JACK_CWD_SNAPSHOT` | #604 | on | The environment variable that turns the cwd snapshot on (#604 stage 2). | conformance/ab/cwd-judge/RESULTS.md | proven (propose default-on) |
 | `JACK_DEFAULT_HAIKU_MODEL` | #674 | unset | The env name for the haiku model alias (#674): JACK_DEFAULT_HAIKU_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_DEFAULT_OPUS_MODEL` | #674 | unset | The env name for the opus model alias (#674): JACK_DEFAULT_OPUS_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_DEFAULT_SONNET_MODEL` | #674 | unset | The env name for the sonnet model alias (#674): JACK_DEFAULT_SONNET_MODEL. | none | run-ending or operator-only (never default) |
@@ -192,7 +192,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SAGE_OUTCOME_CREDIT` | #695 | attempt | Jack's switch for the granularity of a recalled memory's outcome credit (#695), default attempt. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_OUTCOME_RANKING` | #695 | off | Jack's switch for the node's recall outcome ranking (#695), default OFF. | none | experimental |
 | `JACK_SAGE_RECALL_DEDUPE` | #690 | off | The recall dedupe arm (#690), default OFF. | conformance/ab/recall-690/RESULTS.md | experimental |
-| `JACK_SAGE_REPLACES` | #456 | off | The REPLACES supersession arm (#456), default OFF. | conformance/ab/replaces/RESULTS.md | proven (propose default-on) |
+| `JACK_SAGE_REPLACES` | #456 | on | The REPLACES supersession arm (#456), default OFF. | conformance/ab/replaces/RESULTS.md | proven (propose default-on) |
 | `JACK_SAGE_ROLE` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_URL` | #207 | unset | The env name for the SAGE node URL opt-in (plan §4.4; #207): JACK_SAGE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_VERIFY_WRITE` | #210 | unset | Opt-in read-back of a committed write (#210): a 2xx proves the call was accepted, not that the memory is readable. | none | run-ending or operator-only (never default) |
@@ -259,14 +259,13 @@ polarity in the house wording and names its issue, add a row to
 
 ## Proposal
 
-No default is flipped by this MR. This is the list the operator decides from: the
-first section is what the evidence supports today, the second is what evidence is
-still owed, the third is what should never carry a default at all.
+The first section is what the evidence earned and #824 flipped, the second is what
+evidence is still owed, the third is what should never carry a default at all.
 
-### Proposed for default-on (4)
+### Proven and default-on (4)
 
-Each of these has a measurement in which the ON arm won. Flipping one is a
-default change and a policy decision, so it is proposed rather than done.
+Each of these has a measurement in which the ON arm won, and #824 flipped it to
+default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 
 | switch | evidence |
 | --- | --- |
