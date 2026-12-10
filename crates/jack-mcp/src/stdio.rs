@@ -118,6 +118,22 @@ impl StdioTransport {
         Self::spawn_with_handler(command, args, crate::sampling::installed())
     }
 
+    /// [`spawn`](Self::spawn) with extra environment for the child alone (#842).
+    ///
+    /// The overrides are layered onto the inherited environment by `Command`; keys not named here
+    /// are inherited exactly as before, so this changes nothing for a caller that passes none.
+    ///
+    /// # Errors
+    ///
+    /// [`McpError::Transport`] as [`spawn`](Self::spawn).
+    pub fn spawn_with_env(
+        command: &str,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, McpError> {
+        Self::spawn_with_handler_env(command, args, env, crate::sampling::installed())
+    }
+
     /// Spawn `command args…` and answer its `sampling/createMessage` through `handler` (#561).
     ///
     /// The handler is resolved **once, at spawn** and passed by handle, exactly as the judge path
@@ -132,6 +148,20 @@ impl StdioTransport {
         args: &[String],
         handler: Option<Arc<dyn SamplingHandler>>,
     ) -> Result<Self, McpError> {
+        Self::spawn_with_handler_env(command, args, &Default::default(), handler)
+    }
+
+    /// [`spawn_with_handler`](Self::spawn_with_handler) with extra environment for the child (#842).
+    ///
+    /// # Errors
+    ///
+    /// [`McpError::Transport`] if the process cannot be spawned or its pipes are unavailable.
+    pub fn spawn_with_handler_env(
+        command: &str,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+        handler: Option<Arc<dyn SamplingHandler>>,
+    ) -> Result<Self, McpError> {
         // Built here — on the caller's thread — so a failure to spawn the child is reported
         // *synchronously*, as callers expect ("a missing `npx` reads as such"). It is then moved
         // to the transport's own thread, where it stays for the transport's whole life.
@@ -144,7 +174,7 @@ impl StdioTransport {
         // here: callers call `spawn` from inside their own async runtime, and dropping a
         // `Runtime` in that context panics ("Cannot drop a runtime in a context where blocking
         // is not allowed") — turning a named start failure into a crash (#392).
-        let (child, stdin, stdout) = match spawn_child(&runtime, command, args) {
+        let (child, stdin, stdout) = match spawn_child(&runtime, command, args, env) {
             Ok(parts) => parts,
             Err(err) => {
                 runtime.shutdown_background();
@@ -226,12 +256,14 @@ fn spawn_child(
     runtime: &tokio::runtime::Runtime,
     command: &str,
     args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
 ) -> Result<(Child, ChildStdin, ChildStdout), McpError> {
     // Entering the dedicated runtime is what registers the child (and its signal handling)
     // with *this* runtime rather than with whatever the caller is inside.
     let _entered = runtime.enter();
     let mut child = Command::new(command)
         .args(args)
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

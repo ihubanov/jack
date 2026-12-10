@@ -269,9 +269,9 @@ pub async fn transport_from_config(
     config: &TransportConfig,
 ) -> Result<Arc<dyn McpTransport>, McpError> {
     match config {
-        TransportConfig::Stdio { command, args } => {
-            Ok(Arc::new(StdioTransport::spawn(command, args)?))
-        }
+        TransportConfig::Stdio { command, args, env } => Ok(Arc::new(
+            StdioTransport::spawn_with_env(command, args, env)?,
+        )),
         TransportConfig::Remote {
             kind: RemoteKind::Http,
             url,

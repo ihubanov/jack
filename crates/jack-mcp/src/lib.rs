@@ -97,6 +97,13 @@ pub enum TransportConfig {
         /// Arguments passed to it.
         #[serde(default)]
         args: Vec<String>,
+        /// Extra environment for the CHILD only, on top of the inherited process environment.
+        ///
+        /// An MCP child is affected by `PATH`/`HOME`, and a test cannot set those with
+        /// `std::env::set_var` without racing every other test in a shared binary. Carrying the
+        /// overrides here lets the caller hand them to `Command::envs` instead (#842).
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        env: std::collections::BTreeMap<String, String>,
     },
     /// A remote endpoint (SSE or streamable HTTP).
     Remote {
@@ -386,7 +393,8 @@ mod tests {
             stdio,
             TransportConfig::Stdio {
                 command: "python3".into(),
-                args: vec!["s.py".into()]
+                args: vec!["s.py".into()],
+                env: Default::default()
             }
         );
         let sse: TransportConfig =

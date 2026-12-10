@@ -198,6 +198,19 @@ fn cached_copy() -> Option<(String, std::path::PathBuf)> {
     cached_copy_in(&home)
 }
 
+/// [`cached_copy`] against scoped overrides, falling back to the process environment (#842).
+///
+/// A `HOME` override wins over the real one, which is what lets a test point the scan at a fake
+/// cache without `std::env::set_var`.
+fn cached_copy_with_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<(String, std::path::PathBuf)> {
+    match env.get("HOME") {
+        Some(home) => cached_copy_in(std::path::Path::new(home)),
+        None => cached_copy(),
+    }
+}
+
 /// [`cached_copy`] against an explicit home, so the scan can be pinned without the runner's cache.
 fn cached_copy_in(home: &std::path::Path) -> Option<(String, std::path::PathBuf)> {
     let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -316,11 +329,29 @@ fn ensure_node_floor() -> Result<(), String> {
     ensure_node_floor_with("node")
 }
 
+/// [`ensure_node_floor`] under scoped overrides, so the probe resolves `node` on the SAME `PATH`
+/// the launch will use (#842) — never on one path to approve and another to spawn.
+fn ensure_node_floor_env(env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    if env.is_empty() {
+        return ensure_node_floor();
+    }
+    ensure_node_floor_with_env("node", env)
+}
+
 /// [`ensure_node_floor`] over a named binary, so the absent-Node arm is testable with a command
 /// that cannot exist instead of trusting the runner's toolchain.
 fn ensure_node_floor_with(node: &str) -> Result<(), String> {
+    ensure_node_floor_with_env(node, &Default::default())
+}
+
+/// [`ensure_node_floor_with`] with the child environment applied to the version probe.
+fn ensure_node_floor_with_env(
+    node: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
     let output = std::process::Command::new(node)
         .arg("--version")
+        .envs(env)
         .output()
         .map_err(|err| {
             format!(
@@ -411,6 +442,7 @@ pub(crate) fn squire() -> Builtin {
             transport: TransportConfig::Stdio {
                 command: "npx".to_string(),
                 args: vec!["-y".to_string(), launch_spec()],
+                env: Default::default(),
             },
         },
         defs,
@@ -428,6 +460,12 @@ pub(crate) struct Lazy {
     /// The connected server's own roster, bridged to model-facing definitions. Empty until the
     /// server connects, and never populated for a start that failed (the manifest then stands).
     connected_defs: std::sync::OnceLock<Vec<ToolDefinition>>,
+    /// `PATH`/`HOME` overrides for this start, or the process environment when empty (#842).
+    ///
+    /// The cache SCAN reads `HOME` and the spawned child reads both, so one map serves the two:
+    /// a caller that pins a fake home here cannot end up scanning one home and launching from
+    /// another.
+    env: std::collections::BTreeMap<String, String>,
 }
 
 impl Lazy {
@@ -438,7 +476,19 @@ impl Lazy {
             builtin,
             session: tokio::sync::OnceCell::new(),
             connected_defs: std::sync::OnceLock::new(),
+            env: Default::default(),
         }
+    }
+
+    /// Scoped `PATH`/`HOME` for this start, instead of the process environment (#842).
+    ///
+    /// The overrides reach the cache scan and the child alike, and — unlike `std::env::set_var` —
+    /// they disturb no other test sharing the binary.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
     }
 
     /// The server's advertised definitions (manifest descriptors, no connection).
@@ -495,10 +545,14 @@ impl Lazy {
     /// command line it was configured with.
     async fn connect_with(&self, spec: String, name: &str) -> Result<ServerSession, String> {
         let mut config = self.builtin.config.clone();
-        if launches_through_npx(&config) {
-            if let TransportConfig::Stdio { args, .. } = &mut config.transport {
+        // Read BEFORE the mutable borrow below: `launches_through_npx` inspects the very
+        // transport that the `if let` is already borrowing through.
+        let rewrite_args = launches_through_npx(&config);
+        if let TransportConfig::Stdio { args, env, .. } = &mut config.transport {
+            if rewrite_args {
                 *args = vec!["-y".to_string(), spec.clone()];
             }
+            env.extend(self.env.clone());
         }
         let connect = crate::turn::spawn_and_connect(&config);
         let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
@@ -534,9 +588,10 @@ impl Lazy {
         name: &str,
     ) -> Result<ServerSession, String> {
         let mut config = self.builtin.config.clone();
-        if let TransportConfig::Stdio { command, args } = &mut config.transport {
+        if let TransportConfig::Stdio { command, args, env } = &mut config.transport {
             *command = "node".to_string();
             *args = vec![entry.to_string_lossy().into_owned()];
+            env.extend(self.env.clone());
         }
         let connect = crate::turn::spawn_and_connect(&config);
         let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
@@ -582,7 +637,7 @@ impl Lazy {
                 // that has nothing to do with this server.
                 let floats = launches_through_npx(&self.builtin.config);
                 if floats {
-                    ensure_node_floor().map_err(|err| {
+                    ensure_node_floor_env(&self.env).map_err(|err| {
                         format!("built-in MCP server `{name}` could not start: {err}")
                     })?;
                 }
@@ -592,7 +647,7 @@ impl Lazy {
                 // upgrade launches that instead of waiting minutes for npm. Only for the floating
                 // tag — an explicit pin names the release the operator wants, cache or not.
                 let cached = if floats && !pinned {
-                    cached_copy()
+                    cached_copy_with_env(&self.env)
                 } else {
                     None
                 };
@@ -737,7 +792,7 @@ mod tests {
         std::env::remove_var(VERSION_ENV);
         assert_eq!(launch_spec(), "@sniffski/squire@latest");
         match &squire().config.transport {
-            TransportConfig::Stdio { command, args } => {
+            TransportConfig::Stdio { command, args, .. } => {
                 assert_eq!(command, "npx");
                 assert_eq!(
                     args,
@@ -946,6 +1001,7 @@ mod tests {
             transport: TransportConfig::Stdio {
                 command: "python3".to_string(),
                 args: Vec::new(),
+                env: Default::default(),
             },
         };
         assert!(!launches_through_npx(&stub));
@@ -1002,6 +1058,7 @@ mod tests {
                 transport: TransportConfig::Stdio {
                     command: "python3".to_string(),
                     args: vec![probe.display().to_string()],
+                    env: Default::default(),
                 },
             },
             defs: Vec::new(),
@@ -1115,25 +1172,29 @@ mod tests {
 
         // `PATH` = a directory holding only `node`. `HOME` = the scratch home, so the scan reads
         // the fake cache rather than whatever the runner really has.
+        //
+        // Both travel on the `Lazy` rather than through `std::env::set_var` (#842): every test in
+        // this binary shares one process, so a process-wide `PATH` starved the siblings of `git`
+        // and every other binary for as long as this test ran. Here the overrides reach exactly
+        // two processes — the version probe and the launched child.
         let path_dir = scratch.join("bin");
         std::fs::create_dir_all(&path_dir).unwrap();
         std::os::unix::fs::symlink(node, path_dir.join("node")).unwrap();
-        let old_path = std::env::var_os("PATH");
-        let old_home = std::env::var_os("HOME");
-        std::env::set_var("PATH", &path_dir);
-        std::env::set_var("HOME", &scratch);
+        let env: std::collections::BTreeMap<String, String> = [
+            ("PATH".to_string(), path_dir.to_string_lossy().into_owned()),
+            ("HOME".to_string(), scratch.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect();
         assert!(
-            cached_copy().is_some(),
+            cached_copy_with_env(&env).is_some(),
             "the fake cache is what the scan reads under this HOME"
         );
 
         // Bound, not inline: `tool` borrows the `Lazy`, and an inline `Lazy::new(..)` would be
         // dropped while that borrow is still live.
-        let lazy = Lazy::new(squire());
+        let lazy = Lazy::new(squire()).with_env(env);
         let out = lazy.tool("mcp__squire__probe_echo").await;
-
-        std::env::set_var("PATH", old_path.unwrap_or_default());
-        std::env::set_var("HOME", old_home.unwrap_or_default());
 
         let tool = out.expect("a cached Squire starts with no npm on PATH at all");
         assert_eq!(tool.name(), "probe_echo");
@@ -1173,6 +1234,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 transport: TransportConfig::Stdio {
                     command: "/nonexistent-jack-315-binary".to_string(),
                     args: Vec::new(),
+                    env: Default::default(),
                 },
             },
             defs: Vec::new(),
