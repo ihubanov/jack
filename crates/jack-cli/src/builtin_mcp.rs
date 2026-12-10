@@ -227,7 +227,7 @@ fn cached_copy_in(home: &std::path::Path) -> Option<(String, std::path::PathBuf)
         }
         found.push((version.to_string(), entry));
     }
-    found.sort_by(|a, b| version_key(&b.0).cmp(&version_key(&a.0)));
+    found.sort_by_key(|a| std::cmp::Reverse(version_key(&a.0)));
     found.into_iter().next()
 }
 
@@ -1097,7 +1097,7 @@ mod tests {
             eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
             return;
         };
-        let Ok(report) = std::process::Command::new(&node).arg("--version").output() else {
+        let Ok(report) = std::process::Command::new(node).arg("--version").output() else {
             eprintln!("SKIP (#842): `{node} --version` did not run");
             return;
         };
@@ -1117,7 +1117,7 @@ mod tests {
         // the fake cache rather than whatever the runner really has.
         let path_dir = scratch.join("bin");
         std::fs::create_dir_all(&path_dir).unwrap();
-        std::os::unix::fs::symlink(&node, path_dir.join("node")).unwrap();
+        std::os::unix::fs::symlink(node, path_dir.join("node")).unwrap();
         let old_path = std::env::var_os("PATH");
         let old_home = std::env::var_os("HOME");
         std::env::set_var("PATH", &path_dir);
