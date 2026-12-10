@@ -3203,7 +3203,7 @@ test:
       /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
       d="artifacts/tui-capture-u3-fault/capture"
       m=json.load(open(d+"/manifest.json"))
-      assert m["window"]==[80,40], m["window"]
+      assert m["window"]==[160,40], m["window"]
       assert len(m["script"])==4, m["script"]
       assert m.get("mock_fault")=="400", m.get("mock_fault")
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")

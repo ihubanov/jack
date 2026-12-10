@@ -62,6 +62,10 @@ ALLOW = [
     ("docs/provenance/", "observation rows — a dated record says what was true that day"),
     ("ops/shift-log.md", "the shift log — same, a dated journal entry"),
     ("conformance/gates/gateway-port/", "the gate itself must name the port it retires"),
+    ("ops/publish-gate.sh", "the publish gate names the port as a CLASS token and plants it in its "
+                            "self-test control, so the EXPORT is reddened on it"),
+    ("ops/publish-voice-gate.sh", "the voice gate names it the same way, in DENY and its own case "
+                                  "template — both would stop testing anything if scrubbed"),
 ]
 
 # Binary/opaque extensions skipped: a port in a PNG is not prose and not a default.

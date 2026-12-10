@@ -205,9 +205,6 @@ scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihuban
 
 # Batch-2 fix (2026-12-09): fixtures and build-ban prose that name an environment, not prose
 # around a wire identifier. Each pin is one occurrence of one exact line.
-.b2-note.md	Supervisor note: batch fix — all three RED causes found and fixed, each verified green on jetson-agx-orin.	batch-2 fix note — names the verification host `jetson-agx-orin`
-.b2-note.md	Verification, one cargo at a time on jetson-agx-orin, per-branch target dir:	batch-2 fix note — names the verification host `jetson-agx-orin`
-.b2run.sh	# Batch-2 verification on the Jetson. Mirrors the CI jobs: fmt, four clippy legs,	batch-2 verification helper — names the verification host `jetson-agx-orin`
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Test fixture (#902): writes a plugin root manifest directory, the on-disk format name Jack reads (same as tests/cli.rs).
 crates/jack-cli/src/dump.rs	/// [`discover_servers`] documents — they live here, and the doc there stays the reference.	Doc comment (#917): points at the shared builder's doc instead of restating precedence, so the word "reference" is prose about our own docs, not a citation of the excluded tree.
 crates/jack-cli/src/assets.rs	            source: "plugin:kai".to_string(),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
