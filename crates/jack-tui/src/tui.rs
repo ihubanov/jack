@@ -3506,6 +3506,10 @@ impl<B: Backend> TuiUi<B> {
     ///
     /// Returns the [`SessionChoice`] when the key resolves the picker (import/cancel), `None`
     /// while it moved the cursor, changed the view, or typed into the filter.
+    ///
+    /// #896: a [`SessionChoice::Delete`] is reported but does NOT close the picker and does not
+    /// clear it — the operator is usually removing several, so the surface stays up and the driver
+    /// calls [`Self::session_deleted`] with the outcome.
     pub fn apply_session_key(&self, key: crate::Key) -> Option<SessionChoice> {
         let mut pending = self.pending_session.lock().unwrap();
         let picker = pending.as_mut()?;
@@ -3514,12 +3518,31 @@ impl<B: Backend> TuiUi<B> {
         let mut cursor = *self.session_selected.lock().unwrap();
         let choice = picker.handle_key(key, &mut cursor);
         *self.session_selected.lock().unwrap() = cursor;
-        if choice.is_some() {
+        if choice.is_some() && !matches!(choice, Some(SessionChoice::Delete { .. })) {
             *pending = None;
         }
         drop(pending);
         self.draw();
         choice
+    }
+
+    /// #896: drop `id` from the OPEN picker after its files are gone, and redraw.
+    ///
+    /// The cursor is pulled back inside the shortened list here rather than by the caller: it is
+    /// this side's storage, and a cursor left past the end would make the next Enter resolve to
+    /// nothing.
+    pub fn session_deleted(&self, id: &str) {
+        let mut pending = self.pending_session.lock().unwrap();
+        let Some(picker) = pending.as_mut() else {
+            return;
+        };
+        picker.remove_row(id);
+        let len = picker.visible_len().max(1);
+        let mut cursor = self.session_selected.lock().unwrap();
+        *cursor = (*cursor).clamp(1, len);
+        drop(cursor);
+        drop(pending);
+        self.draw();
     }
 
     /// Whether the **listings menu** (#847) is the pending overlay right now.

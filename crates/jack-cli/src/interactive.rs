@@ -5976,6 +5976,43 @@ pub async fn run_interactive(
                                 );
                             }
                         }
+                        // #896: a confirmed delete. The picker STAYS OPEN (the renderer does not
+                        // clear it for this choice), because removing several in a row is the
+                        // normal case; the row is dropped once the files really are gone.
+                        jack_tui::SessionChoice::Delete { id } => {
+                            // The picker survives this resolution, so the surface flag has to be
+                            // put BACK — it was taken above, and without this the second delete in
+                            // a row would look stray and be dropped.
+                            session_open = Some(surface);
+                            match store.delete(&id) {
+                                Ok(()) => {
+                                    ui.session_deleted(&id);
+                                    ui.emit(UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
+                                        message: format!("deleted session {id}"),
+                                    })
+                                    .await;
+                                }
+                                // A live pid is the ordinary refusal, and it has its own words —
+                                // the pid, terminal and the way out.
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                    ui.session_deleted(&id);
+                                    ui.emit(UiEvent::Error {
+                                        message: err.to_string(),
+                                    })
+                                    .await;
+                                }
+                                Err(err) => {
+                                    // Dropped from the list too: a partial removal leaves an empty
+                                    // or missing transcript, which is not a row worth keeping.
+                                    ui.session_deleted(&id);
+                                    ui.emit(UiEvent::Error {
+                                        message: format!("could not delete {id}: {err}"),
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
                         jack_tui::SessionChoice::Cancel => {
                             // #757 item 3: named for the surface that raised the picker. This used
                             // to say `/takeover session — cancelled` unconditionally, so cancelling
