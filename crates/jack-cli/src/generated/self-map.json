@@ -761,6 +761,10 @@
         },
         {
           "name": "JACK_SAGE_DOMAIN",
+          "path": "crates/jack-cli/src/sage.rs"
+        },
+        {
+          "name": "JACK_SAGE_DOMAIN",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
