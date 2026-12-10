@@ -5056,7 +5056,7 @@ mod tests {
         // it — refusing it here would report a captcha as a page that never arrived.
         assert!(is_the_requested_page(
             "https://www.google.com/search?q=rust",
-            "https://www.google.com/sorry/index?continue=https%3A%2F%2Fwww.google.com%2Fsearch"
+            "https://www.google.com/sorry/index"
         ));
         // A redirect to another host (a consent wall) is not the requested page.
         assert!(!is_the_requested_page(
