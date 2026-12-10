@@ -394,6 +394,28 @@ pub(crate) fn replacement_fields(
     Ok((old_id, reason))
 }
 
+/// #919: did the model **ground** this `remember_fact` call in something it read or ran?
+///
+/// Read off the input, NOT off [`evidence_body`]: the evidence arm (`JACK_SAGE_EVIDENCE`) is
+/// default-OFF, so keying grounding to the body would mark nothing whenever the arm is off and the
+/// unverified-turn keep would be dead by default — the very loss the issue reports. The two answer
+/// different questions: the body is what gets *uploaded*, this is what the turn may *keep*.
+///
+/// Either cited field counts: `source` names a path the model read, `evidence` the check that
+/// passed. A blank or whitespace-only value is not a citation.
+///
+/// This is a citation test, not a content test: it says the model *named* a source, not that the
+/// source proves the sentence. A fact with neither field was simply asserted, and `false` is the
+/// honest answer for it.
+fn cited_grounding(input: &Value) -> bool {
+    ["evidence", "source"].iter().any(|key| {
+        input
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
 /// Compose the evidence body for a `remember_fact` call (#457).
 ///
 /// Returns `None` when the arm is off — the model-facing `evidence`/`source` fields then stay
@@ -959,6 +981,20 @@ impl SageTransport for CliTransport {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drop_staged(),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => 0,
+        }
+    }
+
+    /// #919: the unverified turn end. Off the live wire nothing lands, so every staged record —
+    /// grounded or not — is reported dropped, the same way [`Self::drop_staged`] reports zero.
+    fn commit_grounded_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_grounded_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Ok(jack_sage::StagedCommit::default())
+            }
         }
     }
 
@@ -1840,6 +1876,11 @@ impl SageSurface {
         // The upload happens at commit time (verified turn end), not here: a dropped turn claims
         // no evidence, and the id's 1 h TTL is spent only by a write actually being made.
         request.evidence_source = evidence;
+        // #919: a fact the model backed with the check that passed (or the path it read) is
+        // GROUNDED, and survives a turn that fails to verify. Read off the input rather than off
+        // the evidence arm, which is default-off — otherwise the marker would be dead whenever
+        // the arm is, and the arm's `None` would drop grounded facts again.
+        request.grounded = cited_grounding(input);
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
@@ -1883,7 +1924,12 @@ impl SageSurface {
                 );
                 Outcome::ok_with_data(note, data)
             }
-            Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
+            Err(err) => {
+                // #909: a domain-claim refusal is permanent, so it also earns the one session
+                // warning; the error below is unchanged and still tells the model the write failed.
+                announce_domain_refusal(&err);
+                Outcome::error(format!("remember_fact failed: {err}"))
+            }
         }
     }
 
@@ -2171,6 +2217,10 @@ impl SageSurface {
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
         let committed = self.sage.client().commit_remember(request);
+        if let Err(err) = &committed {
+            // #909: one session warning on the first ownership refusal; the error is unchanged.
+            announce_domain_refusal(err);
+        }
         if committed.is_ok() {
             // #690: the store just changed, so nothing recalled before this commit may be
             // replayed from the turn's memo.
@@ -2221,6 +2271,10 @@ impl SageSurface {
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
         let committed = self.sage.client().commit_staged();
+        if let Err(err) = &committed {
+            // #909: one session warning on the first ownership refusal; the error is unchanged.
+            announce_domain_refusal(err);
+        }
         if committed.is_ok() {
             // #690: the turn's staged facts just became durable, so the memo is stale.
             self.recall_cache.clear();
@@ -2236,10 +2290,27 @@ impl SageSurface {
         committed
     }
 
-    /// §13.8: drop every fact staged this turn (an unverified turn commits nothing).
+    /// #919: the unverified turn end — commit the grounded staged facts, drop the rest, and
+    /// return how many ungrounded ones were dropped.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure (the buffer is drained either way).
     #[cfg(feature = "live-transport")]
-    pub(crate) fn drop_staged(&self) -> usize {
-        self.sage.client().drop_staged()
+    pub(crate) fn commit_grounded_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        let counts = self.sage.client().commit_grounded_staged();
+        if counts.is_ok() {
+            // The same invalidations as `commit_staged`: a grounded fact is a real write even
+            // though the turn did not verify, so the memo and the warm set are stale by it.
+            self.recall_cache.clear();
+            jack_dynmem::note_memory_write();
+            jack_core::companion::record_write_at_seam(
+                jack_core::companion::AgentId::turn(),
+                "sage.commit_grounded_staged",
+                "committed",
+            );
+        }
+        counts
     }
 
     /// The contents staged this turn, read **before** the verified-end commit drains them (#448).
@@ -2396,10 +2467,14 @@ impl SageSurface {
                     });
                 Outcome::ok_with_data(content, value)
             }
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_reflect failed: {err}")),
-            },
+            Err(err) => {
+                // #909: same one-line session warning as the write paths; the error is unchanged.
+                announce_domain_refusal(&err);
+                match Self::startup_grace_error(&err) {
+                    Some(msg) => Outcome::error(msg),
+                    None => Outcome::error(format!("sage_reflect failed: {err}")),
+                }
+            }
         }
     }
 
@@ -2417,10 +2492,14 @@ impl SageSurface {
                 format!("SAGE turn recorded for topic: {}", request.topic),
                 value,
             ),
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_turn failed: {err}")),
-            },
+            Err(err) => {
+                // #909: same one-line session warning as the write paths; the error is unchanged.
+                announce_domain_refusal(&err);
+                match Self::startup_grace_error(&err) {
+                    Some(msg) => Outcome::error(msg),
+                    None => Outcome::error(format!("sage_turn failed: {err}")),
+                }
+            }
         }
     }
 }
@@ -2953,15 +3032,23 @@ impl SageMemorySink {
                 // dropped fact unexplained.
                 .map_err(|err| commit_failure_reason(&err.to_string()))
         } else {
-            // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged, and
-            // the drop count is what the harness makes visible (#303 M2).
-            Ok(TurnCommit {
-                committed: 0,
-                dropped: self.surface.drop_staged(),
-                held: 0,
-                held_verdicts: Vec::new(),
-                unjudged: 0,
-            })
+            // §13.8 (`:530`): an unverified turn used to drop EVERYTHING staged. #919 keeps the
+            // half the model actually grounded — the check that ran, the file it read — because
+            // grounding does not depend on the turn's verdict: the check ran whether or not the
+            // goal proved out. Only the asserted-with-nothing facts are dropped, and that count
+            // is what the harness makes visible (#303 M2).
+            match self.surface.commit_grounded_staged() {
+                Ok(counts) => Ok(TurnCommit {
+                    committed: counts.committed,
+                    dropped: counts.ungrounded_dropped,
+                    held: counts.held,
+                    held_verdicts: Vec::new(),
+                    unjudged: 0,
+                }),
+                // A failed grounded commit must SAY so rather than report a bare drop count: the
+                // grounded facts the model believes it kept are the ones at risk.
+                Err(err) => Err(commit_failure_reason(&err.to_string())),
+            }
         }
     }
 }
@@ -3045,6 +3132,61 @@ fn commit_failure_reason(err: &str) -> String {
     } else {
         err.to_string()
     }
+}
+
+/// #909: the ONE session line for a domain-claim refusal, or `None` when this is not one.
+///
+/// The node's refusal is permanent for the session — the companion does not OWN the base domain
+/// the write targeted — so the operator must learn it once, with the domain and the two ways out.
+/// The error itself is returned unchanged beside this line (see [`announce_domain_refusal`]), so
+/// the model still sees that the write failed.
+///
+/// Ungated: the model-facing `remember` tool exists in a default build too, so the call sites do.
+fn domain_refusal_line(err: &SageError) -> Option<String> {
+    let domain = err.domain_claim_restricted()?;
+    Some(format!(
+        "warning: the SAGE node refuses memory writes: this companion does not own the domain \
+         `{domain}`, every write to it will be refused and nothing is being stored. Fix: set \
+         {env} to a domain this companion owns, or have a local administrator assign/reassign \
+         the domain to the companion. Permanent for this session — it keeps failing until you \
+         restart.",
+        env = DOMAIN_ENV
+    ))
+}
+
+/// The env var the warning names as the first remedy.
+const DOMAIN_ENV: &str = "JACK_SAGE_DOMAIN";
+
+/// The once-per-process latch for [`domain_refusal_line`].
+///
+/// One write refusal is a *state*, and a refused write happens on most turns: a line per write
+/// would bury the transcript the line exists to warn (the same reasoning as `vitals::warn_once`).
+static DOMAIN_REFUSAL_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// #909: raise the refusal warning **through a given emitter**, at most once per process.
+///
+/// The emitter is a parameter so a test can drive the once-guard through a counter without
+/// capturing real stderr; the production caller passes [`crate::notice_sink::emit`].
+fn warn_domain_refusal_once_with(err: &SageError, emit: impl Fn(&str)) {
+    let Some(line) = domain_refusal_line(err) else {
+        return;
+    };
+    DOMAIN_REFUSAL_WARNED.call_once(|| emit(&line));
+}
+
+/// #909: raise the refusal warning on the session channel (TUI transcript, else stderr).
+///
+/// Never on stderr while a screen may be drawn: a refused write can land mid-session, and raw
+/// bytes there are painted under the frame ratatui does not repaint (#746). `notice_sink` is
+/// `live-transport`-gated (the TUI implies that feature and only the interactive launcher installs
+/// a sink), so the no-feature build writes stderr directly — there is no screen to protect there.
+fn announce_domain_refusal(err: &SageError) {
+    warn_domain_refusal_once_with(err, |line| {
+        #[cfg(feature = "live-transport")]
+        crate::notice_sink::emit(line);
+        #[cfg(not(feature = "live-transport"))]
+        eprintln!("{line}");
+    });
 }
 
 /// Arm §13 turn-end memory capture (#303 S2) over a **live** session surface.
@@ -5860,6 +6002,55 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #909: the session warning is ONE line, `warning: ` prefixed, naming the refused domain and
+    /// both remedies, and saying it is permanent for the session. Nothing else belongs in it: the
+    /// operator reads it once, in a transcript, and has to act on it.
+    #[test]
+    fn the_domain_refusal_line_names_the_domain_and_both_remedies() {
+        let err = SageError::DomainClaimRestricted {
+            tool: "sage_remember".into(),
+            domain: "someone-else.agents.facts".into(),
+            detail: "HTTP 403: refused".into(),
+        };
+        let line = domain_refusal_line(&err).expect("a refusal earns the line");
+        assert!(
+            line.starts_with("warning: "),
+            "must be one warning line: {line}"
+        );
+        assert!(!line.contains('\n'), "exactly one line: {line}");
+        for needle in [
+            "someone-else.agents.facts",
+            "JACK_SAGE_DOMAIN",
+            "administrator",
+            "until you restart",
+        ] {
+            assert!(line.contains(needle), "must name `{needle}`: {line}");
+        }
+        // An ordinary rejection is not this refusal and must add no line.
+        let other = SageError::Rejected {
+            tool: "sage_remember".into(),
+            detail: "HTTP 500: boom".into(),
+        };
+        assert_eq!(domain_refusal_line(&other), None);
+    }
+
+    /// #909: two consecutive refusals in one process emit exactly ONE warning — never one per
+    /// write, never one per turn. Driven through the emitter seam with a counter, so the guard is
+    /// what is asserted rather than whatever the process happened to print.
+    #[test]
+    fn two_domain_refusals_emit_exactly_one_warning() {
+        let count = std::cell::Cell::new(0usize);
+        let refusal = SageError::DomainClaimRestricted {
+            tool: "sage_remember".into(),
+            domain: "someone-else.agents.observations".into(),
+            detail: "HTTP 403: refused".into(),
+        };
+        for _ in 0..2 {
+            warn_domain_refusal_once_with(&refusal, |_| count.set(count.get() + 1));
+        }
+        assert_eq!(count.get(), 1, "the second refusal must stay silent");
+    }
 
     /// #697: only an explicit `off` switches the memory tier off.
     ///

@@ -989,6 +989,8 @@ fn install_panic_restore_hook() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // #829: first, so a panic during the restore below is still recorded as the panic it was.
+        jack_core::exit_reason::record(jack_core::exit_reason::Cause::Panic);
         restore_line_settings();
         // #791: fd 2 goes back before the panic text is printed, so the message lands on the real
         // stderr — where a panicking process's output belongs — and not in a pipe whose drain is
@@ -1418,6 +1420,27 @@ pub async fn run_interactive(
     // the leaf survives. The `jack_core::scratch` module docs state that plainly and name the
     // sweep that must cover it.
     let _scratch = jack_core::scratch::SessionScratchGuard::from_process();
+
+    // #829: bind this session's exit record, then report how the LAST one ended — here, after
+    // `cwd`/`plan` are settled and before the screen is taken, so the sentence lands on the
+    // ordinary screen the operator is already reading and not inside a takeover. Recording is
+    // bound first so a death between the two lines is still recorded.
+    //
+    // Only a persisting session has a record to write (a transcript-less run leaves nothing to
+    // hang it on), and the report is best-effort throughout: no record, no file, no problem.
+    if plan.persist {
+        let home = crate::config_home();
+        jack_core::exit_reason::set_record(
+            jack_core::exit_reason::record_path(&home, &cwd, &plan.id),
+            plan.id.clone(),
+        );
+        // #829: the cgroup's `oom_kill` baseline. A scope kill runs after `SIGKILL`, so the exit
+        // can only name one by comparing counts — the victim itself is never signalled.
+        jack_core::exit_reason::sample_oom_start();
+        if let Some(last) = jack_core::exit_reason::report_start(&home, &cwd, &plan.id) {
+            eprintln!("warning: {}", last.sentence(&plan.id));
+        }
+    }
 
     // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
     //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
@@ -4239,6 +4262,11 @@ pub async fn run_interactive(
                         }
                         let reply = match coded {
                             "quit" | "exit" => {
+                                // #829: an operator's own ending, recorded before the break so it
+                                // is the cause the teardown reports rather than a bare `unknown`.
+                                jack_core::exit_reason::record(
+                                    jack_core::exit_reason::Cause::ExplicitExit,
+                                );
                                 ui.emit(UiEvent::Notice {
                                     level: jack_tui::NoticeLevel::Info,
                                     message: "exiting".into(),
@@ -5857,7 +5885,21 @@ pub async fn run_interactive(
             InputEvent::StopBackgroundRow { id, kind } => {
                 stop_background_row(&*ui, &tasks, &monitor_relay, &id, &kind).await;
             }
-            InputEvent::Quit => break,
+            // #329/#829: `Quit` is "no more input" from either producer — the live reader's empty
+            // queue (a real EOF, so the terminal is gone) and the headless runner's exhausted
+            // input list (a `-p` turn that ran to completion). Which one it is, is exactly whether
+            // a terminal is attached, and the two are a scope kill and an ordered ending to the
+            // operator reading it later. Nothing overwrites a cause already recorded, so a quit
+            // after a panic or a signal keeps the real one.
+            InputEvent::Quit => {
+                let cause = if std::io::stdin().is_terminal() {
+                    jack_core::exit_reason::Cause::StdinEof
+                } else {
+                    jack_core::exit_reason::Cause::PrintCompletion
+                };
+                jack_core::exit_reason::record(cause);
+                break;
+            }
             // #329: the input stream died. Record the cause and leave; the status is decided
             // after the loop, so a session that could not read its terminal never reports 0.
             InputEvent::Fatal { reason } => {
@@ -6354,7 +6396,6 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted { .. }
         | TurnOutcome::ChildBound(_)
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn is
         // not a finish. The cause travels in `failure_detail`.
@@ -6368,6 +6409,9 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         // #833: the turn is waiting on a CI run. Not a clean end — the evidence has not concluded —
         // but not a defect either, and `failure_detail` says so in as many words.
         | TurnOutcome::Waiting { .. } => StopReason::Error,
+        // #919: a spent verify allowance is its own token: the turn did work and stopped being
+        // able to prove the rest, which is a gap with a name, not a defect (`Error`).
+        TurnOutcome::BudgetExhausted { .. } => StopReason::BudgetExhausted,
     }
 }
 

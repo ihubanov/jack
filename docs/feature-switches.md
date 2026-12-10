@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-216 switches.
+217 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -119,6 +119,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_JUDGE_MODEL` | #153 | unset | The env name for the judge model override: JACK_JUDGE_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_JUDGE_PROVIDER_AUTO` | #562 | off | The env name for the automatic Hunch judge-provider selection (#562 piece B): JACK_JUDGE_PROVIDER_AUTO. | none | experimental |
 | `JACK_JUDGE_URL` | #221 | unset | The env name for the judge endpoint (#221/#224): JACK_JUDGE_URL. | none | run-ending or operator-only (never default) |
+| `JACK_KEEP_SCRATCH` | #900 | unset | The scratch-directory drop guard for this crate's tests (#900). | #900 | run-ending or operator-only (never default) |
 | `JACK_KNOWLEDGE_CUTOFF` | #187 | unset | JACK_KNOWLEDGE_CUTOFF — a direct knowledge-cutoff value for the session (P-13). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE` | #187 | unset | JACK_LANGUAGE — a configured non-default response language (P-14). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE_DRIFT_REDO` | #806 | off | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | experimental |
@@ -179,7 +180,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_RETRY_WAIT_CAP_MS` | #297 | unset | #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal retry sentence against a mock gateway. | none | run-ending or operator-only (never default) |
 | `JACK_ROUTE_ENFORCE` | #794 | off | The operator's switch: JACK_ROUTE_ENFORCE. | none | experimental |
 | `JACK_SAGE_BIN` | #708 | unset | #708 layer 4 — Jack's opt-in self-repair, behind JACK_SELF_HEAL (default OFF). | none | run-ending or operator-only (never default) |
-| `JACK_SAGE_DOMAIN` | #436 | unset | The observed SAGE client↔node recall wire (spec docs/spec/sage/sage-client.md §7; fixture sage-recall-wire.json + .log). | none | run-ending or operator-only (never default) |
+| `JACK_SAGE_DOMAIN` | #103 | unset | The env var the warning names as the first remedy. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_EMBEDDING_PROVIDER` | #436 | unset | The observed SAGE client↔node recall wire (spec docs/spec/sage/sage-client.md §7; fixture sage-recall-wire.json + .log). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_EVIDENCE` | #457 | off | The node evidence arm (#457), default OFF. | none | experimental |
 | `JACK_SAGE_FEDERATION` | #683 | local | The federation knob (#683), default local: local \| auto \| federated. | none | run-ending or operator-only (never default) |
@@ -369,7 +370,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (133)
+### Deliberately never default-on (134)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -425,6 +426,7 @@ the operator supplies the value.
 | `JACK_JUDGE_MODE` | selects how the judge is reached |
 | `JACK_JUDGE_MODEL` | value knob: unset means no override |
 | `JACK_JUDGE_URL` | value knob: unset means no override |
+| `JACK_KEEP_SCRATCH` | a debugging arm: keeping every scratch dir would refill the temp dir |
 | `JACK_KNOWLEDGE_CUTOFF` | a knowledge-cutoff value |
 | `JACK_LANGUAGE` | the response language |
 | `JACK_LESSONS_DIR` | value knob: unset means no override |

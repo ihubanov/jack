@@ -3023,7 +3023,9 @@ impl RunCounters {
         *self.language_stats.lock_ok()
     }
 
-    /// #658: how many tool calls this run discarded because their arguments did not parse. Read by
+    /// #658 (and #417's markup/narrated faults, which are the same operator-visible failure): how
+    /// many tool calls this run discarded because their arguments did not parse, or because the
+    /// reply spelled the call as unparseable markup in the text channel. Read by
     /// the terminal `result` frame (`malformed_tool_calls`), `0` included — a reader must be able to
     /// SEE the zero rather than infer it from an absent key.
     #[must_use]
@@ -6364,12 +6366,19 @@ impl Agent {
             // parsed. The assembler has already stripped every fragment (nothing is stored as
             // text); per spec it is dropped with a visible note and the turn retries once. The
             // malformed assistant turn is NOT pushed — a retry replaces it.
-            if turn.malformed_markup && !markup_retried {
+            // #417: a marker-ONLY reply goes to its own arm below even when the scan also called it
+            // malformed. Now that `parse_tag` knows the DSML namespace, occurrence 1 (`parameter`
+            // outside an `invoke`, then stray closes) is both — and the marker arm is the better
+            // one: it owns the "retry once, then end" shape and its own log line.
+            if turn.malformed_markup && !markup_retried && !turn.marker_only_reply {
                 markup_retried = true;
                 // #600 check (2): a reply was thrown away because its tool-call markup could not be
                 // parsed. If the run now claims done without ever executing a command, this fault is
                 // the reason: the model believes it acted, and nothing ran.
                 previous.parse_fault = true;
+                // #417: counted with the malformed calls — the same operator-visible fault
+                // (`result.malformed_tool_calls`), one per discarded reply.
+                self.malformed_tool_calls.fetch_add(1, Ordering::Relaxed);
                 jack_provider::debug::log("malformed-tool-markup action=retry");
                 if let Some(obs) = observer {
                     obs.notice(
@@ -6396,6 +6405,9 @@ impl Agent {
                 // without being stored. Same shape as `malformed_markup` — the model thinks it
                 // issued a call and nothing executed.
                 previous.parse_fault = true;
+                // #417: the DSML/fullwidth-bar form lands here. Counted on BOTH arms — the fault
+                // happened whether or not the one retry is still available.
+                self.malformed_tool_calls.fetch_add(1, Ordering::Relaxed);
                 let marker_chars: usize = turn
                     .blocks
                     .iter()
@@ -18519,6 +18531,180 @@ mod tests {
         witness(
             "WITNESS #892 axis=A empty=every-round calls<=budget+1 end=budget-exhausted \
              note=shown",
+        );
+    }
+
+    /// **#906, end to end over the real loop**: a reply that ends waiting on the operator, with a
+    /// browser step still pending, spends ZERO correction rounds.
+    ///
+    /// The issue's reported turn, driven through the agent loop rather than asserted at the two
+    /// predicates. The deriver returns the login PROCEDURE's steps — what the run planned, never
+    /// what it did — so the gate has a full list to refuse on. The count asserted is the gate's own
+    /// refusal tally, not the ending's wording: a run that refused once and then ended `Waiting`
+    /// would still carry the "no correction round was spent" sentence, so a narration check would
+    /// pass a turn that had in fact bought a round.
+    ///
+    /// The control arm is the other half, and is why this cannot pass on a gate that simply stopped:
+    /// the same fixture with a plain DONE claim the log does not back must still be refused.
+    #[tokio::test]
+    async fn a_reply_that_ends_waiting_on_the_operator_spends_no_correction_round() {
+        /// The login procedure as a deriver invents it from the request: every step uncited, so
+        /// each one is a "Not verified yet" candidate unless the reply itself carries it.
+        struct ProcedureDeriver;
+
+        impl crate::verify::CriteriaDeriver for ProcedureDeriver {
+            fn derive(
+                &self,
+                _request: &str,
+                _task: &crate::verify::TaskStatement,
+                _calls: &[crate::verify::ToolCall],
+            ) -> Option<Vec<crate::verify::DerivedCriterion>> {
+                Some(vec![
+                    crate::verify::DerivedCriterion::citing(
+                        "the admin credentials are entered into the login form and submitted",
+                        None,
+                    ),
+                    crate::verify::DerivedCriterion::citing(
+                        "logging in succeeds and lands past the login page",
+                        None,
+                    ),
+                    // The one thing the reply DOES claim: it survives the filter and is then graded
+                    // unproved, which is what gives the waiver a refusal to defer in the first place.
+                    crate::verify::DerivedCriterion::citing(
+                        "a re-check is running in the background",
+                        None,
+                    ),
+                ])
+            }
+        }
+
+        /// The pending browser step: a call is made, and the login that follows it is still blocked
+        /// on the operator, so nothing further can be shown.
+        fn pending_browser_step() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "b1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+
+        /// The whole fixture, returning the gate's refusal count beside the run's own record — the
+        /// tally is the assertion, the result is only what a failure message quotes.
+        async fn run_gated(reply: &str) -> (RunResult, u32) {
+            // Several copies: if the turn is WRONGLY refused it consumes extra rounds, and a
+            // script that ran dry would then mask the count under a provider error.
+            let mut stub = StubProvider::new(Quirks::VANILLA);
+            for _ in 0..4 {
+                stub = stub
+                    .with_script(pending_browser_step())
+                    .with_script(end_turn_script(reply));
+            }
+            let provider = SharedStub::new(stub);
+            let agent = Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    verify: crate::verify::VerificationSettings {
+                        // `done_check` arms the derivation and `gate` makes a refusal a steer; the
+                        // switch under test is `waiting_end`, the interactive waiver of that steer.
+                        gate: true,
+                        done_check: true,
+                        waiting_end: true,
+                        ..crate::verify::VerificationSettings::default()
+                    },
+                    // The refusal budget is the bound here, so a turn cap would mask it.
+                    max_turns: None,
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning("line 1")),
+            )
+            .with_criteria_deriver(Some(
+                Arc::new(ProcedureDeriver) as Arc<dyn crate::verify::CriteriaDeriver>
+            ));
+
+            let result = agent
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Log into the admin console and get the plugin list.".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await
+                .expect("the bounded run completes");
+            let refusals = agent.stop_gate_tally().refusals();
+            (result, refusals)
+        }
+
+        // --- the reported turn: the reply hands the next move to the operator.
+        let (waiting, waiting_refusals) = run_gated(
+            "The re-check is running in the background. The login form is sitting behind the lock \
+             screen, so: please press Unlock in the console and the held tab will land on the \
+             plugin list.",
+        )
+        .await;
+
+        assert_eq!(
+            waiting_refusals, 0,
+            "no correction round was bought — the login is blocked on the operator, so a steer \
+             would only re-run it (outcome {:?})",
+            waiting.outcome
+        );
+        assert_eq!(
+            waiting.turns, 2,
+            "the browser round, the reply, and then nothing further (outcome {:?})",
+            waiting.outcome
+        );
+        assert!(
+            matches!(waiting.outcome, TurnOutcome::Waiting { .. }),
+            "the turn ends WAITING on the operator, got {:?}",
+            waiting.outcome
+        );
+        assert!(
+            !waiting.verified,
+            "a waiting turn is reported unverified, never falsely verified"
+        );
+        // The login steps are dropped rather than graded, so the defect's own sentence is nowhere
+        // in what the gate says is unproved.
+        let said = waiting
+            .messages
+            .iter()
+            .filter(|message| message.is_meta)
+            .filter_map(|message| message.content.first())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !said.contains("credentials are entered"),
+            "a planned step the reply never names must not be reported as unproved: {said:?}"
+        );
+
+        // --- the control: a plain DONE claim the log does not back is STILL refused.
+        let (done, done_refusals) = run_gated(
+            "All three login steps are done: the credentials are entered into the login form and \
+             the run lands past the login page.",
+        )
+        .await;
+        assert!(
+            done_refusals > 0,
+            "a false DONE must still be refused, or the fix is 'stop checking' (outcome {:?})",
+            done.outcome
+        );
+
+        witness(
+            "WITNESS #906 axis=waiting-end refusal=0 turns=2 end=waiting control-refusals>0 \
+             note=planned-step-dropped",
         );
     }
 

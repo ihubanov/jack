@@ -104,12 +104,9 @@ pub(crate) fn refusal_for(path: &Path, workspace_root: &Path) -> Option<String> 
 mod tests {
     use super::*;
 
-    fn root_with(script: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "jack-generated-{}-{}",
-            std::process::id(),
-            script.replace(['/', '.'], "_")
-        ));
+    fn root_with(script: &str) -> crate::scratch::ScratchDir {
+        let leaf = format!("jack-generated-{}", script.replace(['/', '.'], "_"));
+        let root = crate::scratch::ScratchDir::scratch(&leaf);
         std::fs::create_dir_all(root.join("ops")).unwrap();
         std::fs::write(root.join(script), "#!/bin/sh\n").unwrap();
         root
@@ -155,7 +152,7 @@ mod tests {
     #[test]
     fn the_guard_is_inert_in_a_tree_with_no_regenerator() {
         // A Jack *user's* repository: no ops/ scripts, so the rule does not apply.
-        let root = std::env::temp_dir().join(format!("jack-generated-bare-{}", std::process::id()));
+        let root = crate::scratch::ScratchDir::scratch("jack-generated-bare");
         std::fs::create_dir_all(root.join("crates/jack-cli/src/generated")).unwrap();
         assert_eq!(
             refusal_for(

@@ -488,6 +488,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_KEEP_SCRATCH",
+          "path": "crates/jack-tools/src/scratch.rs"
+        },
+        {
           "name": "JACK_KNOWLEDGE_CUTOFF",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
@@ -754,6 +758,10 @@
         {
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/src/self_heal.rs"
+        },
+        {
+          "name": "JACK_SAGE_DOMAIN",
+          "path": "crates/jack-cli/src/sage.rs"
         },
         {
           "name": "JACK_SAGE_DOMAIN",
