@@ -1358,7 +1358,12 @@ fn recorded_process_matches(pid: u64, starttime: Option<u64>, comm: Option<&str>
 fn proc_pgid(pid: u64) -> Option<u64> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // After the LAST `)`: token 0 = state (field 3), so field 5 is token index 2.
-    raw.rsplit_once(')')?.1.split_whitespace().nth(2)?.parse().ok()
+    raw.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
 }
 
 /// Does `pid` lead its OWN process group?
@@ -7999,7 +8004,8 @@ fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u6
         Some((pid, starttime, comm))
     });
     // The spawn-time fallback carries no name: the caller only had the pid and its start time.
-    let Some((pid, starttime, comm)) = from_sentinel.or_else(|| fallback.map(|(p, st)| (p, st, None)))
+    let Some((pid, starttime, comm)) =
+        from_sentinel.or_else(|| fallback.map(|(p, st)| (p, st, None)))
     else {
         return;
     };
