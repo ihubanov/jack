@@ -1041,32 +1041,6 @@ mod tests {
     /// pins the arm that `node <entry>` — not `npx -y <spec>` — is what launches it.
     #[tokio::test]
     async fn a_cached_copy_launches_without_touching_npm() {
-        let node = [
-            "/usr/bin/node",
-            "/usr/local/bin/node",
-            "/opt/homebrew/bin/node",
-        ]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).is_file());
-        let Some(node) = node else {
-            eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
-            return;
-        };
-        // The launch only starts if this Node clears the same floor the real one does, and the
-        // fleet's build host is behind it (`ensure_node_floor` runs before the cache is consulted).
-        // Skipping keeps the scan assertions above meaningful without redding on an old Node.
-        let Ok(report) = std::process::Command::new(&node).arg("--version").output() else {
-            eprintln!("SKIP (#842): `{node} --version` did not run");
-            return;
-        };
-        let raw = String::from_utf8_lossy(&report.stdout);
-        let mut parts = raw.trim().trim_start_matches('v').split('.');
-        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        if (major, minor) < NODE_FLOOR {
-            eprintln!("SKIP (#842): node {major}.{minor} is below the {NODE_FLOOR:?} floor");
-            return;
-        }
         let scratch = std::env::temp_dir().join(format!(
             "jack-842-cache-{}-{}",
             std::process::id(),
@@ -1107,6 +1081,37 @@ mod tests {
             "{:?}",
             entry.1
         );
+
+        // The live half needs a real `node`, and one that clears the same floor the launch does:
+        // `ensure_node_floor` runs before the cache is consulted, so an old Node would refuse
+        // before ever reaching the cached arm. Placed AFTER the scan assertions above so those
+        // still prove the selection on a runner whose Node is too old.
+        let node = [
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file());
+        let Some(node) = node else {
+            eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
+            return;
+        };
+        let Ok(report) = std::process::Command::new(&node).arg("--version").output() else {
+            eprintln!("SKIP (#842): `{node} --version` did not run");
+            return;
+        };
+        let raw = String::from_utf8_lossy(&report.stdout);
+        let mut parts = raw.trim().trim_start_matches('v').split('.');
+        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if (major, minor) < NODE_FLOOR {
+            eprintln!(
+                "SKIP (#842): node {major}.{minor} is below the {NODE_FLOOR:?} floor, so only the \
+                 scan assertions above ran"
+            );
+            return;
+        }
 
         // `PATH` = a directory holding only `node`. `HOME` = the scratch home, so the scan reads
         // the fake cache rather than whatever the runner really has.
