@@ -3731,8 +3731,6 @@ impl Agent {
             effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
             refusal_ledger: crate::hooks::RefusalLedger::default(),
-            refusal_ledger: crate::hooks::RefusalLedger::default(),
-            refusal_ledger: crate::hooks::RefusalLedger::default(),
             dispatch_judge: None,
             route_state: crate::route::RouteState::default(),
             route_judge: None,
