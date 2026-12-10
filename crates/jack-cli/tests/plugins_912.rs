@@ -63,7 +63,11 @@ fn plugin_root(dir: &Path, name: &str) {
     )
     .expect("manifest");
     fs::create_dir_all(dir.join("skills").join("probe")).expect("skill dir");
-    fs::write(dir.join("skills").join("probe").join("SKILL.md"), "# probe\n").expect("skill");
+    fs::write(
+        dir.join("skills").join("probe").join("SKILL.md"),
+        "# probe\n",
+    )
+    .expect("skill");
 }
 
 /// Run `jack` with a scratch config home; `cwd` is the scratch root, never the checkout.
@@ -156,10 +160,10 @@ fn a_project_plugin_also_passed_relative_loads_once() {
     let control = dumped_plugin_skills(&home.path, &[project.as_path()]);
     assert_eq!(control, vec!["dup:probe".to_string()], "the control");
 
-    let repeated = dumped_plugin_skills(&home.path, &[
-        project.as_path(),
-        Path::new("./.jack/plugin"),
-    ]);
+    let repeated = dumped_plugin_skills(
+        &home.path,
+        &[project.as_path(), Path::new("./.jack/plugin")],
+    );
     assert_eq!(
         repeated, control,
         "the same directory by an absolute and a relative spelling must load once: {repeated:?}"
@@ -172,7 +176,11 @@ fn a_project_plugin_also_passed_relative_loads_once() {
 #[test]
 fn first_seen_order_is_preserved_when_a_middle_root_repeats() {
     let home = Scratch::new("order");
-    let (a, b, c) = (home.path.join("a"), home.path.join("b"), home.path.join("c"));
+    let (a, b, c) = (
+        home.path.join("a"),
+        home.path.join("b"),
+        home.path.join("c"),
+    );
     plugin_root(&a, "ap");
     plugin_root(&b, "bp");
     plugin_root(&c, "cp");
