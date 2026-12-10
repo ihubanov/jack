@@ -6526,7 +6526,10 @@ mod tests {
             (AXIS_B_CHECK, 0.85),
             (AXIS_C_CHECK, 0.5),
         ]);
-        assert_eq!(evaluate(&judge, &json!({}), true, false), Evaluation::Passed);
+        assert_eq!(
+            evaluate(&judge, &json!({}), true, false),
+            Evaluation::Passed
+        );
     }
 
     // --- #649 (A.2): the four-rung code fallback chain -----------------------------------------
@@ -6664,7 +6667,8 @@ mod tests {
             ("unreachable", FakeJudge::unreachable()),
             ("empty map", FakeJudge::answering(&[])),
         ] {
-            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false) else {
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false)
+            else {
                 panic!("{label}: an unusable judge must not pass the turn");
             };
             let reason = unavailable.reason();
@@ -6683,7 +6687,8 @@ mod tests {
     fn a_missing_or_invalid_probability_is_unavailable() {
         // A partial answer cannot be read as "the unasked axis is fine".
         let partial = FakeJudge::answering(&[(AXIS_A_CHECK, 0.95), (AXIS_B_CHECK, 0.95)]);
-        let Evaluation::Unavailable(unavailable) = evaluate(&partial, &json!({}), true, false) else {
+        let Evaluation::Unavailable(unavailable) = evaluate(&partial, &json!({}), true, false)
+        else {
             panic!("a partial answer is not a pass");
         };
         assert!(
@@ -6699,7 +6704,8 @@ mod tests {
                 (AXIS_B_CHECK, 0.95),
                 (AXIS_C_CHECK, 0.95),
             ]);
-            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false) else {
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false)
+            else {
                 panic!("{bad} must not be read as a usable vote");
             };
             assert!(
@@ -6753,7 +6759,10 @@ mod tests {
         assert_eq!(verdict.axis, AXIS_DECLARED_UNMET);
         assert!(verdict.reason.contains("(D)"));
         // Disarmed — interactive, or no budget left — the same answer passes, as before #132.
-        assert_eq!(evaluate(&judge, &json!({}), true, false), Evaluation::Passed);
+        assert_eq!(
+            evaluate(&judge, &json!({}), true, false),
+            Evaluation::Passed
+        );
     }
 
     #[test]
