@@ -29,6 +29,7 @@
 //! not open, a child that exits, a server that never answers. None of them becomes an empty result
 //! list, which is §6.1's rule and the operator's explicit instruction.
 
+use std::path::PathBuf;
 use std::process::Child;
 #[cfg(feature = "webfetch")]
 use std::process::{Command, Stdio};
@@ -224,6 +225,15 @@ pub fn start_timeout_error(endpoint: &str, waited: Duration) -> String {
     )
 }
 
+/// The directory name for the bundled server's own temp dir, under Jack's config home.
+///
+/// `squire` follows the shape the tree already uses for Jack's own state under the config home
+/// (`<config home>/debug`, `<config home>/sage`, `<config home>/browser-profile`), so the dir reads
+/// as one more piece of Jack's state rather than a stray temp tree. See [`squire_tmpdir`] for why it
+/// must be here and not in the per-session scratch dir.
+#[cfg(any(feature = "webfetch", test))]
+const SQUIRE_TMPDIR_DIR: &str = "squire";
+
 /// The lowest Node major Squire runs on (#907).
 ///
 /// Node 20 refuses the release outright — `ERR_REQUIRE_ESM: require() of ES Module .../uuid/
@@ -339,6 +349,93 @@ pub fn choose_port(taken: &[u16]) -> Option<u16> {
     PORT_RANGE.clone().find(|port| !taken.contains(port))
 }
 
+/// The temp directory the bundled server gets, as `<config home>/squire`.
+///
+/// **Why the server needs a TMPDIR it owns, and why it must not be the session's.** A session runs
+/// with the per-session scratch dir as `TMPDIR` (#604, `jack_core::scratch`), and the shared server
+/// is *long-lived*: when the session that launched it ends, `gc::sweep_stale_scratch` deletes that
+/// scratch dir. Playwright then calls `mkdtemp("<TMPDIR>/playwright-artifacts-XXXXXX")`, and
+/// `mkdtemp` **does not create parents**, so every later search through the still-running server
+/// dies on a missing directory. So the server is given a directory under Jack's own home instead:
+/// nothing sweeps it, and it outlives every session that might reach the server.
+///
+/// Resolved through [`jack_config::resolve_config_home`] — the ONE config-home resolver — and never
+/// a second copy of the chain, exactly like [`crate::websearch`]'s `browser_profile_dir`, so the
+/// path sits where the rest of Jack's own state sits (`~/.jack/squire`) rather than somewhere
+/// nobody looks. `None` when nothing resolves, so the caller names the failure instead of a guessed
+/// relative path.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn squire_tmpdir(config_dir: Option<String>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let config_dir = config_dir
+        .map(|dir| dir.trim().to_owned())
+        .filter(|dir| !dir.is_empty());
+    // `resolve_config_home` ignores `home` when the dir is set, so a fully configured launch does
+    // not have to have `$HOME` at all (the rule `browser_profile_dir` and `config_tool` follow).
+    let home = match (config_dir.is_some(), home) {
+        (true, home) => home.unwrap_or_default(),
+        (false, Some(home)) => home,
+        (false, None) => return None,
+    };
+    Some(jack_config::resolve_config_home(config_dir.as_deref(), &home).join(SQUIRE_TMPDIR_DIR))
+}
+
+/// [`squire_tmpdir`] read from the process environment, through `jack_config` so the keys are the
+/// same ones every other consumer reads.
+#[cfg(feature = "webfetch")]
+fn squire_tmpdir_from_env() -> Option<PathBuf> {
+    squire_tmpdir(
+        jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// The error when no Jack home resolves, so the server cannot be given a temp dir of its own.
+#[must_use]
+pub fn no_squire_tmpdir_error() -> String {
+    "WebSearch must give its bundled browser server a temp directory of its own, but Jack has no \
+     home to put one in: neither `JACK_CONFIG_DIR` nor `HOME` is set. Set one of them (or \
+     `JACK_SQUIRE_ENDPOINT` to a Squire already running somewhere you control)."
+        .to_string()
+}
+
+/// The error when the server's temp dir exists on paper but cannot be created.
+///
+/// Named, like every other failure here: a missing directory reads far downstream as a Playwright
+/// `mkdtemp` failure on each later search, so the reason has to be said at the launch instead.
+#[must_use]
+pub fn squire_tmpdir_error(dir: &std::path::Path, reason: &str) -> String {
+    format!(
+        "WebSearch could not create the temp directory its bundled browser server needs at {} \
+         ({reason}). It is created under Jack's home: check the directory is writable, or set \
+         `JACK_CONFIG_DIR` to a writable location.",
+        dir.display()
+    )
+}
+
+/// Create the server's temp dir, failing loudly if it cannot be made.
+///
+/// `create_dir_all`, because the parent is Jack's home which need not exist yet on a fresh machine.
+#[cfg(feature = "webfetch")]
+fn ensure_squire_tmpdir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| squire_tmpdir_error(dir, &e.to_string()))
+}
+
+/// Point the child's `TMPDIR`/`TMP` at the server's own temp dir, before `spawn`.
+///
+/// Both are set: `TMPDIR` is what `std` and most Unix software reads and `TMP` is what shell scripts
+/// and a good deal of native tooling reads. The pair is [`crate::bash::SCRATCH_TMPDIR_VARS`] — the
+/// same list every other spawn site in this crate uses — so no site can set a different pair.
+///
+/// Takes the dir as a value rather than reading the environment, so it is total and testable without
+/// a real launch.
+#[cfg(feature = "webfetch")]
+fn apply_squire_tmpdir(command: &mut Command, dir: &std::path::Path) {
+    for var in crate::bash::SCRATCH_TMPDIR_VARS {
+        command.env(var, dir);
+    }
+}
+
 /// Start a bundled Squire and wait until it answers MCP.
 ///
 /// `version` is the release `jack-cli` resolved (`None` means `@latest`). The wait is a real
@@ -410,8 +507,16 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     let display = Some(crate::browser_display::PrivateDisplay::start()?);
     #[cfg(not(target_os = "linux"))]
     let display: Option<crate::browser_display::PrivateDisplay> = None;
+    // The server's own temp dir, created before the spawn. Inherited `TMPDIR` is the session's
+    // scratch dir, which the stale-scratch sweep deletes when that session ends — and Playwright's
+    // `mkdtemp` does not create parents — so the surviving server would fail every later search.
+    // See [`squire_tmpdir`]. Created, not merely resolved: failing here is loud and named now,
+    // instead of a Playwright `mkdtemp` error per search long after the launching session is gone.
+    let tmpdir = squire_tmpdir_from_env().ok_or_else(no_squire_tmpdir_error)?;
+    ensure_squire_tmpdir(&tmpdir)?;
     let mut command = Command::new("npx");
     command.args(args_for(version, port));
+    apply_squire_tmpdir(&mut command, &tmpdir);
     if let Some(path) = &path {
         command.env("PATH", path);
     }
@@ -719,5 +824,126 @@ mod tests {
             source.contains("display: Option<crate::browser_display::PrivateDisplay>"),
             "the display must live in BundledSquire so it outlives start()"
         );
+    }
+
+    // THE wiring test for the #907 temp-dir bug. The session's scratch dir is the inherited
+    // `TMPDIR`; the stale-scratch sweep deletes it the moment the launching session ends, and
+    // Playwright's `mkdtemp` does not create parents, so every later search through the surviving
+    // shared server died. The resolver must therefore land OUTSIDE the scratch tree, under Jack's
+    // own home, whatever `TMPDIR` says at launch.
+    #[test]
+    fn the_servers_tmpdir_is_outside_the_per_session_scratch_tree() {
+        // Two realistic enforced scratch paths (#604): a per-uid, per-session leaf under the system
+        // temp root, and — the harder case — one nested under the operator's own home, which is
+        // where the resolved `.jack` home also lives. Neither may capture the server's dir.
+        let home = PathBuf::from("/home/u");
+        let scratch_paths = [
+            PathBuf::from("/run/user/1000/jack-scratch/1000/s/a1b2c3d4"),
+            home.join("jack-scratch/1000/s/a1b2c3d4"),
+        ];
+        // The resolver takes no TMPDIR at all — that is the point: the inherited value cannot win.
+        let resolved = squire_tmpdir(None, Some(home.clone())).expect("a home always resolves");
+        assert_eq!(
+            resolved,
+            home.join(".jack").join(SQUIRE_TMPDIR_DIR),
+            "the server's temp dir is Jack's own state, not a scratch leaf"
+        );
+        for scratch in &scratch_paths {
+            assert!(
+                !resolved.starts_with(scratch),
+                "the server's temp dir must not sit in the scratch tree the sweep deletes \
+                 ({scratch:?}): {}",
+                resolved.display()
+            );
+        }
+        // The rendered pairs both point at that one directory: `TMPDIR` alone would leave the
+        // documented hole for tooling that reads `TMP`.
+        let mut command = Command::new("npx");
+        apply_squire_tmpdir(&mut command, &resolved);
+        let pairs: Vec<(String, PathBuf)> = command
+            .get_envs()
+            .filter(|(k, _)| crate::bash::SCRATCH_TMPDIR_VARS.contains(&k.to_str().unwrap_or("")))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    PathBuf::from(v.expect("the env var must carry a value")),
+                )
+            })
+            .collect();
+        assert_eq!(pairs.len(), 2, "both vars are set, not just one: {pairs:?}");
+        for (var, value) in &pairs {
+            assert_eq!(
+                value, &resolved,
+                "`{var}` must point at the server's own temp dir"
+            );
+            for scratch in &scratch_paths {
+                assert!(
+                    !value.starts_with(scratch),
+                    "`{var}` must be outside the scratch tree ({scratch:?}): {}",
+                    value.display()
+                );
+            }
+        }
+        assert_eq!(
+            command.get_envs().count(),
+            2,
+            "no other env is set by this helper: {pairs:?}"
+        );
+    }
+
+    // The launch wiring itself: `start()` must both create the dir and hand it to the child. Pinned
+    // on the source, like the private-display test, because observing it needs a real npx install.
+    #[test]
+    fn the_launcher_gives_the_server_a_tmpdir_it_owns() {
+        let source = include_str!("bundled_squire.rs");
+        assert!(
+            source.contains(
+                "let tmpdir = squire_tmpdir_from_env().ok_or_else(no_squire_tmpdir_error)?;"
+            ),
+            "the launcher must resolve the server's temp dir, and fail named without one"
+        );
+        assert!(
+            source.contains("ensure_squire_tmpdir(&tmpdir)?;"),
+            "the dir must be created before the spawn — mkdtemp does not create parents"
+        );
+        assert!(
+            source.contains("apply_squire_tmpdir(&mut command, &tmpdir);"),
+            "the created dir must be handed to the child, or it fixes nothing"
+        );
+        assert!(
+            source.contains("for var in crate::bash::SCRATCH_TMPDIR_VARS"),
+            "the shared pair constant is reused so no site sets a different one"
+        );
+    }
+
+    // The dir must actually exist after the ensure, parents included — the whole point, since
+    // `mkdtemp` will not make them.
+    #[test]
+    fn the_servers_tmpdir_is_created_with_its_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "jack-squire-tmpdir-{}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::thread::current().id()
+        ));
+        // A nested leaf, so `create_dir_all` is exercised rather than a bare mkdir.
+        let dir = base.join("jack-home").join(SQUIRE_TMPDIR_DIR);
+        ensure_squire_tmpdir(&dir).expect("the temp dir is creatable");
+        assert!(
+            dir.is_dir(),
+            "the dir exists after the ensure: {}",
+            dir.display()
+        );
+        assert!(
+            base.join("jack-home").is_dir(),
+            "the parent is created too, not just the leaf"
+        );
+        // A second call is idempotent: a relaunch over an existing dir is not an error.
+        ensure_squire_tmpdir(&dir).expect("an existing dir is not a failure");
+        std::fs::remove_dir_all(&base).ok();
+        assert!(!base.exists(), "the test cleans up after itself");
     }
 }
