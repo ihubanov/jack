@@ -1399,30 +1399,27 @@ pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
 pub const VERIFICATION_WHEN_TO_USE: &str =
     "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
      file edits, backend/API or infrastructure changes) to independently try to break the result \
-     before you report completion;
+     before you report completion; pass the original task, the files changed, and the approach";
 
 /// The when-to-use text for the `test-writer` type, shown to the lead.
 pub const TEST_WRITER_WHEN_TO_USE: &str =
-    "writes the failing test for a described behaviour first, proves it fails for the right
+    "writes the failing test for a described behaviour first, proves it fails for the right \
      reason, and hands back without fixing";
 
 /// The when-to-use text for the `incident-debug` type, shown to the lead.
 pub const INCIDENT_DEBUG_WHEN_TO_USE: &str =
-    "debugs an incident from the logs one hypothesis at a time, with an evidence line per
+    "debugs an incident from the logs one hypothesis at a time, with an evidence line per \
      claim — read-mostly; reports the cause, not the symptom";
 
 /// The when-to-use text for the `runbook-deploy` type, shown to the lead.
 pub const RUNBOOK_DEPLOY_WHEN_TO_USE: &str =
-    "executes a project runbook step by step, verifying each step against the live system and
+    "executes a project runbook step by step, verifying each step against the live system and \
      stopping to ask before any outward-facing or irreversible one";
 
 /// The when-to-use text for the `magic-docs` type, shown to the lead.
 pub const MAGIC_DOCS_WHEN_TO_USE: &str =
-    "after a change merges, updates the docs that describe it and only those, as a reviewable
+    "after a change merges, updates the docs that describe it and only those, as a reviewable \
      diff";
- pass the original task, the files changed, and the approach";
-
-/// The `verification` sub-agent's own system prompt (P-26), the highest-value row in the register.
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §6 fence, byte-for-byte** (the #230 operator ruling; the fence
 /// carries no stand-in, so it is unrenamed). Its load-bearing contract — it exists to **break** the
 /// work, not confirm it; it may not modify the project; every check carries the command and its
@@ -6985,12 +6982,20 @@ mod tests {
         assert!(SUBAGENT_TYPES.contains(&"statusline-setup"));
         // #850 (#848-B): the four specialist rows exist, resolve to themselves, and carry their
         // own prompt — they are not quietly running as the general-purpose fallback.
-        for name in ["test-writer", "incident-debug", "runbook-deploy", "magic-docs"] {
+        for name in [
+            "test-writer",
+            "incident-debug",
+            "runbook-deploy",
+            "magic-docs",
+        ] {
             assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
             let d = subagent_definition(Some(name));
             assert_eq!(d.agent_type, name);
             assert!(d.system.is_some(), "{name} has no prompt of its own");
-            assert!(!d.when_to_use.trim().is_empty(), "{name} has no when_to_use");
+            assert!(
+                !d.when_to_use.trim().is_empty(),
+                "{name} has no when_to_use"
+            );
         }
         // incident-debug is the read-mostly one: fenced like Explore/Plan/verification.
         assert!(is_read_only_subagent(Some("incident-debug")));
@@ -7057,8 +7062,14 @@ mod tests {
         let candidates = agent_candidates();
         let vectors: Vec<Vec<f32>> = candidates.iter().map(|c| bags(&c.embed_text())).collect();
         for (ask, want) in [
-            ("write a failing test for this behaviour first", "test-writer"),
-            ("debug this incident from the logs, form one hypothesis", "incident-debug"),
+            (
+                "write a failing test for this behaviour first",
+                "test-writer",
+            ),
+            (
+                "debug this incident from the logs, form one hypothesis",
+                "incident-debug",
+            ),
             ("execute the deploy runbook step by step", "runbook-deploy"),
             ("update the docs that describe this change", "magic-docs"),
         ] {
