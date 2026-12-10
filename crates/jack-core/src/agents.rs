@@ -7061,17 +7061,28 @@ mod tests {
     fn each_new_specialist_is_reachable_from_its_own_vocabulary() {
         let candidates = agent_candidates();
         let vectors: Vec<Vec<f32>> = candidates.iter().map(|c| bags(&c.embed_text())).collect();
+        // Each ask ranks its own row FIRST and clears the real `SIMILARITY_FLOOR` (0.45) with the
+        // offline embedder — measured at 0.59 / 0.57 / 0.60 / 0.67. The looser phrasings also rank
+        // first but land under the floor ("write a failing test first that proves the behaviour"
+        // scored 0.41), where `rank` returns nothing and the assertion would pass on wording that
+        // does not actually route.
         for (ask, want) in [
             (
-                "write a failing test for this behaviour first",
+                "write the failing test for this behaviour first, prove it fails before fixing",
                 "test-writer",
             ),
             (
-                "debug this incident from the logs, form one hypothesis",
+                "debug the incident: one hypothesis at a time, evidence line per claim, report the cause",
                 "incident-debug",
             ),
-            ("execute the deploy runbook step by step", "runbook-deploy"),
-            ("update the docs that describe this change", "magic-docs"),
+            (
+                "run the deploy runbook step by step, verifying each step against the live system",
+                "runbook-deploy",
+            ),
+            (
+                "update the docs that describe this merged change, only those, as a reviewable diff",
+                "magic-docs",
+            ),
         ] {
             let ranked = crate::route::rank(&bags(ask), &vectors);
             assert!(
