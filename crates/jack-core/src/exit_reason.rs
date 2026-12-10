@@ -46,14 +46,22 @@ pub enum Cause {
     /// A terminating signal. `sender` is the signaller's pid from `siginfo` when the platform gave
     /// one, `None` otherwise — a `timeout`, a reaper and a human's Ctrl-C are the same signal and
     /// only the sender can tell them apart.
-    Signal { sig: i32, sender: Option<i32> },
+    Signal {
+        /// The terminating signal's number, e.g. `15`.
+        sig: i32,
+        /// The signaller's pid from `siginfo`; `None` when the platform gave none.
+        sender: Option<i32>,
+    },
     /// The parent went away (`SIGHUP` with a parent that is gone, or an orphaned pane).
     ParentDeath,
     /// End of file on a blocking stdin read — a closed terminal, a piped driver finishing.
     StdinEof,
     /// A scope/OOM kill, detected on the NEXT start from the cgroup's `memory.events`, because the
     /// cgroup killer runs after `SIGKILL` and the victim sees no signal at all.
-    ScopeKill { oom: u64 },
+    ScopeKill {
+        /// The `oom_kill` rise counted from the cgroup's `memory.events`.
+        oom: u64,
+    },
     /// The panic hook ran.
     Panic,
     /// An explicit `/exit` (or `/quit`) from the operator.
