@@ -58,9 +58,13 @@ argv for this reason.
       verification · inherit
       statusline-setup · inherit
       session-takeover · inherit
+      test-writer · inherit
+      incident-debug · inherit
+      runbook-deploy · inherit
+      magic-docs · inherit
     [exit=0]
 
-`8 active agents` = 2 plugin + 6 built-in. The plugin's manifest `name` supplies the `<plugin>` prefix
+`10 active agents` = 2 plugin + 8 built-in. The plugin's manifest `name` supplies the `<plugin>` prefix
 of `<plugin>:<agent>`; the agent name comes from each `agents/*.md` frontmatter.
 
 ### I2 — `--dump-skills` (accounting per source)
@@ -132,6 +136,10 @@ This row does **not** show the hook firing. Accounting is not execution (spec §
       verification · inherit
       statusline-setup · inherit
       session-takeover · inherit
+      test-writer · inherit
+      incident-debug · inherit
+      runbook-deploy · inherit
+      magic-docs · inherit
     [exit=0]
 
 Byte-identical to I1. The loader reads a cache copy and a source copy the same way, because the
