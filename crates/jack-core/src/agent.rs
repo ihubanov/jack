@@ -1581,6 +1581,17 @@ impl PromptQueue {
         delivered.clear();
     }
 
+    /// #129: is any prompt marked delivered but still queued?
+    ///
+    /// The REPL needs this to tell a turn that CARRIED the prompt from one that merely touched it.
+    /// A settled turn normally discards the mark (the prompt reached the model inside it), but a
+    /// turn whose reply carried no content produced nothing for the operator to read — the prompt
+    /// went in and no answer came back, so dropping it is the silent loss #129 reports.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        !self.delivered.lock_ok().is_empty()
+    }
+
     /// #332: the turn ended unsafely — cancelled, errored, aborted. Anything marked may not have
     /// reached the model, so forget the marks and leave the prompts queued for their own turn.
     pub fn clear_delivered(&self) {
@@ -30949,6 +30960,138 @@ mod tests {
         assert_eq!(
             queue.take_one().map(|p| p.text),
             Some("stop — change of plan".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_survives_a_turn_that_ends_on_an_empty_reply() {
+        // #129, the data-loss half. The prompt IS folded into the first request (non-vacuous), but
+        // every stream comes back empty and with no stop reason, so the turn ends with nothing to
+        // show. #332's settled arm dropped the prompt anyway and the operator had to type it again.
+        // The REPL now keeps it: an empty verdict clears the marks instead of discarding, so the
+        // prompt keeps its own follow-up turn — which is what the pane's promise says will happen.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        // `stop_reason` on `Event::MessageStop` is not an `Option`, so "the stream ended before a
+        // stop reason" (the exact reported cell) is a stream with NO stop frame at all. The core
+        // retries such a stream once (#725), so it needs two.
+        let empty_turn = Vec::<Event>::new;
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(empty_turn())
+                .with_script(empty_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("an empty reply is a settled turn, not an error");
+
+        // Non-vacuity (i): the injection really happened — the request body carries the prompt.
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("stop — change of plan"),
+            "the prompt must have been folded before the empty turn, else this arm is vacuous"
+        );
+        // Non-vacuity (ii): the turn is genuinely the reported defect, not a normal end.
+        assert_eq!(
+            result.verdict("stub-model"),
+            TurnVerdict::Empty(EmptyTurn::NoContent),
+            "the turn must end on an empty reply for this to be #129's case"
+        );
+        assert!(
+            queue.has_delivered(),
+            "the prompt must be marked delivered — that mark is what the branch keys on"
+        );
+
+        // The REPL's settled arm, as #129 now writes it: the old unconditional discard loses it.
+        queue.clear_delivered();
+        assert_eq!(
+            queue.len(),
+            1,
+            "an empty reply must not consume the prompt — it gets its own turn"
+        );
+        assert_eq!(
+            queue.take_one().map(|p| p.text),
+            Some("stop — change of plan".to_string())
+        );
+
+        // The positive twin: on a turn that DOES answer, the same mark is discarded exactly as
+        // before — the new branch must not turn every settled turn into a re-run.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: "ok".into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(result.verdict("stub-model"), TurnVerdict::Empty(_)),
+            "twin precondition: the turn carries an answer"
+        );
+        queue.discard_delivered();
+        assert!(
+            queue.is_empty(),
+            "an answering turn still consumes the prompt — no duplicate follow-up turn"
         );
     }
 
