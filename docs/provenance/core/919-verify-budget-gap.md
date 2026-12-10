@@ -43,3 +43,15 @@ allowance AND produced no answer at all is still an error by the ordinary empty-
 filed_as_an_error`, `a_spent_verify_budget_reports_evidence_gap`,
 `other_endings_keep_the_verdict_subtype`). Unmeasured: how a real harness reacts to
 `evidence_gap` — no harness was run against this branch.
+
+**The gate test this change breaks, and why the test was the obsolete half.** Dropping the branch
+from batch 12 reddened `a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_
+the_gate` (`crates/jack-cli/tests/gate_attempts_646.rs`) at its "the two arms must block at the same
+point" assertion, measured as `exporting=evidence_gap` vs `control=error`. That assertion read
+`subtype` across the pair to mean "same point", and `subtype` was a fair proxy only while every
+refusal mapped to the one word `error` — which is exactly what this change removes. The pair does
+still block at the same point, and the remaining `num_turns` equality is what keeps measuring it;
+what changed is that `subtype` now carries the same rung information `outcome` already carried
+(#649). The test was therefore updated rather than the contract: `num_turns` equality stays, and the
+subtypes are pinned PER ARM (`evidence_gap` for the spent refusal budget, `error` for the
+unreachable judge), so a future collapse of the two rungs back onto one word reds again.
