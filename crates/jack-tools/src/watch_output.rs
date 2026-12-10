@@ -3060,15 +3060,25 @@ mod tests {
         assert!(message.contains("no watcher registry"));
     }
 
-    /// A background seam whose single job `running` describes, so producer-exit is testable
-    /// without a live child (#869). `None` is the seam that cannot say.
-    struct Jobs(PathBuf, Option<bool>);
+    /// A background seam whose single job's liveness is a flag the test can flip, so
+    /// producer-exit is testable without a live child (#869).
+    ///
+    /// The flag is shared rather than a `ctx` field because the supervisor clones the whole
+    /// context when it arms: replacing `ctx.background` afterwards cannot reach it.
+    struct Jobs(PathBuf, Arc<AtomicBool>, bool);
+    impl Jobs {
+        /// A seam that always reports its job running.
+        fn running(dir: PathBuf) -> Self {
+            Self(dir, Arc::new(AtomicBool::new(true)), true)
+        }
+    }
     impl crate::BackgroundShells for Jobs {
         fn output_dir(&self) -> PathBuf {
             self.0.clone()
         }
         fn is_running(&self, _job_id: &str) -> Option<bool> {
-            self.1
+            // The bool is whether this seam can answer at all; `false` is the honest `None`.
+            self.2.then(|| self.1.load(Ordering::Relaxed))
         }
         fn started(&self, _job: &crate::ShellJob) {}
         fn finished(&self, _completion: crate::ShellCompletion) {}
@@ -3090,7 +3100,7 @@ mod tests {
         let tool =
             WatchOutputTool::new(registry.clone(), slot).with_interval(Duration::from_millis(100));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs(dir.clone(), Some(true))));
+        ctx.background = Some(Arc::new(Jobs::running(dir.clone())));
 
         let armed = tool
             .call(
@@ -3434,8 +3444,9 @@ mod tests {
         let tool = WatchOutputTool::new(registry.clone(), slot)
             .with_interval(Duration::from_millis(50))
             .with_stall(Duration::from_secs(600));
+        let running = Arc::new(AtomicBool::new(true));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs(dir.clone(), Some(true))));
+        ctx.background = Some(Arc::new(Jobs(dir.clone(), running.clone(), true)));
         let armed = tool
             .call(
                 json!({"action": "arm", "target": "shell-9", "goal": "the build finishes"}),
@@ -3445,7 +3456,7 @@ mod tests {
         assert!(matches!(armed, Outcome::Ok { .. }), "arms: {armed:?}");
 
         // The job ends with no conclusion marker in the log at all.
-        ctx.background = Some(Arc::new(Jobs(dir.clone(), Some(false))));
+        running.store(false, Ordering::Relaxed);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("the exit wakes"),
