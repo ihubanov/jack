@@ -33,9 +33,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod common;
 
 /// The uncached remainder, as `message_delta` states it.
 const REMAINDER: u64 = 24_290;
@@ -126,35 +127,23 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A per-test scratch config home, removed on drop (and so on the panic path) — a failing or killed
-/// test leaves no directory behind (#644).
-struct ScratchHome {
-    path: PathBuf,
-}
-
-impl Drop for ScratchHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn scratch_home(label: &str) -> ScratchHome {
+/// test leaves no directory behind (#644) — by `common::ScratchDir`.
+fn scratch_home(label: &str) -> common::ScratchDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = std::env::temp_dir().join(format!(
+    let home = common::ScratchDir::new(std::env::temp_dir().join(format!(
         "jack-680cache-{}-{label}-{seq}",
         std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).expect("scratch home");
+    )));
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
-        .env("JACK_CONFIG_DIR", &home)
-        .env("HOME", &home)
-        .current_dir(&home)
+        .env("JACK_CONFIG_DIR", home.path())
+        .env("HOME", home.path())
+        .current_dir(home.path())
         .status()
         .expect("run the trust step");
     assert!(status.success(), "recording trust must succeed");
-    ScratchHome { path: home }
+    home
 }
 
 /// One headless run against the cached gateway. Returns the run output plus the ledger lines.
@@ -178,8 +167,8 @@ fn run_once(label: &str, session: &str) -> (std::process::Output, Vec<String>) {
             "stub-680",
         ])
         .env("JACK_BASE_URL", &base_url)
-        .env("JACK_CONFIG_DIR", &home.path)
-        .env("HOME", &home.path)
+        .env("JACK_CONFIG_DIR", home.path())
+        .env("HOME", home.path())
         // The scripted provider has no judge, so the shipped gate default would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
         // The ledger is default-ON; an operator's own `JACK_TOKEN_LEDGER=0` would turn off the very
@@ -187,7 +176,7 @@ fn run_once(label: &str, session: &str) -> (std::process::Output, Vec<String>) {
         .env_remove("JACK_TOKEN_LEDGER")
         .env_remove("JACK_SAGE_URL")
         .env_remove("JACK_EMBED_URL")
-        .current_dir(&home.path)
+        .current_dir(home.path())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -207,7 +196,7 @@ fn run_once(label: &str, session: &str) -> (std::process::Output, Vec<String>) {
     }
     let out = child.wait_with_output().expect("collect the run output");
 
-    let ledger = home.path.join("ledger").join(format!("{session}.jsonl"));
+    let ledger = home.path().join("ledger").join(format!("{session}.jsonl"));
     let text = std::fs::read_to_string(&ledger).unwrap_or_default();
     let lines: Vec<String> = text
         .lines()

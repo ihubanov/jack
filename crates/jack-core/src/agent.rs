@@ -5696,12 +5696,6 @@ impl Agent {
         // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
         // the run instead of spinning; a turn that calls a tool resets it.
         let mut narration_continues: u32 = 0;
-        // #918: how many questions this headless run has already been continued past. A separate
-        // budget from `narration_continues` above because the two shapes are disjoint — that one is
-        // spent by a turn ANNOUNCING work with no call, this one only by a turn that ENDS on a
-        // question — so the two bounded arms cannot add up to a spin. The run's, not the user
-        // turn's: a headless run has no later prompt in which a fresh budget could start.
-        let mut waiting_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -8718,61 +8712,6 @@ impl Agent {
                 // it. It reports the unproven list as the WAITING arm does — the turn is genuinely
                 // not proven — and names the operator rather than a run.
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
-                    // **#918: a headless run must not end on a question.** #906 above is right that
-                    // the operator owns the next move — but in a `-p` run there IS no operator, so
-                    // "wait for the answer" waits forever and the task stops. Measured: a
-                    // Terminal-Bench task with an 8 h budget stopped after 8 min on "Should I
-                    // continue straight through to the file?" and never wrote its answer file;
-                    // the same task ran 18 turns and wrote it with the switch off.
-                    //
-                    // So a waiting reply in a headless run is CONTINUED on the best stated
-                    // assumption instead of ending. Placed ahead of the ending below and after the
-                    // #833 clauses on purpose: `waiting` (a live CI run) and `repeat` (evidence
-                    // already refused) both have a real answer outstanding that another turn cannot
-                    // change, while a question is answered by the model itself. Only
-                    // `waiting_on_user` and a plain question are continued.
-                    //
-                    // Bounded by its own counter so a model that only ever asks still ends, and
-                    // the reply is told plainly that nobody is attached — otherwise it re-asks the
-                    // same question in different words and spends the budget.
-                    // #918 part 2: NOT conditioned on `waiting_end`. The two switches guard
-                    // different things — `waiting_end` governs the interactive waiver, this one the
-                    // headless continuation — so a harness that drops the first must not silence
-                    // the second. Everything else here is unchanged.
-                    if self.config.dispatch.headless
-                        && self.config.verify.waiting_headless
-                        && decision.waiting_on_user
-                        && !decision.waiting
-                        && !decision.repeat
-                        && waiting_continues < crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
-                    {
-                        waiting_continues += 1;
-                        jack_provider::debug::log(&format!(
-                            "waiting-end-headless: round={turns} continues={waiting_continues} \
-                             operator=none action=continue assumption=best-stated-reading \
-                             reason={}",
-                            decision.reason
-                        ));
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "the reply ended by asking the operator, but this run is headless — \
-                                 continuing on the best stated assumption ({waiting_continues}/{})",
-                                crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
-                            ));
-                        }
-                        messages.push(Message {
-                            role: Role::User,
-                            content: vec![ContentBlock::Text {
-                                text: crate::narration::WAITING_HEADLESS_CONTINUE.to_string(),
-                            }],
-                            // Harness feedback, not the user's words: never a cue or a pin (#228).
-                            is_meta: true,
-                        });
-                        // Same reason as the evidence-refusal arm above: a streamed retry can drop
-                        // the very tool call the continuation is asking the model to make.
-                        force_non_stream = true;
-                        continue;
-                    }
                     let unproven = self.verify_ledger.lock_ok().unverified_summary();
                     let (outcome, line) = if decision.waiting && !decision.waiting_on_user {
                         let runs = decision.runs.clone();
@@ -14043,14 +13982,9 @@ impl Agent {
         // next move to the operator — the reported defect, still intact through this exit. One read
         // now serves the pre-check, the surface arm, the criterion filter and the ending, so no two
         // of them can describe a different text than the one that was built.
-        // #918 part 2: the reply is read when EITHER arm is armed. `waiting_end` alone is not
-        // enough — the benchmark harness runs with `JACK_VERIFY_WAITING_END=0`, so a read gated on
-        // that switch alone left `waiting_on_user` permanently false and the headless arm below
-        // dormant in exactly the runs it exists for. The headless half reads it on its own account;
-        // with both switches off nothing is read, as before.
-        let read_reply =
-            settings.waiting_end || (self.config.dispatch.headless && settings.waiting_headless);
-        let reply = read_reply.then(|| self.last_assistant_text(messages));
+        let reply = settings
+            .waiting_end
+            .then(|| self.last_assistant_text(messages));
         // Whether this reply hands the next move to the operator, from the SAME string the filter is
         // handed. Only read when the switch is armed, so an off switch still reads nothing.
         let awaits_operator = || reply.as_deref().is_some_and(crate::verify::is_waiting_turn);
@@ -28799,8 +28733,6 @@ mod tests {
                     ci_waiting: false,
                     // #906: off, likewise the shipped refusal path.
                     waiting_end: false,
-                    // #918: off, likewise — and these rows are not headless anyway.
-                    waiting_headless: false,
                 },
                 ..Default::default()
             },

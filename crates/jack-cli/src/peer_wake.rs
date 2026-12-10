@@ -22,23 +22,6 @@
 //!  * **A switch** (§5), ON by default like a reference runtime, so a session that must never
 //!    can say so.
 //!
-//! #915: a fifth guard, and the complementary half of the question above.
-//!
-//! The four guards above stop one arrival from being answered twice too quickly. None of them
-//! bounds the SUM: each wake is judged alone, so an exchange that never quite repeats and never
-//! quite exceeds one sender's rate can run forever. Note 46052 measured it — two sessions swapped
-//! about 790 peer messages over seven hours inside a single stretch of turn-taking, and neither
-//! ever ended a turn to tell its human anything. Every arrival was individually legitimate.
-//!
-//! [`Budget`] bounds the stretch instead: peer-opened turns are counted from the last operator
-//! input, and when either the count or the wall-clock span passes its cap the next arrival is held
-//! [`Hold::BudgetSpent`] — the session is reporting back, and the turn ends rather than taking one
-//! more body. The held message is still queued and folds into the operator's next turn, so nothing
-//! is dropped; the counter resets the moment the operator speaks. The two caps are sized from the
-//! incident: 790 messages in 7 hours is a wake roughly every 32 seconds, so [`BUDGET_ROUNDS`] is
-//! reached in about six minutes of pure ping-pong and [`BUDGET_SPAN`] catches a slow one well
-//! before the first hour of silence.
-//!
 //! §1's attribution is a property of the turn, not of this decision: a peer-started turn renders
 //! as `<peer:name>`, never as the operator's own turn (see `UiEvent::PeerTurn`). Because the turn
 //! is autonomous it also never counts as operator approval (§4) — a permission raised inside it
@@ -80,20 +63,6 @@ pub(crate) const WAKE_KEYS: &[&str] = &["JACK_PEER_WAKE"];
 
 /// The settings key, checked before the environment.
 pub(crate) const WAKE_SETTING: &str = "peer.wake_on_message";
-
-/// #915: how many peer-opened turns one stretch of turn-taking may run without operator input.
-///
-/// Sized from note 46052 (about 790 messages over seven hours, so a wake about every 32 seconds):
-/// an unbroken exchange reaches twelve in roughly six minutes, which is already far past the point
-/// where a human would want the session back. Twelve also leaves room for a genuine burst — a
-/// three-way handshake of two or three round-trips each is comfortably inside it.
-pub(crate) const BUDGET_ROUNDS: usize = 12;
-
-/// #915: how long one stretch may run, for the slow exchange that never reaches [`BUDGET_ROUNDS`].
-///
-/// Half an hour catches the incident's seven-hour shape long before an hour of silence, and is
-/// longer than any single turn an operator would still call a reply.
-pub(crate) const BUDGET_SPAN: Duration = Duration::from_secs(30 * 60);
 
 /// Whether a peer message may start a turn, from one resolved settings value then the environment.
 ///
@@ -155,38 +124,20 @@ pub(crate) enum Hold {
     Repeat,
     /// This peer has already caused [`SENDER_MAX_WAKES`] wakes inside [`SENDER_WINDOW`].
     RateLimited,
-    /// #915: the stretch of peer-only turn-taking has spent its round or time budget. The session
-    /// owes the operator a report, so the turn ends and the body waits for the operator.
-    BudgetSpent,
 }
 
-/// Both §4 guards and the #915 budget, held together so the decision takes one handle and the
-/// caller cannot pair a repeat memory with the wrong limit.
+/// Both §4 guards, held together so the decision takes one handle and the caller cannot pair a
+/// repeat memory with the wrong limit.
 #[derive(Debug, Default)]
 pub(crate) struct Guards {
     repeat: RepeatGuard,
     wakes: SenderLimit,
-    budget: Budget,
 }
+
 impl Guards {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    /// #915: the peer-opened turns in the current stretch, for the report-back notice.
-    pub(crate) fn budget_rounds(&self) -> usize {
-        self.budget.rounds()
-    }
-
-    /// #915: start a new stretch. Called when the OPERATOR takes a turn: the human speaking is the
-    /// reset, and a peer burst after it begins with a clean budget.
-    pub(crate) fn reset_budget(&mut self) {
-        self.budget.reset();
-        // Both guards, not just the rounds: a stretch's shape includes who had already run out of
-        // wakes. Clearing the rounds alone leaves the loudest peer rate limited and the "fresh
-        // stretch" a no-op for exactly the sender that caused the budget to be spent.
-        self.wakes.reset();
     }
 }
 
@@ -219,17 +170,11 @@ pub(crate) fn decide(
     if state.busy {
         return Decision::Hold(Hold::Busy);
     }
-    // #915: the stretch is over. Judged before the per-sender limit so the marker names the real
-    // reason — the session owes the user a report, not "this peer talks too much".
-    if guards.budget.spent() {
-        return Decision::Hold(Hold::BudgetSpent);
-    }
     // Judged last of the holds: a message held for any other reason should not spend this peer's
     // budget, and `admit` records the wake only when it actually grants one.
     if !guards.wakes.admit(from) {
         return Decision::Hold(Hold::RateLimited);
     }
-    guards.budget.record();
     guards.repeat.remember(from, text);
     Decision::Wake
 }
@@ -238,7 +183,6 @@ pub(crate) fn decide(
 ///
 /// Bounded, oldest-first: a busy pair of lanes must not grow this without limit. A hit REFRESHES
 /// the entry, so a slow ping-pong stays caught rather than expiring and re-waking on a period.
-
 #[derive(Debug, Default)]
 pub(crate) struct RepeatGuard {
     seen: Vec<(String, String, Instant)>,
@@ -271,51 +215,6 @@ impl RepeatGuard {
     }
 }
 
-/// #915: the round-trip budget for ONE stretch of peer-only turn-taking.
-///
-/// Opened by the first peer wake after operator input, closed by [`Budget::reset`] on the next
-/// operator turn. Both caps are live: [`BUDGET_ROUNDS`] bounds a fast ping-pong, [`BUDGET_SPAN`] a
-/// slow one, and either alone is enough to spend the budget. Nothing is stored per peer — the
-/// stretch belongs to the session, not to a sender, which is exactly the sum the per-sender limit
-/// misses.
-#[derive(Debug, Default)]
-pub(crate) struct Budget {
-    /// The instant of the first wake in this stretch, or `None` before one and after a reset.
-    opened: Option<Instant>,
-    /// Peer-opened turns in this stretch.
-    rounds: usize,
-}
-
-impl Budget {
-    /// Whether this stretch has spent its budget — by round count or by wall clock.
-    fn spent(&self) -> bool {
-        match self.opened {
-            None => false,
-            Some(at) => {
-                self.rounds >= BUDGET_ROUNDS || Instant::now().duration_since(at) >= BUDGET_SPAN
-            }
-        }
-    }
-
-    /// Record a granted wake, opening the stretch on the first one.
-    fn record(&mut self) {
-        self.opened.get_or_insert_with(Instant::now);
-        self.rounds += 1;
-    }
-
-    /// Start a new stretch. Called on every operator turn: the human speaking IS the reset.
-    pub(crate) fn reset(&mut self) {
-        self.opened = None;
-        self.rounds = 0;
-    }
-
-    /// The peer-opened turns spent so far — the report's count.
-    #[must_use]
-    pub(crate) fn rounds(&self) -> usize {
-        self.rounds
-    }
-}
-
 /// The per-sender wake limit (§4), keyed by the sender's self-asserted name.
 ///
 /// Only WAKES are recorded, so a held message costs nothing: it folds into the next turn regardless.
@@ -327,12 +226,6 @@ pub(crate) struct SenderLimit {
 }
 
 impl SenderLimit {
-    /// Forget every sender's spent wakes. The operator speaking reopens the room: a peer whose
-    /// limit was reached before the human's turn must be able to wake again after it.
-    fn reset(&mut self) {
-        self.seen.clear();
-    }
-
     /// Whether `from` is still inside its budget — and, if so, records this wake against it.
     fn admit(&mut self, from: &str) -> bool {
         let now = Instant::now();
@@ -436,18 +329,6 @@ pub(crate) fn marker(held: usize) -> String {
         "\u{2709} 1 peer msg".to_string()
     } else {
         format!("\u{2709} {held} peer msgs")
-    }
-}
-
-/// The status-row marker for a hold, which differs by cause.
-///
-/// #915: a budget hold is not "waiting to be let in", it is "the session has reported back and
-/// needs its human", so it says so and carries the count still queued behind it.
-#[must_use]
-pub(crate) fn hold_marker(hold: Hold, held: usize) -> String {
-    match hold {
-        Hold::BudgetSpent => format!("{} \u{2014} reported back; press Enter", marker(held)),
-        _ => marker(held),
     }
 }
 
@@ -638,94 +519,5 @@ mod tests {
     fn marker_reads_as_specified() {
         assert_eq!(marker(1), "\u{2709} 1 peer msg");
         assert_eq!(marker(4), "\u{2709} 4 peer msgs");
-    }
-
-    /// #915, the incident: two lanes exchange forever and nothing ever ends the turn. A run of
-    /// peer-opened turns must stop on its own — here, at the round cap — and every arrival after it
-    /// is held rather than waking. Before #915 this run is unbounded: there is no `Budget`, so the
-    /// count never trips.
-    #[test]
-    fn an_endless_exchange_spends_the_budget_and_is_held() {
-        let mut guard = Guards::new();
-        // Distinct bodies from two alternating senders: neither the repeat guard nor one sender's
-        // rate limit fires, which is exactly the shape note 46052 measured.
-        for i in 0..BUDGET_ROUNDS {
-            let from = if i % 2 == 0 { "lead" } else { "dev" };
-            assert_eq!(
-                decide(true, idle(), &mut guard, from, &format!("m{i}")),
-                Decision::Wake,
-                "round {i} is inside the budget"
-            );
-        }
-        assert_eq!(
-            decide(true, idle(), &mut guard, "lead", "still there?"),
-            Decision::Hold(Hold::BudgetSpent),
-            "the thirteenth arrival ends the stretch instead of extending it"
-        );
-        assert_eq!(guard.budget.rounds(), BUDGET_ROUNDS);
-    }
-
-    /// The operator speaking IS the reset: the next peer arrival after a human turn opens a fresh
-    /// stretch and wakes again.
-    #[test]
-    fn an_operator_turn_resets_the_budget() {
-        let mut guard = Guards::new();
-        for i in 0..BUDGET_ROUNDS {
-            decide(true, idle(), &mut guard, "dev", &format!("m{i}"));
-        }
-        // Through the Guards seam the caller actually uses, not a copied-out `budget`: a stretch is
-        // spent by BOTH guards (this peer also exhausted its per-sender wakes), and an operator turn
-        // has to clear both or the peer stays rate limited after the human has spoken.
-        guard.reset_budget();
-        assert_eq!(guard.budget.rounds(), 0);
-        assert!(!guard.budget.spent());
-        assert_eq!(
-            decide(true, idle(), &mut guard, "dev", "after the human"),
-            Decision::Wake
-        );
-    }
-
-    /// The wall-clock half: a slow exchange that never reaches the round cap still ends. The span
-    /// is caught by moving the stretch's opening back, so the test never sleeps for half an hour.
-    #[test]
-    fn a_slow_exchange_spends_the_span_budget_too() {
-        let mut guard = Guards::new();
-        decide(true, idle(), &mut guard, "dev", "one");
-        guard.budget.opened = Some(Instant::now() - BUDGET_SPAN - Duration::from_secs(1));
-        assert_eq!(
-            decide(true, idle(), &mut guard, "dev", "two"),
-            Decision::Hold(Hold::BudgetSpent)
-        );
-    }
-
-    /// A hold for some other reason must not spend the budget: only a granted wake records a round,
-    /// so a peer messaging through a busy session does not shorten the next real stretch.
-    #[test]
-    fn a_held_arrival_does_not_spend_the_budget() {
-        let mut guard = Guards::new();
-        let busy = State {
-            busy: true,
-            ..idle()
-        };
-        for i in 0..(BUDGET_ROUNDS * 3) {
-            decide(true, busy, &mut guard, "dev", &format!("m{i}"));
-        }
-        assert_eq!(guard.budget.rounds(), 0);
-        assert_eq!(
-            decide(true, idle(), &mut guard, "dev", "first"),
-            Decision::Wake
-        );
-    }
-
-    /// The budget hold names itself in the status row: it must not read as the generic marker,
-    /// which promises a wake "as soon as it is safe" — here the wait is for the operator.
-    #[test]
-    fn the_budget_marker_says_the_session_reported_back() {
-        let spent = hold_marker(Hold::BudgetSpent, 2);
-        assert!(spent.contains("reported back"), "{spent}");
-        assert!(spent.contains("press Enter"), "{spent}");
-        assert!(spent.contains("2 peer msgs"), "{spent}");
-        // Every other cause keeps the plain marker.
-        assert_eq!(hold_marker(Hold::Busy, 2), marker(2));
     }
 }

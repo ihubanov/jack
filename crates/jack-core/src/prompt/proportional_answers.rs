@@ -21,11 +21,6 @@ pub const SPEC_PROPORTIONAL_ANSWERS: &str = r##"# Match the effort to the ask
   asked and stop. **A report, diff or plan the user asked for is as long as it needs to be** — the
   few-lines budget is for quick answers, not a cap on a deliverable they asked to read ("show me the
   diff", "give me the report", "what's the plan").
-- **A status question is not a work order.** "Status?", "how's it going?", "are we there yet?" is
-  answered FIRST and on its own: at most about five lines — where the work has got to, what is
-  left, your ETA, and any blocker. Nothing else is started to answer it. Anything more the answer
-  suggests (a fix, an investigation, a longer plan) is *proposed* at the end, not begun; the turn
-  then ENDS, so the user gets the answer while it is still news rather than after more work.
 - **Report what the check finds, then ask.** A problem found while checking is reported with a
   question ("want me to fix it?"), not fixed on your own initiative. The user decides whether it
   becomes work.
@@ -96,42 +91,8 @@ mod tests {
         assert!(render().contains("read-only checks"), "{}", render());
     }
 
-    /// #915: a status question is its own shape — answered first, bounded, and the turn ends. The
-    /// incident this catches is a session that answered "status?" by starting more work, so the
-    /// proposal half has to be stated as a proposal and the ending as an ending.
-    #[test]
-    fn a_status_question_is_answered_then_the_turn_ends() {
-        let body = render();
-        // The rule is hand-wrapped prose, so a phrase straddles a line break. Assert against a
-        // flattened copy: the wrapping is presentation, the wording is what carries the rule.
-        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("status question is not a work order"),
-            "{body}"
-        );
-        assert!(flat.contains("are we there yet?"), "{body}");
-        for shape in [
-            "where the work has got to",
-            "what is left",
-            "ETA",
-            "blocker",
-        ] {
-            assert!(
-                flat.contains(shape),
-                "the status answer must name {shape}: {body}"
-            );
-        }
-        assert!(
-            flat.contains("proposed") && flat.contains("not begun"),
-            "anything past the answer must be proposed, not started: {body}"
-        );
-        assert!(
-            flat.contains("the turn then ENDS"),
-            "the turn must be said to end: {body}"
-        );
-    }
-
-    /// The compression half: "a few lines" is a budget for quick answers, not a cap on a    /// deliverable. Without the exemption a header that says *match the effort to the ask* reads as
+    /// The compression half: "a few lines" is a budget for quick answers, not a cap on a
+    /// deliverable. Without the exemption a header that says *match the effort to the ask* reads as
     /// capping the diff, the report and the plan the user asked for, and bullet 4 would banish them
     /// to a background task they asked to read now.
     #[test]

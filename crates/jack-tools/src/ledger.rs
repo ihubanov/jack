@@ -422,18 +422,9 @@ pub fn created(created: &CreatedPaths, path: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
-    /// A scratch directory this test owns.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-780-ledger-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+    /// A scratch directory this test owns, removed when the guard drops (#900).
+    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::scratch(&format!("jack-780-ledger-{tag}"))
     }
 
     /// #780: the key is the FILE, not the spelling. A read through a symlinked directory licenses
@@ -460,9 +451,6 @@ mod tests {
             has(&ledger, &link.join("f.md")),
             "the linked spelling must match a real read"
         );
-
-        let _ = std::fs::remove_dir_all(real);
-        let _ = std::fs::remove_dir_all(link_parent);
     }
 
     /// The tightening must not have become "everything matches": an unread file stays unread.
@@ -478,8 +466,6 @@ mod tests {
         record(&ledger, &read_file);
         assert!(has(&ledger, &read_file));
         assert!(!has(&ledger, &other));
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #780 note 44197: a ranged read licenses an edit INSIDE the window and refuses one outside
@@ -521,8 +507,6 @@ mod tests {
             licenses(&ledger, &file, &text, "line 400\n"),
             "a window after a whole read must not narrow it"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two windows accumulate, and an unread file licenses nothing at all.
@@ -543,8 +527,6 @@ mod tests {
             !licenses(&ledger, &file, text, "three"),
             "the unshown middle stays unlicensed"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #780 note 44197: a successful edit MOVES the lines after it, so the recorded ranges must move
@@ -592,8 +574,6 @@ mod tests {
             ),
             "a range overlapping the match keeps its start"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A whole-file entry needs no rebasing and must not be demoted to the edited range by it.
@@ -607,7 +587,6 @@ mod tests {
         record(&ledger, &file);
         rebase(&ledger, &file, 1, 1, 5);
         assert!(licenses(&ledger, &file, "a\na\na\nb\na\na\n", "b\na"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The refusal line's snapshot is sorted and holds exactly what was recorded (#780).
@@ -625,6 +604,5 @@ mod tests {
         let mut sorted = snapshot.clone();
         sorted.sort();
         assert_eq!(snapshot, sorted, "the snapshot must be sorted");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

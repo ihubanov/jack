@@ -488,6 +488,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_KEEP_SCRATCH",
+          "path": "crates/jack-tools/src/scratch.rs"
+        },
+        {
           "name": "JACK_KNOWLEDGE_CUTOFF",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
@@ -1061,10 +1065,6 @@
         },
         {
           "name": "JACK_VERIFY_WAITING_END",
-          "path": "crates/jack-core/src/verify.rs"
-        },
-        {
-          "name": "JACK_VERIFY_WAITING_HEADLESS",
           "path": "crates/jack-core/src/verify.rs"
         },
         {

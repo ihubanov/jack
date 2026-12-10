@@ -3941,26 +3941,10 @@ pub async fn run_interactive(
                         true,
                     )
                 }
-                crate::peer_wake::Decision::Hold(hold) => {
-                    // #915: a spent budget is the end of a stretch, not one more queue-and-wait.
-                    // The turn above has already settled, so this is where it really stops: the
-                    // session reports back in one line and the next peer reply waits for the human.
-                    // The queued bodies are NOT dropped — the operator's next turn folds them.
-                    if hold == crate::peer_wake::Hold::BudgetSpent {
-                        let rounds = peer_guards.lock_ok().budget_rounds();
-                        ui.emit(UiEvent::Notice {
-                            level: jack_tui::NoticeLevel::Info,
-                            message: format!(
-                                "reported back after {rounds} peer turns with no message from you \
-                                 \u{2014} the next peer reply waits for your turn"
-                            ),
-                        })
-                        .await;
-                    }
+                crate::peer_wake::Decision::Hold(_) => {
                     // §3: the operator must SEE that something waits, and is woken the moment it
                     // is safe. `rx.recv()` is exactly that moment — the next keystroke.
-                    ui.set_live_notice(Some(&crate::peer_wake::hold_marker(
-                        hold,
+                    ui.set_live_notice(Some(&crate::peer_wake::marker(
                         crate::peer_wake::pending_count(&peer_inbox),
                     )));
                     match rx.recv().await {
@@ -4109,11 +4093,6 @@ pub async fn run_interactive(
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
                     continue;
-                }
-                // #915: the operator taking a turn closes the peer stretch. Speaking IS the reset —
-                // a burst after it starts clean.
-                if !autonomous && peer_woke.is_none() {
-                    peer_guards.lock_ok().reset_budget();
                 }
                 // #546 (§3, the operator side): a paste or image bounded by the payload budget is
                 // announced **at submit time**, before the turn runs on content the model never

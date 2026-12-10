@@ -637,6 +637,9 @@ pub mod availability;
 // without a model call, exactly as `team` owns the inbox for `SendMessage`.
 mod schedule;
 pub mod schedule_store;
+// #900: the drop guard this crate's tests use for their scratch dirs (also usable from `jack-cli`'s
+// tests), so a passing or panicking test cannot leak an entry into the temp dir.
+pub mod scratch;
 // #544: an oversized tool result is written to disk and the model is handed the path plus a
 // bounded preview, so a cut result can never be read as a complete one.
 mod spill;
@@ -899,12 +902,11 @@ mod tests {
     /// the same re-read loop as a fold, by a different route. Both sets must share one ledger.
     #[tokio::test]
     async fn a_read_licenses_an_edit_through_a_rebuilt_set() {
-        let dir = std::env::temp_dir().join(format!("jack-rebuilt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        let file = dir.join("f.md");
+        let guard = crate::scratch::ScratchDir::scratch("jack-rebuilt");
+        let file = guard.join("f.md");
         std::fs::write(&file, "present\n").expect("write");
         let path = file.display().to_string();
+        let dir = guard.path().to_path_buf();
 
         let first = default_set();
         let second = default_set();
@@ -965,14 +967,17 @@ mod tests {
     /// (`workspace_root` = primary/one task tree, `allowed_roots` = the sibling task tree).
     #[test]
     fn sibling_worktree_in_scope_but_plain_sibling_stays_refused() {
-        let tmp = std::env::temp_dir();
-        let pid = std::process::id();
-        let ws = tmp.join(format!("jack-492-scope-ws-{pid}"));
-        let lane = tmp.join(format!("jack-492-scope-lane-{pid}"));
-        let plain = tmp.join(format!("jack-492-scope-plain-{pid}"));
-        for d in [&ws, &lane, &plain] {
-            let _ = std::fs::remove_dir_all(d);
-        }
+        // Guards, so all three trees go when the test ends — pass or panic (#900).
+        let ws = crate::scratch::ScratchDir::scratch("jack-492-scope-ws");
+        let lane = crate::scratch::ScratchDir::scratch("jack-492-scope-lane");
+        let plain = crate::scratch::ScratchDir::scratch("jack-492-scope-plain");
+        let (ws, lane, plain) = (
+            ws.path().to_path_buf(),
+            lane.path().to_path_buf(),
+            plain.path().to_path_buf(),
+        );
+        // `git worktree add` refuses an existing target, and `ScratchDir` already made it.
+        let _ = std::fs::remove_dir_all(&lane);
         std::fs::create_dir_all(&ws).unwrap();
         let git = |args: &[&str]| {
             std::process::Command::new("git")
@@ -1036,10 +1041,6 @@ mod tests {
             !ctx.permits_read(&f_plain),
             "a plain sibling directory is NOT a checkout and stays refused"
         );
-
-        for d in [&ws, &lane, &plain] {
-            let _ = std::fs::remove_dir_all(d);
-        }
     }
 
     /// The scope gate: a path is readable when it is inside the workspace root OR any
@@ -1047,13 +1048,15 @@ mod tests {
     /// sibling main tree) exercise the real case the flag exists for.
     #[test]
     fn read_scope_is_workspace_plus_add_dir_roots_only() {
-        let tmp = std::env::temp_dir();
-        let ws = tmp.join(format!("jack-scope-ws-{}", std::process::id()));
-        let main = tmp.join(format!("jack-scope-main-{}", std::process::id()));
-        let other = tmp.join(format!("jack-scope-other-{}", std::process::id()));
-        for d in [&ws, &main, &other] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        // Guards, so all three trees go when the test ends — pass or panic (#900).
+        let ws = crate::scratch::ScratchDir::scratch("jack-scope-ws");
+        let main = crate::scratch::ScratchDir::scratch("jack-scope-main");
+        let other = crate::scratch::ScratchDir::scratch("jack-scope-other");
+        let (ws, main, other) = (
+            ws.path().to_path_buf(),
+            main.path().to_path_buf(),
+            other.path().to_path_buf(),
+        );
         let f_in_ws = ws.join("plan.md");
         let f_in_main = main.join("spec.md");
         let f_other = other.join("secret.md");
@@ -1093,9 +1096,5 @@ mod tests {
             !with.permits_read(&f_other),
             "an unrelated tree stays out of scope"
         );
-
-        for d in [&ws, &main, &other] {
-            std::fs::remove_dir_all(d).ok();
-        }
     }
 }
