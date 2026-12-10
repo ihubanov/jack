@@ -3128,6 +3128,39 @@ pub(crate) fn status_report() -> Option<NodeStatus> {
     Some(node_status(sentinel.as_ref(), attached_existing()))
 }
 
+/// Record THIS process as an attacher of Jack's **already-running** node (#920).
+///
+/// [`ensure`] is the only other claim site, and it is not on every attach path: a session that
+/// inherits `JACK_SAGE_URL` (which Jack exports for its children) takes `SageSurface::from_env`'s
+/// explicit-URL branch and joins the node without `ensure` ever running, and a session that
+/// re-attaches through the #733 backoff (`try_reattach`) needs its claim back after the node it was
+/// attached to died. Unclaimed, those sessions used the node invisibly, so the spawner's own exit
+/// found an empty `attachers` list, took itself for the LAST attacher and stopped the node under
+/// every one of them (#920 — the fleet's recall fell to `keyword_only` while ten sessions were
+/// live).
+///
+/// Best-effort by design: a claim that cannot be recorded leaves the node running for the #903
+/// watchdog to reap, which is the pre-#920 behaviour and never a reason to fail the attach itself.
+pub(crate) fn claim_attached() {
+    // Same rule as [`ensure`]: the crate's own unit tests must not spawn a node.
+    if cfg!(test) {
+        return;
+    }
+    let Some(home) = sage_home() else {
+        return;
+    };
+    if std::fs::create_dir_all(&home).is_err() {
+        return;
+    }
+    let lock = home.join("start.lock");
+    let Ok(_held) = acquire_lock(&lock) else {
+        return; // the node is still theirs; the watchdog covers an unrecorded claim
+    };
+    if register_attacher(&home).is_ok() {
+        ATTACHED.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Ensure Jack's SAGE node is up and return its base URL.
 ///
 /// Attach if **Jack's own** node is listening; refuse a foreign node on Jack's address; otherwise
