@@ -2064,7 +2064,12 @@ mod tests {
         let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
         let tool = live_sink_tool(Arc::clone(&sink));
 
-        let armed = tool.call(json!({"command": ENDLESS}), &ctx(&dir)).await;
+        let armed = tool
+            .call(
+                json!({"command": ENDLESS, "description": "endless watch"}),
+                &ctx(&dir),
+            )
+            .await;
         assert!(armed.is_ok(), "the endless watch arms: {armed:?}");
         let group = sink.only_group();
         assert!(
@@ -2093,7 +2098,10 @@ mod tests {
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let armed = tool
-            .call(json!({"command": "sleep 1000 & wait"}), &ctx(&dir))
+            .call(
+                json!({"command": "sleep 1000 & wait", "description": "descendant watch"}),
+                &ctx(&dir),
+            )
             .await;
         assert!(armed.is_ok(), "the watch arms: {armed:?}");
         let group = sink.only_group();
