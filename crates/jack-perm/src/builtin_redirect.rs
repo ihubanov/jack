@@ -268,7 +268,7 @@ fn without_quoted(text: &str) -> String {
 ///
 /// Blanking every quoted span closes the false positives (a commit message, an `echo`) but opened a
 /// false negative the review caught: where the quote is the payload, the quote is the command.
-/// `bash -c 'sleep 600'`, `sh -c "sleep 900"` and `ssh build-host 'sleep 590'` all became
+/// `bash -c 'sleep 600'`, `sh -c "sleep 900"` and `ssh example-host 'sleep 590'` all became
 /// ALLOWED, and each holds the turn exactly as hard as a bare `sleep 600`. So the two shapes that
 /// *hand text to another process to run* — a shell's `-c`, and an `ssh` host's command operand —
 /// contribute their payload back to the matchers. `git commit -m` and `echo` are absent here on
@@ -335,7 +335,12 @@ fn quoted_payloads(raw: &str) -> Vec<String> {
     // host would be read as a flag's argument.
     let mut from = 0;
     while let Some(found) = outside[from..].find("ssh") {
-        from = found + "ssh".len();
+        // `found` is RELATIVE to `outside[from..]`, so the cursor has to be rebuilt from `at`.
+        // Stepping from `found` alone moves backwards as soon as a second `ssh` sits behind the
+        // first (`from` becomes `at - from + 3`), which oscillates between two offsets forever and
+        // pushes a payload on every pass — the #905 spin and its 5 GB.
+        let at = from + found;
+        from = at + "ssh".len();
         if !names_program(&outside, "ssh") {
             continue;
         }
@@ -1224,13 +1229,13 @@ mod tests {
         for cmd in [
             "bash -c 'sleep 600'",
             "sh -c \"sleep 900\"",
-            "ssh build-host 'sleep 590'",
+            "ssh example-host 'sleep 590'",
             // The combined flag form, and a payload that is a whole command.
             "bash -lc 'sleep 700'",
             "bash -c 'sleep 600; glab api pipelines/9/jobs'",
             // ssh with its own options in front: the host operand must not be read as a flag value.
-            "ssh -o BatchMode=yes build-host 'sleep 590'",
-            "ssh -p 2222 build-host 'sleep 600'",
+            "ssh -o BatchMode=yes example-host 'sleep 590'",
+            "ssh -p 2222 example-host 'sleep 600'",
             // A browser render handed to a shell is the same shape.
             "bash -c 'chrome --headless --screenshot a.png file:///a.html'",
             // A shell reached through a path, and the other shells in SHELL_BINARIES: the anchor is
@@ -1266,6 +1271,50 @@ mod tests {
         assert_eq!(refused_rule("bash -c 'sleep 5'"), None);
         // And the marker still wins over a payload, from anywhere in the raw text.
         assert_eq!(refused_rule("bash -c 'sleep 600' # jack:allow-shell"), None);
+    }
+
+    /// #905: `refused_rule` must TERMINATE, on the shapes the issue notes recorded.
+    ///
+    /// On `0.2.2929` a Bash call a hook had denied, whose command piped stdin into `ssh`, wedged
+    /// the whole session: one thread at 100% CPU, no further log line, 5 GB allocated in 40 s, and
+    /// Esc could not stop it. The trigger is the command TEXT, not the denial — the hook deny makes
+    /// `refused_here` false, so `poll_nudge::observe` still asks `refused_rule`, which is where the
+    /// scan runs.
+    ///
+    /// The spin is [`quoted_payloads`]: its `ssh` walk advances `from` to `found + "ssh".len()`,
+    /// but `found` is an offset RELATIVE to `outside[from..]`, so `from` becomes `at - from + 3`
+    /// rather than `at + 3`. With more than one `ssh` it walks backwards and oscillates between two
+    /// offsets forever, pushing a payload on every pass.
+    ///
+    /// Guarded by a thread and `recv_timeout`: the spin is a synchronous `while let`, so a
+    /// `tokio::time::timeout` on the same runtime could never fire.
+    #[test]
+    fn the_ssh_payload_walk_terminates_on_the_905_shapes() {
+        const DENY_REASON: &str = "hook blocked: do not pipe stdout into a build host that mounts \
+             /work";
+        let cases = [
+            // Verbatim from notes 45838/45849.
+            "cat f | ssh host \"cat > /work/x\"",
+            "cd /work/project && git archive HEAD 2>/dev/null | \
+             ssh -o ConnectTimeout=10 example-host 'cat > /work/x.tar'",
+            // The multi-`ssh` form: the second anchor lands close behind the first, which is what
+            // makes the backwards step oscillate.
+            "ssh a 'cat > /work/x' && ssh b 'cat > /work/y'",
+            "ssh -o BatchMode=yes a 'true' | ssh b 'true' | ssh c 'true'",
+        ];
+        for command in cases {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let owned = command.to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send((refused_rule(&owned), refused_rule(DENY_REASON)));
+            });
+            let verdict = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(
+                verdict.is_ok(),
+                "refused_rule did not return for {command:?} — #905: the quoted `ssh` payload walk \
+                 never advances its cursor"
+            );
+        }
     }
 
     /// #868: a backgrounded bare sleep is NOT refused by the engine — the call does not hold the
