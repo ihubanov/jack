@@ -3023,7 +3023,9 @@ impl RunCounters {
         *self.language_stats.lock_ok()
     }
 
-    /// #658: how many tool calls this run discarded because their arguments did not parse. Read by
+    /// #658 (and #417's markup/narrated faults, which are the same operator-visible failure): how
+    /// many tool calls this run discarded because their arguments did not parse, or because the
+    /// reply spelled the call as unparseable markup in the text channel. Read by
     /// the terminal `result` frame (`malformed_tool_calls`), `0` included — a reader must be able to
     /// SEE the zero rather than infer it from an absent key.
     #[must_use]
@@ -6364,12 +6366,19 @@ impl Agent {
             // parsed. The assembler has already stripped every fragment (nothing is stored as
             // text); per spec it is dropped with a visible note and the turn retries once. The
             // malformed assistant turn is NOT pushed — a retry replaces it.
-            if turn.malformed_markup && !markup_retried {
+            // #417: a marker-ONLY reply goes to its own arm below even when the scan also called it
+            // malformed. Now that `parse_tag` knows the DSML namespace, occurrence 1 (`parameter`
+            // outside an `invoke`, then stray closes) is both — and the marker arm is the better
+            // one: it owns the "retry once, then end" shape and its own log line.
+            if turn.malformed_markup && !markup_retried && !turn.marker_only_reply {
                 markup_retried = true;
                 // #600 check (2): a reply was thrown away because its tool-call markup could not be
                 // parsed. If the run now claims done without ever executing a command, this fault is
                 // the reason: the model believes it acted, and nothing ran.
                 previous.parse_fault = true;
+                // #417: counted with the malformed calls — the same operator-visible fault
+                // (`result.malformed_tool_calls`), one per discarded reply.
+                self.malformed_tool_calls.fetch_add(1, Ordering::Relaxed);
                 jack_provider::debug::log("malformed-tool-markup action=retry");
                 if let Some(obs) = observer {
                     obs.notice(
@@ -6396,6 +6405,9 @@ impl Agent {
                 // without being stored. Same shape as `malformed_markup` — the model thinks it
                 // issued a call and nothing executed.
                 previous.parse_fault = true;
+                // #417: the DSML/fullwidth-bar form lands here. Counted on BOTH arms — the fault
+                // happened whether or not the one retry is still available.
+                self.malformed_tool_calls.fetch_add(1, Ordering::Relaxed);
                 let marker_chars: usize = turn
                     .blocks
                     .iter()

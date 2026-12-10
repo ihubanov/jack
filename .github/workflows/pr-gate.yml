@@ -32,16 +32,9 @@ permissions:
 
 # Superseded runs die instead of grinding to completion. A PR gate that keeps running for a commit
 # nobody will merge spends the runner budget the current commit needs.
-#
-# NOT on `push`, though (#709). The mirror re-sends `main` on every sync, and with one group per ref
-# each re-sync CANCELLED the run the previous sync had started — measured on run 48512303242, where
-# `build-macos` ended `cancelled` with no runner ever assigned (`runner_name` null), so the gate
-# never produced a verdict on the tip at all. A push to `main` is the commit that ships, so it
-# queues behind its predecessor instead of killing it. `github.event_name` is in the group as well:
-# a PR run and a push run on the same ref are different runs and must not supersede each other.
 concurrency:
-  group: pr-gate-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: pr-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
