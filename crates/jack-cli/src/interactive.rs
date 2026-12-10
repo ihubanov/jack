@@ -2303,6 +2303,7 @@ pub async fn run_interactive(
     let scroll_ui = Arc::clone(&ui);
     let menu_ui = Arc::clone(&ui);
     let modal_ui = Arc::clone(&ui);
+    let paste_ui = Arc::clone(&ui);
     let mode_ui = Arc::clone(&ui);
     // T-41: the key reader opens the opt-in dialog through this handle; the driver flips the mode
     // from its own clones of the shared flags once the human answers.
@@ -2353,6 +2354,16 @@ pub async fn run_interactive(
         Arc::clone(&bypass),
         Arc::clone(&mode_confirmed),
         keymap.clone(),
+        // #899: a paste belongs to the open question field while one is taking text. `true` means
+        // the field consumed it, so the reader drops the paste instead of inserting it into the
+        // composer — the composer is not the thing being edited then.
+        move |text| {
+            if !paste_ui.question_is_typing() {
+                return false;
+            }
+            paste_ui.question_paste(text);
+            true
+        },
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
@@ -2535,6 +2546,31 @@ pub async fn run_interactive(
             // always move it when nothing is open.
             if modal_ui.modal_is_question() {
                 use jack_tui::QuestionKey;
+                // #899: while the inline `Type something.` field is open, printable keys are TEXT
+                // for that field, not dialog verbs — checked before the key table below so a
+                // letter never gets swallowed as "no meaning".
+                if modal_ui.question_is_typing() {
+                    match code {
+                        // `ctrl+h` is backspace's other spelling. It is matched INSIDE the `Char`
+                        // arm: a bare `Char(c)` pattern swallows every character, so a separate
+                        // `Char('h')` arm after it can never be reached.
+                        crossterm::event::KeyCode::Char(c) => {
+                            if mods.contains(crossterm::event::KeyModifiers::CONTROL) {
+                                if c == 'h' {
+                                    modal_ui.question_backspace();
+                                }
+                            } else {
+                                modal_ui.question_type(c);
+                            }
+                            return ModalRoute::Consumed;
+                        }
+                        crossterm::event::KeyCode::Backspace => {
+                            modal_ui.question_backspace();
+                            return ModalRoute::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
                 let key = match code {
                     crossterm::event::KeyCode::Up => Some(QuestionKey::Up),
                     crossterm::event::KeyCode::Down => Some(QuestionKey::Down),
@@ -2551,7 +2587,11 @@ pub async fn run_interactive(
                     crossterm::event::KeyCode::PageUp
                     | crossterm::event::KeyCode::PageDown
                     | crossterm::event::KeyCode::Home
-                    | crossterm::event::KeyCode::End => return ModalRoute::NotOpen,
+                    | crossterm::event::KeyCode::End
+                        if !modal_ui.question_is_typing() =>
+                    {
+                        return ModalRoute::NotOpen
+                    }
                     _ => None,
                 };
                 if let Some(outcome) = key.and_then(|k| modal_ui.apply_question_key(k)) {
@@ -5404,12 +5444,27 @@ pub async fn run_interactive(
                             }
                             // #431: the question dialog was answered — release the asking tool.
                             Some(InputEvent::QuestionResolved { outcome }) => {
+                                // #899: `Chat about this` ends the turn. The reply is sent FIRST, so
+                                // the tool returns and completes its round; the cancel below is then
+                                // seen at the next round boundary and stops the model's next request
+                                // instead of racing the tool. That is deliberate — the human asked to
+                                // talk, so the composer (not another model reply) is what they want
+                                // back. The completed round is journaled like any other, so the next
+                                // turn still knows the question was discussed.
+                                let discuss = matches!(outcome, jack_tui::QuestionOutcome::Discuss);
                                 if let Some(reply) = pending_question.take() {
                                     ui.clear_question();
                                     let _ = reply.send(outcome);
                                     // #531: the answer clears the red dot; the turn continues.
                                     if let Some(state) = herdr {
                                         state.waiting_cleared();
+                                    }
+                                    if discuss {
+                                        // The human wants the keyboard back in the composer: drop
+                                        // any block-focus marker that would keep stealing keys, so
+                                        // what they type is their reply and not a block toggle.
+                                        ui.block_key(jack_tui::BlockKey::Clear);
+                                        turn_cancel.cancel();
                                     }
                                 }
                             }
@@ -7459,9 +7514,10 @@ impl jack_tools::Asker for UiAsker {
             return None;
         }
         match answer.await {
-            Ok(jack_tui::QuestionOutcome::Answered { selections }) => {
-                Some(jack_tools::Answer { selections })
-            }
+            Ok(jack_tui::QuestionOutcome::Answered { selections }) => Some(jack_tools::Answer {
+                selections,
+                discuss: false,
+            }),
             // A free-text answer is reported as that question's label: the one free-text result
             // observed came back through the ordinary `"<q>"="<answer>"` pair, so this stays inside
             // the captured contract rather than inventing a second reply shape.
@@ -7469,8 +7525,15 @@ impl jack_tools::Asker for UiAsker {
                 let question = texts.get(index).cloned().unwrap_or_default();
                 Some(jack_tools::Answer {
                     selections: vec![(question, vec![text])],
+                    discuss: false,
                 })
             }
+            // #899: `Chat about this` — no answer, and the tool reports the wish to discuss. The
+            // turn end is the LOOP's job (it owns the composer), not the tool's.
+            Ok(jack_tui::QuestionOutcome::Discuss) => Some(jack_tools::Answer {
+                selections: Vec::new(),
+                discuss: true,
+            }),
             // Esc, a closed loop, or a dropped reply: the human gave no answer.
             _ => None,
         }
@@ -7615,12 +7678,17 @@ fn spawn_key_reader<
     RD,
     OB,
     TB,
+    PB,
 >(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
     mode_confirmed: Arc<std::sync::atomic::AtomicBool>,
     keymap: jack_tui::Keymap,
+    // #899: a bracketed paste while the question dialog's inline field is open belongs to the
+    // FIELD, not the composer. The reader answers `true` when it took the text, so the paste can
+    // be dropped here instead of being inserted into a composer nobody is editing.
+    on_paste: PB,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
@@ -7689,6 +7757,7 @@ fn spawn_key_reader<
     RD: Fn() + Send + 'static,
     OB: Fn() + Send + 'static,
     TB: Fn() -> bool + Send + 'static,
+    PB: Fn(&str) -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -8393,6 +8462,13 @@ fn spawn_key_reader<
                     // said `1 lines` for a five-line paste. The blob stored below is the normalised
                     // text too, so the rows the transcript draws match the count it was given.
                     let text = normalise_paste_newlines(&text);
+                    // #899: the open question field takes the paste as TEXT. It bypasses the image
+                    // probe below on purpose — an answer is a string, so a pasted image path
+                    // belongs in the field as its own characters rather than as an attachment on
+                    // the composer's prompt, which is not the thing being edited.
+                    if on_paste(&text) {
+                        continue;
+                    }
                     // #740: a pasted PATH to an image file is an attachment, not prose. The check
                     // is on a single-line paste only (a path is one line) and on the file's
                     // CONTENTS, not its suffix, so `/tmp/shot.dat` holding PNG bytes attaches and a
