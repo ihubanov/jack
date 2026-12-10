@@ -135,7 +135,6 @@ use jack_sage::rerank_server::{
     RerankLocation, RerankProbe, TryFinish, WarmingRerank, JACK_SIDECAR_LOG, MANAGED_MODEL,
     MANAGED_PORT, READY_GRACE, RERANK_PID_FILE, SETTINGS_PATH, SIDECAR_LOG, STARTUP_TIMEOUT,
 };
-use jack_sage::AGENT_DOMAIN;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
