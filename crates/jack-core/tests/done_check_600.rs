@@ -228,6 +228,8 @@ fn done_check_settings() -> VerificationSettings {
         // the shipped #600 evidence bar — a single Write is still refused.
         maintenance_paths: Vec::new(),
         ci_waiting: false,
+        // #906: off, so these rows keep measuring #600 alone and not the waiting end.
+        waiting_end: false,
     }
 }
 

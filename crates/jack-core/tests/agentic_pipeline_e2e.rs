@@ -377,6 +377,8 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 // measures the shipped #600 evidence bar.
                 maintenance_paths: Vec::new(),
                 ci_waiting: false,
+                // #906: off, so these rows keep measuring the shipped #600 path alone.
+                waiting_end: false,
             },
             ..Default::default()
         },
@@ -583,6 +585,8 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 // measures the shipped #600 evidence bar.
                 maintenance_paths: Vec::new(),
                 ci_waiting: false,
+                // #906: off, so these rows keep measuring the shipped #600 path alone.
+                waiting_end: false,
             },
             ..Default::default()
         },

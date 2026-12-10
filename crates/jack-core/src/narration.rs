@@ -328,7 +328,7 @@ const QUESTION_PHRASES: &[&str] = &[
 /// causes." is one sentence, and its first clause is a status report. Splitting on a blank line (or
 /// end of text) keeps the scan off the older, already-settled parts of a long reply while still
 /// covering every clause of the one that ends the turn.
-fn last_paragraph(text: &str) -> String {
+pub fn last_paragraph(text: &str) -> String {
     let mut current: Vec<&str> = Vec::new();
     let mut last: Vec<&str> = Vec::new();
     for line in text.lines() {

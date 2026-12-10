@@ -186,6 +186,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         // the shipped #600 evidence bar.
         maintenance_paths: Vec::new(),
         ci_waiting: false,
+        // #906: off, so these rows keep measuring the #303 stop gate alone.
+        waiting_end: false,
     }
 }
 

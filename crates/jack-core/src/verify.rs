@@ -263,6 +263,28 @@ pub struct VerificationSettings {
     /// because the defect is a spent budget on true work — a switch left off fixes nothing — while a
     /// library or unit test that builds settings directly keeps the untouched path.
     pub ci_waiting: bool,
+    /// **#906: a reply that ends by WAITING on the operator, or by reporting a failure, ends the
+    /// turn.** `JACK_VERIFY_WAITING_END`, **ON by default in an install**.
+    ///
+    /// The defect. A browser-driving turn ended correctly — a background re-check was running and
+    /// the operator was asked to press a button — and the gate refused it five times with criteria
+    /// that appear nowhere in the reply (`A new browser tab is opened on the site's admin login
+    /// page`, `The admin credentials are entered into the login form and submitted`). Those are the
+    /// PLANNED steps, and each refusal pushed the model to re-run a login blocked on the operator,
+    /// so it kept retrying a locked account. The same shape refused a turn whose `WebSearch` had
+    /// plainly FAILED, for `WebSearch is invoked with the query …`.
+    ///
+    /// With this on, [`is_waiting_turn`] reads the reply's final paragraph and, when it asks the
+    /// operator or reports a failure, the unverified criteria are reported rather than handed back:
+    /// the turn ends `Waiting` naming them, and no correction round is spent on work an answer the
+    /// operator has not given yet, or a tool that already errored, cannot change.
+    ///
+    /// **Off is byte-identical to the pre-#906 verdict**, so the A/B has a shipped arm to measure
+    /// against. An install turns it on for the #833 reason: a switch left off fixes nothing.
+    ///
+    /// The waiver covers the REFUSAL only. Derivation, the surface check and the evidence checks all
+    /// still run, so a turn that ends waiting is reported unverified — never falsely verified.
+    pub waiting_end: bool,
 }
 
 impl Default for VerificationSettings {
@@ -282,6 +304,7 @@ impl Default for VerificationSettings {
             skip_verified: false,
             maintenance_paths: Vec::new(),
             ci_waiting: false,
+            waiting_end: false,
         }
     }
 }
@@ -298,6 +321,9 @@ impl VerificationSettings {
             // refusal budget ends the turn, so an arm that stays opt-in leaves it in place; the
             // A/B still exists because `JACK_VERIFY_CI_WAITING=0` restores the old verdict exactly.
             ci_waiting: true,
+            // #906: ON in an install, by the same rule: the defect is refusals spent on a turn
+            // that was right to wait. `JACK_VERIFY_WAITING_END=0` restores the old verdict.
+            waiting_end: true,
             ..Self::default()
         }
     }
@@ -386,6 +412,11 @@ impl VerificationSettings {
         // the other arm.
         if let Some(ci) = get("JACK_VERIFY_CI_WAITING") {
             settings.ci_waiting = truthy(&ci);
+        }
+        // #906: the WAITING end. Same rule: unset is OFF for a direct `from_get`, and the install
+        // default above is what makes it on for a shipped binary.
+        if let Some(waiting) = get("JACK_VERIFY_WAITING_END") {
+            settings.waiting_end = truthy(&waiting);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -1713,6 +1744,110 @@ pub fn depends_on_outside_actor(text: &str) -> bool {
             .any(|needle| lower.contains(needle))
 }
 
+// --- #906: a turn that is WAITING is not a turn that is unfinished -----------------------------
+//
+// The defect. A browser-driving session ended a turn correctly: a background re-check was running
+// and the operator was asked to press a button in a web UI. The gate refused it five times with
+// criteria that appear nowhere in the reply — "A new browser tab is opened on the site's admin login
+// page", "The admin credentials are entered into the login form and submitted", "Logging in
+// succeeds and lands past the login page". Those are the PLANNED steps, written by the deriver as
+// though done, and each refusal pushed the model to re-run the login that was blocked on the
+// operator, so it kept retrying a locked account.
+//
+// The reply and the deriver are asking different questions, and only the reply can answer which one
+// this turn is. [`is_waiting_turn`] reads the reply's own last paragraph for the two shapes a turn
+// ends on when it is waiting: an ASK directed at the operator, and a plainly reported FAILURE. Either
+// one ends the turn with the refusal rounds skipped, because no correction turn can change an answer
+// the operator has not given yet, nor a tool that already failed.
+
+/// The words a reply uses to hand the next move to the operator without interrogative prose.
+///
+/// Deliberately separate from [`crate::narration::QUESTION_PHRASES`] rather than borrowing it: that
+/// list is tuned for the FORWARD-INTENT nudge, where a false positive costs one un-nudged turn. Here
+/// a false positive ends the refusal rounds, so the list is the narrower one — every entry names the
+/// operator as the actor of the next step ("over to you", "needs your"), never merely a hedge.
+const WAITING_PHRASES: &[&str] = &[
+    "over to you",
+    "needs your",
+    "need your",
+    "once you",
+    "after you",
+    "waiting on you",
+    "waiting for you",
+    "press ",
+    "click ",
+    "unlock",
+    "log in",
+    "sign in",
+    "your turn",
+    "when you are ready",
+    "when you're ready",
+];
+
+/// The words a reply uses to REPORT a failure rather than to claim a success.
+///
+/// A failed tool call is ground truth the turn already has: the attempt ran, it errored, and the
+/// reply says so. No correction turn makes a `WebSearch` that failed succeed — the run would have to
+/// retry blind, and the shipped defect is exactly a reply that plainly said the search failed being
+/// refused for `WebSearch is invoked with the query …`.
+const FAILURE_PHRASES: &[&str] = &[
+    "failed",
+    "could not",
+    "couldn't",
+    "cannot",
+    "can't",
+    "did not",
+    "didn't",
+    "unable to",
+    "error",
+    "errored",
+    "timed out",
+    "timeout",
+    "no result",
+    "no results",
+    "returned nothing",
+];
+
+/// Is `text` (the reply's final paragraph) reporting a failure?
+///
+/// The negative arm of [`is_waiting_turn`]. Kept a plain substring scan: a paragraph that says
+/// "failed" is a paragraph about a failure, and misreading one costs a refusal round, never a wrong
+/// claim of success.
+#[must_use]
+pub fn reports_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    FAILURE_PHRASES.iter().any(|needle| lower.contains(needle))
+}
+
+/// **#906: does this reply end the turn by waiting — asking the operator, or reporting a failure?**
+///
+/// Two arms:
+///
+/// 1. the reply's final paragraph **asks the operator** — [`crate::narration::asks_the_user`], the
+///    same predicate the forward-intent nudge already trusts, so "please press Unlock" in a `?`-less
+///    paragraph is caught by its `press` clause and a real interrogative by its own rule; or
+/// 2. it **plainly reports a failure** — [`reports_failure`].
+///
+/// The FINAL PARAGRAPH, not the whole reply: an earlier paragraph is settled, and a long report's
+/// stray "?" up top must not opt the turn out. That is the same scope [`crate::narration`] uses, and
+/// it is why a reply that ends by claiming completion is still graded even when it asked something
+/// halfway up.
+///
+/// The caller waives the refusal rounds on this, and ONLY that: the derivation, the surface check
+/// and the evidence checks still run, so a turn that ends waiting can still be reported unverified
+/// rather than falsely verified. See `Agent::stop_verify`.
+#[must_use]
+pub fn is_waiting_turn(reply: &str) -> bool {
+    let paragraph = crate::narration::last_paragraph(reply);
+    if paragraph.trim().is_empty() {
+        return false;
+    }
+    let lower = paragraph.to_ascii_lowercase();
+    crate::narration::asks_the_user(reply)
+        || WAITING_PHRASES.iter().any(|needle| lower.contains(needle))
+        || reports_failure(&paragraph)
+}
+
 /// **#803**: drop every criterion that is self-evident AND cites nothing.
 ///
 /// An uncited self-evident criterion is the unprovable shape; a cited one is left to #600, which
@@ -1741,6 +1876,174 @@ pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
         .filter(|criterion| !depends_on_outside_actor(&criterion.text))
         .filter(|criterion| criterion.evidence.is_some() || !is_self_evident(&criterion.text))
         .collect()
+}
+
+// --- #906: a claim the reply never MADE is not a claim the turn owes -------------------------
+//
+// The second half of the issue, and the one #803/#898 both stop short of. Those issues drop claims
+// the LOG could never prove; this one drops claims the REPLY never states. The reported run was
+// graded against "A new browser tab is opened on the site's admin login page" and "The admin
+// credentials are entered into the login form and submitted" — the PLANNED login steps — while the
+// reply's own text said the form was behind a lock screen. Nothing was owed for them, and each
+// refusal bought another `o`/`k` round trip against an account the operator had not unlocked.
+//
+// The deriver is asked for the request's acceptance criteria and cannot see the reply (it gets the
+// request and the call log — [`derive_context`]), so a request that names a multi-step procedure
+// comes back with the procedure's steps. This filter is what reconciles the two: it is applied
+// where the reply IS in hand, on an owned copy, so the stored list stays the deriver's own words
+// for the cache and the #768 hash.
+//
+// The test is term overlap against the reply's FINAL PARAGRAPH, and four rules keep it from
+// becoming "stop checking":
+//
+// 1. **A CITED criterion is kept.** The log already shows it, so the wording in the reply is a
+//    nicety and not the proof. Only an UNCITED criterion is a claim the reply must carry itself,
+//    and those are exactly the plan steps of the reported turn.
+// 2. **A threshold, not a clean sweep.** Measured against the reported reply, its three plan steps
+//    land at 0.50, 0.60 and 0.33 and are dropped; the one genuine claim ("a re-check is dispatched
+//    …") lands at 0.80. The bar sits at 0.7, between them.
+// 3. **Two terms minimum.** One term is not a signal.
+// 4. **The whole list is kept when nothing survives.** A reply that names its work very differently
+//    can miss every stem without being wrong about any of them, and a free pass for a strange
+//    phrasing is worse than an extra refusal.
+//
+// The paragraph, not the whole reply, because that is what the turn ENDS on — the same scope
+// [`is_waiting_turn`] and [`crate::narration`] use. The plan steps sit beside the final ask, so a
+// term found anywhere earlier must not vouch for a step the ending has moved past.
+
+/// Words that carry no subject, so they cannot show that a criterion is about the same thing the
+/// reply is about.
+///
+/// The closed-class words, plus the verbs of a *log* rather than of a result — "dispatched",
+/// "invoked", "submitted" name that a call was made, which every criterion of a run says.
+const ASSERTED_STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "into",
+    "onto",
+    "its",
+    "their",
+    "there",
+    "then",
+    "than",
+    "when",
+    "once",
+    "have",
+    "has",
+    "had",
+    "been",
+    "being",
+    "are",
+    "was",
+    "were",
+    "will",
+    "would",
+    "should",
+    "must",
+    "can",
+    "could",
+    "may",
+    "might",
+    "does",
+    "did",
+    "done",
+    "not",
+    "all",
+    "any",
+    "each",
+    "every",
+    "some",
+    "more",
+    "most",
+    "also",
+    "only",
+    "just",
+    "now",
+    "new",
+    "same",
+    "other",
+    "such",
+    "via",
+    "per",
+    "out",
+    "off",
+    "over",
+    "under",
+    "again",
+    "dispatched",
+    "invoked",
+    "submitted",
+    "started",
+    "running",
+];
+
+/// The share of a criterion's key terms the final paragraph must carry, in tenths — 0.7.
+///
+/// Picked from the reported turn's own rows, which straddle it (see rule 2 above). Below 0.6 the
+/// "browser tab … login page" step survives and row 1 still steers; above 0.8 a paraphrase starts
+/// dropping for its wording alone.
+const ASSERTED_SHARE_TENTHS: usize = 7;
+
+/// The key terms of a criterion: the words long enough to name its subject.
+///
+/// Four characters, so a four-letter subject ("open", "tab", "form", "list") is kept. That also lets
+/// "the", "and" and "into" in, which is why the stopword list carries the weight — and why the match
+/// is a four-character stem test, so "opened"/"open" and "passes"/"pass" pair without a stemmer.
+fn key_terms(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| word.len() >= 4 && !ASSERTED_STOPWORDS.contains(word))
+        .map(|word| word.chars().take(4).collect())
+        .collect()
+}
+
+/// **#906: does the reply assert this criterion, or is it a step the reply never claimed?**
+///
+/// Fails OPEN on a criterion it cannot compare: fewer than two key terms is no signal, and the match
+/// is on a stem. A missed drop is a criterion graded as before; a wrong drop is a claim that stops
+/// being checked.
+#[must_use]
+pub fn is_asserted_in_reply(text: &str, reply: &str) -> bool {
+    let terms = key_terms(text);
+    if terms.len() < 2 {
+        return true;
+    }
+    let paragraph = crate::narration::last_paragraph(reply).to_ascii_lowercase();
+    let hits = terms
+        .iter()
+        .filter(|term| paragraph.contains(*term))
+        .count();
+    hits * 10 >= terms.len() * ASSERTED_SHARE_TENTHS
+}
+
+/// **#906: drop every criterion the reply does not assert, keeping a CITED one and, if nothing
+/// survives, the whole list.**
+///
+/// Both overrides are documented above the lists, and both are the "do not over-block" side of the
+/// trade: the cited half is settled by the log already, and a wholesale miss means the extractor
+/// failed rather than the reply.
+///
+/// The caller applies this on an owned copy at the grading site, so the ledger keeps the deriver's
+/// words — the `#768` goal-list hash and the cross-run cache both key on exactly those.
+#[must_use]
+pub fn keep_asserted(criteria: &[DerivedCriterion], reply: &str) -> Vec<DerivedCriterion> {
+    let kept: Vec<DerivedCriterion> = criteria
+        .iter()
+        .filter(|criterion| {
+            criterion.evidence.is_some() || is_asserted_in_reply(&criterion.text, reply)
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        criteria.to_vec()
+    } else {
+        kept
+    }
 }
 
 /// Why one criterion has no valid evidence. This is the block's reason text, and what the final
@@ -5954,6 +6257,139 @@ mod tests {
             _ => None,
         });
         assert!(!off.ci_waiting, "the operator off switch wins");
+    }
+
+    #[test]
+    fn the_waiting_end_is_on_in_an_install_and_off_in_a_library_default() {
+        // #906, by #833's rule: the defect is refusal rounds spent on a turn that correctly ended
+        // waiting, so an install — where it actually bites — turns the waiver on. `default()` stays
+        // off so a library or a unit test that builds settings directly keeps the untouched turn
+        // path, and an explicit falsy env value restores the pre-#906 verdict exactly, which is what
+        // keeps the A/B meaningful.
+        assert!(VerificationSettings::install_default().waiting_end);
+        assert!(VerificationSettings::from_get(|_| None).waiting_end);
+        assert!(!VerificationSettings::default().waiting_end);
+        let off = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_WAITING_END" => Some("0".to_string()),
+            _ => None,
+        });
+        assert!(!off.waiting_end, "the operator off switch wins");
+    }
+
+    #[test]
+    fn a_reply_that_asks_the_operator_is_a_waiting_turn() {
+        // The reported shape, verbatim: a background re-check is running and the operator is asked
+        // for an action. No `?` — the `press` clause of `asks_the_user` is what catches it.
+        assert!(is_waiting_turn(
+            "The admin UI is open and a re-check is running in the background. The login form is \
+             sitting behind the lock screen, so: please press Unlock in the console and the held tab \
+             will land on the plugin list."
+        ));
+        // The phrase list covers the same hand-off without the interrogative machinery.
+        assert!(is_waiting_turn(
+            "The build is queued. Your turn once you have cleared the lock."
+        ));
+        assert!(is_waiting_turn("Nothing more from me — over to you."));
+    }
+
+    #[test]
+    fn a_reply_that_reports_a_failure_is_a_waiting_turn() {
+        // #906's second reported shape: the tool errored and the reply says so. No correction turn
+        // makes it succeed.
+        assert!(is_waiting_turn(
+            "WebSearch failed: 429 rate limited, no results came back."
+        ));
+        assert!(is_waiting_turn(
+            "The suite could not run: the toolchain is missing."
+        ));
+        assert!(reports_failure("It timed out twice."));
+        assert!(!reports_failure(
+            "All three files were rewritten and the suite is green."
+        ));
+    }
+
+    #[test]
+    fn a_plain_done_claim_is_not_a_waiting_turn() {
+        // The guard, stated at the predicate: the issue's fix must not be "stop checking".
+        assert!(!is_waiting_turn("Ran the tests and all pass."));
+        assert!(!is_waiting_turn(""));
+    }
+
+    #[test]
+    fn only_the_final_paragraph_decides() {
+        // An earlier paragraph is settled: a stray "?" or "failed" up top must not opt the turn out
+        // of grading when the reply ends by claiming completion.
+        assert!(!is_waiting_turn(
+            "Did the config load? Yes.\n\nThe failed lookup was retried.\n\nAll three checks ran and \
+             passed."
+        ));
+        // The last paragraph is the one that ends the turn, so it alone is read.
+        assert!(is_waiting_turn(
+            "Everything ran and passed.\n\nOver to you before I continue."
+        ));
+    }
+
+    #[test]
+    fn a_planned_step_the_reply_never_names_is_not_asserted() {
+        // The reported turn: the reply ends on the lock screen, so the three login steps are
+        // planned and not claimed. Each must drop.
+        let reply = "The admin UI is open and a re-check is running in the background. The login \
+                     form is sitting behind the lock screen, so: please press Unlock in the console \
+                     and the held tab will land on the plugin list.";
+        assert!(!is_asserted_in_reply(
+            "A new browser tab is opened on the site's admin login page",
+            reply
+        ));
+        assert!(!is_asserted_in_reply(
+            "The admin credentials are entered into the login form and submitted",
+            reply
+        ));
+        assert!(!is_asserted_in_reply(
+            "Logging in succeeds and lands past the login page",
+            reply
+        ));
+        // The one thing the reply does claim survives even uncited.
+        assert!(is_asserted_in_reply(
+            "A re-check is dispatched in the background with the plugin list as its subject",
+            reply
+        ));
+    }
+
+    #[test]
+    fn a_cited_criterion_is_kept_whatever_the_reply_says() {
+        // Rule 1: the log is the proof, so a paraphrase must not drop a claim the gate exists for.
+        let reply = "Ran the tests and all pass.";
+        let cited = DerivedCriterion::citing("the test suite passes", Some(0));
+        let plan = DerivedCriterion::citing("a browser tab is opened on the login page", None);
+        let kept = keep_asserted(&[cited.clone(), plan], reply);
+        assert_eq!(
+            kept,
+            vec![cited],
+            "the cited claim stays, the plan step goes"
+        );
+    }
+
+    #[test]
+    fn a_wholesale_miss_keeps_the_whole_list() {
+        // Rule 4: a reply phrased entirely differently is not evidence that every criterion was
+        // invented, so the filter must not turn a strange reply into a free pass.
+        let criteria = vec![
+            DerivedCriterion::citing("the migrations are applied", None),
+            DerivedCriterion::citing("the replica catches up", None),
+        ];
+        assert_eq!(keep_asserted(&criteria, "ok"), criteria);
+    }
+
+    #[test]
+    fn only_the_final_paragraph_vouches_for_a_claim() {
+        // An earlier paragraph is settled: a plan step named up top, then moved past by the ending.
+        let reply = "I opened a browser tab on the login page.\n\nThe account is locked, so press \
+                     Unlock.";
+        assert!(
+            !is_asserted_in_reply("a browser tab is opened on the login page", reply),
+            "the step was named only above the final paragraph"
+        );
+        assert!(is_asserted_in_reply("the account is locked out", reply));
     }
 
     #[test]
