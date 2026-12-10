@@ -6853,7 +6853,13 @@ mod egress_tests {
         ] {
             assert!(replaces_enabled_from(on), "{on:?}");
         }
-        for off in [Some("0"), Some("false"), Some("no"), Some("off"), Some("FALSE")] {
+        for off in [
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("FALSE"),
+        ] {
             assert!(!replaces_enabled_from(off), "{off:?}");
         }
     }
