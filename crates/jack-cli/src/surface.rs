@@ -313,7 +313,6 @@ pub(crate) fn without_removed(
 /// This only drops the SECOND copy. The names stay in `mcp_defs`, which is what the selector was
 /// armed over, so a pooled tool remains loadable by `find_tools` — the reachability half is the
 /// first assembly, not this one.
-#[cfg(feature = "live-transport")]
 pub(crate) fn extend_absent(tools: &mut Vec<ToolDefinition>, defs: Vec<ToolDefinition>) {
     let present: std::collections::BTreeSet<String> =
         tools.iter().map(|def| def.name.clone()).collect();

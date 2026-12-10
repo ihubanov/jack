@@ -87,6 +87,7 @@ pub(crate) fn context() -> Option<Context> {
 /// process env there would let a session discover servers from a different layer set than the one
 /// it was launched with.
 #[must_use]
+#[cfg(any(feature = "live-transport", test))]
 pub(crate) fn context_for(config_home: &Path, cwd: &Path) -> Option<Context> {
     Some(Context {
         cwd: cwd.to_path_buf(),
@@ -239,6 +240,7 @@ pub(crate) fn discover_servers(
 ///
 /// Precedence, strictness, plugin qualification and the first-wins rule are all the ones
 /// [`discover_servers`] documents — they live here, and the doc there stays the reference.
+#[cfg(any(feature = "live-transport", test))]
 pub(crate) fn discover_server_configs(
     ctx: &Context,
     mcp_config: Option<&str>,
@@ -258,6 +260,7 @@ pub(crate) fn discover_server_configs(
 /// `disabledMcpServers`. Connecting a discovered `squire` as well would double it under an override
 /// and resurrect it when disabled — so both the launch and `--dump-tools` use this shape, and the
 /// listing surfaces keep reporting the discovered set whole.
+#[cfg(any(feature = "live-transport", test))]
 pub(crate) fn discover_session_servers(
     ctx: &Context,
     mcp_config: Option<&str>,
@@ -1000,7 +1003,7 @@ pub async fn dump_tools(
     }
     #[cfg(not(feature = "live-transport"))]
     {
-        let _ = (mcp_config, strict, plugin_dirs, &mcp_defs);
+        let _ = (mcp_config, strict, plugin_dirs, &mut mcp_defs);
     }
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
@@ -1008,7 +1011,6 @@ pub async fn dump_tools(
     let mut advertised = crate::surface::advertised_tool_definitions(&set, &removed);
     // #431: the re-advertise already emitted every tool registered in the set — the resource tools
     // among them — so the MCP vector is appended without re-adding a name the list carries.
-    #[cfg(feature = "live-transport")]
     crate::surface::extend_absent(&mut advertised, mcp_defs);
     // #341: bound the eager/loaded split by the catalogue this report just built, so a build
     // without `Grep` never claims it preloaded.
