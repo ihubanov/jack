@@ -1067,12 +1067,36 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // #914: a child that has ALREADY exited still leaves its own children holding the stdout pipe
+    // (the `#!/bin/sh` stand-in's `sleep 600`), so EOF does not arrive merely because the shell is
+    // gone. Take the group down on this path too — it is the only thing that makes the drain thread
+    // reach EOF, and without it a SUCCESSFUL probe's device list is read before it has been written
+    // and is then discarded. Idempotent: the deadline arm above and `Drop` both call it again.
+    #[cfg(target_os = "linux")]
+    owner.kill_now();
     // BOUNDED, never `join`: killing the child does not close the pipe when the child left a
     // grandchild holding it (a `#!/bin/sh` stand-in leaves its `sleep`, so EOF never comes). A
     // missed EOF costs the output, which on the deadline arm is already unused.
-    let stdout = output
-        .recv_timeout(Duration::from_millis(250))
-        .unwrap_or_default();
+    //
+    // The buffer is also still EMPTY for a moment after the group kill, because the drain thread
+    // has not been scheduled yet — so an empty buffer is retried rather than taken as final, and
+    // the retry is bounded by the same deadline the child itself was given.
+    let mut stdout = Vec::new();
+    loop {
+        match output.recv_timeout(Duration::from_millis(250)) {
+            Ok(read) => {
+                stdout = read;
+                break;
+            }
+            // the drain thread is gone: whatever it had is already in `stdout`
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
     status.map(|status| (status, stdout))
 }
 
