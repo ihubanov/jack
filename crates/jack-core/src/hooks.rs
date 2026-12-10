@@ -1851,9 +1851,10 @@ mod tests {
     /// that must not appear in publishable source (the export's voice gate denies it), so the root
     /// is DISCOVERED by its own layout under a workspace ancestor, never spelled out.
     ///
-    /// ABSENT is not a failure. The plugin lives under `.claude-local/`, which `ops/publish-exclude.txt`
-    /// prunes from the publish export, so in the exported tree this test can never find it. `None`
-    /// makes the caller report the SKIP and return — never a vacuous pass (#304).
+    /// ABSENT is not a failure. The plugin home is a dot-directory this workspace keeps internally
+    /// and `ops/publish-exclude.txt` prunes from the publish export, so in the exported tree this
+    /// test can never find it. `None` makes the caller report the SKIP and return — never a vacuous
+    /// pass (#304).
     fn shipped_jack_dev_root() -> Option<PathBuf> {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         for ancestor in manifest.ancestors().skip(1).take(4) {
