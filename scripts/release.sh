@@ -159,6 +159,39 @@ git_short_sha() {
     printf '%s' "${oid:0:$JACK_SHORT_SHA_WIDTH}"
 }
 
+# --- the `VERSION` FILE (#138) --------------------------------------------------------
+# `git describe` reads TAGS, and the published tree has none: it is a fresh single-root export
+# with no history (#151). A build of the public tree therefore described nothing and fell back to
+# `v<workspace.version>-g<sha>` — `v0.2.0-…` — while every installed copy travelled the internal
+# history and reports `0.2.29xx`. A numeric comparison then read the NEW public build as OLDER
+# than what was installed, so an upgrade refused it or downgrade-looped.
+#
+# The fix is a VERSION file the SYNC writes into the export, carrying the internal derived
+# version. It is consulted FIRST and `git describe` is the fallback, so numbering stays continuous
+# across both histories: the next public build is `0.2.30xx+`, not `0.2.0`.
+#
+# Read from the REPO ROOT, not the script's dir: the export carries it at the root beside
+# Cargo.toml, and callers run with cwd there. Trimmed and validated, so a padded hand edit is not
+# a version. A MISSING file is not an error — that is the ordinary internal checkout, which
+# describes its tags.
+version_file() {
+    local f="${VERSION_FILE:-VERSION}" v=""
+    [ -f "$f" ] || return 1
+    # `tr -d` rather than a `sed s///p` substitution: sed's `p` FLAG only prints when a
+    # substitution actually happened, so on the ordinary no-whitespace file the `p` never fired and
+    # the function returned empty — while a padded file passed. Trim first, then the check below.
+    v="$(sed -n '1p' "$f" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$v" ] || return 1
+    # Same shape the derived form has — exactly `MAJOR.MINOR.PATCH` — so a stray line cannot become
+    # a version. The `vX.Y.0` tag rule is not applied here: the file IS the count, and its PATCH is a
+    # commit count, so it is normally non-zero.
+    case "$v" in
+        *[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    [ "$(printf '%s' "$v" | tr -cd '.' | wc -c)" -eq 2 ] || return 1
+    printf '%s' "$v"
+}
+
 # --- the DERIVED version (#700) -------------------------------------------------------
 # `MAJOR.MINOR` from the latest `vX.Y.0` tag, `PATCH` from the number of commits since it:
 #
@@ -172,10 +205,14 @@ git_short_sha() {
 # script; both are driven from the SAME `git describe` line, and `ops/version-gate.sh` asserts the
 # shapes independently.
 #
-# Returns non-zero with no output when git cannot describe: no tags fetched, a shallow clone, or no
-# git at all. What that MEANS is the caller's decision — see JACK_REQUIRE_DERIVED_VERSION below.
+# Returns non-zero with no output when neither the VERSION file nor git can answer: no tags
+# fetched, a shallow clone, or no git at all. What that MEANS is the caller's decision — see
+# JACK_REQUIRE_DERIVED_VERSION below.
 derived_version() {
     local line head tag res count major minor patch
+    # The FILE wins where it exists (#138): the published tree has no tags to describe, and this is
+    # how its numbering continues the internal one instead of restarting at 0.2.0.
+    if version_file; then return 0; fi
     line="$(git describe --tags --match 'v*.*.0' --long 2>/dev/null)" || return 1
     line="${line%%$'\n'*}"
     line="${line%-dirty}"
@@ -204,14 +241,15 @@ derived_version() {
 if [ -z "$VERSION" ]; then
     # Precedence: an explicit --version, else $CI_COMMIT_TAG (a tag release IS its version, and the
     # publish path under packages/generic/jack/<tag>/ depends on that shape), else the DERIVED
-    # number, else — only when the caller has not demanded strictness — the workspace fallback.
+    # number (the VERSION file where the sync wrote one, otherwise `git describe`), else — only
+    # when the caller has not demanded strictness — the workspace fallback.
     if derived="$(derived_version)"; then
         VERSION="v${derived}-g$(git_short_sha)"
     elif [ "${JACK_REQUIRE_DERIVED_VERSION:-0}" = 1 ]; then
         # The issue's central requirement: NEVER silently fall back to 0.2.0. A build that cannot
         # see the tag has a broken checkout (a depth-limited clone with no tags), and shipping it
         # labelled `0.2.0` is the exact defect #700 exists to remove. Say why, and fail.
-        echo "release: FATAL: cannot derive the version — no reachable 'vX.Y.0' tag (#700)." >&2
+        echo "release: FATAL: cannot derive the version — no VERSION file and no reachable 'vX.Y.0' tag (#138/#700)." >&2
         echo "release: 'git describe --tags --match v*.*.0 --long' found nothing." >&2
         echo "release: THIS is a checkout problem, not a code problem: the clone has no tags, no" >&2
         echo "release: history, or both. On GitHub Actions set BOTH checkout inputs on the job's" >&2
@@ -242,7 +280,7 @@ if [ "${PRINT_DERIVED_VERSION:-0}" = 1 ]; then
     if d="$(derived_version)"; then
         printf '%s\n' "$d"; exit 0
     fi
-    echo "release: cannot derive the version — no reachable 'vX.Y.0' tag (#700)" >&2
+    echo "release: cannot derive the version — no VERSION file and no reachable 'vX.Y.0' tag (#138/#700)" >&2
     exit 1
 fi
 
