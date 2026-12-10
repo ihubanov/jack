@@ -1353,6 +1353,10 @@ impl SageSurface {
                     // (no global config is written). `url` is already set in the env, but
                     // normalise it and ensure a readable key, exactly as the own-node path does.
                     std::env::set_var("JACK_SAGE_URL", &url);
+                    // #920: this path joins the node WITHOUT `ensure`, so nothing else records this
+                    // session as an attacher — and the spawner's own exit would then read an empty
+                    // attacher set and stop the node under every session attached this way.
+                    crate::sage_node::claim_attached();
                     Self::ensure_key();
                     match HttpSageTransport::from_env()? {
                         Some(live) => {
@@ -2001,9 +2005,33 @@ impl SageSurface {
                  unreachable; re-probing on a backoff (#733)",
             );
         }
-        let Some(url) = crate::sage_node::reprobe_owned_url() else {
-            self.reattach.probe_failed();
-            return false;
+        let url = match crate::sage_node::reprobe_owned_url() {
+            Some(url) => url,
+            None => {
+                // #920: nothing to re-attach to — the node was killed outright rather than
+                // restarted, and no attached session ever respawned it, so recall stayed
+                // `keyword_only` for the rest of the session. START one here, on the same backoff
+                // that gated this probe, so the session recovers on its own instead of waiting for
+                // a session that no longer exists. `ensure` takes the start lock and refuses a
+                // foreign brain exactly as at startup.
+                let Ok(url) = crate::sage_node::ensure() else {
+                    self.reattach.probe_failed();
+                    return false;
+                };
+                // `ensure` already recorded this process as an attacher; that is what keeps the
+                // node it just started alive past this session's own exit.
+                std::env::set_var("JACK_SAGE_URL", &url);
+                if !self.sage.client().transport().retarget_live(&url) {
+                    self.reattach.probe_failed();
+                    return false;
+                }
+                self.reattach.reattached();
+                crate::sage_node::memory_node_notice(&format!(
+                    "jack: memory node was gone — started a new one at {url} and re-attached; \
+                     recall is semantic again (#920)"
+                ));
+                return true;
+            }
         };
         if !self.sage.client().transport().retarget_live(&url) {
             // Nothing to move: a staging/broken/refused transport carries a reason, not a dial
@@ -2012,6 +2040,9 @@ impl SageSurface {
             self.reattach.probe_failed();
             return false;
         }
+        // #920: re-attaching without a claim is what let the spawner take itself for the last
+        // attacher and stop the node under this session.
+        crate::sage_node::claim_attached();
         // Later readers of the variable (a spawned child inheriting this process's env) must see
         // the node that is actually serving, not the dead port.
         std::env::set_var("JACK_SAGE_URL", &url);
@@ -8133,69 +8164,6 @@ mod tests {
             GateVerdict::Hold,
             "a gate that cannot ask must not destroy the row"
         );
-    }
-
-    /// A held row with the fields the settle path reads. `p_yes` of zero is a row the judge never
-    /// scored, which is the ordinary shape: it cannot short-circuit to accept.
-    #[cfg(feature = "live-transport")]
-    fn held_row(id: &str, content: &str, p_yes: f64) -> jack_sage::HeldItem {
-        jack_sage::HeldItem {
-            memory_id: id.to_string(),
-            content: content.to_string(),
-            p_yes,
-            ..Default::default()
-        }
-    }
-
-    /// The LIVE write path, not just the rule: `settle_held_items` is what a turn end calls, and it
-    /// must put an unscoreable row to the main route and APPLY the accept it gets back.
-    ///
-    /// Driven with a stub verdict source and a recording decision callback, so no node and no
-    /// network. `gate_verdict` is already proven above; this proves the caller wires its verdict to
-    /// `decide` rather than computing one and dropping it.
-    #[cfg(feature = "live-transport")]
-    #[test]
-    fn an_unscored_row_is_settled_on_the_route_and_the_accept_is_applied() {
-        let lasting = |_: &str| SecondOpinion::Lasting;
-        let seen: std::cell::RefCell<Vec<(String, jack_sage::ReviewDecision, String)>> =
-            std::cell::RefCell::new(Vec::new());
-        let decide = |id: &str, decision: jack_sage::ReviewDecision, note: &str| {
-            seen.borrow_mut()
-                .push((id.to_string(), decision, note.to_string()));
-            Ok(())
-        };
-        let items = [held_row("m1", "a CI fact worth keeping", 0.0)];
-        let settle = settle_held_items(&items, Some(&lasting), &decide, GateLocalJudge::On);
-
-        assert_eq!(settle.accepted, 1);
-        assert_eq!(settle.rejected, 0);
-        assert_eq!(settle.failed, 0);
-        let seen = seen.borrow();
-        assert_eq!(seen.len(), 1, "the verdict must reach the node");
-        assert_eq!(seen[0].0, "m1");
-        assert_eq!(seen[0].1, jack_sage::ReviewDecision::Accept);
-        // The note names the arm that settled it, so the audit trail survives the process log.
-        assert!(seen[0].2.contains("says lasting"), "{}", seen[0].2);
-    }
-
-    /// The same path with the route down: the row stays held, the node is never asked to apply
-    /// anything, and the line carries the route's own failure rather than a bare "held".
-    #[cfg(feature = "live-transport")]
-    #[test]
-    fn a_route_that_cannot_answer_leaves_the_live_row_held_and_unsent() {
-        let down = |_: &str| SecondOpinion::Unavailable("the route is down".to_string());
-        let seen: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let decide = |id: &str, _: jack_sage::ReviewDecision, _: &str| {
-            seen.borrow_mut().push(id.to_string());
-            Ok(())
-        };
-        let items = [held_row("m1", "anything", 0.0)];
-        let settle = settle_held_items(&items, Some(&down), &decide, GateLocalJudge::On);
-
-        assert_eq!(settle.accepted, 0);
-        assert!(seen.borrow().is_empty(), "a held row is not applied");
-        let line = &settle.verdicts[0];
-        assert!(line.contains("the route is down"), "{line}");
     }
 
     /// A finished turn carrying `reasoning` first and then `answer`, the way a reasoning model

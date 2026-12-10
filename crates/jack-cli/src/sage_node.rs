@@ -310,35 +310,6 @@ const NODE_SCOPE_MEMORY_MAX: &str = "8G";
 #[cfg(unix)]
 const NODE_SCOPE_MEMORY_MAX_ENV: &str = "JACK_SAGE_NODE_MEMORY_MAX";
 
-/// How much of the cap the scope's `memory.high` is set to — three quarters (#916).
-///
-/// `memory.high` is the SOFT limit: the kernel reclaims there and `MemoryMax` stays the hard wall
-/// that OOM-kills. Without it the scope only ever reclaims AT the cap, so it runs to the wall and
-/// starts swapping first — and under zswap every swapped page is re-compressed and charged back
-/// into `memory.kernel`, which is a bucket `memory.stat` attributes to no leaf key. Measured on the
-/// operator host: 5.595 GB of a 8.165 GB `memory.current` sat in that unexplained kernel bucket and
-/// the scope's own `memory.zswap.current` matched it to within 10 kB. A `high` below the cap makes
-/// the kernel reclaim before it swaps, so the compressed copy stops growing into the wall.
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_HIGH_NUMERATOR: u64 = 3;
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_HIGH_DENOMINATOR: u64 = 4;
-
-/// The scope's `MemoryZSwapMax` as a share of the cap — half (#916).
-///
-/// The tightest lever on the mechanism above: it caps the compressed-page charge ITSELF rather than
-/// only reacting to it. Half the cap still leaves the brain room to be compressed while resident,
-/// and once the bound is reached zswap writes pages back to the swap device and they leave the
-/// cgroup. Needs systemd ≥ 254, where the property and the per-cgroup zswap accounting landed.
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_ZSWAP_MAX_NUMERATOR: u64 = 1;
-#[cfg(unix)]
-const NODE_SCOPE_MEMORY_ZSWAP_MAX_DENOMINATOR: u64 = 2;
-
-/// The first systemd that accepts `MemoryZSwapMax` (#916).
-#[cfg(unix)]
-const MEMORY_ZSWAP_MAX_MIN_VERSION: u32 = 254;
-
 /// Operator override for [`NODE_SCOPE_OOM_POLICY`].
 #[cfg(unix)]
 const NODE_SCOPE_OOM_POLICY_ENV: &str = "JACK_SAGE_NODE_OOM_POLICY";
@@ -1259,6 +1230,82 @@ fn process_matches(pid: u64, starttime: Option<u64>) -> bool {
         Some(st) => proc_starttime(pid) == Some(st),
         None => true,
     }
+}
+
+/// The `comm` field (2) of `/proc/<pid>/stat` — the process's own short name, the string `top` and
+/// `ps` show.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_comm(pid: u64) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Between the FIRST `(` and the LAST `)`: the field is parenthesised precisely because it may
+    // itself hold spaces and parentheses.
+    let inner = raw.split_once('(')?.1.rsplit_once(')')?.0;
+    Some(inner.to_string())
+}
+
+/// BSD `ps` is the only comm source off procfs; anything else has no portable equivalent.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn proc_comm(pid: u64) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", "comm=", "-p"])
+        .arg(pid.to_string())
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // `ps -o comm=` prints the full path on some hosts; the basename is what `/proc` would give.
+    Some(name.rsplit('/').next().unwrap_or(&name).to_string())
+}
+
+/// Is `pid` still the **exact process a record names** — same start time *and* same command name?
+///
+/// [`process_matches`] alone falls back to plain liveness when the record carries no `starttime`,
+/// which is true of every sentinel written before #218 and of any host where the start time could
+/// not be read. Liveness alone cannot tell the recorded node from an unrelated process that
+/// inherited its pid, and every signalling path would then signal a stranger. Adding the RECORDED
+/// name closes that hole without depending on `getppid()`: the name travels in the record, so it
+/// says what THIS node was, not who happens to be the parent right now — which in CI is the test
+/// harness (#920).
+///
+/// A record carrying no name (written by an older Jack) keeps the old behaviour.
+fn recorded_process_matches(pid: u64, starttime: Option<u64>, comm: Option<&str>) -> bool {
+    if !process_matches(pid, starttime) {
+        return false;
+    }
+    match comm {
+        Some(recorded) => proc_comm(pid).is_some_and(|c| c == recorded),
+        None => true,
+    }
+}
+
+/// The process-group id of `pid` (`pgrp`, field 5 of `/proc/<pid>/stat`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_pgid(pid: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the LAST `)`: token 0 = state (field 3), so field 5 is token index 2.
+    raw.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// Does `pid` lead its OWN process group?
+///
+/// `kill(-pid)` addresses the group whose **id** is `pid`. That is the node's own group only when
+/// the node leads it; otherwise it is some other group — under `systemd-run --scope` the scope the
+/// node joined, and for a plain child the spawner's own group, which in CI is the test harness's.
+/// Signalling it there reaches processes this code did not start, which is how a group signal lands
+/// on the harness (#920).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn leads_its_group(pid: u64) -> bool {
+    proc_pgid(pid) == Some(pid)
+}
+
+/// Off procfs there is no portable `pgrp` read, so callers keep the group form there.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn leads_its_group(_pid: u64) -> bool {
+    true
 }
 
 /// THIS process as a JSON attacher entry (`pid` + `starttime`), for the sentinel's `attachers`.
@@ -3015,6 +3062,39 @@ pub(crate) fn status_report() -> Option<NodeStatus> {
     let home = sage_home()?;
     let sentinel = read_sentinel_json(&home);
     Some(node_status(sentinel.as_ref(), attached_existing()))
+}
+
+/// Record THIS process as an attacher of Jack's **already-running** node (#920).
+///
+/// [`ensure`] is the only other claim site, and it is not on every attach path: a session that
+/// inherits `JACK_SAGE_URL` (which Jack exports for its children) takes `SageSurface::from_env`'s
+/// explicit-URL branch and joins the node without `ensure` ever running, and a session that
+/// re-attaches through the #733 backoff (`try_reattach`) needs its claim back after the node it was
+/// attached to died. Unclaimed, those sessions used the node invisibly, so the spawner's own exit
+/// found an empty `attachers` list, took itself for the LAST attacher and stopped the node under
+/// every one of them (#920 — the fleet's recall fell to `keyword_only` while ten sessions were
+/// live).
+///
+/// Best-effort by design: a claim that cannot be recorded leaves the node running for the #903
+/// watchdog to reap, which is the pre-#920 behaviour and never a reason to fail the attach itself.
+pub(crate) fn claim_attached() {
+    // Same rule as [`ensure`]: the crate's own unit tests must not spawn a node.
+    if cfg!(test) {
+        return;
+    }
+    let Some(home) = sage_home() else {
+        return;
+    };
+    if std::fs::create_dir_all(&home).is_err() {
+        return;
+    }
+    let lock = home.join("start.lock");
+    let Ok(_held) = acquire_lock(&lock) else {
+        return; // the node is still theirs; the watchdog covers an unrecorded claim
+    };
+    if register_attacher(&home).is_ok() {
+        ATTACHED.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Ensure Jack's SAGE node is up and return its base URL.
@@ -5030,9 +5110,13 @@ fn restart_adopted_ollama(addr: &str, pid: u64, starttime: u64) -> Result<(), St
 /// falling back to the pid; Windows has no adopted-engine path to reach here.
 #[cfg(unix)]
 fn terminate_managed(pid: u64) {
-    if pid <= i32::MAX as u64 {
-        // SAFETY: a negative pid names the process group SAGE created; failure (already gone) is
-        // ignored, and the pid itself is signalled below.
+    // The group form addresses the group whose ID is `pid` — which is this engine's group only
+    // when the engine leads it. Sending it to a pid that does NOT lead its group reaches whatever
+    // group happens to own that id (the scope, or the spawner's own group and, in CI, the test
+    // harness). Signal the group only when it is genuinely the child's.
+    if pid <= i32::MAX as u64 && leads_its_group(pid) {
+        // SAFETY: a negative pid names the process group; failure (already gone) is ignored, and
+        // the pid itself is signalled below.
         let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
     }
     terminate_gracefully(pid);
@@ -5046,7 +5130,8 @@ fn terminate_managed(pid: u64) {
 /// Stop the managed engine without asking. Unix signals its process group, then the pid.
 #[cfg(unix)]
 fn kill_managed(pid: u64) {
-    if pid <= i32::MAX as u64 {
+    // Same guard as [`terminate_managed`]: the group is the engine's only when it leads it.
+    if pid <= i32::MAX as u64 && leads_its_group(pid) {
         // SAFETY: a negative pid names the process group; failure is ignored and the pid itself is
         // signalled below.
         let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
@@ -7548,7 +7633,8 @@ pub(crate) fn stop() -> Result<String, String> {
     // allowed to SIGTERM a stranger. `process_matches` is false for a dead pid and for a recycled
     // one (mismatched start time), so both collapse to the same safe "stale" outcome.
     let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
-    if !process_matches(pid, starttime) {
+    let comm = v.get("comm").and_then(serde_json::Value::as_str);
+    if !recorded_process_matches(pid, starttime, comm) {
         let _ = std::fs::remove_file(sentinel(&home));
         return Ok(format!(
             "removed a stale Jack SAGE node sentinel (pid {pid} was already gone)"
@@ -7761,12 +7847,19 @@ fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u6
     let from_sentinel = read_sentinel_json(home).and_then(|v| {
         let pid = v.get("pid").and_then(serde_json::Value::as_u64)?;
         let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
-        Some((pid, starttime))
+        let comm = v
+            .get("comm")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Some((pid, starttime, comm))
     });
-    let Some((pid, starttime)) = from_sentinel.or(fallback) else {
+    // The spawn-time fallback carries no name: the caller only had the pid and its start time.
+    let Some((pid, starttime, comm)) =
+        from_sentinel.or_else(|| fallback.map(|(p, st)| (p, st, None)))
+    else {
         return;
     };
-    if !process_matches(pid, starttime) {
+    if !recorded_process_matches(pid, starttime, comm.as_deref()) {
         return;
     }
     // SAFETY: `kill` on a pid just matched by identity; a pid that died in between only gives ESRCH.
@@ -8443,7 +8536,6 @@ fn node_scope_unit_name(home: &Path) -> String {
 /// `Some(v)` sets it, `None` keeps the removal — the `env_remove`s are as load-bearing as the
 /// `env`s.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn scope_command(
     payload: &Command,
     bin: &Path,
@@ -8451,8 +8543,6 @@ fn scope_command(
     cap: &str,
     oom: &str,
     oom_supported: bool,
-    high: Option<&str>,
-    zswap_max: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--user")
@@ -8473,15 +8563,6 @@ fn scope_command(
     }
     if cap != "none" {
         cmd.arg(format!("--property=MemoryMax={cap}"));
-        // #916: reclaim BELOW the wall rather than only at it, and bound the compressed-page
-        // charge that made the scope swap into the wall in the first place. Both are dropped with
-        // the cap (`none`) and when the size does not parse, so they can never exceed `MemoryMax`.
-        if let Some(high) = high {
-            cmd.arg(format!("--property=MemoryHigh={high}"));
-        }
-        if let Some(zswap_max) = zswap_max {
-            cmd.arg(format!("--property=MemoryZSwapMax={zswap_max}"));
-        }
     }
     // `--` closes the options: everything after it is the payload's argv, so a payload argument
     // that happens to start with a dash can never be read as a `systemd-run` flag.
@@ -8594,48 +8675,6 @@ fn scope_binary(
 /// Everything decided here is either a pure file/`PATH` fact or the injected `bus_present`; the
 /// only environment reads left are the operator overrides, which a test simply does not set.
 #[cfg(unix)]
-/// A systemd size (`8G`, `512M`, `1073741824`) as bytes, or `None` for anything else (#916).
-///
-/// Deliberately narrow: only the suffixes `node_scope_command` and its operator override can
-/// produce are understood (K/M/G/T, binary, as systemd reads them), plus a bare byte count. An
-/// unparsable cap yields no derived property at all rather than a guessed one — a wrong
-/// `memory.high` ABOVE `memory.max` is rejected by systemd and would cost the whole scope.
-#[cfg(unix)]
-fn size_bytes(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
-    let last = trimmed.chars().last()?;
-    let scale: u64 = match last.to_ascii_uppercase() {
-        'K' => 1024,
-        'M' => 1024 * 1024,
-        'G' => 1024 * 1024 * 1024,
-        'T' => 1024_u64.pow(4),
-        // A suffix letter this parser does not know is a refusal, not a bare number: `8X` must not
-        // read as 8 bytes.
-        other if other.is_ascii_alphabetic() => return None,
-        _ => 1,
-    };
-    let digits = if scale == 1 {
-        trimmed
-    } else {
-        &trimmed[..trimmed.len() - 1]
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()?.checked_mul(scale)
-}
-
-/// A derived share of `cap`, as a systemd size string, or `None` when `cap` is unparsable or
-/// `none` (#916).
-#[cfg(unix)]
-fn share_of(cap: &str, numerator: u64, denominator: u64) -> Option<String> {
-    let bytes = size_bytes(cap)?;
-    if bytes == 0 {
-        return None;
-    }
-    Some((bytes / denominator * numerator).to_string())
-}
-
 fn node_scope_command_with(
     payload: &Command,
     _home: &Path,
@@ -8655,34 +8694,7 @@ fn node_scope_command_with(
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| NODE_SCOPE_OOM_POLICY.to_string());
-    // Both are derived from the CAP, so an operator override that lowers or raises the cap keeps
-    // them proportional, and `cap = none` drops them with it. `-1` as the zswap share when the
-    // property is unsupported is the same "not emitted" signal `oom_policy_supported` uses.
-    let high = share_of(
-        &cap,
-        NODE_SCOPE_MEMORY_HIGH_NUMERATOR,
-        NODE_SCOPE_MEMORY_HIGH_DENOMINATOR,
-    );
-    let zswap_max = systemd_version()
-        .is_some_and(|v| v >= MEMORY_ZSWAP_MAX_MIN_VERSION)
-        .then(|| {
-            share_of(
-                &cap,
-                NODE_SCOPE_MEMORY_ZSWAP_MAX_NUMERATOR,
-                NODE_SCOPE_MEMORY_ZSWAP_MAX_DENOMINATOR,
-            )
-        })
-        .flatten();
-    let mut command = scope_command(
-        payload,
-        &bin,
-        unit,
-        &cap,
-        &oom,
-        oom_policy_supported(),
-        high.as_deref(),
-        zswap_max.as_deref(),
-    );
+    let mut command = scope_command(payload, &bin, unit, &cap, &oom, oom_policy_supported());
     if let Some(dir) = inferred_xdg_runtime_dir() {
         command.env("XDG_RUNTIME_DIR", dir);
     }
@@ -9047,6 +9059,7 @@ fn spawn_and_wait(
     let pid = node_pid.map_or_else(|| u64::from(child.id()), u64::from);
     let mut record = serde_json::json!({
         "pid": pid,
+        "comm": proc_comm(pid),
         "starttime": proc_starttime(pid),
         "addr": rest,
         "ports": { "rest": ports.rest, "tls": ports.tls,
@@ -9995,8 +10008,6 @@ mod tests {
             "8G",
             "continue",
             true,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         // `get_envs` yields `(&OsStr, Option<&OsStr>)`, and the `None` half is MEANINGFUL (an
         // explicit `env_remove`), so neither side can be flattened to a bare `String`: that would
@@ -10068,8 +10079,6 @@ mod tests {
             "8G",
             "continue",
             true,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -10087,10 +10096,6 @@ mod tests {
                 "--collect",
                 "--property=OOMPolicy=continue",
                 "--property=MemoryMax=8G",
-                // #916: reclaim below the wall (3/4 of the cap) and bound the compressed-page
-                // charge (1/2), so the scope stops swapping into `MemoryMax`.
-                "--property=MemoryHigh=6442450944",
-                "--property=MemoryZSwapMax=4294967296",
                 // `--` closes systemd-run's own options: everything after is payload argv. The
                 // payload's PROGRAM is an argument to systemd-run (systemd-run is the program we
                 // exec), then the payload's own args follow — `Command::get_args` excludes the
@@ -10121,8 +10126,6 @@ mod tests {
             "none",
             "continue",
             true,
-            None,
-            None,
         );
         let argv: Vec<String> = wrapped
             .get_args()
@@ -10136,75 +10139,6 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--property=OOMPolicy=continue"));
         assert!(argv.iter().any(|a| a == "--scope"));
         assert!(argv.iter().any(|a| a == "--"));
-    }
-
-    /// #916: the size parser is what the derived properties rest on, and it must be STRICT. A cap
-    /// it misreads would put `MemoryHigh` above `MemoryMax`, which systemd rejects — costing the
-    /// whole scope, not just the property.
-    #[cfg(unix)]
-    #[test]
-    fn the_size_parser_reads_systemd_sizes_and_refuses_the_rest() {
-        assert_eq!(size_bytes("8G"), Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(size_bytes("512M"), Some(512 * 1024 * 1024));
-        assert_eq!(size_bytes("8g"), Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(size_bytes("1073741824"), Some(1_073_741_824));
-        assert_eq!(size_bytes(" 1K "), Some(1024));
-        // Refusals: an empty suffix body, a non-number, a bare suffix, and an unknown suffix.
-        assert_eq!(size_bytes("G"), None);
-        assert_eq!(size_bytes(""), None);
-        assert_eq!(size_bytes("eight"), None);
-        assert_eq!(size_bytes("8X"), None);
-        assert_eq!(size_bytes("8 G"), None);
-    }
-
-    /// #916: `none` and an unparsable cap yield NO derived share — never a guessed one.
-    #[cfg(unix)]
-    #[test]
-    fn a_share_is_derived_only_from_a_parsable_cap() {
-        assert_eq!(
-            share_of("8G", 3, 4).as_deref(),
-            Some("6442450944"),
-            "three quarters of an 8G cap, in bytes"
-        );
-        assert_eq!(share_of("8G", 1, 2).as_deref(), Some("4294967296"));
-        assert_eq!(share_of("none", 3, 4), None);
-        assert_eq!(share_of("8X", 3, 4), None);
-        // A zero cap would derive zero, which systemd rejects as a limit.
-        assert_eq!(share_of("0G", 3, 4), None);
-    }
-
-    /// #916: both derived properties stay proportional to an OVERRIDDEN cap, and drop with `none`.
-    /// The shares are computed from the cap rather than hardcoded, so a 4G box still gets a `high`
-    /// below its own wall instead of one sized for an 8G default.
-    #[cfg(unix)]
-    #[test]
-    fn the_derived_limits_follow_an_overridden_cap() {
-        let payload = Command::new("/nonexistent/sage-gui");
-        let wrapped = scope_command(
-            &payload,
-            Path::new("/usr/bin/systemd-run"),
-            "jack-sage-node-0000000000000001.scope",
-            "4G",
-            "continue",
-            true,
-            share_of("4G", 3, 4).as_deref(),
-            share_of("4G", 1, 2).as_deref(),
-        );
-        let argv: Vec<String> = wrapped
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(argv.iter().any(|a| a == "--property=MemoryMax=4G"));
-        assert!(
-            argv.iter().any(|a| a == "--property=MemoryHigh=3221225472"),
-            "high must be 3/4 of the OVERRIDDEN cap, got {argv:?}"
-        );
-        assert!(argv
-            .iter()
-            .any(|a| a == "--property=MemoryZSwapMax=2147483648"));
-        // The high must sit strictly below the wall, or it reclaims nothing.
-        let high = share_of("4G", 3, 4).expect("parsable");
-        assert!(size_bytes(&high).expect("numeric") < 4 * 1024 * 1024 * 1024);
     }
 
     /// #749: on a systemd that refuses `OOMPolicy` on `--scope` the property must be ABSENT —
@@ -10272,8 +10206,6 @@ mod tests {
             "8G",
             "continue",
             false,
-            Some("6442450944"),
-            Some("4294967296"),
         );
         let argv: Vec<String> = wrapped
             .get_args()
