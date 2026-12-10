@@ -245,7 +245,7 @@ jobs:
 
   build-macos:
     name: build-macos (arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     needs: [sage-node-darwin]
     steps:
