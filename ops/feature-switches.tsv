@@ -33,8 +33,8 @@ JACK_COMPANION_MEMORY	experimental	off	none	recall hit rate with the duty on vs 
 JACK_COMPANION_STEER	experimental	off	none	steer corrections per turn, on vs off	
 JACK_CONFIG_DIR	never	unset	none		the config home
 JACK_CONTEXT_WINDOW	never	unset	none		the context window size
-JACK_CWD_JUDGE	proven	off	conformance/ab/cwd-judge/RESULTS.md	zero false moves over 8 arm-B runs, 4 discriminating, vs 3 controls	won its A/B (#604 stage 3): KEEP
-JACK_CWD_SNAPSHOT	proven	off	conformance/ab/cwd-judge/RESULTS.md	the stage-2 half every arm-B run needed to produce a measurement	carried by the stage-3 KEEP: arm B is unmeasurable without it
+JACK_CWD_JUDGE	proven	on	conformance/ab/cwd-judge/RESULTS.md	zero false moves over 8 arm-B runs, 4 discriminating, vs 3 controls	won its A/B (#604 stage 3): KEEP
+JACK_CWD_SNAPSHOT	proven	on	conformance/ab/cwd-judge/RESULTS.md	the stage-2 half every arm-B run needed to produce a measurement	carried by the stage-3 KEEP: arm B is unmeasurable without it
 JACK_DEFAULT_HAIKU_MODEL	never	unset	none		value knob: unset means no override
 JACK_DEFAULT_OPUS_MODEL	never	unset	none		value knob: unset means no override
 JACK_DEFAULT_SONNET_MODEL	never	unset	none		value knob: unset means no override
@@ -155,7 +155,7 @@ JACK_SAGE_NODE_OOM_POLICY	never	continue	none		an OOM policy string
 JACK_SAGE_OUTCOME_CREDIT	never	attempt	none		selects the credit granularity
 JACK_SAGE_OUTCOME_RANKING	experimental	off	none	ranking quality judged blind, ranking on vs off	
 JACK_SAGE_RECALL_DEDUPE	experimental	off	conformance/ab/recall-690/RESULTS.md	duplicate memories surfaced per recall	
-JACK_SAGE_REPLACES	proven	off	conformance/ab/replaces/RESULTS.md	current_recall 0.136 -> 0.545 (22 rows), p=0.01172 all / 0.02148 adjudicated	won its A/B (#456): KEEP ON, no stale leakage in any scored row
+JACK_SAGE_REPLACES	proven	on	conformance/ab/replaces/RESULTS.md	current_recall 0.136 -> 0.545 (22 rows), p=0.01172 all / 0.02148 adjudicated	won its A/B (#456): KEEP ON, no stale leakage in any scored row
 JACK_SAGE_ROLE	never	unset	none		the node's role
 JACK_SAGE_URL	never	unset	none		value knob: unset means no override
 JACK_SAGE_VERIFY_WRITE	never	unset	none		overrides the agent-key path
