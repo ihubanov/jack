@@ -197,10 +197,6 @@ pub fn lag_field(ms: Option<u64>) -> Option<String> {
     ms.map(|ms| format!("Lag {:.1}", ms as f64 / 1000.0))
 }
 
-/// The leading text of the `run:` field (#913). The renderer finds the drawn chip by this prefix to
-/// turn it into a click target, so the two cannot drift — a chip renamed here is followed there.
-pub const CHIP_PREFIX: &str = "run: ";
-
 /// The `[run: …]` field (#772 §3) — what is running right now, **broken down by kind**.
 ///
 /// A bare total told the operator that *something* was running and never what, so a running tool
@@ -218,11 +214,6 @@ pub const CHIP_PREFIX: &str = "run: ";
 /// session that promised a later look says so instead of looking idle. `sched` is the abbreviation,
 /// like `sh`/`mon`, and it is counted from THIS session's rows only (#820), so another lane's timers
 /// never appear as this one's promise.
-/// #913: `key` is the LIVE binding for `toggle-background-tasks` (`^B` by default), rendered beside
-/// the field so the cell that says work is running also says how to reach it. The idle `tasks` chip
-/// and the panel's own close hint already followed the binding; the `run:` cell did not, so the one
-/// place the operator looks when they cannot find a running shell named no key at all. `None`
-/// (the action unbound) draws the field without a key rather than naming a chord that is dead.
 #[must_use]
 pub fn act_field(
     tools: usize,
@@ -230,7 +221,6 @@ pub fn act_field(
     shells: usize,
     monitors: usize,
     schedules: usize,
-    key: Option<&str>,
 ) -> Option<String> {
     let count =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -250,14 +240,7 @@ pub fn act_field(
     if schedules > 0 {
         parts.push(format!("{schedules} sched"));
     }
-    if parts.is_empty() {
-        return None;
-    }
-    let field = format!("run: {}", parts.join(", "));
-    Some(match key {
-        Some(key) => format!("{field} ({key})"),
-        None => field,
-    })
+    (!parts.is_empty()).then(|| format!("run: {}", parts.join(", ")))
 }
 
 /// The `[<spinner> <Verb> <elapsed> ↑in ↓out]` field (#754) — the live turn state as ONE bar field.
@@ -591,66 +574,31 @@ mod tests {
     fn lag_and_act_fields_are_absent_rather_than_fabricated() {
         assert_eq!(lag_field(Some(400)).as_deref(), Some("Lag 0.4"));
         assert_eq!(lag_field(None), None);
-        // Nothing running: no field at all, so a quiet row stays short — with or without a key.
-        assert_eq!(act_field(0, 0, 0, 0, 0, None), None);
-        assert_eq!(act_field(0, 0, 0, 0, 0, Some("^B")), None);
+        // Nothing running: no field at all, so a quiet row stays short.
+        assert_eq!(act_field(0, 0, 0, 0, 0), None);
     }
 
     /// #772 §3: the field names WHAT is running, in the compact shape the issue pins
     /// (`run: 1 agent, 2 sh, 1 mon`), and a kind with nothing running is left out rather than drawn
     /// as `0 sh`. The `agent` count pluralises; the `sh`/`mon` abbreviations never do.
-    ///
-    /// Unkeyed throughout, so this pins the counts alone: the key is #913's axis, graded separately
-    /// by `act_field_names_the_live_key_and_omits_an_unbound_one` below.
     #[test]
     fn act_field_breaks_the_total_down_by_kind() {
+        assert_eq!(act_field(1, 0, 0, 0, 0).as_deref(), Some("run: 1 tool"));
         assert_eq!(
-            act_field(1, 0, 0, 0, 0, None).as_deref(),
-            Some("run: 1 tool")
-        );
-        assert_eq!(
-            act_field(1, 0, 2, 1, 0, None).as_deref(),
+            act_field(1, 0, 2, 1, 0).as_deref(),
             Some("run: 1 tool, 2 sh, 1 mon")
         );
+        assert_eq!(act_field(0, 1, 0, 0, 0).as_deref(), Some("run: 1 agent"));
         assert_eq!(
-            act_field(0, 1, 0, 0, 0, None).as_deref(),
-            Some("run: 1 agent")
-        );
-        assert_eq!(
-            act_field(0, 2, 3, 2, 0, None).as_deref(),
+            act_field(0, 2, 3, 2, 0).as_deref(),
             Some("run: 2 agents, 3 sh, 2 mon")
         );
+        assert_eq!(act_field(0, 0, 0, 1, 0).as_deref(), Some("run: 1 mon"));
         assert_eq!(
-            act_field(0, 0, 0, 1, 0, None).as_deref(),
-            Some("run: 1 mon")
-        );
-        assert_eq!(
-            act_field(0, 0, 1, 0, 0, None).as_deref(),
+            act_field(0, 0, 1, 0, 0).as_deref(),
             Some("run: 1 sh"),
             "a single shell is not `1 shs`"
         );
-    }
-
-    /// #913: the `run:` cell that says work is running also says HOW to reach it. That cell is the
-    /// one place the operator looks when they cannot find a running shell, and it named no key —
-    /// while the idle `tasks` chip and the panel's own close hint already followed the binding.
-    ///
-    /// The key is a parameter rather than read in here, so a rebind renames the cell and an UNBOUND
-    /// action drops the key instead of naming a dead chord (the T-50 rule).
-    #[test]
-    fn act_field_names_the_live_key_and_omits_an_unbound_one() {
-        assert_eq!(
-            act_field(0, 0, 1, 0, 0, Some("^B")).as_deref(),
-            Some("run: 1 sh (^B)"),
-            "the field says how to reach the panel"
-        );
-        // A rebind renames it — the drawn key is never the literal `^B`.
-        assert_eq!(
-            act_field(0, 0, 1, 0, 0, Some("F9")).as_deref(),
-            Some("run: 1 sh (F9)")
-        );
-        // Unbound: the counts still draw, and no key is advertised.
-        assert_eq!(act_field(0, 0, 1, 0, 0, None).as_deref(), Some("run: 1 sh"));
     }
 
     /// #819: a schedule is the one kind that is NOT running — it waits. It is therefore the one
@@ -660,20 +608,17 @@ mod tests {
     #[test]
     fn act_field_draws_armed_schedules_and_does_so_at_rest() {
         assert_eq!(
-            act_field(0, 0, 0, 0, 1, None).as_deref(),
+            act_field(0, 0, 0, 0, 1).as_deref(),
             Some("run: 1 sched"),
             "an armed timer draws with nothing running at all"
         );
         assert_eq!(
-            act_field(1, 0, 0, 0, 2, None).as_deref(),
+            act_field(1, 0, 0, 0, 2).as_deref(),
             Some("run: 1 tool, 2 sched")
         );
         // Pluralises like `agent` rather than staying bare like `sh`/`mon`, since `1 sched` alone
         // would read as a truncation.
-        assert_eq!(
-            act_field(0, 0, 0, 0, 3, None).as_deref(),
-            Some("run: 3 sched")
-        );
+        assert_eq!(act_field(0, 0, 0, 0, 3).as_deref(), Some("run: 3 sched"));
     }
 
     /// #754: the bar must carry the live turn state, and it must carry **exactly** what the default

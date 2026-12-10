@@ -165,16 +165,6 @@ pub trait BackgroundShells: Send + Sync {
     /// A job has started: record it so the session shows it as running.
     fn started(&self, job: &ShellJob);
 
-    /// A job wrote more output (#913): its log grew, so the child is alive and the stall clock
-    /// restarts.
-    ///
-    /// Without this the registry only ever stamped a shell's `last_activity_at` at `register`, and
-    /// a shell's output goes straight to its capture file — it makes no model call and no tool
-    /// call, so nothing else could stamp it. At the 300 s default a watcher printing a heartbeat
-    /// every 90 s therefore went to `stalled` with a fresh line in its log. A default no-op keeps
-    /// a seam that does not track the clock compiling.
-    fn progressed(&self, _id: &str) {}
-
     /// A job has reached a terminal state: deposit its report and close its record.
     fn finished(&self, completion: ShellCompletion);
 }

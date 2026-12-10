@@ -4197,27 +4197,16 @@ impl Agent {
             crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
         if let Some(report) = report.as_ref() {
             let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
-            // #120 criterion 2: `ran > 0` alone hid exactly the incidents that criterion counts.
-            // A round that reclaimed expired leases and then claimed nothing, or one whose every
-            // attempt was refused because another worker held the row, wrote no line at all — so
-            // those stalls were real but uncountable from the logs afterwards. `swept` and
-            // `already_claimed` are the counters that report them and `pending` says what was left
-            // for a later round, so all three widen both the gate and the line.
-            if ran > 0 || report.swept > 0 || report.already_claimed > 0 {
+            if ran > 0 {
                 jack_provider::debug::log(&format!(
-                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} swept={} already_claimed={} pending={} max_width={}",
+                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} max_width={}",
                     report.claimed,
                     report.done,
                     report.retried,
                     report.exhausted,
                     report.lost,
-                    report.swept,
-                    report.already_claimed,
-                    report.pending,
                     report.max_width_used,
                 ));
-            }
-            if ran > 0 {
                 self.worker_runs.fetch_add(ran, Ordering::Relaxed);
                 let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
                 self.max_width_used.fetch_max(width, Ordering::Relaxed);
@@ -18364,105 +18353,6 @@ mod tests {
                 .count(),
             "every arm is closed by a clear, got {events:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #120 criterion 2: a round that claimed **nothing** still reports, because a refusal is the
-    /// incident that has to be countable afterwards.
-    ///
-    /// The row here is ready but already held by a live lease, so every attempt is refused: the
-    /// report comes back `claimed=0, already_claimed=1`. The line used to be gated on `claimed > 0`
-    /// alone, so this exact round — a parent waiting on a row another worker holds — wrote nothing
-    /// to the debug log and left no trace that it had been refused. The gate now also admits
-    /// `already_claimed > 0`, and the line carries the count.
-    ///
-    /// The lease is deliberately unexpired: the pool sweeps expired ones before any worker claims,
-    /// so an expired fixture row would be reclaimed and this would measure the sweep arm instead.
-    #[tokio::test]
-    async fn a_round_whose_every_attempt_is_refused_still_writes_a_pool_line() {
-        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
-            .iter()
-            .map(|key| (key.to_string(), std::env::var(key).ok()))
-            .collect();
-        std::env::set_var("JACK_GRAPH", "1");
-        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
-
-        let dir = std::env::temp_dir().join(format!(
-            "jack-120-refused-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let journal = journal_with_readers(1, &dir);
-
-        // Hold the only ready row with a lease that is nowhere near expiry.
-        let claims_dir = dir.join("claims");
-        std::fs::create_dir_all(&claims_dir).expect("claims");
-        let lease_path = jack_graph::claims::Claims::new(&claims_dir).path_for("s0");
-        std::fs::write(
-            &lease_path,
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "token": "peer-token",
-                    "pid": std::process::id(),
-                    "expires_at_ms": u64::MAX,
-                })
-            ),
-        )
-        .expect("hold the row");
-
-        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
-            |_id: &str,
-             _brief: &str,
-             _writes: Option<Vec<String>>,
-             _iso: Option<crate::agents::Isolation>| {
-                crate::graph_workers::SubtaskRun::done("ran", 1)
-            },
-        );
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_graph_journal(Some(journal))
-        .with_graph_workers(execute, &claims_dir);
-
-        // Read the shared sink from where this test leaves off: it is process-wide and first-wins,
-        // and every other test in this binary writes to the same file.
-        let log = crate::test_support::install_debug_sink();
-        let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-
-        let report = agent.run_graph_pool().expect("the pool is armed");
-        assert_eq!(
-            (report.claimed, report.already_claimed),
-            (0, 1),
-            "the only row is held, so this round executes nothing and is refused once"
-        );
-
-        let written = std::fs::read_to_string(&log).unwrap_or_default();
-        let fresh = written.get(before as usize..).unwrap_or_default();
-        assert!(
-            fresh.contains("already_claimed=1"),
-            "a fully refused round must still leave a countable line, got {fresh:?}"
-        );
-        assert!(
-            fresh.contains("pending=1"),
-            "the refused row is still open and must be reported as pending, got {fresh:?}"
-        );
-
-        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
-            match saved
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, v)| v.clone())
-            {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

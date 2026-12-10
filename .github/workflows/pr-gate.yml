@@ -942,7 +942,7 @@ jobs:
 
   build-macos:
     name: build-macos (arm64)
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 60
     needs: [sage-node-darwin]
     steps:
@@ -979,7 +979,7 @@ jobs:
 
   bundle-smoke-macos:
     name: bundle-smoke-macos
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 25
     needs: [build-macos]
     steps:
@@ -999,7 +999,7 @@ jobs:
 
   bundle-session-smoke-macos:
     name: bundle-session-smoke-macos
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 35
     needs: [build-macos]
     steps:
