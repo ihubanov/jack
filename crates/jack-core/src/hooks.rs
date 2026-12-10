@@ -1435,9 +1435,15 @@ mod tests {
             .collect()
     }
 
-    /// #910 acceptance: a refused call is not handed to the tool runner a third time. The ledger
-    /// caps an identical refusal at [`MAX_IDENTICAL_REFUSALS`], so three identical sends run the
-    /// tool twice and the third attempt is short-circuited — on `main` all three run.
+    /// #910 acceptance: a refused call is not offered to the guard a third time. The ledger caps
+    /// an identical refusal at [`MAX_IDENTICAL_REFUSALS`], so three identical sends consult the
+    /// guard twice and the send after that is short-circuited — on `main` all three are consulted.
+    ///
+    /// The guard `block`s every time, and a denied call never reaches the tool runner
+    /// (`a_pre_tool_use_deny_refuses_the_call_before_the_tool_runs` is the standing contract for
+    /// that), so the runner sees the command **zero** times here however the cap behaves and that
+    /// count alone cannot witness the short-circuit. What the cap saves is the guard subprocess,
+    /// so that is what is counted: a file the guard itself appends to.
     ///
     /// The escalation must also keep the guard's own words while adding the steer, because the
     /// reason is the only text that says *why* and a steer that replaced it would be a new puzzle
@@ -1445,9 +1451,12 @@ mod tests {
     #[tokio::test]
     async fn a_third_identical_refused_call_is_not_executed_again() {
         let cwd = temp_dir("refusal-retry");
-        let command =
-            "cat >/dev/null; printf '{\"decision\":\"block\",\"reason\":\"no printing the token\"}'";
-        let config = hooks_config(command, &[PRE_TOOL_USE]);
+        let gate_log = cwd.join("gate-consulted");
+        let command = format!(
+            "cat >/dev/null; echo x >> '{}'; printf '{{\"decision\":\"block\",\"reason\":\"no printing the token\"}}'",
+            gate_log.display()
+        );
+        let config = hooks_config(&command, &[PRE_TOOL_USE]);
         let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
         let runner = Arc::new(CountingRunner::new());
         let agent = Agent::new(
@@ -1464,10 +1473,19 @@ mod tests {
             .await
             .expect("stub turn runs");
 
+        let consulted = std::fs::read_to_string(&gate_log)
+            .expect("the guard ran at least once")
+            .lines()
+            .count();
+        assert_eq!(
+            consulted,
+            crate::hooks::MAX_IDENTICAL_REFUSALS,
+            "the guard is consulted up to the cap and never on the send after it"
+        );
         assert_eq!(
             runner.commands(),
-            vec!["echo hook6".to_owned(), "echo hook6".to_owned()],
-            "the third identical send must be short-circuited, not run"
+            Vec::<String>::new(),
+            "every attempt was blocked, so no attempt reached the tool runner"
         );
         let errors = error_results(&result);
         assert_eq!(
