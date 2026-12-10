@@ -691,11 +691,14 @@ fn a_recycled_pid_is_not_signalled() {
         second.success(),
         "`sage stop` must succeed on a matching sentinel ({second})"
     );
-    let gone = wait_gone(pid, 5);
+    // `plain` is OUR direct child, so its exit must be read with `wait_child_status` and NOT
+    // `wait_gone`: an exited-but-unreaped child is a zombie that `wait_gone` sees as alive for the
+    // whole bound, which is exactly how this arm first failed. `try_wait` reaps on exit.
+    let gone = wait_child_status(&mut plain, Duration::from_secs(5)).is_some();
     if !gone {
         let _ = plain.kill();
+        let _ = plain.wait();
     }
-    let _ = plain.wait();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         gone,
