@@ -914,6 +914,11 @@ fn signal_is_peer_owned(sig: libc::c_int) -> bool {
 /// signal handler may call neither. It runs in the watcher thread that [`install_shutdown_teardown`]
 /// starts. Also called by the TUI's own signal path (which restores the terminal in its handler and
 /// must not re-raise before the node is down).
+///
+/// #829: the unix arm now installs the `SA_SIGINFO` [`record_fatal_signal_info`] instead, so on a
+/// build WITHOUT the `tui` feature (nothing else calls it) and off Windows this entry has no user
+/// and `dead_code` fires. Windows keeps it for the console-control handler, which has no `siginfo`.
+#[cfg(any(feature = "tui", windows))]
 pub(crate) extern "C" fn record_fatal_signal(sig: libc::c_int) {
     jack_core::exit_reason::record_signal(sig, None);
     FATAL_SIGNAL.store(sig, Ordering::SeqCst);
