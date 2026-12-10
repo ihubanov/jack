@@ -717,17 +717,20 @@ mod tests {
                 "board",
                 "ci-watch",
                 "fewer-permission-prompts",
+                "init",
                 "keybindings",
                 "orchestrate",
                 "peers",
                 "remember",
                 "review",
+                "run",
                 "security-review",
+                "simplify",
                 "skillify",
                 "team",
                 "update-config"
             ],
-            "the compiled-in bundled set (#176, #302, #851, #852)"
+            "the compiled-in bundled set (#176, #302, #851, #852, #849)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -755,12 +758,15 @@ mod tests {
                 "board",
                 "ci-watch",
                 "fewer-permission-prompts",
+                "init",
                 "keybindings",
                 "orchestrate",
                 "peers",
                 "remember",
                 "review",
+                "run",
                 "security-review",
+                "simplify",
                 "skillify",
                 "team",
                 "update-config"
@@ -860,6 +866,36 @@ mod tests {
         }
     }
 
+    /// #849: the three code-writing skills must be registered AND carry descriptions that can
+    /// trigger. Same contract as the `ci-watch` test above, for the same reason: a skill whose
+    /// description shares no word with a user's ask is never a route candidate. Each axis list is
+    /// the ask the skill answers, so a rewrite that drops one names the axis it lost.
+    #[test]
+    fn the_code_writing_skills_are_listed_and_trigger() {
+        let set = discover_bundled();
+        let axes: &[(&str, &[&str])] = &[
+            ("run", &["launch", "project", "evidence", "stop"]),
+            ("simplify", &["diff", "duplication", "dead", "apply"]),
+            ("init", &["instruction", "conventions", "jack.md", "adopt"]),
+        ];
+        for (name, skill_axes) in axes {
+            assert!(
+                bundled_names().contains(name),
+                "{name} must be a registered bundled skill, not only a directory"
+            );
+            let skill = set.get(name).unwrap_or_else(|| panic!("{name} parses"));
+            let description = skill.description.trim().to_lowercase();
+            assert!(!description.is_empty(), "an empty description never routes");
+            for axis in *skill_axes {
+                assert!(
+                    description.contains(axis),
+                    "{name} lost the `{axis}` axis a user's ask shares: {description}"
+                );
+            }
+            assert!(!skill.body.is_empty(), "{name} carries no body");
+        }
+    }
+
     /// #852: the two scope-bearing skill families have to keep the rule that decides whether the
     /// change is safe — config names its layers and asks first; the allowlist skill keeps narrow
     /// over broad. Without these a skill rewrites into generic advice.
@@ -895,6 +931,25 @@ mod tests {
         assert!(
             allow.body.contains("count"),
             "a proposal without a count behind it is a guess"
+        );
+    }
+
+    /// #849: `review` gained the effort levels and `--fix`, so the body has to name both — and has
+    /// to keep the report-only default, which is what stops a plain review mutating the tree.
+    #[test]
+    fn the_review_skill_names_its_levels_and_the_fix_switch() {
+        let set = discover_bundled();
+        let skill = set.get("review").expect("review parses");
+        for level in ["low", "normal", "high", "max"] {
+            assert!(
+                skill.body.contains(level),
+                "the body must document the `{level}` level"
+            );
+        }
+        assert!(skill.body.contains("--fix"), "the body must document --fix");
+        assert!(
+            skill.body.contains("report and stop"),
+            "the body must keep the report-only default, or --fix stops meaning anything"
         );
     }
 }

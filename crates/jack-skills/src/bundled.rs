@@ -33,6 +33,10 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/fewer-permission-prompts/SKILL.md"),
     },
     BundledSkill {
+        name: "init",
+        body: include_str!("../bundled/init/SKILL.md"),
+    },
+    BundledSkill {
         name: "keybindings",
         body: include_str!("../bundled/keybindings/SKILL.md"),
     },
@@ -53,8 +57,16 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/review/SKILL.md"),
     },
     BundledSkill {
+        name: "run",
+        body: include_str!("../bundled/run/SKILL.md"),
+    },
+    BundledSkill {
         name: "security-review",
         body: include_str!("../bundled/security-review/SKILL.md"),
+    },
+    BundledSkill {
+        name: "simplify",
+        body: include_str!("../bundled/simplify/SKILL.md"),
     },
     BundledSkill {
         name: "skillify",

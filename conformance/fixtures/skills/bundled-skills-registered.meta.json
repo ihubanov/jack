@@ -16,8 +16,8 @@
     "exit_code": 0,
     "stdout": {
       "compare": "contains",
-      "value": "\"bundled\":[\"board\",\"ci-watch\",\"fewer-permission-prompts\",\"keybindings\",\"orchestrate\",\"peers\",\"remember\",\"review\",\"security-review\",\"skillify\",\"team\",\"update-config\"]"
+      "value": "\"bundled\":[\"board\",\"ci-watch\",\"fewer-permission-prompts\",\"init\",\"keybindings\",\"orchestrate\",\"peers\",\"remember\",\"review\",\"run\",\"security-review\",\"simplify\",\"skillify\",\"team\",\"update-config\"]"
     }
   },
-  "notes": "Jack-internal acceptance for the bundled layer (#176): `--dump-skills --json` must account EXACTLY the twelve-name compiled-in set (#852 adds the session-automation six) under `bundled` (the compiled-in set, sorted). The scratch config home has no on-disk skills, so the `bundled` array is the only populated layer. This asserts the registration surface, not delivery (see `bundled-board`/`bundled-team`/`bundled-peers`)."
+  "notes": "Jack-internal acceptance for the bundled layer (#176): `--dump-skills --json` must account EXACTLY the fifteen-name compiled-in set (#852 added the session-automation six, #849 the code-writing three) under `bundled` (the compiled-in set, sorted). The scratch config home has no on-disk skills, so the `bundled` array is the only populated layer. This asserts the registration surface, not delivery (see `bundled-board`/`bundled-team`/`bundled-peers`)."
 }
