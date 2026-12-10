@@ -22388,13 +22388,21 @@ fn plugin_root_with_mcp_server(
 }
 
 /// The MCP stdio probe stub shipped for exactly this kind of observation.
-fn probe_stub() -> String {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../conformance/tools/mcp_probe_server.py")
-        .canonicalize()
-        .expect("the probe stub")
-        .to_string_lossy()
-        .into_owned()
+///
+/// #897: `None` when the stub is absent (a publish-export tree prunes `conformance/`), so the
+/// caller reports it and skips rather than failing on a file the export withholds.
+fn probe_stub() -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_probe_server.py");
+    let Ok(found) = path.canonicalize() else {
+        eprintln!(
+            "SKIP (#897): {} is absent (a publish-export tree prunes conformance/), so gate917a \
+             cannot run; it did NOT pass vacuously",
+            path.display()
+        );
+        return None;
+    };
+    Some(found.to_string_lossy().into_owned())
 }
 
 /// Everything the mock gateway captured, as text.
@@ -22423,7 +22431,7 @@ fn captured_text(captured: &BodyLog) -> String {
 fn gate917a_interactive_session_reaches_a_plugin_declared_mcp_server() {
     let _serial = pty_lock();
     let home = private_home("gate917a");
-    let stub = probe_stub();
+    let Some(stub) = probe_stub() else { return };
     let root = plugin_root_with_mcp_server("a", "demo", "probe", &stub);
     let root_arg = root.to_string_lossy().into_owned();
     let (base, captured) = serve_capturing("ACK917A");
