@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-216 switches.
+217 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
