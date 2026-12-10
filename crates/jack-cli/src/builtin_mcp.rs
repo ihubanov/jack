@@ -1197,7 +1197,18 @@ mod tests {
         let out = lazy.tool("mcp__squire__probe_echo").await;
 
         let tool = out.expect("a cached Squire starts with no npm on PATH at all");
-        assert_eq!(tool.name(), "probe_echo");
+        // The bare suffix, not equality: since #116 EVERY MCP tool is registered under
+        // `mcp__<server>__<name>`, so the advertised name is `mcp__squire__probe_echo`. Comparing
+        // the suffix keeps the assertion about what this test is for — the cached copy launched and
+        // answered — rather than about the prefix, which #116's own tests already pin.
+        assert!(
+            tool
+                .name()
+                .strip_suffix("probe_echo")
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("__")),
+            "the cached copy must advertise probe_echo (bare or `mcp__squire__`-prefixed), got {:?}",
+            tool.name()
+        );
         std::fs::remove_dir_all(&scratch).ok();
     }
 
