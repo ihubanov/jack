@@ -2529,8 +2529,7 @@ fn ensure_agent_domain_owned(home: &Path) {
     };
     let companion = companion_key_path(home);
     let root = node_operator_key_path(home);
-    let (Ok(companion_seed), Ok(root_seed)) =
-        (std::fs::read(&companion), std::fs::read(&root))
+    let (Ok(companion_seed), Ok(root_seed)) = (std::fs::read(&companion), std::fs::read(&root))
     else {
         // A pre-#335 home, or a node that has not minted its Root key yet. Nothing to sign with;
         // say so once rather than on every pass.
@@ -10825,7 +10824,9 @@ mod tests {
         );
         assert_eq!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN").as_deref(),
-            Some(std::ffi::OsStr::new(jack_sage::split_base_domain().as_str())),
+            Some(std::ffi::OsStr::new(
+                jack_sage::split_base_domain().as_str()
+            )),
             "the bootstrap grants the domain Jack actually writes to (#909)"
         );
         assert_eq!(

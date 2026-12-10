@@ -4148,7 +4148,9 @@ fn signed_exchange(
         ("X-Timestamp".to_string(), signed.timestamp.to_string()),
         ("X-Signature".to_string(), signed.signature),
     ];
-    let declared: Vec<String> = jack_sandbox::egress::host_of(endpoint).into_iter().collect();
+    let declared: Vec<String> = jack_sandbox::egress::host_of(endpoint)
+        .into_iter()
+        .collect();
     let refs: Vec<&str> = declared.iter().map(String::as_str).collect();
     if jack_sandbox::egress::check_allowing(&url, &refs) == jack_sandbox::egress::Egress::Blocked {
         return Err(format!("the egress guard blocks {url}"));
@@ -4256,7 +4258,10 @@ pub fn governance_targets(body: &str) -> Option<(String, String)> {
         }
     }
     let value: Value = serde_json::from_str(body).ok()?;
-    Some((dig(&value, "validator_id")?, dig(&value, "governance_domain")?))
+    Some((
+        dig(&value, "validator_id")?,
+        dig(&value, "governance_domain")?,
+    ))
 }
 
 /// #909: make sure the companion agent OWNS `domain`, creating and reassigning it when it does not.
@@ -4279,10 +4284,16 @@ pub fn ensure_agent_domain_owned(
 ) -> DomainOwnership {
     let degrade = |stage: &'static str, reason: String| DomainOwnership::Degraded { stage, reason };
     let Ok(companion) = SageSigner::from_seed(companion_seed) else {
-        return degrade("read", "the companion key is not a 32-byte Ed25519 seed".into());
+        return degrade(
+            "read",
+            "the companion key is not a 32-byte Ed25519 seed".into(),
+        );
     };
     let Ok(root) = SageSigner::from_seed(root_seed) else {
-        return degrade("read", "the node's operator key is not a 32-byte Ed25519 seed".into());
+        return degrade(
+            "read",
+            "the node's operator key is not a 32-byte Ed25519 seed".into(),
+        );
     };
     // 1. Owned already? Then this is a no-op and nothing beyond this read is written.
     match signed_exchange(endpoint, &companion, "GET", OWNED_DOMAINS_PATH, &[]) {

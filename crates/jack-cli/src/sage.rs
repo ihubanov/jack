@@ -5948,7 +5948,10 @@ mod tests {
             detail: "HTTP 403: refused".into(),
         };
         let line = domain_refusal_line(&err).expect("a refusal earns the line");
-        assert!(line.starts_with("warning: "), "must be one warning line: {line}");
+        assert!(
+            line.starts_with("warning: "),
+            "must be one warning line: {line}"
+        );
         assert!(!line.contains('\n'), "exactly one line: {line}");
         for needle in [
             "someone-else.agents.facts",

@@ -1066,8 +1066,12 @@ fn an_already_owned_domain_makes_no_write_at_all() {
         status: 200,
         body: r#"{"domains":["jack.agents","other"],"scope":"authoritative_current_owner"}"#,
     }]);
-    let outcome =
-        jack_sage::ensure_agent_domain_owned(&stub.endpoint, "jack.agents", &COMPANION_SEED, &ROOT_SEED);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
     assert_eq!(outcome, DomainOwnership::AlreadyOwned);
     let requests = stub.requests();
     assert_eq!(
@@ -1075,7 +1079,10 @@ fn an_already_owned_domain_makes_no_write_at_all() {
         1,
         "an owned domain must not be re-repaired, got {requests:?}"
     );
-    assert!(requests[0].starts_with("GET "), "the one request is the read");
+    assert!(
+        requests[0].starts_with("GET "),
+        "the one request is the read"
+    );
 }
 
 /// #909, the defect itself: an UNOWNED domain is registered as Root, proposed, reassigned, and only
@@ -1121,8 +1128,12 @@ fn an_unowned_domain_is_register_propose_reassign_then_verified() {
             body: r#"{"domains":["jack.agents"],"scope":"authoritative_current_owner"}"#,
         },
     ]);
-    let outcome =
-        jack_sage::ensure_agent_domain_owned(&stub.endpoint, "jack.agents", &COMPANION_SEED, &ROOT_SEED);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
     assert_eq!(outcome, DomainOwnership::Repaired);
     let requests = stub.requests();
     assert_eq!(
@@ -1144,8 +1155,14 @@ fn an_unowned_domain_is_register_propose_reassign_then_verified() {
         propose["payload"].as_str().expect("a payload string"),
     ))
     .expect("the payload is base64 of UTF-8 JSON");
-    assert!(decoded.contains(&companion), "NewOwnerID is the companion: {decoded}");
-    assert!(decoded.contains(&root), "ExpectedOwnerID is the current owner: {decoded}");
+    assert!(
+        decoded.contains(&companion),
+        "NewOwnerID is the companion: {decoded}"
+    );
+    assert!(
+        decoded.contains(&root),
+        "ExpectedOwnerID is the current owner: {decoded}"
+    );
     assert!(decoded.contains(r#""OpenToShared":false"#));
     // The reassign applies that proposal against the same expected owner.
     let reassign = body_of(&requests, 4);
@@ -1180,12 +1197,19 @@ fn a_refused_proposal_degrades_at_its_stage() {
             body: r#"{"detail":"validator proposal cooldown (~46 blocks)"}"#,
         },
     ]);
-    let outcome =
-        jack_sage::ensure_agent_domain_owned(&stub.endpoint, "jack.agents", &COMPANION_SEED, &ROOT_SEED);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
     match outcome {
         DomainOwnership::Degraded { stage, reason } => {
             assert_eq!(stage, "propose");
-            assert!(reason.contains("cooldown"), "the node's reason is quoted: {reason}");
+            assert!(
+                reason.contains("cooldown"),
+                "the node's reason is quoted: {reason}"
+            );
         }
         other => panic!("a refused proposal must degrade, not {other:?}"),
     }
@@ -1212,13 +1236,21 @@ fn an_identity_without_the_governance_pair_degrades_before_registering() {
             body: r#"{"home_domain":"jack.agents","profile":"companion"}"#,
         },
     ]);
-    let outcome =
-        jack_sage::ensure_agent_domain_owned(&stub.endpoint, "jack.agents", &COMPANION_SEED, &ROOT_SEED);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
     match outcome {
         DomainOwnership::Degraded { stage, .. } => assert_eq!(stage, "governance"),
         other => panic!("a missing delegation pair must degrade, not {other:?}"),
     }
-    assert_eq!(stub.requests().len(), 2, "no register without a proposal target");
+    assert_eq!(
+        stub.requests().len(),
+        2,
+        "no register without a proposal target"
+    );
 }
 
 /// #909: the ownership classifier reads the node's list rather than trusting a status, and an
