@@ -3100,7 +3100,7 @@ mod tests {
         let tool =
             WatchOutputTool::new(registry.clone(), slot).with_interval(Duration::from_millis(100));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs::running(dir.clone())));
+        ctx.background = Some(Arc::new(Jobs::running(dir.path().to_path_buf())));
 
         let armed = tool
             .call(
@@ -3390,11 +3390,12 @@ mod tests {
         let dir = fixture("gone");
         std::fs::write(dir.join("run.log"), "working\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let registry = WatchRegistry::new(&dir, "g").with_notify(Arc::new(move |watch: &Watch| {
-            if let Some(latest) = watch.latest() {
-                let _ = tx.send(latest.verdict);
-            }
-        }));
+        let registry =
+            WatchRegistry::new(&*dir, "g").with_notify(Arc::new(move |watch: &Watch| {
+                if let Some(latest) = watch.latest() {
+                    let _ = tx.send(latest.verdict);
+                }
+            }));
         let slot = JudgeSlot::new();
         slot.set(FakeJudge::new(Some(Verdict::Ignore)));
         // A long interval and a long stall: before #869 the deletion was only ever reported as
@@ -3433,7 +3434,7 @@ mod tests {
         std::fs::write(dir.join("shell-9.log"), "building\nstep 2 ok\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let registry =
-            WatchRegistry::new(&dir, "pe").with_notify(Arc::new(move |watch: &Watch| {
+            WatchRegistry::new(&*dir, "pe").with_notify(Arc::new(move |watch: &Watch| {
                 if let Some(latest) = watch.latest() {
                     let _ = tx.send(latest.verdict);
                 }
@@ -3446,7 +3447,11 @@ mod tests {
             .with_stall(Duration::from_secs(600));
         let running = Arc::new(AtomicBool::new(true));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs(dir.clone(), running.clone(), true)));
+        ctx.background = Some(Arc::new(Jobs(
+            dir.path().to_path_buf(),
+            running.clone(),
+            true,
+        )));
         let armed = tool
             .call(
                 json!({"action": "arm", "target": "shell-9", "goal": "the build finishes"}),
