@@ -10847,6 +10847,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
+    /// #909: the genesis bootstrap grants `split_base_domain()`, NOT the `AGENT_DOMAIN` constant, so
+    /// an operator who names a domain with `JACK_SAGE_DOMAIN` sees that domain granted at genesis.
+    ///
+    /// The neighbouring #335 test asserts the env equals `split_base_domain()` as well, but it also
+    /// passes on the pre-#909 code whenever the variable is unset — there the constant IS the base
+    /// domain, so the two implementations are indistinguishable. Only an override separates them,
+    /// which makes this the arm that is red on main.
+    #[test]
+    fn the_genesis_bootstrap_carries_the_jack_sage_domain_override() {
+        let home = temp_home("domain-override").join("sage");
+        private_dir(&home).unwrap();
+        ensure_companion_key(&home).unwrap();
+
+        let previous = std::env::var("JACK_SAGE_DOMAIN").ok();
+        std::env::set_var("JACK_SAGE_DOMAIN", "ops.facts");
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
+            None,
+            judge_server::JUDGE_MODEL,
+            None,
+        );
+        let granted = env_of(&cmd, "SAGE_VENDORED_AGENT_HOME_DOMAIN");
+        // Restore before asserting, so a failure cannot leak the override into the next test.
+        match previous {
+            Some(old) => std::env::set_var("JACK_SAGE_DOMAIN", old),
+            None => std::env::remove_var("JACK_SAGE_DOMAIN"),
+        }
+
+        assert_eq!(
+            granted.as_deref(),
+            Some(std::ffi::OsStr::new("ops.facts")),
+            "the genesis grant must follow JACK_SAGE_DOMAIN, not the AGENT_DOMAIN constant"
+        );
+
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
     /// #539: a pre-#335 home (the node's key at the top, no `agents/jack/`) is MIGRATED. It used to
     /// be left untouched and Jack signed with `<home>/agent.key` — the node's genesis-admin
     /// credential — which is exactly what made a lane arrive at the board as Root. Jack now mints a
