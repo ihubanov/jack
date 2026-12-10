@@ -22193,7 +22193,7 @@ fn gate165_a_dead_input_loop_reports_itself_and_exits() {
 /// `JACK_KEEP_SCRATCH=1` inverts the expectation by design (every guard keeps), so the zero-delta
 /// assertion is made only when that variable is NOT truthy.
 #[test]
-fn gate213_a_pty_session_leaves_no_new_scratch_dir_behind() {
+fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
     let _serial = pty_lock();
     let before = temp_census_900();
     let before_names: Vec<String> = before
@@ -22273,7 +22273,7 @@ fn gate213_a_pty_session_leaves_no_new_scratch_dir_behind() {
     );
 }
 
-/// Every `jack-*` entry in the temp dir, sorted — the census [`gate213`] counts.
+/// Every `jack-*` entry in the temp dir, sorted — the census [`gate215`] counts.
 fn temp_census_900() -> Vec<std::path::PathBuf> {
     let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(std::env::temp_dir())
         .map(|entries| {
