@@ -179,7 +179,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_RETRY_WAIT_CAP_MS` | #297 | unset | #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal retry sentence against a mock gateway. | none | run-ending or operator-only (never default) |
 | `JACK_ROUTE_ENFORCE` | #794 | off | The operator's switch: JACK_ROUTE_ENFORCE. | none | experimental |
 | `JACK_SAGE_BIN` | #708 | unset | #708 layer 4 — Jack's opt-in self-repair, behind JACK_SELF_HEAL (default OFF). | none | run-ending or operator-only (never default) |
-| `JACK_SAGE_DOMAIN` | #436 | unset | The observed SAGE client↔node recall wire (spec docs/spec/sage/sage-client.md §7; fixture sage-recall-wire.json + .log). | none | run-ending or operator-only (never default) |
+| `JACK_SAGE_DOMAIN` | #103 | unset | The env var the warning names as the first remedy. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_EMBEDDING_PROVIDER` | #436 | unset | The observed SAGE client↔node recall wire (spec docs/spec/sage/sage-client.md §7; fixture sage-recall-wire.json + .log). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_EVIDENCE` | #457 | off | The node evidence arm (#457), default OFF. | none | experimental |
 | `JACK_SAGE_FEDERATION` | #683 | local | The federation knob (#683), default local: local \| auto \| federated. | none | run-ending or operator-only (never default) |

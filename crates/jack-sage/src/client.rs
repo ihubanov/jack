@@ -50,6 +50,31 @@ pub enum SageError {
         /// The node's error detail.
         detail: String,
     },
+    /// #909: the node refused the write because this companion does **not own** the memory base
+    /// domain it targeted (`403 reason_code=domain_claim_restricted`).
+    ///
+    /// The refusal is permanent for the session: ownership is a governance fact, so neither a
+    /// retry nor a later turn changes it — an entire overnight session wrote nothing and each
+    /// attempt refunded as a bare [`SageError::Rejected`] whose domain the model never saw.
+    ///
+    /// The message therefore carries the refused domain AND the two remedies, so a caller that
+    /// adds nothing still tells the operator what to change. It stays an `Err` (and the CLI lifts
+    /// exactly one session notice out of it), so the write is never reported as landed.
+    #[error(
+        "SAGE node refused `{tool}`: the companion does not own the domain {domain}, so this \
+         write was NOT stored and every further write to it will be refused. Fix: set \
+         JACK_SAGE_DOMAIN to a domain this companion owns, or have a local administrator \
+         assign/reassign the domain to the companion. Permanent for this session until restart. \
+         The node said: {detail}"
+    )]
+    DomainClaimRestricted {
+        /// The tool that was refused.
+        tool: String,
+        /// The exact domain the refused write targeted.
+        domain: String,
+        /// The node's own refusal body, verbatim.
+        detail: String,
+    },
     /// The **embedding service** the recall depends on (issue #109) is unreachable or answered
     /// with an error. This is distinct from [`SageError::Transport`] on purpose: recall cannot
     /// run without the client-side `POST /v1/embed` (gte-Qwen2, 1536-dim), so a missing embedding
@@ -85,6 +110,19 @@ impl SageError {
     #[must_use]
     pub fn is_embedding_unavailable(&self) -> bool {
         matches!(self, Self::EmbeddingUnavailable { .. })
+    }
+
+    /// The refused domain when this is the #909 ownership refusal, `None` otherwise.
+    ///
+    /// The CLI raises its one session notice off this, so the once-per-process guard can be
+    /// driven without re-parsing the message, and a caller that only wants the cause is not
+    /// left string-matching the prose.
+    #[must_use]
+    pub fn domain_claim_restricted(&self) -> Option<&str> {
+        match self {
+            Self::DomainClaimRestricted { domain, .. } => Some(domain),
+            _ => None,
+        }
     }
 }
 
