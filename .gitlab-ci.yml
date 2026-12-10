@@ -285,6 +285,14 @@ small-gates:
       python3 conformance/gates/worktree-gc/check.py
       GATE
     - |
+      # #791: a raw `eprintln!` from a crate below the renderer paints UNDER the TUI frame and no
+      # repaint clears it. The `diag` seam fixed the sites that existed; this is the half that
+      # stops the seam going stale for the next one.
+      bash ops/combined-gates.sh required no-raw-stderr <<'GATE'
+      bash conformance/gates/no-raw-stderr/run.sh --self-test
+      bash conformance/gates/no-raw-stderr/run.sh
+      GATE
+    - |
       # #884: guards the narrow arm above. A crate file that GAINS a platform cfg without being
       # added to `&platform-paths` would otherwise skip both platform builds silently.
       bash ops/combined-gates.sh required platform-cfg-paths <<'GATE'
