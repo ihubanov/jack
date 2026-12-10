@@ -340,6 +340,15 @@ impl Claims {
     /// by anyone (no token can match a file that will not read), so leaving it would strand the
     /// subtask for the rest of the session.
     ///
+    /// A lease whose **holder is gone** is reclaimed too, without waiting out its expiry (#120).
+    /// Expiry alone is a 90 s wait, and the case that matters most is the one where nobody is
+    /// heartbeating at all: a session that was killed. On the next start that process is a corpse
+    /// and its lease still reads live, so a resume would both report the subtask as in flight and
+    /// be refused its row by the CAS for up to a heartbeat-free minute — a stale subtask reported
+    /// as live, which is the bug. `pid` is only a hint on a host without `kill` (see
+    /// [`pid_is_alive`]), and every doubt resolves to "alive", so the worst case is the old
+    /// wait-out-the-lease behaviour rather than a row reclaimed from a live peer.
+    ///
     /// # Errors
     ///
     /// [`ClaimError::Io`] when the directory cannot be read or a stale file cannot be removed.
@@ -358,7 +367,7 @@ impl Claims {
             }
             let subtask = decode_name(&path);
             let dead = match self.read_lease(&path) {
-                Ok(lease) => lease.is_expired(now_ms),
+                Ok(lease) => lease.is_expired(now_ms) || !pid_is_alive(lease.pid),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => true,
             };
@@ -431,6 +440,35 @@ pub enum Failure {
 fn new_token(now_ms: u64) -> String {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}-{now_ms}-{seq}", std::process::id())
+}
+
+/// Whether `pid` still exists, so a lease held by a killed process can be reclaimed at once (#120).
+///
+/// **The probe is deliberately allowed to be wrong in one direction:** every failure mode other
+/// than a positive "gone" answers `true`. A false `true` costs only the wait-out-the-lease it
+/// replaced; a false `false` would reclaim a row from a live peer and let two workers execute it.
+///
+/// Two limits are worth naming. `EPERM` from `kill` means the pid exists under another uid, which
+/// is a live holder. And a **recycled** pid reads alive — matching process identity rather than
+/// mere existence would need the start time, which the lease does not carry; on a recycled pid the
+/// expiry is then what reclaims it, as before.
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    // `pid_t` is signed: anything above `i32::MAX` would be a NEGATIVE argument, and `kill` reads a
+    // negative pid as a process GROUP (-1 = every process) — so refuse rather than ask about one.
+    if pid > i32::MAX as u32 {
+        return true;
+    }
+    // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Without `kill` (Windows) there is no cheap probe, so every lease is taken at its word and the
+/// expiry alone reclaims — exactly the behaviour before #120.
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
 }
 
 /// Recover the subtask id from a claim filename, undoing [`Claims::path_for`]'s encoding.
@@ -533,6 +571,45 @@ mod tests {
         claims
             .claim("s1", 91_000, DEFAULT_LEASE_MS)
             .expect("reclaim");
+    }
+
+    /// **#120's load-bearing test.** A lease whose holder is dead is reclaimed at once, without
+    /// waiting out its expiry — the resume case, where nobody is left to heartbeat.
+    #[test]
+    fn the_sweep_reclaims_a_lease_whose_holder_is_gone() {
+        let claims = temp_claims("dead-holder");
+        let lease = claims.claim("s1", 1_000, DEFAULT_LEASE_MS).expect("claim");
+        // Rewrite the lease with a pid that cannot exist, leaving the expiry far in the future.
+        // Not 0: `kill(0, …)` names the caller's process GROUP, so pid 0 reads alive.
+        let dead = Lease {
+            pid: i32::MAX as u32,
+            ..lease.clone()
+        };
+        claims
+            .replace(&claims.path_for("s1"), &dead)
+            .expect("rewrite");
+        assert!(
+            !dead.is_expired(1_000),
+            "the lease must still be live on the clock, or expiry would explain the sweep"
+        );
+        // At a time the lease is still valid, only the pid can make it dead.
+        assert_eq!(claims.sweep(1_000).expect("sweep"), vec!["s1".to_string()]);
+        assert!(claims.holder("s1").expect("read").is_none());
+    }
+
+    /// The counterpart: a lease held by a **live** process survives, even at a time well inside its
+    /// expiry. `std::process::id()` is the one pid guaranteed to exist while the test runs.
+    #[test]
+    fn the_sweep_keeps_a_lease_held_by_a_live_process() {
+        let claims = temp_claims("live-holder");
+        let lease = claims.claim("s1", 1_000, DEFAULT_LEASE_MS).expect("claim");
+        assert_eq!(
+            lease.pid,
+            std::process::id(),
+            "the claim records its holder"
+        );
+        assert!(claims.sweep(1_000).expect("sweep").is_empty());
+        assert!(claims.holder("s1").expect("read").is_some());
     }
 
     #[test]

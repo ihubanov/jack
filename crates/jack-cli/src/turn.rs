@@ -2944,6 +2944,7 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     if already {
         return;
     }
+    reclaim_dead_leases(path);
     // A journal that cannot be read is not a failure of the resume: the transcript is still the
     // record of what happened, and refusing the run over a hand-edited graph would make the
     // recovery path less available than the thing it recovers. An unreadable graph therefore
@@ -2966,6 +2967,52 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
     });
+}
+
+/// Reclaim leases whose holder process is gone, before a resumed session is handed the list (#120).
+///
+/// The pool sweeps too, but only when it starts — and the note is rendered strictly earlier, so
+/// without this the first thing a resumed model reads is "~" against work whose process was killed
+/// an instant ago. Worse, the row is also still CAS-refused for the rest of a 90 s lease, so the
+/// resume both reports a dead subtask as live and cannot restart it.
+///
+/// The claimed state is rewritten in the **journal**, not just the lease directory: a swept row's
+/// subtask goes back to `Open`, exactly as the pool's own sweep records it. Best-effort by design —
+/// a resume must not fail because the claims dir is unwritable, and every doubt leaves the old
+/// state in place rather than inventing an `open` for a row somebody may still hold.
+fn reclaim_dead_leases(graph_path: &Path) {
+    let claims = jack_graph::claims::Claims::new(graph_path.with_extension("claims"));
+    let journal = jack_graph::Journal::new(graph_path);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    // The sweep drops the claim files of dead holders. Ignore its returned list: the derivation
+    // below is a superset, and it must also catch the row that has NO claim file at all.
+    let _ = claims.sweep(now_ms);
+    let Ok(graph) = journal.replay() else {
+        return;
+    };
+    for node in graph.nodes() {
+        if node.kind != jack_graph::NodeKind::Subtask
+            || graph.state(&node.id) != Some(jack_graph::NodeState::Running)
+        {
+            continue;
+        }
+        // A `running` row with a live lease is genuinely in flight — leave it alone. Anything else
+        // (a dead holder's file the sweep just removed, or no file at all) is stale: the state was
+        // written by a process that is gone, so it is `Open` again and may be resumed.
+        match claims.holder(&node.id) {
+            Ok(Some(_)) => {}
+            _ => {
+                let _ = journal.append(&jack_graph::GraphEvent::State {
+                    id: node.id.clone(),
+                    state: jack_graph::NodeState::Open,
+                    ts: now_ms,
+                });
+            }
+        }
+    }
 }
 
 /// #611 Stage 2: seed the session's root `goal` node from its task prompt.
