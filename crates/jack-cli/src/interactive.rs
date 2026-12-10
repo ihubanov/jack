@@ -6354,7 +6354,6 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted { .. }
         | TurnOutcome::ChildBound(_)
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn is
         // not a finish. The cause travels in `failure_detail`.
@@ -6368,6 +6367,9 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         // #833: the turn is waiting on a CI run. Not a clean end — the evidence has not concluded —
         // but not a defect either, and `failure_detail` says so in as many words.
         | TurnOutcome::Waiting { .. } => StopReason::Error,
+        // #919: a spent verify allowance is its own token: the turn did work and stopped being
+        // able to prove the rest, which is a gap with a name, not a defect (`Error`).
+        TurnOutcome::BudgetExhausted { .. } => StopReason::BudgetExhausted,
     }
 }
 

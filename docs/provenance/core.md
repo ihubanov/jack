@@ -2091,6 +2091,52 @@ reports.
 | 2026-12-10 | **The two keys are independent in the off direction.** The switch row asserts that `JACK_VERIFY_WAITING_END=0` leaves `waiting_headless` armed and `JACK_VERIFY_WAITING_HEADLESS=0` leaves `waiting_end` armed, so dropping one never silently drops the other even though the arms are chained at runtime | The four assertions in `the_headless_waiting_continuation_is_on_in_an_install_and_off_in_a_library_default`; the parse reading two distinct keys at `crates/jack-core/src/verify.rs:419` and `:426` | `docs/AGENTIC_HARNESS_SPEC.md` §10.2 | same test |
 | 2026-12-10 | **Two harness faults the first Jetson run exposed, neither in the arm.** (1) Row 5 counted `meta_feedback` wholesale and got 3 where 1 was expected: a one-command script leaves the #600 execution-evidence pre-check armed ("only 1 real command has executed in this whole run"), and its two steering turns land in the same list. Fixed by having the assumption acted on as a SECOND real command, and by scoping the assertion to the `[no-operator]` text — the row is about the question, not #600. (2) Row 6 compared a process-wide sink count taken before the run against a count after, but the sink is a `OnceLock` shared by every row in the binary and the rows run concurrently, so the other row's line appeared. Fixed by asserting on row 6's own transcript instead | `a_headless_run_continues_past_a_question_instead_of_ending`, `an_interactive_run_still_yields_on_the_same_question`; `line_sink` is a `OnceLock` at `crates/jack-core/tests/done_check_906.rs:678` | `crates/jack-core/tests/done_check_906.rs` | Jetson run of `done_check_906`: 6 passed, 0 failed |
 | 2026-12-10 | **`from_get` starts from `install_default`, so an off key only drops its own field.** The first version asserted that `JACK_VERIFY_WAITING_HEADLESS=0` also left `waiting_end` off, and reded; it is the opposite — turning the headless key off leaves the interactive one armed, exactly the independence the switch exists for. `crates/jack-core/src/verify.rs:382` reads `let mut settings = Self::install_default();` | The corrected assertion in `the_headless_waiting_continuation_is_on_in_an_install_and_off_in_a_library_default`; the `install_default()` seed at `crates/jack-core/src/verify.rs:382` | `crates/jack-core/src/verify.rs` | Jetson lib run: 8 passed, 0 failed |
+=======
+# Provenance — core — #919 a spent verify allowance is an evidence gap, not a failed run
+
+**The observation.** When the verify allowance ran out, three separate surfaces filed the run as an
+ERROR, and one of them disagrees with the exit code — so the same run was a failure on the wire and
+a success to the shell, and every consumer had to pick which to believe:
+
+| surface | pre-fix value | where on `origin/main` |
+|---|---|---|
+| `stop_reason` on the terminal `result` line | `"error"` | `crates/jack-cli/src/turn.rs:5417` — `BudgetExhausted` shared one arm with `MaxTurns`/`Degenerate`/`Waiting` → `StopReason::Error` at `:5430` |
+| `subtype` | `"error"` | `crates/jack-core/src/agent.rs:2128`-area: `BudgetExhausted` is not `EndTurn`, so `verdict` falls to `NotEndTurn` and `subtype()` maps it to `"error"` |
+| process exit code | `0` | `agent.rs` `TurnVerdict::exit_code`: `Success \| NotEndTurn => 0` |
+
+The error word is load-bearing, not cosmetic: `ResultEvent::with_subtype` derives
+`is_error = subtype != "success"` (`crates/jack-tui/src/stream_json.rs:1304`), so a `"error"` subtype
+marks the whole run failed to anything reading the stream — including a benchmark harness, which
+retries it. That is the operator's complaint inverted: *a budget never stops the job* — done, and
+done right is the goal, so running out of the ability to prove the rest is a stated gap in the
+evidence, not a defect in the run.
+
+**What the ending actually means.** `BudgetExhausted` is reached only after the gate refused every
+time it was allowed to and the model answered the last steer with nothing (the site at
+`agent.rs:6725`, budget `"refusal budget"`), or a verification child spent its tool budget
+(`:8025` and `:8079`, budget `"verification tool budget"`). The run did its work; the goal is what
+could not be closed. `unproven` already carries the sentence naming what the run stopped being able
+to prove (`stop.rs:128`), so the cause is never silent.
+
+**The change.** `StopReason::BudgetExhausted` is its own variant
+(`crates/jack-tui/src/lib.rs`), its own wire word `"budget_exhausted"`
+(`stream_json.rs` `stop_reason_str`), and its own status-row sentence
+`"stopped: evidence gap"` (`lib.rs:215` `footer`) rather than the generic `failed`. `terminal_subtype`
+(`turn.rs:6584`) maps the pair (`BudgetExhausted`, not-success) to `"evidence_gap"`. Every other
+ending keeps the verdict's own subtype — the arm is scoped to the one outcome. The mapping was
+lifted out of `emit_result` into `stop_reason_of` so the test drives it without building a
+`Prepared`.
+
+**Deliberately unchanged.** The verdict stays `NotEndTurn` and the exit code stays `0` — the run did
+not fail, and pre-existing callers are not re-broken by a new non-zero code. A turn that spent its
+allowance AND produced no answer at all is still an error by the ordinary empty-turn rule (#193,
+§4.4 #543): `evidence_gap` names the gap but does not paper over an empty reply.
+
+**Not reproduced.** The reference binary is not exercised here; every row above is a read of
+`origin/main` plus the compiled tests in `turn.rs` `engine_tests` (`a_spent_verify_budget_is_not_
+filed_as_an_error`, `a_spent_verify_budget_reports_evidence_gap`,
+`other_endings_keep_the_verdict_subtype`). Unmeasured: how a real harness reacts to
+`evidence_gap` — no harness was run against this branch.
 
 | 2026-10-05 | Egress guard is **client-level** (#95): the reference refuses a **denylist** (`anthropic.com`/`statsig`/`sentry`) at the HTTP client, **below any tool** — pointing the PROVIDER base URL at `anthropic.com` is refused the same way WebFetch is. Long form: `[local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.` (tags `axios:GET`, `inference:anthropic-sdk-client`); startup preconnect short form `[local-only] Blocked egress <url> (apiPreconnect:HEAD)`. An ALLOWED host (`example.com`) is **not** blocked (connected, 405) — refuse-named + fetch-otherwise | ran the reference with its provider base URL pointed at a denylisted vs allowed host and read the refusals; no reference source read | `docs/spec/sandbox/egress-guard.md` §1–§3 | `egress/guard.json`, `egress/provider-denylisted.log`, `egress/provider-allowed.log` |
 | 2026-10-05 | jack-sandbox implements the client-level **egress guard** (#95): `egress::check` / `check_with_override` refuse the denylist (`anthropic.com` / `statsig.com` / `sentry.io`; exact host or dot-anchored subdomain) and build the **byte-exact** observed messages — long form `[local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.` (tags `axios:GET`, `inference:anthropic-sdk-client`) and the short preconnect form `[local-only] Blocked egress <url> (<tag>)` (`apiPreconnect:HEAD`); `example.com` is allowed. A pure decision + message builder — it opens no sockets, so which caller tags which call stays with the caller. **Held**: exact match rule, full denylist, call sites beyond the three, the override's effect | Design realization of the observed contract (§1–§3), graded by in-crate tests asserting the captured strings (`egress::tests::*`); no reference source read | `docs/spec/sandbox/egress-guard.md` §1–§3 | `egress/guard.json`, `egress/provider-denylisted.log`, `egress/provider-allowed.log` |
