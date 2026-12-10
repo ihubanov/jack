@@ -232,8 +232,14 @@ mod tests {
             PathBuf::from("/tmp/jack-jobs"),
         );
         jobs.started(&job());
-        // The stall predicate flagged it, which is the reported symptom.
-        tasks.mark_stalled(&["shell-1".to_string()], 60);
+        // The stall predicate flagged it, which is the reported symptom. `mark_stalled` sweeps
+        // every running entry, so time is moved past both clocks rather than naming an id.
+        let stalled = tasks.mark_stalled(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
+        assert_eq!(stalled.len(), 1, "the predicate flagged the job");
         let entry = tasks
             .snapshot()
             .into_iter()
