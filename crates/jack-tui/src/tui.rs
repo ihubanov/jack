@@ -17850,9 +17850,11 @@ mod tests {
         let bar_at = |ms: u64| {
             *ui.elapsed_pin.lock().unwrap() = Some(ms);
             let screen = frame(&ui);
+            // `bob(+jack)`, not `bob`: the composer row opens `[bob] >` and is drawn ABOVE the
+            // status bar, so a bare `bob` matches that row first and never reaches the chip.
             screen
                 .lines()
-                .find(|line| line.contains("bob"))
+                .find(|line| line.contains("bob(+jack)"))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"))
         };
@@ -17920,9 +17922,10 @@ mod tests {
         );
 
         let screen = frame(&ui);
+        // Same `bob(+jack)` discriminator: `bob` alone matches the composer row above the bar.
         let bar = screen
             .lines()
-            .find(|line| line.contains("bob"))
+            .find(|line| line.contains("bob(+jack)"))
             .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"));
         assert!(
             bar.contains("run: 1 mon"),
