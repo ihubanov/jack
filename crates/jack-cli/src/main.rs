@@ -69,6 +69,10 @@ mod sage_node;
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
 mod vitals;
+// #88: `jack config profile` — install a bundled settings profile into `features.env`, or report
+// the active one. The profile is GENERATED (`ops/feature-switches-gen.py`) so the published page
+// and the shipped file cannot drift; see the module docs for why endpoints stay out of it.
+mod config;
 // The listing of loaded agents, skills, commands and hooks (#739), behind `jack skills`,
 // `jack commands` and `jack hooks` and the in-session `/agents` `/skills` `/commands` `/hooks`:
 // one row per asset with the layer it came from and the file it was read out of. It REPORTS what
@@ -1100,6 +1104,13 @@ enum TopSubcommand {
         #[arg(long = "json", action = ArgAction::SetTrue)]
         json: bool,
     },
+    // (#88). Jack's OWN command: it ACTS rather than refuses, like `vitals` above. VISIBLE in
+    // `--help`: installing the maintainers' recommended switches is an operator action.
+    /// Install or report a bundled settings profile
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCommand,
+    },
     // (#739). Jack's OWN command: it ACTS rather than refuses, and like `agents` above it
     // CONSUMES `--plugin-dir` — the listing exists precisely to say which layer a row came from,
     // and a plugin root is one of those layers, so refusing the flag here would hide the answer.
@@ -1249,6 +1260,16 @@ enum TopSubcommand {
     Dynmem {
         #[command(subcommand)]
         cmd: crate::dynmem_cmd::DynmemCommand,
+    },
+}
+
+/// `jack config <cmd>` — the `config` subcommands (#88).
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Install a bundled profile, or report the active one when no name is given
+    Profile {
+        /// The profile to install (`full`); omit to report the active one instead
+        name: Option<String>,
     },
 }
 
@@ -1731,6 +1752,24 @@ async fn run(mut cli: Cli) -> ExitCode {
         // advice about something Jack tolerates (a degraded-but-working embedder) and a session
         // that treated it as fatal would refuse to start over a cosmetic fault.
         return ExitCode::from(vitals::exit_code(&checks));
+    }
+    // #88: `config profile` ACTS too, and like `vitals` it sits BELOW the plugin-dir guard so a
+    // supplied `--plugin-dir` still refuses rather than being discarded by an earlier `return`.
+    if let Some(TopSubcommand::Config {
+        cmd: ConfigCommand::Profile { name },
+    }) = &cli.command
+    {
+        let Some(config_home) = vitals::config_home() else {
+            eprintln!("jack: config: HOME is not set, so there is nowhere to install a profile");
+            return ExitCode::from(1);
+        };
+        return match config::run(name.as_deref(), &config_home) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("jack: config: {err}");
+                ExitCode::from(1)
+            }
+        };
     }
     // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
     // TopSubcommand that is not a #155 bucket-D refusal, so it must never reach `refused_reason`.

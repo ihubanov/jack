@@ -202,7 +202,7 @@ def issue_of(*texts: str) -> str:
 
 
 def read_tsv(path: pathlib.Path) -> tuple[dict[str, dict], list[str]]:
-    """Parse the curation. Columns: switch, state, default, evidence, measurement, why."""
+    """Parse the curation. Columns: switch, state, recommended, default, evidence, measurement, why."""
     rows: dict[str, dict] = {}
     errors: list[str] = []
     for n, line in enumerate(path.read_text().split("\n"), 1):
@@ -214,9 +214,9 @@ def read_tsv(path: pathlib.Path) -> tuple[dict[str, dict], list[str]]:
             errors.append(f"{path.name}:{n}: expected at least `switch` and `state`")
             continue
         name, state = parts[0], parts[1]
-        rest = parts[2:] + [""] * (4 - len(parts[2:]))
-        rows[name] = {"state": state, "default": rest[0], "evidence": rest[1] or "none",
-                      "measurement": rest[2], "why": rest[3]}
+        rest = parts[2:] + [""] * (5 - len(parts[2:]))
+        rows[name] = {"state": state, "recommended": rest[0], "default": rest[1],
+                      "evidence": rest[2] or "none", "measurement": rest[3], "why": rest[4]}
     return rows, errors
 
 
@@ -434,12 +434,22 @@ def main() -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--tsv", default=str(here / "feature-switches.tsv"))
     parser.add_argument("--check", action="store_true", help="exit 1 when any check fails")
+    parser.add_argument("--profile-out", default="",
+                        help="path for the generated profile (default: <root>/profiles/full.env)")
     args = parser.parse_args()
     root = pathlib.Path(args.root).resolve()
     out = pathlib.Path(args.out) if args.out else root / "docs" / "feature-switches.md"
     text, fails = render(root, pathlib.Path(args.tsv))
     out.write_text(text)
     print(f"feature-switches: wrote {out} ({text.count(chr(10) + '| `')} table rows)")
+
+    # The `full` profile is the same curation rendered as an env file (#88). The gate diffs it, so
+    # a switch tagged in the tsv and not in the profile (or the reverse) is RED.
+    rows, _ = read_tsv(pathlib.Path(args.tsv))
+    profile = pathlib.Path(args.profile_out) if args.profile_out else root / "profiles" / "full.env"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text(render_profile(rows))
+    print(f"feature-switches: wrote {profile} ({len([n for n, r in rows.items() if r.get('recommended')])} switches)")
     for f in fails:
         print(f"FAIL: {f}", file=sys.stderr)
     if fails and args.check:
