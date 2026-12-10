@@ -368,15 +368,23 @@ pub fn plugin_dir_refused() -> ExitCode {
 /// that: each duplicate fires the root's hooks a second time, registers its agents/skills/commands
 /// twice, and can start its `.mcp.json` servers twice.
 ///
-/// Two normalisations make "the same directory" mean it. Each path is canonicalised (a realpath:
-/// symlinks resolved, `.`/`..` collapsed), and a trailing separator is treated as the same root —
-/// `Path` equality compares components, so it already is. Order is the ARGUMENT order, first
-/// sighting wins: nothing is sorted, and the surviving spelling is the canonicalised one so later
-/// stages compare a single form.
+/// Two normalisations decide "the same directory". Each path is canonicalised (a realpath:
+/// symlinks resolved, `.`/`..` collapsed) as the COMPARISON KEY only, and a trailing separator is
+/// the same root — `Path` equality compares components, so it already is. Order is the ARGUMENT
+/// order, first sighting wins; nothing is sorted.
 ///
-/// A path that will not canonicalise (the directory is gone, or unreadable) is kept AS GIVEN and is
-/// never a reason to fail the launch — the load path already treats an unreadable root as
-/// contributing nothing, so the cost of a missed dedupe there is a repeated read, not a refusal.
+/// The survivor keeps the **spelling the operator wrote**, not the canonicalised one, because
+/// later stages print the root: [`unconsumed_warnings`] names `root.join(entry)` on stderr and the
+/// listings carry `row.path`, so substituting a realpath would rewrite paths for EVERY launch, not
+/// only a duplicated one. On a host whose temp dir is a symlink that is a visible change for
+/// callers who never repeated a directory at all — the macOS runner's `temp_dir()` is
+/// `/var/folders/…` for `/private/var/folders/…`. Canonicalising only to compare leaves those
+/// paths byte-identical while still matching a duplicate written another way.
+///
+/// A path that will not canonicalise (the directory is gone, or unreadable) compares as itself and
+/// is kept AS GIVEN; it is never a reason to fail the launch — the load path already treats an
+/// unreadable root as contributing nothing, so the cost of a missed dedupe there is a repeated
+/// read, not a refusal.
 ///
 /// One debug line names each dropped duplicate and the sighting that kept it.
 ///
@@ -384,10 +392,10 @@ pub fn plugin_dir_refused() -> ExitCode {
 /// only installed much further down (after the argument validations), so a `debug::log` now would
 /// find no sink and vanish. [`flush_dedupe_notes`] writes the buffered lines once the sink exists.
 pub fn dedupe_roots(roots: &mut Vec<std::path::PathBuf>) {
-    let mut kept: Vec<std::path::PathBuf> = Vec::with_capacity(roots.len());
+    let mut kept: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::with_capacity(roots.len());
     for root in roots.drain(..) {
-        let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if let Some(seen) = kept.iter().find(|seen| **seen == resolved) {
+        let key = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if let Some((_, seen)) = kept.iter().find(|(kept_key, _)| *kept_key == key) {
             note(&format!(
                 "plugins: dropped duplicate --plugin-dir {} (already loaded as {})",
                 root.display(),
@@ -395,9 +403,9 @@ pub fn dedupe_roots(roots: &mut Vec<std::path::PathBuf>) {
             ));
             continue;
         }
-        kept.push(resolved);
+        kept.push((key, root));
     }
-    *roots = kept;
+    *roots = kept.into_iter().map(|(_, spelling)| spelling).collect();
 }
 
 /// The buffered `#912` duplicate lines, written by the first caller that has a debug sink.

@@ -209,16 +209,20 @@ fn one_debug_line_names_the_dropped_duplicate_and_the_kept_one() {
         .filter(|line| line.contains("dropped duplicate"))
         .collect();
     assert_eq!(lines.len(), 1, "exactly one duplicate line: {text}");
-    // Both spellings are named. The kept one is the canonicalised first sighting (a realpath), so
-    // assert the canonical form rather than the raw flag text.
-    let kept = fs::canonicalize(&plugin).expect("canonicalise the fixture");
+    // Both spellings are named, and BOTH are the spellings the operator wrote: the survivor keeps
+    // its own spelling (the canonical form is only the comparison key), so an operator's paths are
+    // never rewritten by a dedupe they did not trigger.
     assert!(
         lines[0].contains(&*with_slash.to_string_lossy()),
         "the line must name the dropped spelling: {lines:?}"
     );
     assert!(
-        lines[0].contains(&*kept.to_string_lossy()),
-        "the line must name the kept root: {lines:?}"
+        lines[0].contains(&*plugin.to_string_lossy()),
+        "the line must name the kept root, in its written spelling: {lines:?}"
+    );
+    assert!(
+        !lines[0].contains("canonicalize") && lines[0].contains("already loaded as"),
+        "the line states which sighting won: {lines:?}"
     );
 }
 
