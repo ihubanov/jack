@@ -82,17 +82,21 @@ use serde_json::{json, Value};
 ///
 /// One setting, read once at session start, a pure truthiness function over the raw value — the same
 /// shape as `JACK_SANDBOX` (jack-tools `Bash` confinement, #428), `JACK_CWD_SNAPSHOT` (stage 2) and
-/// `JACK_SCRATCH_TMPDIR` (stage 1). Polarity is stage 2's: **unset means off**, because this half
-/// acts on the user's files and has never been A/B'd.
+/// `JACK_SCRATCH_TMPDIR` (stage 1). Polarity is stage 2's.
+///
+/// **Unset now means ON** (#824). This half was opt-in while its A/B ran; the stage-3 A/B returned
+/// KEEP with zero false moves over 8 arm-B runs, so it has earned the shipped default and the flag
+/// survives only as the opt-out. It still needs stage 2 (see [`Prerequisite::SnapshotOff`]), which
+/// is default-on for the same reason.
 pub const CWD_JUDGE_ENV: &str = "JACK_CWD_JUDGE";
 
 /// Whether this session judges the after-turn candidates and moves the non-deliverables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CwdJudgeSetting {
-    /// Nothing is judged and nothing moves. **This is the default.**
-    #[default]
+    /// Nothing is judged and nothing moves. Reached only by an explicit falsy `JACK_CWD_JUDGE`.
     Off,
-    /// An explicit truthy `JACK_CWD_JUDGE` turned the judge and the move on.
+    /// The judge and the move run. **This is the default.**
+    #[default]
     On,
 }
 
@@ -103,21 +107,22 @@ impl CwdJudgeSetting {
         matches!(self, CwdJudgeSetting::On)
     }
 
-    /// The setting's own truthiness rule, over any `JACK_CWD_JUDGE` value.
+    /// The setting's own rule, over any `JACK_CWD_JUDGE` value.
     ///
-    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves
-    /// it off**. Pure, so the rule is unit-testable without mutating — or racing on — the process
-    /// environment.
+    /// #824: the default is ON, so an explicit falsy spelling is the opt-out —
+    /// case-insensitive `0`/`false`/`no`/`off` — and **unset, empty, or an unrecognised value
+    /// leaves it on**. Pure, so the rule is unit-testable without mutating — or racing on — the
+    /// process environment.
     #[must_use]
     pub fn from_value(value: Option<&str>) -> Self {
-        let enabled = value
+        let off = value
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-        if enabled {
-            CwdJudgeSetting::On
-        } else {
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
+        if off {
             CwdJudgeSetting::Off
+        } else {
+            CwdJudgeSetting::On
         }
     }
 
@@ -760,18 +765,25 @@ mod tests {
 
     // ---- the flag ----
 
-    /// The default must be OFF: the acting half has never been A/B'd, so an ordinary session must
-    /// not judge, must not move, and must not print anything.
+    /// The default must be ON (#824): the stage-3 A/B returned KEEP, so it ships on. Unset and
+    /// unrecognised values stay on; only an explicit falsy turns it off.
     #[test]
-    fn the_flag_defaults_off_when_unset() {
-        assert_eq!(CwdJudgeSetting::from_value(None), CwdJudgeSetting::Off);
-        assert_eq!(CwdJudgeSetting::default(), CwdJudgeSetting::Off);
-        assert!(!CwdJudgeSetting::default().is_on());
-        for value in ["", "  ", "0", "false", "no", "off", "maybe", "2", "onward"] {
+    fn the_flag_defaults_on_when_unset() {
+        assert_eq!(CwdJudgeSetting::from_value(None), CwdJudgeSetting::On);
+        assert_eq!(CwdJudgeSetting::default(), CwdJudgeSetting::On);
+        assert!(CwdJudgeSetting::default().is_on());
+        for value in ["", "  ", "maybe", "2", "onward"] {
+            assert_eq!(
+                CwdJudgeSetting::from_value(Some(value)),
+                CwdJudgeSetting::On,
+                "`{value}` must leave the judge on"
+            );
+        }
+        for value in ["0", "false", "no", "off", "FALSE", "  Off  "] {
             assert_eq!(
                 CwdJudgeSetting::from_value(Some(value)),
                 CwdJudgeSetting::Off,
-                "`{value}` must leave the judge off"
+                "`{value}` must turn the judge off"
             );
         }
     }
