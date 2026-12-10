@@ -664,7 +664,10 @@ mod tests {
             Some("run: 1 sh (F9)")
         );
         // Unbound: the counts still draw, and no key is advertised.
-        assert_eq!(act_field(0, 0, 1, 0, 0, None, None).as_deref(), Some("run: 1 sh"));
+        assert_eq!(
+            act_field(0, 0, 1, 0, 0, None, None).as_deref(),
+            Some("run: 1 sh")
+        );
     }
 
     /// #133: while background work runs the chip carries a moving dot, INSIDE the chip so the whole

@@ -17929,7 +17929,10 @@ mod tests {
             "the monitor still draws:\n{bar:?}"
         );
         assert!(
-            !bar.contains(&format!("{} run: 1 mon", crate::status::spinner_mark(1_000))),
+            !bar.contains(&format!(
+                "{} run: 1 mon",
+                crate::status::spinner_mark(1_000)
+            )),
             "a monitor alone must draw no mark:\n{bar:?}"
         );
     }
