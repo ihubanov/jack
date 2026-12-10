@@ -55,4 +55,6 @@ live-transport = ["jack-dynmem/live-transport"]
 # Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
 # #480: one test parks a StopWorker mid-flight while the lead is stopped, so it needs a second
 # worker thread; the default current-thread runtime would deadlock on the blocked stopper.
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+# #918: `sync` is for the two headless test rows, which serialise on an async mutex because
+# the continuation line they both assert on is process-wide and carries no run id.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }

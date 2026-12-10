@@ -155,20 +155,30 @@ impl PeerInbox {
         self.listener.accept().map(|(stream, _)| stream)
     }
 
-    /// Serve connections on a background thread until the process exits.
+    /// Serve connections until the process exits, each on **its own thread**.
     ///
-    /// `on_message` is called for each [`Frame::Message`] and its return value is written back as
-    /// the reply (the default being [`Frame::delivered`]).
+    /// Per-connection threads are load-bearing, not tidiness (#908). `on_message` is where a
+    /// session journals the frame and queues it for the model, and it can block on a lock the turn
+    /// holds. Handled serially on the accept loop, one slow handler stops *accepting*: the next
+    /// sender's connect succeeds (the backlog takes it) and then no `accept` ever picks it up, so
+    /// it waits out its own receipt timeout and reports a failure for a message that lands anyway.
+    ///
+    /// `on_message` is called for each [`Frame::Message`]; the acknowledgement is already on the
+    /// wire by then (see [`PeerInbox::handle_stream`]).
     #[cfg(unix)]
     pub fn serve<F>(self, on_message: F) -> JoinHandle<()>
     where
-        F: Fn(Frame) -> Frame + Send + 'static,
+        F: Fn(Frame) + Send + Sync + 'static,
     {
         std::thread::spawn(move || {
+            let on_message = std::sync::Arc::new(on_message);
             for stream in self.listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        let _ = Self::handle_stream(stream, &on_message);
+                        let on_message = std::sync::Arc::clone(&on_message);
+                        std::thread::spawn(move || {
+                            let _ = Self::handle_stream(stream, &*on_message);
+                        });
                     }
                     Err(_) => break,
                 }
@@ -181,10 +191,16 @@ impl PeerInbox {
     ///
     /// The connecting process must have this session's uid (`SO_PEERCRED`); any other connection
     /// is closed without a reply (#340).
+    ///
+    /// **The acknowledgement goes on the wire before `on_message` runs** (#908). A receipt means
+    /// *enqueued*, not *read*: the sender's question is "did it land", and `on_message` is the work
+    /// that journals the frame and queues it for the model — which can block for as long as a turn
+    /// holds its locks. A sender must not have to wait that out, or it reports a timeout for a
+    /// message that landed, and re-sends.
     #[cfg(unix)]
     pub fn handle_stream<F>(stream: UnixStream, on_message: &F) -> io::Result<()>
     where
-        F: Fn(Frame) -> Frame,
+        F: Fn(Frame),
     {
         Self::handle_stream_from(stream, current_uid(), on_message)
     }
@@ -198,7 +214,7 @@ impl PeerInbox {
         on_message: &F,
     ) -> io::Result<()>
     where
-        F: Fn(Frame) -> Frame,
+        F: Fn(Frame),
     {
         authorize_peer(&stream, expected_uid)?;
         let mut writer = stream.try_clone()?;
@@ -208,9 +224,19 @@ impl PeerInbox {
             if line.trim().is_empty() {
                 continue;
             }
+            // Split per line: `reply` goes on the wire first, `deliver` is handed over only once
+            // it has gone (#908).
+            let mut deliver: Option<Frame> = None;
             let reply = match Frame::parse(&line) {
                 Ok(Frame::Ping) => Some(Frame::Pong),
-                Ok(Frame::Message { .. }) => Some(on_message(Frame::parse(&line).unwrap())),
+                // A Jack peer is acked with the plain delivered receipt. The richer #876 receipt
+                // that names the item it landed as is unaffected: the session writes that on the
+                // sender's own reply socket, a different connection, so this arm neither carries
+                // nor delays it.
+                Ok(Frame::Message { .. }) => {
+                    deliver = Some(Frame::parse(&line).unwrap());
+                    Some(Frame::delivered())
+                }
                 // #749: the official runtime answers in ITS OWN envelope, whose `type` is "user",
                 // so `Frame::parse` rejects it. Without this arm the reply to a message we sent
                 // came back as `unrecognised frame` and never surfaced — the return path was
@@ -225,11 +251,14 @@ impl PeerInbox {
                         } else {
                             incoming.from_name
                         };
-                        on_message(Frame::message(who, incoming.body, incoming.from));
-                        // Send nothing back: the official runtime writes its envelope, never
-                        // reads, and closes. A reply would fail with EPIPE on a peer that has
-                        // already gone — and it expects none.
-                        None
+                        deliver = Some(Frame::message(who, incoming.body, incoming.from));
+                        // #908: a receipt IS written back now. The capture recorded this runtime
+                        // sending its envelope and closing without reading a reply, which is why
+                        // the arm used to write nothing — and writing nothing is exactly why an
+                        // official-client sender could only ever time out on a delivery that had
+                        // in fact landed. Writing into a socket the peer has already closed fails
+                        // harmlessly, and it is the only acknowledgement such a sender can get.
+                        Some(Frame::delivered())
                     }
                     None => Some(Frame::unrecognised()),
                 },
@@ -239,6 +268,9 @@ impl PeerInbox {
             if let Some(reply) = reply {
                 writer.write_all(&reply.to_wire())?;
                 writer.flush()?;
+            }
+            if let Some(frame) = deliver {
+                on_message(frame);
             }
         }
         Ok(())
@@ -372,7 +404,7 @@ mod tests {
             let listener = inbox.listener.try_clone().unwrap();
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                PeerInbox::handle_stream(stream, &|_f| Frame::delivered()).unwrap();
+                PeerInbox::handle_stream(stream, &|_f| {}).unwrap();
             })
         };
 
@@ -407,10 +439,7 @@ mod tests {
             let listener = inbox.listener.try_clone().unwrap();
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                let on_message = move |f: Frame| {
-                    tx.send(f).unwrap();
-                    Frame::delivered()
-                };
+                let on_message = move |f: Frame| tx.send(f).unwrap();
                 PeerInbox::handle_stream(stream, &on_message).unwrap();
             })
         };
@@ -422,18 +451,110 @@ mod tests {
         handle.join().unwrap();
     }
 
-    /// #749: an official-framed message is surfaced to the callback and gets NO reply.
+    /// #908: the ack is written even though the callback has not run yet — a receiver that is
+    /// BLOCKED mid-turn still answers inside the sender's timeout.
     ///
-    /// Measured against the running inbox before this was written: it answered the captured
-    /// official envelope with `{"type":"receipt","status":"error","reason":"unrecognised frame"}`
-    /// and held the connection open, where the capture listener (`peer/official-outbound-frame.raw`)
-    /// wrote nothing at all and closed only once the sender had gone. The reply was the defect.
-    ///
-    /// The test asserts the capture's shape from the receiving side: the callback fires with the
-    /// parsed body and a usable reply address, and nothing is written back — so a sender that
-    /// writes and then waits for an ack is not left hanging on a framing it cannot read.
+    /// This is the reported bug and the fix in one test. `on_message` here blocks on a channel the
+    /// test holds closed, standing in for the journal-and-queue step that waits on a lock a live
+    /// turn owns. The sender must come back delivered anyway: it is being told the frame landed,
+    /// which is true, and the alternative is what the sender saw — a timeout followed by a re-send
+    /// of a message that was already accepted.
     #[test]
-    fn official_envelope_is_surfaced_and_gets_no_reply() {
+    fn a_busy_receiver_still_acks_inside_the_sender_timeout() {
+        let path = tmp_socket("busy");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        // Closed only when the test drops it: the callback outlasts the whole send.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    seen_tx.send(f).unwrap();
+                    // Stands in for the turn holding the thing delivery needs.
+                    let _ = gate_rx.recv();
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        let sent = Frame::message("peerA-zz", "hello", "uds:/tmp/jack-1000/1.sock");
+        let started = std::time::Instant::now();
+        let reply = client::send(&format!("uds:{}", path.display()), &sent).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            reply.is_delivered(),
+            "a busy receiver must still ack, got {reply:?}"
+        );
+        // `send` bounds its read by RECEIPT_TIMEOUT, so "did not time out" is already the
+        // assertion; this states the margin explicitly so a regression toward "ack after the
+        // callback" fails here with a readable number rather than a bare io error.
+        assert!(
+            elapsed < client::RECEIPT_TIMEOUT,
+            "the ack waited out the sender timeout: {elapsed:?}"
+        );
+        // The callback had NOT returned when the ack arrived — `gate` is still un-sent, so the
+        // frame reaching `seen_rx` yet the reply being delivered is exactly the mid-turn shape.
+        assert_eq!(
+            seen_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            sent,
+            "the frame must still reach the callback"
+        );
+
+        drop(gate);
+        let _ = handle.join();
+    }
+
+    /// #908 the other way: a receiver that is gone is still a FAILURE, not a queued receipt.
+    ///
+    /// Acking earlier must not make an absent peer look delivered. Connecting to a path with no
+    /// listener is the true-gone case; a socket whose inbox has been dropped and unlinked is the
+    /// stronger one, because the path exists but nothing is behind it.
+    #[test]
+    fn a_gone_receiver_still_fails() {
+        // Never bound: nothing at this path at all.
+        let absent = tmp_socket("gone-absent");
+        let frame = Frame::message("peerA-zz", "hello", "uds:/tmp/jack-1000/1.sock");
+        assert!(
+            client::send(&format!("uds:{}", absent.display()), &frame).is_err(),
+            "an absent receiver must be an error"
+        );
+
+        // Bound then dropped: the inbox's Drop unlinks, so the connect must refuse rather than
+        // succeed into a socket nobody serves.
+        let closed = tmp_socket("gone-closed");
+        {
+            let _inbox = PeerInbox::bind(&closed).unwrap();
+        }
+        assert!(
+            !closed.exists(),
+            "dropping the inbox must unlink its socket"
+        );
+        assert!(
+            client::send(&format!("uds:{}", closed.display()), &frame).is_err(),
+            "a dropped receiver must be an error, not a receipt"
+        );
+    }
+
+    /// #749 + #908: an official-framed message is surfaced to the callback and IS acked.
+    ///
+    /// #749 measured the old arm answering the captured envelope with
+    /// `{"type":"receipt","status":"error","reason":"unrecognised frame"}` — the sender could not
+    /// read its own frame back, so the arm was changed to unpack it. It was changed to write
+    /// NOTHING at the same time, on the strength of the capture listener
+    /// (`peer/official-outbound-frame.raw`) writing nothing; that is what #908 restored. A sender
+    /// of this shape waits for a receipt like any other, and silence is why it reported a timeout
+    /// for a message that had landed.
+    ///
+    /// So: the callback fires with the parsed body and a usable reply address, AND the captured
+    /// envelope is answered with the ordinary delivered receipt — a frame it discards harmlessly
+    /// if it is not reading, and the only acknowledgement if it is.
+    #[test]
+    fn official_envelope_is_surfaced_and_acked() {
         let path = tmp_socket("official");
         let inbox = PeerInbox::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -441,10 +562,7 @@ mod tests {
             let listener = inbox.listener.try_clone().unwrap();
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                let on_message = move |f: Frame| {
-                    tx.send(f).unwrap();
-                    Frame::delivered()
-                };
+                let on_message = move |f: Frame| tx.send(f).unwrap();
                 PeerInbox::handle_stream(stream, &on_message).unwrap();
             })
         };
@@ -481,24 +599,20 @@ mod tests {
             other => panic!("expected a decoded message, got {other:?}"),
         }
 
-        // And NOTHING came back. A short timeout is decisive: the old path replied instantly.
+        // And a delivered receipt DID come back — the acknowledgement this arm used to omit.
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader
             .get_mut()
-            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        match reader.read_line(&mut line) {
-            Ok(0) => {} // EOF: no reply, connection closed by the writer
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
-                // Still open with nothing to read: also "no reply".
-            }
-            Ok(n) => panic!("inbox replied {n} bytes to an official envelope: {line:?}"),
-            Err(err) => panic!("unexpected read error: {err}"),
-        }
+        reader
+            .read_line(&mut line)
+            .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
+        assert!(
+            Frame::parse(&line).unwrap().is_delivered(),
+            "an official envelope must be acked, got {line:?}"
+        );
 
         drop(reader);
         drop(writer);
@@ -591,9 +705,7 @@ mod tests {
         let listener = inbox.listener.try_clone().unwrap();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {
-                Frame::delivered()
-            })
+            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {})
         });
 
         let mut stream = UnixStream::connect(&path).unwrap();

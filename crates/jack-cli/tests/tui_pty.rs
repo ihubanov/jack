@@ -12461,6 +12461,222 @@ fn gate94_a_named_lane_asks_in_plain_text_and_never_blocks_on_the_dialog() {
     );
 }
 
+/// GATE 210 (#899) — `Type something.` opens a REAL inline field: printable keys and a paste edit
+/// it, `Enter` submits the typed text as that question's answer, and the model receives it.
+///
+/// The issue's defect was a dialog that reported a `FreeText` with EMPTY text the instant the row
+/// was picked, so there was never anything to type into and the answer was always blank. The
+/// assertions below are the ones that defect fails: the field must still be open after the pick,
+/// the typed characters must be visible in the frame, and the tool_result must carry them.
+#[test]
+fn gate213_type_something_opens_an_inline_field_and_answers_with_it() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask105", "AskUserQuestion", &ask),
+        text_turn_body("ASK105_FIELD_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Enter to select")),
+        "the question dialog never rendered (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // Move onto "3. Type something." and pick it.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(120));
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(120));
+    sess.send(b"\r");
+    // THE defect assertion: the dialog must still be open and the footer must now be the FIELD's,
+    // not the list's. Before the fix the pick closed the dialog with empty text.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Enter to answer")),
+        "picking `Type something.` did not open a field (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // Typing reaches the field and is DRAWN on its row — a field nobody can see is not a field.
+    sess.send(b"Mauve");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Mauve")),
+        "the typed characters never reached the field (#899):\n{}",
+        sess.grid_text()
+    );
+    // Backspace deletes the last character, so an edit is an edit and not an append-only log.
+    sess.send(b"\x7f");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Mauv") && !s.grid_text().contains("Mauve")),
+        "backspace did not delete the last character (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // `Enter` submits the text as this question's answer.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK105_FIELD_DONE")),
+        "the turn never finished after submitting the field (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // The typed text reached the MODEL, through the ordinary answer pair.
+    let want =
+        "User has answered your questions: \"Which colour should the banner be?\"=\"Mauv\". \
+                You can now continue with the user's answers in mind.";
+    let want_json = want.replace('"', "\\\"");
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains(&want_json)),
+        "the typed answer never reached the model (#899); wanted {want_json:?} in one of {} \
+         captured request(s)",
+        bodies.len()
+    );
+}
+
+/// GATE 211 (#899) — `Chat about this` closes the dialog, tells the model the human wants to
+/// DISCUSS rather than choose, and ends the turn so the composer is the human's.
+///
+/// The decisive assertions are the two the empty behaviour fails: a tool_result exists at all
+/// (before, the pick was swallowed as `Continue` and the dialog just sat there), and it says
+/// "discuss". The turn ending is proven by the follow-up request carrying that result without a
+/// further model turn being waited for.
+#[test]
+fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask106", "AskUserQuestion", &ask),
+        text_turn_body("ASK106_DISCUSS_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Enter to select")),
+        "the question dialog never rendered (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // Three rows down to "4. Chat about this", then pick it.
+    for _ in 0..3 {
+        sess.send(b"\x1b[B");
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    sess.send(b"\r");
+
+    // The dialog closes and the turn ends — the footer's list verbs go away with it.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("Enter to select")),
+        "picking `Chat about this` left the dialog open (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // …and the turn is actually OVER. The discuss pick cancels the model's next request (a
+    // discussion is the human's turn to speak), so the visible proof is the status row's
+    // `cancelled`, and the composer is live again for the reply. (The cancelled-turn marker is
+    // committed to the transcript but the status row is what is reliably on screen at this point.)
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("cancelled")),
+        "`Chat about this` never ended the turn (#899):\n{}",
+        sess.grid_text()
+    );
+
+    // Now the human speaks. This is where the discuss result reaches the model: the completed
+    // question round is journaled, so the NEXT request carries it — which is the whole point of
+    // ending the turn rather than having the model answer into an empty composer.
+    sess.send(b"lets go with blue then");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut hit = None;
+    while std::time::Instant::now() < deadline {
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect();
+        if let Some(found) = bodies.iter().find(|b| b.contains("discuss the question")) {
+            hit = Some(found.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let found = hit.unwrap_or_else(|| {
+        panic!(
+            "`Chat about this` never reported a discussion to the model (#899); captured:\n{}",
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect::<Vec<_>>()
+                .join("\n---\n")
+        )
+    });
+    assert!(
+        found.contains("Do not ask"),
+        "the discuss result must tell the model not to re-ask: {found}"
+    );
+    // …and it is a RESULT, not a refusal error.
+    assert!(
+        !found.contains("\\\"is_error\\\":true"),
+        "`Chat about this` answered with an error result (#899): {found}"
+    );
+    // The human's own words travelled with it, so the model knows what was said, not just that
+    // someone wanted to talk.
+    assert!(
+        found.contains("lets go with blue then"),
+        "the human's reply never reached the model with the discuss result (#899): {found}"
+    );
+}
+
 // -----------------------------------------------------------------------------------------------
 // #431 — ENTERING PLAN MODE MID-SESSION. `ExitPlanMode` alone was a one-way door: read-only plan
 // mode was reachable only by launching with `--permission-mode plan`. The TUI half is the entry

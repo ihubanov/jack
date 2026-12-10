@@ -188,6 +188,7 @@ fn gate(confirm: bool) -> VerificationSettings {
         ci_waiting: false,
         // #906: off, so these rows keep measuring the #303 stop gate alone.
         waiting_end: false,
+        waiting_headless: false,
     }
 }
 

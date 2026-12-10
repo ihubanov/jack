@@ -1308,6 +1308,80 @@ pub(crate) fn kill_group_of(pid: u32) {
     kill_group(pid);
 }
 
+/// #914: own a spawned shell's process group for as long as some owner lives.
+///
+/// The scope exit path (#396/`kill_live_children`) only runs when the WHOLE process exits, and a
+/// watch's own cap is a timer that may never fire — so a `Monitor` armed with a one-second cap in a
+/// test, or a session that crashes, left `while :; do sleep 0.2; done` running as a pgrp of its own
+/// with `ppid 1`, holding whatever file descriptors it inherited (a shared `flock` held a build
+/// lock for 61 minutes that way).
+///
+/// A guard is the fix generalised to every owner: the caller drops it when the thing that started
+/// the child ends — the monitor's sampler thread, the tool, the runtime — and its [`Drop`] SIGKILLs
+/// the whole group, so no timer and no exit path has to be reached first.
+///
+/// [`Self::disarm`] is for the one owner that outlives the call on purpose: the group is already in
+/// the live table, so the session exit path still takes it down and the guard's kill would only
+/// duplicate it.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct GroupGuard {
+    group: u32,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl GroupGuard {
+    /// Take ownership of `group` (the shell's pid, which `apply_own_session` made the group id).
+    #[must_use]
+    pub(crate) fn new(group: u32) -> Self {
+        Self {
+            group,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// Stop owning the group without killing it — the exit path keeps the child instead.
+    pub(crate) fn disarm(&self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take the group down now, leashed or not. Idempotent with [`Drop`].
+    pub(crate) fn kill_now(&self) {
+        kill_group(self.group);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            kill_group(self.group);
+        }
+    }
+}
+
+/// The non-unix shape: no process group to address, so every method is a no-op.
+///
+/// Kept concrete rather than `cfg`'d at each use site, so callers that only want ownership read the
+/// same on both targets.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub(crate) struct GroupGuard;
+
+#[cfg(not(unix))]
+impl GroupGuard {
+    #[must_use]
+    pub(crate) fn new(_group: u32) -> Self {
+        Self
+    }
+
+    pub(crate) fn disarm(&self) {}
+
+    pub(crate) fn kill_now(&self) {}
+}
+
 /// #396: kill every live shell group. Called by the CLI exit path so no command a background
 /// agent started outlives Jack. Returns how many groups were signalled.
 #[cfg(unix)]
@@ -3229,6 +3303,49 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        let _ = child.wait();
+    }
+
+    /// #914: `kill_now` takes the group down while the guard is still LEASHED, and the later
+    /// `Drop` then finds nothing left to kill.
+    ///
+    /// Nothing else exercises this: every other path either drops the guard (which already kills)
+    /// or `disarm`s it first, so the explicit stop was reached only by code no test ran. Both
+    /// halves matter — the group must be gone, and the call must not depend on dropping.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_now_reaps_the_group_while_still_armed() {
+        use std::os::unix::process::CommandExt;
+
+        // `sh -c 'sleep 60 & wait'` forks, so the member that has to die is a CHILD of the leader:
+        // killing the leader alone would look identical against a plain `sleep 60`.
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & wait")
+            .process_group(0)
+            .spawn()
+            .expect("spawn a forking shell in its own group");
+        let group = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !group_has_live_member(group) {
+            assert!(
+                Instant::now() < deadline,
+                "the forked member never appeared (group {group})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let owner = GroupGuard::new(group);
+        owner.kill_now();
+        wait_for_group_exit(group);
+        assert!(
+            !group_has_live_member(group),
+            "kill_now left a live member in the group (group {group})"
+        );
+
+        // Still armed, so this Drop kills a group that is already gone: ESRCH is not an error.
+        drop(owner);
         let _ = child.wait();
     }
 

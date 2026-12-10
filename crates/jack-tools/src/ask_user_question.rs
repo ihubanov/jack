@@ -83,10 +83,14 @@ pub struct Question {
 }
 
 /// The human's answer: the questions in order, each with the label(s) chosen for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Answer {
     /// One `(question, chosen labels)` pair per question, in the order asked.
     pub selections: Vec<(String, Vec<String>)>,
+    /// #899: the human picked `Chat about this` instead of choosing. `selections` is then empty
+    /// and the model is told to discuss rather than read an answer; the caller also ends the turn,
+    /// because a discussion is the human's turn to speak.
+    pub discuss: bool,
 }
 
 impl Answer {
@@ -345,6 +349,13 @@ impl Tool for AskUserQuestion {
             );
         };
         match asker.ask(questions).await {
+            // #899: the human wants to discuss. Report that instead of an answer, so the model
+            // hands the conversation back rather than pressing for a choice.
+            Some(answer) if answer.discuss => Outcome::ok(
+                "The user wants to discuss the question rather than choose an option. Do not ask \
+                 it again; reply briefly and let them steer, and pick the choice up from what they \
+                 say.",
+            ),
             Some(answer) => Outcome::ok(answer.to_wire_string()),
             // Esc: the human saw the question and declined. Say so rather than stalling the turn —
             // Jack reports `User declined to answer questions` and the turn moves on.
@@ -407,6 +418,7 @@ mod tests {
                     .zip(self.labels.iter())
                     .map(|(q, labels)| (q.question.clone(), labels.clone()))
                     .collect(),
+                discuss: false,
             })
         }
     }

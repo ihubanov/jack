@@ -98,6 +98,14 @@ pub enum SessionChoice {
         /// The session id to resume.
         id: String,
     },
+    /// #896: delete this stored session — its transcript, lock and sidecars.
+    ///
+    /// It is NOT a resolution of the picker: the surface stays open so the operator can remove
+    /// several, and the driver re-renders the remaining rows. See [`SessionPicker::CONFIRM_HINT`].
+    Delete {
+        /// The session id to delete, confirmed with `y`.
+        id: String,
+    },
     /// The human dismissed the picker; nothing is imported and nothing is resumed.
     Cancel,
 }
@@ -110,6 +118,9 @@ pub struct SessionPicker {
     editing: bool,
     detail: bool,
     mode: PickerMode,
+    /// #896: the session id awaiting an inline `y`/`N` confirmation, if any. Nothing is deleted
+    /// until the `y`; `N` or Esc backs out and leaves the row alone.
+    confirming: Option<String>,
 }
 
 impl SessionPicker {
@@ -122,6 +133,7 @@ impl SessionPicker {
             editing: false,
             detail: false,
             mode: PickerMode::Import,
+            confirming: None,
         }
     }
 
@@ -286,22 +298,38 @@ impl SessionPicker {
             ));
         }
         lines.push(String::new());
-        lines.push(match self.mode {
-            // #693 §6.2: the keys the resume surface actually answers, printed so they are
-            // discoverable. `Enter to resume` is spelled out deliberately — the decision key is
-            // the one thing here an operator cannot guess, and gate107 proves this string cannot
-            // reach the screen on the direct `/resume <id>` path, where no picker is drawn.
-            PickerMode::Resume => {
-                "\u{2191}\u{2193} navigate \u{b7} type to filter \u{b7} Enter to resume \u{b7} \
-                 Esc cancel"
-                    .to_string()
+        // #896: the confirmation REPLACES the key hint while it is armed — the only keys that mean
+        // anything now are `y` and `N`, so advertising the ones that do not is noise.
+        lines.push(match self.confirming.as_deref() {
+            Some(id) => {
+                let name = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map_or(id, |row| row.name.as_str());
+                format!(
+                    "delete {} {} \u{2014} y/N",
+                    id.get(..8).unwrap_or(id),
+                    elide(name, 40)
+                )
             }
-            // #589, byte-identical to the shipped footer.
-            PickerMode::Import => {
-                "\u{2191}\u{2193} navigate \u{b7} / filter \u{b7} i detail \u{b7} t import \
-                 \u{b7} q quit"
-                    .to_string()
-            }
+            None => match self.mode {
+                // #693 §6.2: the keys the resume surface actually answers, printed so they are
+                // discoverable. `Enter to resume` is spelled out deliberately — the decision key is
+                // the one thing here an operator cannot guess, and gate107 proves this string cannot
+                // reach the screen on the direct `/resume <id>` path, where no picker is drawn.
+                PickerMode::Resume => {
+                    "\u{2191}\u{2193} navigate \u{b7} type to filter \u{b7} Enter to resume \u{b7} \
+                     ctrl+d delete \u{b7} Esc cancel"
+                        .to_string()
+                }
+                // #589, byte-identical to the shipped footer.
+                PickerMode::Import => {
+                    "\u{2191}\u{2193} navigate \u{b7} / filter \u{b7} i detail \u{b7} t import \
+                     \u{b7} q quit"
+                        .to_string()
+                }
+            },
         });
         lines
     }
@@ -390,6 +418,22 @@ impl SessionPicker {
     /// `q` is deliberately NOT a quit on this surface: every printable character is filter text, so
     /// `q` has to be a letter. That is the one key the two modes genuinely cannot share.
     fn handle_resume_key(&mut self, key: Key, selected: &mut usize) -> Option<SessionChoice> {
+        // #896: while a delete is pending the ONLY keys that mean anything are `y` (go) and `N`
+        // (back out); everything else leaves the confirmation up rather than being swallowed as
+        // filter text the operator cannot see taking effect.
+        if self.confirming.is_some() {
+            return match (key.code, key.ctrl) {
+                (KeyCode::Char('y'), false) => self
+                    .confirming
+                    .take()
+                    .map(|id| SessionChoice::Delete { id }),
+                (KeyCode::Char('n' | 'N'), false) => {
+                    self.confirming = None;
+                    None
+                }
+                _ => None,
+            };
+        }
         let plain = !key.ctrl && !key.alt;
         let mut delta = 0_i32;
         match (key.code, plain) {
@@ -399,6 +443,14 @@ impl SessionPicker {
             (KeyCode::Enter, _) => return Some(self.resolve(*selected)),
             (KeyCode::Backspace, _) => self.filter_pop(),
             (KeyCode::Char(c), true) => self.filter_push(c),
+            // #896: arm a delete on the row under the cursor. Nothing is removed yet — the prompt
+            // asks first, in the same frame, so a delete is never one keystroke from an accident.
+            // `ctrl+d` because every printable character is filter text here (the importer owns `i`
+            // and `t`), and Del as the terminal's own spelling of the same intent.
+            (KeyCode::Char('d'), false) if key.ctrl => {
+                self.confirming = self.selected_id(*selected);
+            }
+            (KeyCode::Delete, _) => self.confirming = self.selected_id(*selected),
             (KeyCode::Up, _) => delta = -1,
             (KeyCode::Down, _) => delta = 1,
             (KeyCode::PageUp, _) => delta = -PAGE,
@@ -416,6 +468,25 @@ impl SessionPicker {
         // turn the operator's next Enter into a dismissal. Pull it back onto a row that exists.
         *selected = (*selected).min(self.visible_len().max(1));
         None
+    }
+
+    /// The id under the cursor, if the cursor is on a row (for the delete confirmation).
+    fn selected_id(&self, selected: usize) -> Option<String> {
+        self.row_at(selected).map(|row| row.id.clone())
+    }
+
+    /// Whether a delete confirmation is waiting for `y`/`N`.
+    #[must_use]
+    pub fn is_confirming(&self) -> bool {
+        self.confirming.is_some()
+    }
+
+    /// #896: drop `id` from the rows — the driver calls this after the files are gone.
+    ///
+    /// The filter stays, because the operator is usually working through matches, and the cursor is
+    /// the driver's to re-clamp against the shorter list.
+    pub fn remove_row(&mut self, id: &str) {
+        self.rows.retain(|row| row.id != id);
     }
 
     /// The first line: how many sessions, and the filter when one is active.
@@ -480,6 +551,21 @@ impl SessionPicker {
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn run(rows: Vec<SessionRow>) -> SessionChoice {
+    run_with(rows, |_| Ok(()))
+}
+
+/// As [`run`], with the delete performed by `deleter` (#896).
+///
+/// The picker never reads the filesystem, so the standalone `jack takeover` caller passes the store
+/// removal in here. A confirmed delete keeps the surface UP and drops the row (or reports the
+/// refusal and leaves it) — removing several in a row is the normal case. `SessionChoice::Delete`
+/// therefore never ends the loop; only Enter, Esc or `q` does.
+#[cfg(feature = "tui")]
+#[must_use]
+pub fn run_with<F>(rows: Vec<SessionRow>, mut deleter: F) -> SessionChoice
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
     use crossterm::event::{self, Event, KeyEventKind};
     use crossterm::terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -550,6 +636,14 @@ pub fn run(rows: Vec<SessionRow>) -> SessionChoice {
             shift: k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT),
         };
         if let Some(choice) = picker.handle_key(key, &mut selected) {
+            // #896: a Delete is not a resolution — perform it, drop the row, keep the list up.
+            if let SessionChoice::Delete { id } = &choice {
+                if deleter(id).is_ok() {
+                    picker.remove_row(id);
+                    selected = selected.clamp(1, picker.visible_len().max(1));
+                }
+                continue;
+            }
             break choice;
         }
     };
@@ -570,6 +664,9 @@ fn translate(code: crossterm::event::KeyCode) -> Option<KeyCode> {
         C::PageUp => KeyCode::PageUp,
         C::PageDown => KeyCode::PageDown,
         C::Backspace => KeyCode::Backspace,
+        // #896: the terminal's own delete key is a session delete on the list — the same meaning
+        // the in-session overlay gives it, so the two surfaces cannot disagree.
+        C::Delete => KeyCode::Delete,
         C::Char(c) => KeyCode::Char(c),
         _ => return None,
     })
@@ -956,8 +1053,111 @@ mod tests {
         assert_eq!(empty.resolve(1), SessionChoice::Cancel);
     }
 
-    /// The importer surface is UNCHANGED by #693: same keys, same footer, same `Import` choice.
-    /// #589's behaviour is what every existing gate and this whole file's other tests assert, so a
+    /// #896: ctrl+d arms a delete on the row under the cursor and does NOT resolve — the picker
+    /// stays up. `y` then confirms it; `N` backs out and leaves the row alone.
+    #[test]
+    fn ctrl_d_arms_a_delete_and_y_confirms_it() {
+        let mut p = SessionPicker::new_resume(vec![
+            row("aaaa-1", "first mark", "/home/u/proj"),
+            row("bbbb-2", "target mark", "/home/u/proj"),
+        ]);
+        let mut sel = 2;
+        let ctrl_d = Key {
+            code: KeyCode::Char('d'),
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(
+            p.handle_key(ctrl_d, &mut sel),
+            None,
+            "arming must not resolve — the list stays up"
+        );
+        assert!(p.is_confirming());
+        // The prompt replaces the key hint: `y`/`N` are the only live keys now.
+        let text = p.lines_with_cursor(sel).join("\n");
+        assert!(text.contains("delete bbbb-2"), "{text}");
+        assert!(text.contains("y/N"), "{text}");
+        assert!(
+            !text.contains("Enter to resume"),
+            "hint is replaced: {text}"
+        );
+
+        // `N` backs out, leaving the row and the list exactly as they were.
+        assert_eq!(p.handle_key(key(KeyCode::Char('N')), &mut sel), None);
+        assert!(!p.is_confirming());
+        assert_eq!(p.visible_len(), 2);
+        assert!(p
+            .lines_with_cursor(sel)
+            .join("\n")
+            .contains("Enter to resume"));
+
+        // Armed again, `y` confirms and names the id.
+        p.handle_key(ctrl_d, &mut sel);
+        assert_eq!(
+            p.handle_key(key(KeyCode::Char('y')), &mut sel),
+            Some(SessionChoice::Delete {
+                id: "bbbb-2".into()
+            })
+        );
+        assert!(!p.is_confirming(), "the confirmation is consumed");
+    }
+
+    /// #896: while the confirmation is up, unrelated keys do nothing — they must not be swallowed
+    /// as filter text the operator cannot see taking effect.
+    #[test]
+    fn the_confirmation_swallows_every_other_key() {
+        let mut p = SessionPicker::new_resume(vec![row("aaaa-1", "first mark", "/home/u/proj")]);
+        let mut sel = 1;
+        let ctrl_d = Key {
+            code: KeyCode::Char('d'),
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        p.handle_key(ctrl_d, &mut sel);
+        for code in [
+            KeyCode::Char('z'),
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(p.handle_key(key(code), &mut sel), None, "{code:?}");
+            assert!(p.is_confirming(), "{code:?} must not answer the prompt");
+        }
+        assert!(p.filter().is_empty(), "`z` did not become filter text");
+        assert_eq!(sel, 1);
+    }
+
+    /// #896: `Del` is the same action as `ctrl+d`, so the two spellings cannot disagree.
+    #[test]
+    fn del_arms_a_delete_too() {
+        let mut p = SessionPicker::new_resume(vec![row("aaaa-1", "first mark", "/home/u/proj")]);
+        let mut sel = 1;
+        assert_eq!(p.handle_key(key(KeyCode::Delete), &mut sel), None);
+        assert!(p.is_confirming());
+        assert!(p
+            .lines_with_cursor(sel)
+            .join("\n")
+            .contains("delete aaaa-1"));
+    }
+
+    /// #896: removing the row the cursor sat on drops it from the list and the footer count.
+    #[test]
+    fn remove_row_takes_the_session_out_of_the_list() {
+        let mut p = SessionPicker::new_resume(vec![
+            row("aaaa-1", "first mark", "/home/u/proj"),
+            row("bbbb-2", "target mark", "/home/u/proj"),
+        ]);
+        p.remove_row("aaaa-1");
+        assert_eq!(p.visible_len(), 1);
+        let text = p.lines_with_cursor(1).join("\n");
+        assert!(!text.contains("first mark"), "{text}");
+        assert!(text.contains("bbbb-2"), "{text}");
+        assert!(text.contains("sessions: 1"), "{text}");
+    }
+
+    /// The importer surface is UNCHANGED by #693: same keys, same footer, same `Import` choice.    /// #589's behaviour is what every existing gate and this whole file's other tests assert, so a
     /// mode that leaked into the default would be a regression, not a feature.
     #[test]
     fn import_mode_keeps_its_own_grammar_and_footer() {

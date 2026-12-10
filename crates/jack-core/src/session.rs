@@ -24,7 +24,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jack_provider::{ContentBlock, Message, Role};
@@ -577,7 +578,23 @@ impl SessionStore {
         self.transcript_path(id).is_file()
     }
 
-    /// The most recently modified transcript id in this project dir, or `None` (spec §5, `-c`).
+    /// #896: a transcript with no bytes at all — nothing worth resuming.
+    ///
+    /// Builds from here no longer create one (the file appears with its first record), but stores
+    /// written by older versions hold them, and a crash between open and first write can leave one.
+    /// The reader skips them rather than hiding them: a name is derived from content, and there is
+    /// none.
+    #[must_use]
+    pub fn is_empty(&self, id: &str) -> bool {
+        self.transcript_path(id)
+            .metadata()
+            .is_ok_and(|meta| meta.len() == 0)
+    }
+
+    /// The most recently modified NON-EMPTY transcript id in this project dir, or `None` (§5, `-c`).
+    ///
+    /// #896: an empty transcript is skipped, so `--continue` never lands in a session with nothing
+    /// to replay — including a 0-byte file left by an older build.
     #[must_use]
     pub fn latest_session_id(&self) -> Option<String> {
         let dir = self.project_dir();
@@ -591,7 +608,13 @@ impl SessionStore {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() == 0 {
+                continue;
+            }
+            let Ok(modified) = metadata.modified() else {
                 continue;
             };
             if best.as_ref().is_none_or(|(t, _)| modified > *t) {
@@ -637,6 +660,45 @@ impl SessionStore {
         fs::create_dir_all(self.project_dir())?;
         fs::copy(&parent, self.transcript_path(new_id))?;
         Session::open(self.clone(), new_id, Some(new_id))
+    }
+
+    /// #896: remove `id` from disk — its transcript and every sidecar beside it.
+    ///
+    /// Refuses while a live process holds the session, because deleting a transcript another
+    /// process is appending to leaves it writing into an unlinked file. The refusal reuses
+    /// [`Self::refused_message`], so it names the pid, terminal and time exactly as an open does.
+    ///
+    /// The sidecars are the ones this store derives from an id ([`Self::transcript_path`]'s
+    /// siblings): the lock, the durable report log and the task graph. Anything else under the id
+    /// is left alone rather than guessed at.    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::WouldBlock`] when the session is open elsewhere, or the underlying I/O
+    /// error from removing. A missing transcript is not an error: the delete is then a no-op on it.
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        if self.holder_of(id).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                self.refused_message(id),
+            ));
+        }
+        let mut failure: Option<io::Error> = None;
+        for path in [
+            self.transcript_path(id),
+            self.lock_path(id),
+            self.report_log_path(id),
+            self.graph_path(id),
+        ] {
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != io::ErrorKind::NotFound && failure.is_none() {
+                    failure = Some(err);
+                }
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Read a transcript and reconstruct its message history, oldest first (spec §3, §4).
@@ -828,7 +890,17 @@ pub struct Session {
     /// dropping one reference to it. A released session must not accept a write, which is what
     /// [`Session::release`] promises; a bare `File` closed behind a live reference would either be
     /// resurrected by [`Session::peer_writer`]'s `try_clone` or fail unhelpfully.
-    file: Option<File>,
+    ///
+    /// #896: `None` ALSO covers "not written yet". The file is created on the first record rather
+    /// than at open, so a launch the operator exits without typing leaves no 0-byte transcript for
+    /// the resume list to show. The `Mutex` is what lets [`Session::write_line`] (which takes
+    /// `&self` for the peer writer) fill the slot without `Sync` being lost, and the `Arc` is what
+    /// lets the peer writer share the ONE handle instead of `dup`ing a descriptor that does not
+    /// exist yet.
+    file: Arc<Mutex<Option<File>>>,
+    /// #763/#896: set by [`Session::release`] so a released session REFUSES the write instead of
+    /// helpfully reopening the file the lazy path would otherwise create.
+    released: AtomicBool,
     path: PathBuf,
     last_uuid: Option<String>,
     last_assistant_uuid: Option<String>,
@@ -857,6 +929,24 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// #896: the ordinary exit path — dropping the handle, not an explicit [`Session::release`].
+///
+/// A launch the operator quits without typing takes this path, and it must not leave the empty
+/// session's `<id>.lock` on disk. Only the LAST holder unlinks: a live [`Session::peer_writer`]
+/// clone still shares the lock `Arc` and is still appending. A transcript that got written keeps
+/// its lock file, exactly as before, so the picker's `[in use]` probe reads the same store shape.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let last_holder = self
+            .lock
+            .as_ref()
+            .is_some_and(|l| Arc::strong_count(l) == 1);
+        if last_holder && !self.path.exists() {
+            self.unlink_lock();
+        }
+    }
+}
+
 impl Session {
     /// Open (create or append to) `id`'s transcript. `existing` names the file to read chain
     /// state from when it already holds records (resume/fork); pass `Some(id)` for both.
@@ -878,7 +968,21 @@ impl Session {
             _ => (None, None),
         };
 
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // #896: a session with NO transcript leaves no file behind here. A launch that is exited
+        // without typing would otherwise leave a 0-byte `<id>.jsonl` for ever, and the resume list
+        // fills with `(empty session)` rows. That handle is opened by the first record instead (see
+        // `write_line`).
+        //
+        // A RESUME or fork of an EXISTING transcript is the other half, and it stays EAGER: the
+        // handle is opened here, so the session holds its fd for its whole life. Laziness must not
+        // spread to it — an in-place `/resume` releases the old session's fd and lock to make the
+        // old session openable elsewhere (#763), and a handle that was never opened leaves nothing
+        // to release (gate141).
+        let file = Arc::new(Mutex::new(if path.is_file() {
+            Some(OpenOptions::new().append(true).open(&path)?)
+        } else {
+            None
+        }));
         let permission_mode = std::env::var("JACK_PERMISSION_MODE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -887,7 +991,8 @@ impl Session {
         Ok(Self {
             store,
             id: id.to_string(),
-            file: Some(file),
+            file,
+            released: AtomicBool::new(false),
             path,
             last_uuid,
             last_assistant_uuid,
@@ -926,13 +1031,32 @@ impl Session {
     ///
     /// This is idempotent and best-effort: every record is already flushed and fsynced by the
     /// write that produced it (see the module doc), so there is no dirty buffer to lose here.
+    ///
+    /// #896: a session that never wrote leaves neither its transcript NOR its `<id>.lock` behind,
+    /// so an unused launch cannot fill the resume list. Unlinking the lock is safe while its
+    /// `flock` is still held — the holder keeps writing through an fd the path no longer names.
     pub fn release(&mut self) {
+        self.released.store(true, Ordering::Relaxed);
         // Dropping the `File` closes the descriptor; dropping the `Arc` releases the `flock` (the
         // kernel releases the lock when the last descriptor on it closes).
-        self.file = None;
+        if let Ok(mut slot) = self.file.lock() {
+            *slot = None;
+        }
         self.lock = None;
+        // #896: judged by the file, not a flag — the peer writer shares this same handle, so
+        // "did anything land on disk" is exactly whether the transcript exists.
+        if !self.path.exists() {
+            self.unlink_lock();
+        }
     }
 
+    /// #896: remove this session's lock file, ignoring its absence.
+    ///
+    /// Called only for a session that never wrote — a used session keeps its lock file, which is
+    /// the store's existing shape and what the picker's `[in use]` probe reads from.
+    fn unlink_lock(&self) {
+        let _ = fs::remove_file(self.store.lock_path(&self.id));
+    }
     /// The message history already on disk (oldest first), for context reassembly.
     ///
     /// # Errors
@@ -1060,22 +1184,25 @@ impl Session {
     /// chain state because the observed inbound record is a **chain root** (`parentUuid: null`,
     /// `docs/spec/peer/peer-message-frame.md` §4) — it does not link into the turn chain.
     ///
+    /// #896: the file may not exist yet, so the writer shares the open handle rather than
+    /// duplicating a descriptor that is not there. Whichever of the two writes first creates it,
+    /// exactly once; the peer writer must not independently `create` a second one.
+    ///
     /// # Errors
     ///
-    /// [`io::Error`] if the descriptor cannot be duplicated.
+    /// [`io::ErrorKind::BrokenPipe`] if the session has been released.
     pub fn peer_writer(&self) -> io::Result<Self> {
+        if self.released.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the session was released; it no longer accepts a transcript write",
+            ));
+        }
         Ok(Self {
             store: self.store.clone(),
             id: self.id.clone(),
-            file: match self.file.as_ref() {
-                Some(file) => Some(file.try_clone()?),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "the session was released; it no longer accepts a transcript write",
-                    ))
-                }
-            },
+            file: Arc::clone(&self.file),
+            released: AtomicBool::new(false),
             path: self.path.clone(),
             last_uuid: self.last_uuid.clone(),
             last_assistant_uuid: self.last_assistant_uuid.clone(),
@@ -1258,18 +1385,36 @@ impl Session {
     ///
     /// Takes `&self` so a background [`Self::peer_writer`] handle can journal through the same
     /// code path; `Write` is implemented for `&File`, and `O_APPEND` keeps the append atomic.
+    ///
+    /// #896: this is also where the transcript file is CREATED — the first record of a session
+    /// opens it, so a launch that is exited without typing leaves nothing on disk. The `Mutex`
+    /// makes that one-time creation safe against the peer writer writing first on its own thread.
     fn write_line(&self, record: &Value) -> io::Result<()> {
         let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
         line.push('\n');
         // #763: a released session must REFUSE the write rather than silently succeed against a
         // closed descriptor, so the release path cannot leave a caller thinking its record landed.
-        let Some(file) = self.file.as_ref() else {
+        if self.released.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "the session was released; it no longer accepts a transcript write",
             ));
+        }
+        let mut slot = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("the session handle was poisoned"))?;
+        if slot.is_none() {
+            let opened = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            *slot = Some(opened);
+        }
+        let Some(file) = slot.as_mut() else {
+            // Unreachable: the block above fills an empty slot.
+            return Err(io::Error::other("the session handle was not opened"));
         };
-        let mut file = file;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         // Durability across an abrupt process death, not just across a graceful exit.
@@ -2122,7 +2267,11 @@ mod tests {
         let home = scratch("resolve");
         let store = SessionStore::new(home.clone(), home.join("cwd"));
         let existing = new_session_id();
-        store.create(&existing).unwrap();
+        // #896: `create` alone leaves no transcript — the file appears with the first record — so
+        // the "already in use" and fork arms below need a session that actually has content.
+        let mut seeded = store.create(&existing).unwrap();
+        seeded.record_prompt("the session already here").unwrap();
+        drop(seeded);
 
         let err = resolve_session(
             &store,
@@ -2603,6 +2752,171 @@ mod lock_tests {
         let id = new_session_id();
         assert_eq!(store.read_custom_title(&id).unwrap(), None);
         assert_eq!(store.holder_of(&id), None);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896: opening a session writes NO file. The transcript appears with its first record, so a
+    /// launch the operator quits without typing cannot leave a 0-byte row for the picker.
+    #[test]
+    fn opening_a_session_creates_no_transcript_until_the_first_record() {
+        let home = scratch("lazy-create");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/lazy-cwd"));
+        let id = new_session_id();
+        let mut session = store.create(&id).expect("open");
+        assert!(
+            !session.path().exists(),
+            "the transcript must not exist before the first record"
+        );
+        session
+            .record_prompt("the first thing said")
+            .expect("first record");
+        assert!(session.path().is_file(), "the first record creates it");
+        assert!(
+            std::fs::metadata(session.path()).unwrap().len() > 0,
+            "and it is no longer empty"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896: an unused session leaves neither file behind on drop — not the transcript (never
+    /// created) and not the lock (unlinked), so it cannot clutter the picker.
+    #[test]
+    fn an_unused_session_leaves_no_transcript_and_no_lock() {
+        let home = scratch("unused-cleanup");
+        let cwd = PathBuf::from("/tmp/unused-cwd");
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = new_session_id();
+        let lock = store.lock_path(&id);
+        let path = store.transcript_path(&id);
+        {
+            let _session = store.create(&id).expect("open");
+            assert!(lock.is_file(), "the lock is taken while open");
+        }
+        assert!(
+            !path.exists(),
+            "no transcript for a session that never wrote"
+        );
+        assert!(!lock.exists(), "and no lock left behind either");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896: the other half of that rule — a session that DID write keeps its lock file, because
+    /// the picker's `[in use]` probe and the store's existing shape read from it.
+    #[test]
+    fn a_used_session_keeps_its_lock_after_drop() {
+        let home = scratch("used-keeps-lock");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/used-cwd"));
+        let id = new_session_id();
+        let lock = store.lock_path(&id);
+        {
+            let mut session = store.create(&id).expect("open");
+            session.record_prompt("kept").expect("record");
+        }
+        assert!(store.transcript_path(&id).is_file());
+        assert!(lock.is_file(), "a session that wrote keeps its lock file");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896: `--continue` must not land in an empty session. The 0-byte file is what older builds
+    /// left, so it is skipped by the reader rather than only prevented by the writer.
+    #[test]
+    fn latest_session_id_skips_an_older_zero_byte_transcript() {
+        let home = scratch("skip-empty");
+        let cwd = PathBuf::from("/tmp/skip-cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let empty = new_session_id();
+        let used = new_session_id();
+        {
+            let mut session = store.create(&used).expect("open");
+            session.record_prompt("real work").expect("record");
+        }
+        // Written SECOND, so its mtime is the newest — mtime alone would pick it.
+        std::fs::write(store.transcript_path(&empty), b"").unwrap();
+        assert!(store.is_empty(&empty));
+        assert_eq!(store.latest_session_id().as_deref(), Some(used.as_str()));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896: the boundary of the rule above — laziness is for a session with NO transcript. A
+    /// RESUME of one that exists opens its handle at open time, exactly as before #896, so the
+    /// handle is held for the whole session and an in-place `/resume` switch has something real to
+    /// release (gate141). Written against the STORE, not a pty: an empty handle would still write
+    /// correctly, so the only observable difference is the release path.
+    #[test]
+    fn resume_opens_the_existing_transcript_at_open_time() {
+        let home = scratch("resume-eager");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/resume-eager-cwd"));
+        let id = new_session_id();
+        {
+            let mut seeded = store.create(&id).expect("open");
+            seeded
+                .record_prompt("written by an earlier launch")
+                .expect("record");
+        }
+        let mut resumed = store.resume(&id).expect("resume");
+        // The eager half: the file is held BEFORE any record is written by this session.
+        assert!(store.transcript_path(&id).is_file());
+        // And still appends where it left off rather than truncating.
+        resumed
+            .record_prompt("written after the resume")
+            .expect("append");
+        let history = resumed.history().expect("read back");
+        assert!(
+            history.iter().filter(|m| m.role == Role::User).count() >= 2,
+            "the resumed session must append to the transcript, not replace it: {history:?}"
+        );
+        drop(resumed);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896 (2): delete removes the transcript and every id-keyed sidecar.
+    #[test]
+    fn delete_removes_the_transcript_and_its_sidecars() {
+        let home = scratch("delete");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/delete-cwd"));
+        let id = new_session_id();
+        {
+            let mut session = store.create(&id).expect("open");
+            session.record_prompt("doomed").expect("record");
+        }
+        std::fs::write(store.report_log_path(&id), b"").unwrap();
+        std::fs::write(store.graph_path(&id), b"").unwrap();
+        // #784: the holder was only just dropped, and a concurrent test's forked child can still
+        // hold the lock fd for a moment — `delete` refuses on exactly that, so wait it out.
+        wait_free(&store, &id);
+        store.delete(&id).expect("delete");
+        assert!(!store.transcript_path(&id).exists(), "transcript removed");
+        assert!(!store.lock_path(&id).exists(), "lock removed");
+        assert!(!store.report_log_path(&id).exists(), "report log removed");
+        assert!(!store.graph_path(&id).exists(), "graph removed");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896 (2): a session a live process holds is REFUSED, with the sentence that says who holds
+    /// it — deleting under a writer would leave it appending to an unlinked file.
+    #[test]
+    fn delete_refuses_while_another_handle_is_open() {
+        let home = scratch("delete-refused");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/delete-refused-cwd"));
+        let id = new_session_id();
+        let mut held = store.create(&id).expect("open");
+        held.record_prompt("still open").expect("record");
+        let err = store.delete(&id).expect_err("must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(store.transcript_path(&id).is_file(), "the file survives");
+        drop(held);
+        // Free again once the holder is gone.
+        wait_free(&store, &id);
+        store.delete(&id).expect("delete once free");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #896 (2): a missing id is a no-op, not an error — the row's file may already be gone.
+    #[test]
+    fn delete_of_a_missing_session_is_not_an_error() {
+        let home = scratch("delete-missing");
+        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/delete-missing-cwd"));
+        store.delete(&new_session_id()).expect("no-op");
         std::fs::remove_dir_all(&home).ok();
     }
 }

@@ -974,6 +974,116 @@ pub struct PreToolGate {
     pub notices: Vec<String>,
 }
 
+/// Identical guard refusals of ONE call inside ONE turn before the call stops being re-run (#910).
+/// The refusal that reaches this count still shows the guard's own words, and every identical
+/// attempt after it is short-circuited, so a model that keeps re-sending the same thing spends one
+/// round on the refusal instead of one round per attempt.
+///
+/// Two, not three: the retry after a first refusal is reasonable (a guard may have been stale, or
+/// a detail may have been missed), but by the third sending of a byte-identical call the guard has
+/// said the same sentence twice and another submission cannot tell it anything.
+pub const MAX_IDENTICAL_REFUSALS: usize = 2;
+
+/// What the assistant is told once [`MAX_IDENTICAL_REFUSALS`] is reached. The guard's own reason
+/// is kept verbatim — it is the operator's script output and the only text that says *why*, and
+/// dropping it was the thing an escalation must not do — with the steer built around it, because
+/// the measured failure (#910: 47 refusals in five hours) was not that the model could not read the
+/// reason but that nothing ever told it to stop re-sending.
+///
+/// `skipped` says whether the guard was consulted at all this time: false on the refusal that
+/// spends the last allowed attempt (the call did run and was refused again), true on every attempt
+/// after it (the call was not offered to the guard). The wording differs because the two are
+/// different events, and claiming "not run" on a call that did run is exactly the sort of detail
+/// the model would act on.
+#[must_use]
+pub fn refusal_escalation(tool: &str, refusals: usize, reason: &str, skipped: bool) -> String {
+    let head = if skipped {
+        format!(
+            "GUARD REFUSED {refusals} TIMES, and this call is byte-identical to those — it was NOT \
+             run again."
+        )
+    } else {
+        format!(
+            "GUARD HAS NOW REFUSED THIS EXACT CALL {refusals} TIMES. One more byte-identical send \
+             and it will not be retried."
+        )
+    };
+    format!(
+        "{head}\n\nThe guard's own reason:\n{reason}\n\nDo not re-send `{tool}` with the same \
+         input. Change approach: use what the reason names, or take a different route to the same \
+         goal (another tool, or the same tool on a narrower or re-spelled input)."
+    )
+}
+
+/// One call's refusal record: how many times the guard refused it, and the last reason it gave.
+#[derive(Debug, Clone)]
+struct Refusal {
+    count: usize,
+    reason: String,
+}
+
+/// Per-turn ledger of guard refusals, keyed by the tool and its **canonicalised** input (#910).
+///
+/// The key is [`crate::companion_identity::canonical`] — the same reduction the repeat detector
+/// uses — so a re-sent call is recognised as the same call even though its JSON was rebuilt, and
+/// two genuinely different commands never share a count.
+///
+/// Per-turn, not per-session: a guard that refuses a print early in a long session is not refusing
+/// the same thing an hour later, and the operator has had a chance to change the world in between.
+/// Cleared with the rest of the turn state ([`crate::Agent::begin_dispatch`]).
+#[derive(Debug, Default)]
+pub struct RefusalLedger {
+    seen: Mutex<HashMap<String, Refusal>>,
+}
+
+impl RefusalLedger {
+    /// The key a call is counted under. `\u{1}` cannot occur in a tool name, so the two halves
+    /// cannot be confused for one another.
+    fn key(tool: &str, input: &Value) -> String {
+        format!(
+            "{tool}\u{1}{}",
+            crate::companion_identity::canonical(tool, input)
+        )
+    }
+
+    /// How many times the guard has already refused this exact call this turn.
+    #[must_use]
+    pub fn count(&self, tool: &str, input: &Value) -> usize {
+        self.seen
+            .lock_ok()
+            .get(&Self::key(tool, input))
+            .map_or(0, |r| r.count)
+    }
+
+    /// Count one more refusal and keep `reason`. Returns the new total.
+    pub fn note(&self, tool: &str, input: &Value, reason: &str) -> usize {
+        let mut seen = self.seen.lock_ok();
+        let entry = seen
+            .entry(Self::key(tool, input))
+            .or_insert_with(|| Refusal {
+                count: 0,
+                reason: String::new(),
+            });
+        entry.count += 1;
+        entry.reason = reason.to_string();
+        entry.count
+    }
+
+    /// The last reason the guard gave for this call, if it ever refused it.
+    #[must_use]
+    pub fn last_reason(&self, tool: &str, input: &Value) -> Option<String> {
+        self.seen
+            .lock_ok()
+            .get(&Self::key(tool, input))
+            .map(|r| r.reason.clone())
+    }
+
+    /// Drop every count — the turn is over.
+    pub fn reset(&self) {
+        self.seen.lock_ok().clear();
+    }
+}
+
 /// The call identity `tool_call` saw, keyed by call id: `(tool_name, tool_input)`.
 type CallIdentity = HashMap<String, (String, Value)>;
 
@@ -1240,6 +1350,237 @@ mod tests {
             "the model-visible tool_result must carry the hook's reason: {:?}",
             result.messages
         );
+    }
+
+    /// A runner that records the `command` of every call it is actually asked to run (#910). The
+    /// count is the whole witness: `on main` the same refused call is handed to this runner on every
+    /// attempt, so the count is 3; with the ledger it stops at
+    /// [`MAX_IDENTICAL_REFUSALS`].
+    struct CountingRunner {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl CountingRunner {
+        fn new() -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.seen.lock_ok().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ToolRunner for CountingRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, input: &Value) -> ToolOutput {
+            self.seen
+                .lock_ok()
+                .push(input["command"].as_str().unwrap_or_default().to_owned());
+            ToolOutput {
+                content: TOOL_OUTPUT.to_owned(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// A hook that denies one command family and approves everything else.
+    const DENY_ONE_BUT_ALLOW_THE_REST: &str = "input=$(cat); case \"$input\" in \
+         *'echo one'*) printf '{\"decision\":\"block\",\"reason\":\"no printing the token\"}' ;; \
+         *) printf '{\"decision\":\"approve\"}' ;; esac";
+
+    /// The same `Bash` call `times` times over, then a final text answer.
+    fn same_call_n_times(times: usize) -> StubProvider {
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for n in 0..times {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("call-{n}"),
+                    name: Some("Bash".into()),
+                    arguments_json: TOOL_INPUT.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        provider.with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ])
+    }
+
+    /// The model-visible results of one turn, `is_error` ones only.
+    fn error_results(result: &crate::agent::RunResult) -> Vec<String> {
+        result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content,
+                    is_error: true,
+                    ..
+                } => content.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #910 acceptance: a refused call is not offered to the guard a third time. The ledger caps
+    /// an identical refusal at [`MAX_IDENTICAL_REFUSALS`], so three identical sends consult the
+    /// guard twice and the send after that is short-circuited — on `main` all three are consulted.
+    ///
+    /// The guard `block`s every time, and a denied call never reaches the tool runner
+    /// (`a_pre_tool_use_deny_refuses_the_call_before_the_tool_runs` is the standing contract for
+    /// that), so the runner sees the command **zero** times here however the cap behaves and that
+    /// count alone cannot witness the short-circuit. What the cap saves is the guard subprocess,
+    /// so that is what is counted: a file the guard itself appends to.
+    ///
+    /// The escalation must also keep the guard's own words while adding the steer, because the
+    /// reason is the only text that says *why* and a steer that replaced it would be a new puzzle
+    /// instead of an answer.
+    #[tokio::test]
+    async fn a_third_identical_refused_call_is_not_executed_again() {
+        let cwd = temp_dir("refusal-retry");
+        let gate_log = cwd.join("gate-consulted");
+        let command = format!(
+            "cat >/dev/null; echo x >> '{}'; printf '{{\"decision\":\"block\",\"reason\":\"no printing the token\"}}'",
+            gate_log.display()
+        );
+        let config = hooks_config(&command, &[PRE_TOOL_USE]);
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+        let runner = Arc::new(CountingRunner::new());
+        let agent = Agent::new(
+            Box::new(same_call_n_times(3)),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(ArcRunner(runner.clone())));
+
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        let consulted = std::fs::read_to_string(&gate_log)
+            .expect("the guard ran at least once")
+            .lines()
+            .count();
+        assert_eq!(
+            consulted,
+            crate::hooks::MAX_IDENTICAL_REFUSALS,
+            "the guard is consulted up to the cap and never on the send after it"
+        );
+        assert_eq!(
+            runner.commands(),
+            Vec::<String>::new(),
+            "every attempt was blocked, so no attempt reached the tool runner"
+        );
+        let errors = error_results(&result);
+        assert_eq!(
+            errors.len(),
+            3,
+            "every attempt still gets a paired is_error tool_result: {:?}",
+            errors
+        );
+        let third = &errors[2];
+        assert!(
+            third.contains("NOT run again"),
+            "the third attempt says it was not re-run: {third}"
+        );
+        assert!(
+            third.contains("no printing the token"),
+            "the guard's own reason travels with the steer: {third}"
+        );
+        assert!(
+            third.contains("Change approach"),
+            "the steer names what to do instead: {third}"
+        );
+    }
+
+    /// #910 acceptance: the ledger does not over-block. A *different* call under the same guard is
+    /// still offered to the guard and still runs when the guard allows it.
+    #[tokio::test]
+    async fn a_different_call_is_still_offered_and_allowed() {
+        let cwd = temp_dir("refusal-other-call");
+        let config = hooks_config(DENY_ONE_BUT_ALLOW_THE_REST, &[PRE_TOOL_USE]);
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+        let runner = Arc::new(CountingRunner::new());
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call-a".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"echo one"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call-b".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"echo two"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(ArcRunner(runner.clone())));
+
+        let result = agent
+            .run_with(user_message(), Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        assert_eq!(
+            runner.commands(),
+            vec!["echo two".to_owned()],
+            "the denied call never ran; the different one did"
+        );
+        let errors = error_results(&result);
+        assert_eq!(
+            errors,
+            vec!["no printing the token"],
+            "only the first call is refused, and with the guard's plain reason"
+        );
+    }
+
+    /// Borrow a shared runner into the boxed slot the agent takes.
+    struct ArcRunner(Arc<CountingRunner>);
+
+    #[async_trait]
+    impl ToolRunner for ArcRunner {
+        async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+            self.0.run(call_id, tool, input).await
+        }
     }
 
     /// #905 regression: a `PreToolUse` deny on a command whose **pipeline feeds stdin into `ssh`**

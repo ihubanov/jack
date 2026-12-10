@@ -3181,6 +3181,11 @@ pub struct Agent {
     /// mutable because the turn path borrows the agent, and because a hand-off must stand the
     /// directive down mid-turn.
     dispatch_state: DispatchState,
+    /// #910: how many times this turn's guards have already refused each call, keyed by tool and
+    /// canonical input, so an identical retry is recognised and eventually not re-run. Per-turn
+    /// like `dispatch_state`, and interior mutable for the same reason: the turn path borrows the
+    /// agent.
+    refusal_ledger: crate::hooks::RefusalLedger,
     /// The yes/no judge for `judged` mode and for a "do it here" phrase. `None` fails open: the
     /// directive stays armed (spec :424).
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
@@ -3725,6 +3730,7 @@ impl Agent {
             // #702: nothing learned yet, so the first request states exactly the configured effort.
             effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
+            refusal_ledger: crate::hooks::RefusalLedger::default(),
             dispatch_judge: None,
             route_state: crate::route::RouteState::default(),
             route_judge: None,
@@ -5690,6 +5696,12 @@ impl Agent {
         // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
         // the run instead of spinning; a turn that calls a tool resets it.
         let mut narration_continues: u32 = 0;
+        // #918: how many questions this headless run has already been continued past. A separate
+        // budget from `narration_continues` above because the two shapes are disjoint — that one is
+        // spent by a turn ANNOUNCING work with no call, this one only by a turn that ENDS on a
+        // question — so the two bounded arms cannot add up to a spin. The run's, not the user
+        // turn's: a headless run has no later prompt in which a fresh budget could start.
+        let mut waiting_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -8706,6 +8718,61 @@ impl Agent {
                 // it. It reports the unproven list as the WAITING arm does — the turn is genuinely
                 // not proven — and names the operator rather than a run.
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
+                    // **#918: a headless run must not end on a question.** #906 above is right that
+                    // the operator owns the next move — but in a `-p` run there IS no operator, so
+                    // "wait for the answer" waits forever and the task stops. Measured: a
+                    // Terminal-Bench task with an 8 h budget stopped after 8 min on "Should I
+                    // continue straight through to the file?" and never wrote its answer file;
+                    // the same task ran 18 turns and wrote it with the switch off.
+                    //
+                    // So a waiting reply in a headless run is CONTINUED on the best stated
+                    // assumption instead of ending. Placed ahead of the ending below and after the
+                    // #833 clauses on purpose: `waiting` (a live CI run) and `repeat` (evidence
+                    // already refused) both have a real answer outstanding that another turn cannot
+                    // change, while a question is answered by the model itself. Only
+                    // `waiting_on_user` and a plain question are continued.
+                    //
+                    // Bounded by its own counter so a model that only ever asks still ends, and
+                    // the reply is told plainly that nobody is attached — otherwise it re-asks the
+                    // same question in different words and spends the budget.
+                    // #918 part 2: NOT conditioned on `waiting_end`. The two switches guard
+                    // different things — `waiting_end` governs the interactive waiver, this one the
+                    // headless continuation — so a harness that drops the first must not silence
+                    // the second. Everything else here is unchanged.
+                    if self.config.dispatch.headless
+                        && self.config.verify.waiting_headless
+                        && decision.waiting_on_user
+                        && !decision.waiting
+                        && !decision.repeat
+                        && waiting_continues < crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                    {
+                        waiting_continues += 1;
+                        jack_provider::debug::log(&format!(
+                            "waiting-end-headless: round={turns} continues={waiting_continues} \
+                             operator=none action=continue assumption=best-stated-reading \
+                             reason={}",
+                            decision.reason
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "the reply ended by asking the operator, but this run is headless — \
+                                 continuing on the best stated assumption ({waiting_continues}/{})",
+                                crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                            ));
+                        }
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: crate::narration::WAITING_HEADLESS_CONTINUE.to_string(),
+                            }],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        });
+                        // Same reason as the evidence-refusal arm above: a streamed retry can drop
+                        // the very tool call the continuation is asking the model to make.
+                        force_non_stream = true;
+                        continue;
+                    }
                     let unproven = self.verify_ledger.lock_ok().unverified_summary();
                     let (outcome, line) = if decision.waiting && !decision.waiting_on_user {
                         let runs = decision.runs.clone();
@@ -8982,6 +9049,10 @@ impl Agent {
         self.dispatch_state.reset();
         // #794: routing is per-run too — a route taken last turn must not leak into this one.
         self.route_state.reset();
+        // #910: refusal counts are per-turn too — a guard that refused a print early in a long
+        // session is not refusing the same thing an hour later, and the operator has had the
+        // chance to change the world in between.
+        self.refusal_ledger.reset();
         // #390: the armed inspection budget is per-turn, so its latch is cleared with the directive
         // it guards. Without this, one nudged turn would silence every later turn's reminder.
         self.armed_inspection_nudged.store(false, Ordering::Relaxed);
@@ -9160,21 +9231,59 @@ impl Agent {
                 None,
             );
         }
-        // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
-        // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
-        // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
-        // stays paired.
+        // #910: this exact call has already been refused `MAX_IDENTICAL_REFUSALS` times this turn,
+        // so the guard's answer is known and re-earning it costs a whole model round — the waste
+        // this issue measures (47 refusals in five hours, one round each). The call is not offered
+        // to the guard and not run; the model gets the guard's last reason back with a steer to
+        // change approach. Checked BEFORE the gate: that is what makes the third attempt cost
+        // nothing. It sits inside the observer arm because a refusal is only ever a hook's.
         if let Some(obs) = observer {
+            let already = self.refusal_ledger.count(name, input);
+            if already >= crate::hooks::MAX_IDENTICAL_REFUSALS {
+                let reason = self
+                    .refusal_ledger
+                    .last_reason(name, input)
+                    .unwrap_or_default();
+                jack_provider::debug::log(&format!(
+                    "hooks: {name} not re-run, already refused {already} times this turn"
+                ));
+                obs.notice(&format!(
+                    "{name} has been refused {already} times this turn; not offering it again"
+                ));
+                return (
+                    ToolOutput {
+                        content: crate::hooks::refusal_escalation(name, already, &reason, true),
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                );
+            }
+            // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
+            // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
+            // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
+            // stays paired.
             let gate = obs.pre_tool_decision(id, name, input);
             for notice in gate.notices {
                 obs.notice(&notice);
             }
             if let Some(reason) = gate.deny {
+                // The guard really ran and refused again. On the attempt that reaches the cap the
+                // steer is added to the guard's own words, so the model is told to stop before it
+                // spends another round discovering the short-circuit above.
+                let refusals = self.refusal_ledger.note(name, input, &reason);
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
+                let content = if refusals >= crate::hooks::MAX_IDENTICAL_REFUSALS {
+                    crate::hooks::refusal_escalation(name, refusals, &reason, false)
+                } else {
+                    reason
+                };
                 return (
                     ToolOutput {
-                        content: reason,
+                        content,
                         blocks: None,
                         transcript: None,
                         is_error: true,
@@ -13934,9 +14043,14 @@ impl Agent {
         // next move to the operator — the reported defect, still intact through this exit. One read
         // now serves the pre-check, the surface arm, the criterion filter and the ending, so no two
         // of them can describe a different text than the one that was built.
-        let reply = settings
-            .waiting_end
-            .then(|| self.last_assistant_text(messages));
+        // #918 part 2: the reply is read when EITHER arm is armed. `waiting_end` alone is not
+        // enough — the benchmark harness runs with `JACK_VERIFY_WAITING_END=0`, so a read gated on
+        // that switch alone left `waiting_on_user` permanently false and the headless arm below
+        // dormant in exactly the runs it exists for. The headless half reads it on its own account;
+        // with both switches off nothing is read, as before.
+        let read_reply =
+            settings.waiting_end || (self.config.dispatch.headless && settings.waiting_headless);
+        let reply = read_reply.then(|| self.last_assistant_text(messages));
         // Whether this reply hands the next move to the operator, from the SAME string the filter is
         // handed. Only read when the switch is armed, so an off switch still reads nothing.
         let awaits_operator = || reply.as_deref().is_some_and(crate::verify::is_waiting_turn);
@@ -28685,6 +28799,8 @@ mod tests {
                     ci_waiting: false,
                     // #906: off, likewise the shipped refusal path.
                     waiting_end: false,
+                    // #918: off, likewise — and these rows are not headless anyway.
+                    waiting_headless: false,
                 },
                 ..Default::default()
             },
@@ -29060,6 +29176,70 @@ mod tests {
         assert!(
             !out.is_empty(),
             "bounding must not empty the request — the ask would go with it"
+        );
+    }
+
+    /// #838's residual defect: **the widen must not raise its own trigger.**
+    ///
+    /// The FIRST #838 fix made every verdict fold, but it widened `budget` as well as the tail cap —
+    /// and `budget` is not a size, it is the trigger `should_virtualize` gates on. Doubling it opened
+    /// a dead band between the session's own budget and the widened one, and a history inside that
+    /// band folded **not at all**: `fold_history` returned `Unchanged(history)` and the whole
+    /// unfolded transcript went on the wire. The gate's most emphatic answer ("the recall cannot
+    /// answer this cue") therefore bought the *largest possible* request at exactly the sizes where
+    /// it fired — the unbounded growth the issue is about, moved one band up.
+    ///
+    /// Measured on main at a 32,000-token window, budget 16,000, widened 18,000: a 13-round history
+    /// (17,246 tokens) shipped 28 of 28 messages / 17,246 tokens on an `Insufficient` verdict, and
+    /// only 14 of 28 messages / 8,015 tokens on a `Sufficient` one. That inversion — the verdict that
+    /// needs *more* context sending every byte of it while the other folds — is the assertion below.
+    ///
+    /// **What makes this red:** widen `budget` alongside the tail cap (main), or gate the fold on
+    /// the verdict, or return the full history on `Insufficient` (#549's original reading). Each
+    /// leaves the insufficient arm unfolded and `insufficient.len() == history.len()`.
+    #[test]
+    fn an_insufficient_verdict_inside_the_widened_band_still_folds() {
+        const WINDOW: usize = 32_000;
+        // 13 rounds is ~17.2k: past the 16k budget, under the 18k a doubled trigger would reach.
+        // The fixture must sit in that band or `should_virtualize` is false for both arms and this
+        // passes for the wrong reason.
+        let history = over_budget_plain_rounds(13);
+        let tokens = history_tokens(&history);
+        let limits = crate::dynmem::fold_limits_with_threshold(WINDOW, WINDOW as u32);
+        assert!(
+            tokens > limits.budget,
+            "the fixture must be over the fold trigger: {tokens} <= {}",
+            limits.budget
+        );
+
+        let sufficient = armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&history);
+        let insufficient = armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&history);
+        assert!(
+            !carries_ancient(&sufficient),
+            "the sufficient arm must fold, or the comparison below is vacuous"
+        );
+        assert!(
+            has_recalled_block(&insufficient),
+            "an insufficient verdict must still fold inside the band: no recalled attachment means \
+             the whole history was sent unfolded"
+        );
+        assert!(
+            insufficient.len() < history.len(),
+            "an insufficient verdict must release something even here: kept {} of {} messages — \
+             equal means the widened trigger switched the fold off entirely",
+            insufficient.len(),
+            history.len()
+        );
+        assert!(
+            history_tokens(&insufficient) > history_tokens(&sufficient),
+            "and it must still keep strictly MORE than sufficient: {} vs {}",
+            history_tokens(&insufficient),
+            history_tokens(&sufficient)
+        );
+        assert!(
+            history_tokens(&insufficient) < tokens,
+            "it must stay under the history it was given: {} >= {tokens}",
+            history_tokens(&insufficient)
         );
     }
 

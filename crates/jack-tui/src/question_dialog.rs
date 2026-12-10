@@ -66,11 +66,16 @@ pub struct DialogQuestion {
 
 /// The extra rows every observed dialog carried, after the model's own options.
 ///
-/// They are **not** model options and are never reported as an answer: `Type something.` means "the
-/// human wants to type a custom answer" and `Chat about this` has no behaviour here at all. Drawn
-/// because the observation showed them; the caller decides what a free-text answer means.
+/// They are **not** model options and are never reported as an answer as themselves:
+/// `Type something.` opens the inline field ([`QuestionDialog::typing`]) whose text becomes the
+/// answer, and `Chat about this` reports [`QuestionOutcome::Discuss`]. Drawn because the observation
+/// showed them.
 const TYPE_SOMETHING: &str = "Type something.";
 const CHAT_ABOUT_THIS: &str = "Chat about this";
+
+/// The caret drawn at the end of the inline free-text field, so the open field reads as a field
+/// rather than as a row that happens to have a space in it.
+const FIELD_CARET: char = '\u{258f}';
 
 /// How one key changed the dialog, or what the human decided.
 ///
@@ -88,18 +93,20 @@ pub enum QuestionOutcome {
     },
     /// The human declined (`Esc`) — the observed `User declined to answer questions` path.
     Declined,
-    /// The human picked `Type something.` and typed `text` for question `index` (0-based).
+    /// The human picked `Type something.` and `Enter` submitted `text` for question `index`
+    /// (0-based). Only a non-empty field submits — an empty `Enter` leaves the dialog open.
     ///
-    /// Jack could open an inline editor for this; instead it reports the row and lets the caller
-    /// decide, because a free-text answer travels as an ordinary answer value
-    /// (`"Which colour…"="Red"` when `Red` was typed) — so the caller can treat `text` as a label
-    /// and stay inside the answer contract Jack already emits.
+    /// A free-text answer travels as an ordinary answer value (`"Which colour…"="Mauve"`), so the
+    /// caller can treat `text` as a label and stay inside the answer contract Jack already emits.
     FreeText {
         /// Which question (0-based) the text is an answer to.
         index: usize,
         /// Exactly what the human typed, unparsed.
         text: String,
     },
+    /// The human picked `Chat about this`: they want to discuss the question rather than choose.
+    /// The caller closes the dialog, tells the model so, and ends the turn.
+    Discuss,
 }
 
 /// Whether a key means "up", "down", "left", "right", "select", "back" or "submit" to the dialog.
@@ -133,6 +140,10 @@ pub struct QuestionDialog {
     selected: Vec<Vec<String>>,
     /// `true` once the dialog has moved to the final submit step.
     at_submit: bool,
+    /// The open inline free-text field, when `Type something.` was picked: the question it answers
+    /// and the text typed so far. `None` while the list has the keyboard — the field is a MODE of
+    /// this dialog, so Esc leaves it and returns to the list rather than declining.
+    field: Option<(usize, String)>,
 }
 
 impl QuestionDialog {
@@ -149,6 +160,7 @@ impl QuestionDialog {
             cursor: (0, 0),
             selected,
             at_submit: false,
+            field: None,
         }
     }
 
@@ -200,7 +212,10 @@ impl QuestionDialog {
     /// The footer hint for this dialog's shape.
     #[must_use]
     pub fn footer(&self) -> String {
-        if self.at_submit {
+        if self.typing() {
+            // The field is open: the verbs in the footer are the field's, not the list's.
+            "Enter to answer \u{b7} Esc to go back".to_string()
+        } else if self.at_submit {
             "Enter to submit \u{b7} Esc to cancel".to_string()
         } else if self.questions.len() > 1 {
             "Enter to select \u{b7} Tab/Arrow keys to navigate \u{b7} Esc to cancel".to_string()
@@ -244,7 +259,14 @@ impl QuestionDialog {
         let base = question.options.len();
         for (offset, label) in [TYPE_SOMETHING, CHAT_ABOUT_THIS].iter().enumerate() {
             let row = base + offset;
-            let line = format!("{}. {label}", row + 1);
+            // The open field replaces `Type something.` on its own row, so the text is visibly an
+            // edit of that row and not a second thing beside it.
+            let line = match &self.field {
+                Some((field_index, text)) if *field_index == index && offset == 0 => {
+                    format!("{}. {text}{FIELD_CARET}", row + 1)
+                }
+                _ => format!("{}. {label}", row + 1),
+            };
             out.push(if row == cursor {
                 format!("\u{276f} {line}")
             } else {
@@ -308,6 +330,43 @@ impl QuestionDialog {
         if self.questions.is_empty() {
             return QuestionOutcome::Declined;
         }
+        // The inline field owns the keys while it is open, so Esc goes back to the list instead of
+        // declining and nothing below can move the cursor out from under it.
+        if let Some((index, text)) = self.field.clone() {
+            return match key {
+                // An empty field is not an answer: Enter on it leaves the dialog where it is.
+                QuestionKey::Select => {
+                    if text.trim().is_empty() {
+                        return QuestionOutcome::Continue;
+                    }
+                    // The typed text IS this question's answer, recorded exactly as a chosen label
+                    // would be, so the caller never receives the text by a second route.
+                    self.field = None;
+                    self.selected[index] = vec![text.clone()];
+                    // More questions behind this one: settle it and move on, like a choice does.
+                    if index + 1 < self.questions.len() {
+                        self.cursor = (index + 1, 0);
+                        return QuestionOutcome::Continue;
+                    }
+                    // On the last question of a lone question, typing IS the answer.
+                    if self.questions.len() == 1 {
+                        return QuestionOutcome::FreeText { index, text };
+                    }
+                    // …on the last of several, everything is settled at once.
+                    return QuestionOutcome::Answered {
+                        selections: self.answers(),
+                    };
+                }
+                QuestionKey::Cancel => {
+                    self.field = None;
+                    QuestionOutcome::Continue
+                }
+                // The arrows keep their text; they are the dialog's verbs, not the field's.
+                QuestionKey::Up | QuestionKey::Down | QuestionKey::Next | QuestionKey::Back => {
+                    QuestionOutcome::Continue
+                }
+            };
+        }
         if key == QuestionKey::Cancel {
             return QuestionOutcome::Declined;
         }
@@ -358,13 +417,14 @@ impl QuestionDialog {
             QuestionKey::Select => {
                 // The injected rows carry no answer of their own.
                 if row == base {
-                    return QuestionOutcome::FreeText {
-                        index,
-                        text: String::new(),
-                    };
+                    // `Type something.` OPENS the field; the text arrives by `type_char`/`paste`.
+                    self.field = Some((index, String::new()));
+                    return QuestionOutcome::Continue;
                 }
                 if row > base {
-                    return QuestionOutcome::Continue;
+                    // `Chat about this`: the human wants to discuss, not choose. The caller closes
+                    // the dialog, tells the model, and ends the turn.
+                    return QuestionOutcome::Discuss;
                 }
                 let label = question.options[row].label.clone();
                 let slot = &mut self.selected[index];
@@ -385,6 +445,37 @@ impl QuestionDialog {
                 QuestionOutcome::Continue
             }
             QuestionKey::Cancel => unreachable!("handled above"),
+        }
+    }
+
+    /// Whether the inline free-text field is open — the key reader asks this before treating a
+    /// printable character or a paste as text for the field rather than as a dialog verb.
+    #[must_use]
+    pub fn typing(&self) -> bool {
+        self.field.is_some()
+    }
+
+    /// Type `c` into the open field. A character arriving with no field open is ignored (the row
+    /// for it has not been picked yet).
+    pub fn type_char(&mut self, c: char) {
+        if let Some((_, text)) = self.field.as_mut() {
+            text.push(c);
+        }
+    }
+
+    /// Paste `text` into the open field as ONE edit. The paste arrives as a single event, so a
+    /// block lands in one redraw however many characters it carries.
+    pub fn paste(&mut self, text: &str) {
+        if let Some((_, field)) = self.field.as_mut() {
+            field.push_str(text);
+        }
+    }
+
+    /// Delete the field's last character. A backspace on an empty field keeps the field open, so
+    /// over-deleting never closes it.
+    pub fn backspace(&mut self) {
+        if let Some((_, text)) = self.field.as_mut() {
+            text.pop();
         }
     }
 
@@ -603,17 +694,189 @@ mod tests {
     }
 
     #[test]
-    fn the_special_row_reports_free_text_rather_than_choosing() {
+    fn the_special_row_opens_the_inline_field_rather_than_choosing() {
         let mut dialog = single();
         let _ = dialog.apply(QuestionKey::Down);
         let _ = dialog.apply(QuestionKey::Down); // onto "3. Type something."
+                                                 // #899: the row OPENS a field; it does not report an empty free-text answer.
+        assert_eq!(
+            dialog.apply(QuestionKey::Select),
+            QuestionOutcome::Continue,
+            "picking the row must keep the dialog open"
+        );
+        assert!(dialog.typing());
+    }
+
+    #[test]
+    fn the_open_field_draws_the_typed_text_on_its_own_row() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        for c in "Mauve".chars() {
+            dialog.type_char(c);
+        }
+        // The field replaces `Type something.` where it stood, so the text is an edit of that row.
+        assert_eq!(dialog.lines()[6], "\u{276f} 3. Mauve\u{258f}");
+        // The footer advertises the field's verbs, not the list's.
+        assert_eq!(dialog.footer(), "Enter to answer \u{b7} Esc to go back");
+    }
+
+    #[test]
+    fn an_empty_enter_does_nothing_and_keeps_the_field_open() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        // The #899 stall: before this, an empty field submitted an empty answer instantly.
+        assert_eq!(dialog.apply(QuestionKey::Select), QuestionOutcome::Continue);
+        assert!(dialog.typing());
+        // Whitespace alone is not an answer either.
+        dialog.type_char(' ');
+        assert_eq!(dialog.apply(QuestionKey::Select), QuestionOutcome::Continue);
+        assert!(dialog.typing());
+    }
+
+    #[test]
+    fn esc_in_the_field_returns_to_the_list_instead_of_declining() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        dialog.type_char('x');
+        assert_eq!(dialog.apply(QuestionKey::Cancel), QuestionOutcome::Continue);
+        assert!(!dialog.typing());
+        // Back on the list, the row still carries the cursor and Esc now declines as always.
+        assert_eq!(dialog.cursor.1, 2);
+        assert_eq!(dialog.apply(QuestionKey::Cancel), QuestionOutcome::Declined);
+    }
+
+    #[test]
+    fn backspace_deletes_and_an_empty_field_stays_open() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        for c in "ab".chars() {
+            dialog.type_char(c);
+        }
+        dialog.backspace();
+        assert_eq!(dialog.lines()[6], "\u{276f} 3. a\u{258f}");
+        // Over-deleting must not close the field.
+        dialog.backspace();
+        dialog.backspace();
+        assert!(dialog.typing());
+        assert_eq!(dialog.lines()[6], "\u{276f} 3. \u{258f}");
+    }
+
+    #[test]
+    fn a_paste_lands_in_the_field_as_one_edit() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        dialog.paste("two words");
+        assert_eq!(dialog.lines()[6], "\u{276f} 3. two words\u{258f}");
         assert_eq!(
             dialog.apply(QuestionKey::Select),
             QuestionOutcome::FreeText {
                 index: 0,
-                text: String::new()
+                text: "two words".into()
             }
         );
+    }
+
+    #[test]
+    fn typing_on_a_single_question_submits_the_text_as_its_answer() {
+        let mut dialog = single();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Select);
+        for c in "Mauve".chars() {
+            dialog.type_char(c);
+        }
+        assert_eq!(
+            dialog.apply(QuestionKey::Select),
+            QuestionOutcome::FreeText {
+                index: 0,
+                text: "Mauve".into()
+            },
+            "a lone question's typed answer is that question's answer"
+        );
+        assert!(!dialog.typing());
+    }
+
+    /// Two questions, so `multi` refers to question COUNT (not to multiSelect).
+    fn two() -> QuestionDialog {
+        QuestionDialog::from_questions(vec![
+            DialogQuestion {
+                question: "Which database?".into(),
+                header: "Database".into(),
+                options: vec![
+                    choice("Postgres", "Relational"),
+                    choice("SQLite", "Embedded"),
+                ],
+                multi_select: false,
+            },
+            DialogQuestion {
+                question: "Which cache?".into(),
+                header: "Cache".into(),
+                options: vec![choice("Redis", "Networked"), choice("None", "Skip it")],
+                multi_select: false,
+            },
+        ])
+    }
+
+    #[test]
+    fn typing_in_a_multi_question_dialog_settles_it_and_advances() {
+        let mut dialog = two();
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down); // onto "3. Type something."
+        let _ = dialog.apply(QuestionKey::Select);
+        dialog.paste("Postgres 12");
+        // Not the end of the dialog: there is a second question behind this one.
+        assert_eq!(dialog.apply(QuestionKey::Select), QuestionOutcome::Continue);
+        assert_eq!(dialog.cursor, (1, 0));
+        assert!(!dialog.typing());
+        // The text was recorded as question 0's answer, exactly as a chosen label would be.
+        assert_eq!(dialog.selected[0], vec!["Postgres 12".to_string()]);
+    }
+
+    #[test]
+    fn typing_on_the_last_of_several_questions_reports_them_all() {
+        let mut dialog = two();
+        let _ = dialog.apply(QuestionKey::Select); // choose Postgres on question 0
+        let _ = dialog.apply(QuestionKey::Down);
+        let _ = dialog.apply(QuestionKey::Down); // onto "3. Type something."
+        let _ = dialog.apply(QuestionKey::Select);
+        dialog.paste("no cache");
+        assert_eq!(
+            dialog.apply(QuestionKey::Select),
+            QuestionOutcome::Answered {
+                selections: vec![
+                    ("Which database?".into(), vec!["Postgres".to_string()]),
+                    ("Which cache?".into(), vec!["no cache".to_string()]),
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn chat_about_this_reports_discuss() {
+        let mut dialog = single();
+        for _ in 0..3 {
+            // onto "4. Chat about this"
+            let _ = dialog.apply(QuestionKey::Down);
+        }
+        assert_eq!(dialog.apply(QuestionKey::Select), QuestionOutcome::Discuss);
+    }
+
+    #[test]
+    fn a_character_with_no_field_open_is_ignored() {
+        let mut dialog = single();
+        dialog.type_char('x');
+        assert_eq!(dialog.lines()[2], "\u{276f} 1. Red");
+        assert!(!dialog.typing());
     }
 
     #[test]

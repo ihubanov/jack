@@ -1054,15 +1054,36 @@ fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
                 streams.out("no sessions found in the source install");
                 return Outcome::Ok;
             }
-            return match jack_tui::session_picker::run(rows) {
+            // #896: the picker deletes in place and stays up, so the files are removed here rather
+            // than by ending the loop. The rows come from the SOURCE tree (no `jack-user` process
+            // of ours holds them), so the removal is by path: the transcript plus the sidecars that
+            // sit beside it, found from a fresh scan of the same whole-install root the rows came
+            // from.
+            let root = match resolved_root(root_arg) {
+                Ok(root) => root,
+                Err(e) => return fail(&e, streams),
+            };
+            let paths: std::collections::HashMap<String, std::path::PathBuf> =
+                session::scan(&root.path)
+                    .into_iter()
+                    .map(|entry| (entry.id, entry.path))
+                    .collect();
+            return match jack_tui::session_picker::run_with(rows, |id| {
+                let Some(path) = paths.get(id) else {
+                    return Err(format!("no transcript for {id}"));
+                };
+                session::delete_files(path).map_err(|err| err.to_string())
+            }) {
                 jack_tui::SessionChoice::Import { id } => {
                     session_import(root_arg, &id, false, false, streams)
                 }
                 jack_tui::SessionChoice::Cancel => Outcome::Ok,
                 // Unreachable here: this picker is built in Import mode, which never resolves to
-                // `Resume`. The arm exists because the enum is shared with `/resume` (#693), and a
-                // wildcard would silently swallow a future variant instead of failing to compile.
+                // `Resume`, and a `Delete` is performed by `run_with` and never ends the loop. The
+                // arms exist because the enum is shared with `/resume` (#693), and a wildcard
+                // would silently swallow a future variant instead of failing to compile.
                 jack_tui::SessionChoice::Resume { .. } => Outcome::Ok,
+                jack_tui::SessionChoice::Delete { .. } => Outcome::Ok,
             };
         }
     }
@@ -1206,6 +1227,12 @@ pub fn resume_rows(
         let mut probe = entry.clone();
         // A summary read, never a full scan: a session can hold hundreds of thousands of records.
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+        // #896: a transcript with no bytes (or no records at all) has nothing to resume, and a row
+        // that resumes into nothing is the `(empty session)` noise this issue is about. Builds from
+        // here no longer create one, but older stores hold them — skip rather than label them.
+        if probe.size == 0 || probe.records == 0 {
+            continue;
+        }
         rows.push(jack_tui::SessionRow {
             id: probe.id.clone(),
             // Whole, as in `picker_rows`: the render elides to the column, and the detail view
@@ -1266,7 +1293,9 @@ pub fn resume_rows(
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn resume_target(store: &jack_core::session::SessionStore, word: &str) -> Option<String> {
-    if store.exists(word) {
+    // #896: an id is matched exactly, but not when its transcript is empty — resuming one would
+    // land the operator in a session the picker does not list.
+    if store.exists(word) && !store.is_empty(word) {
         return Some(word.to_string());
     }
     let slug = jack_core::session::project_slug(store.cwd());
@@ -1276,6 +1305,9 @@ pub fn resume_target(store: &jack_core::session::SessionStore, word: &str) -> Op
         // A summary read, exactly as the picker's rows do, so the name resolved here is the name
         // that row showed.
         let _ = session::inspect_bounded(entry, Some(session::SUMMARY_RECORDS));
+        if entry.records == 0 || entry.size == 0 {
+            continue;
+        }
         if entry
             .name
             .as_deref()

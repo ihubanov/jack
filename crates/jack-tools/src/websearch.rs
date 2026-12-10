@@ -3286,6 +3286,12 @@ mod tests {
                         payload.len()
                     )
                 };
+                // #907: these mocks answer ONE request per connection and then drop the socket,
+                // but reqwest pools the socket and will reuse it for the next RPC. A reused
+                // connection that the mock has already let go of is what made `search` report
+                // "the browser server did not answer" at random. Saying so in the reply keeps
+                // the two ends agreed: no reuse, one fresh accept per request, every time.
+                let reply = close_connection(reply);
                 stream.write_all(reply.as_bytes()).ok();
             }
         });
@@ -3389,6 +3395,12 @@ mod tests {
                         payload.len()
                     )
                 };
+                // #907: these mocks answer ONE request per connection and then drop the socket,
+                // but reqwest pools the socket and will reuse it for the next RPC. A reused
+                // connection that the mock has already let go of is what made `search` report
+                // "the browser server did not answer" at random. Saying so in the reply keeps
+                // the two ends agreed: no reuse, one fresh accept per request, every time.
+                let reply = close_connection(reply);
                 stream.write_all(reply.as_bytes()).ok();
             }
         });
@@ -4752,168 +4764,277 @@ mod tests {
         let navigates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&navigates);
         std::thread::spawn(move || {
-            let page = Mutex::new(String::new());
-            let mut created = 0usize;
+            let page = std::sync::Arc::new(Mutex::new(String::new()));
+            let created = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                let mut len = 0usize;
-                let mut session = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
+                // #907: one thread per CONNECTION. A single-threaded accept loop serialises every
+                // RPC, and the client sends several per search, so each was waiting on the one
+                // before it. With the client's own 60 s budget over the whole call, a slow reply
+                // here read as "the browser server did not answer" rather than as a slow server.
+                let page = std::sync::Arc::clone(&page);
+                let seen = std::sync::Arc::clone(&seen);
+                let counter = std::sync::Arc::clone(&counter);
+                let created = std::sync::Arc::clone(&created);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut len = 0usize;
+                    let mut session = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let line = line.trim_end();
+                        let (name, value) = match line.split_once(':') {
+                            Some((name, value)) => (name.to_ascii_lowercase(), value.trim()),
+                            None => (String::new(), ""),
+                        };
+                        if name == "mcp-session-id" {
+                            session = Some(value.to_string());
+                        }
+                        if name == "content-length" {
+                            len = value.parse().unwrap_or(0);
+                        }
+                        if line.is_empty() {
+                            break;
+                        }
                     }
-                    let line = line.trim_end();
-                    let (name, value) = match line.split_once(':') {
-                        Some((name, value)) => (name.to_ascii_lowercase(), value.trim()),
-                        None => (String::new(), ""),
-                    };
-                    if name == "mcp-session-id" {
-                        session = Some(value.to_string());
+                    let mut body = vec![0u8; len];
+                    use std::io::Read;
+                    // `return`, not `continue`: this handler is a closure, not a loop, and it answers
+                    // exactly one request per connection before dropping the socket.
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
                     }
-                    if name == "content-length" {
-                        len = value.parse().unwrap_or(0);
-                    }
-                    if line.is_empty() {
-                        break;
-                    }
-                }
-                let mut body = vec![0u8; len];
-                use std::io::Read;
-                if reader.read_exact(&mut body).is_err() {
-                    continue;
-                }
-                let body = String::from_utf8_lossy(&body).to_string();
-                let frame: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let tool = frame
-                    .get("params")
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let reply = if body.contains("\"initialize\"") {
-                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{}}).to_string();
-                    format!(
-                        "HTTP/1.1 200 OK\r\nMcp-Session-Id: sess-1\r\ncontent-type: \
+                    let body = String::from_utf8_lossy(&body).to_string();
+                    let frame: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let tool = frame
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let reply = if body.contains("\"initialize\"") {
+                        let payload = json!({"jsonrpc":"2.0","id":1,"result":{}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nMcp-Session-Id: sess-1\r\ncontent-type: \
                          application/json\r\ncontent-length: {}\r\n\r\n{payload}",
-                        payload.len()
-                    )
-                } else if body.contains("notifications/initialized") {
-                    "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
-                } else if session.as_deref() != Some("sess-1") {
-                    let payload = json!({"jsonrpc":"2.0","id":1,
+                            payload.len()
+                        )
+                    } else if body.contains("notifications/initialized") {
+                        "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
+                    } else if session.as_deref() != Some("sess-1") {
+                        let payload = json!({"jsonrpc":"2.0","id":1,
                         "error":{"code":-32000,"message":"Bad Request: No valid session ID provided"}})
                     .to_string();
-                    format!(
-                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
                          content-length: {}\r\n\r\n{payload}",
-                        payload.len()
-                    )
-                } else {
-                    // Keep what was ASKED, so the test can decode the query back off the wire.
-                    seen.lock()
-                        .unwrap()
-                        .push(json!({"tool": tool, "arguments": frame.get("params")
+                            payload.len()
+                        )
+                    } else {
+                        // Keep what was ASKED, so the test can decode the query back off the wire.
+                        seen.lock()
+                            .unwrap()
+                            .push(json!({"tool": tool, "arguments": frame.get("params")
                             .and_then(|p| p.get("arguments")).cloned() }));
-                    let args = frame
-                        .get("params")
-                        .and_then(|p| p.get("arguments"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let text = match tool.as_str() {
-                        "create_session" => {
-                            created += 1;
-                            let requested = args
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let mut page = page.lock().unwrap();
-                            match policy {
-                                NavPolicy::NeverMove => {}
-                                _ if requested.is_empty() => {}
-                                _ => *page = requested,
-                            }
-                            // A real browser, never Chrome for Testing, or the host refuses it.
-                            format!(
-                                "WEB session created successfully with ID: sess-re{created}\n\
+                        let args = frame
+                            .get("params")
+                            .and_then(|p| p.get("arguments"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let text = match tool.as_str() {
+                            "create_session" => {
+                                let created =
+                                    created.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let requested = args
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let mut page = page.lock().unwrap();
+                                match policy {
+                                    NavPolicy::NeverMove => {}
+                                    _ if requested.is_empty() => {}
+                                    _ => *page = requested,
+                                }
+                                // A real browser, never Chrome for Testing, or the host refuses it.
+                                format!(
+                                    "WEB session created successfully with ID: sess-re{created}\n\
                                  Browser: chromium — Google Chrome stable (channel chrome)"
-                            )
-                        }
-                        "playwright_navigate" => {
-                            let requested = args
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let previous = counter.load(std::sync::atomic::Ordering::SeqCst);
-                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let obey = match policy {
-                                NavPolicy::Obey => true,
-                                NavPolicy::IgnoreAfter(n) => previous < n,
-                                NavPolicy::NeverMove => false,
-                            };
-                            if obey {
-                                *page.lock().unwrap() = requested;
-                            }
-                            "Navigated successfully".to_string()
-                        }
-                        "playwright_evaluate" => {
-                            let script = args
-                                .get("script")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let here = page.lock().unwrap().clone();
-                            let query = here
-                                .split("q=")
-                                .nth(1)
-                                .map(|rest| rest.split('&').next().unwrap_or("").to_string())
-                                .unwrap_or_default();
-                            if script.contains("location.href") {
-                                format!(
-                                    "Script executed successfully. Result: {}",
-                                    json!({"url": here, "title": format!("{query} — Search"),
-                                           "text": format!("results for {query}")})
                                 )
-                            } else if script.contains("a h3") {
-                                format!(
-                                    "Script executed successfully. Result: {}",
-                                    json!([{"title": format!("{query} page"),
+                            }
+                            "playwright_navigate" => {
+                                let requested = args
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let previous = counter.load(std::sync::atomic::Ordering::SeqCst);
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let obey = match policy {
+                                    NavPolicy::Obey => true,
+                                    NavPolicy::IgnoreAfter(n) => previous < n,
+                                    NavPolicy::NeverMove => false,
+                                };
+                                if obey {
+                                    *page.lock().unwrap() = requested;
+                                }
+                                "Navigated successfully".to_string()
+                            }
+                            "playwright_evaluate" => {
+                                let script = args
+                                    .get("script")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let here = page.lock().unwrap().clone();
+                                let query = here
+                                    .split("q=")
+                                    .nth(1)
+                                    .map(|rest| rest.split('&').next().unwrap_or("").to_string())
+                                    .unwrap_or_default();
+                                if script.contains("location.href") {
+                                    format!(
+                                        "Script executed successfully. Result: {}",
+                                        json!({"url": here, "title": format!("{query} — Search"),
+                                           "text": format!("results for {query}")})
+                                    )
+                                } else if script.contains("a h3") {
+                                    format!(
+                                        "Script executed successfully. Result: {}",
+                                        json!([{"title": format!("{query} page"),
                                             "href": format!("https://{query}.example/hit"),
                                             "dataHref": "", "cite": ""}])
-                                )
-                            } else {
-                                // The headless check: a clean headed Chrome behind Xvfb.
-                                let ua = "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0";
-                                format!(
-                                    "Script executed successfully. Result: {}",
-                                    json!({"webdriver": false, "userAgent": ua, "plugins": 5,
+                                    )
+                                } else {
+                                    // The headless check: a clean headed Chrome behind Xvfb.
+                                    let ua = "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0";
+                                    format!(
+                                        "Script executed successfully. Result: {}",
+                                        json!({"webdriver": false, "userAgent": ua, "plugins": 5,
                                            "languages": 2, "outerWidth": 1920,
                                            "outerHeight": 1080})
-                                )
+                                    )
+                                }
                             }
-                        }
-                        other => format!("unknown tool {other}"),
-                    };
-                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{"content":[
+                            other => format!("unknown tool {other}"),
+                        };
+                        let payload = json!({"jsonrpc":"2.0","id":1,"result":{"content":[
                         {"type":"text","text":text}]}})
-                    .to_string();
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
                          {}\r\n\r\n{payload}",
-                        payload.len()
-                    )
-                };
-                stream.write_all(reply.as_bytes()).ok();
+                            payload.len()
+                        )
+                    };
+                    // #907: these mocks answer ONE request per connection and then drop the socket,
+                    // but reqwest pools the socket and will reuse it for the next RPC. A reused
+                    // connection that the mock has already let go of is what made `search` report
+                    // "the browser server did not answer" at random. Saying so in the reply keeps
+                    // the two ends agreed: no reuse, one fresh accept per request, every time.
+                    let reply = close_connection(reply);
+                    stream.write_all(reply.as_bytes()).ok();
+                });
             }
         });
         (format!("http://127.0.0.1:{port}/sse"), calls, navigates)
     }
 
-    /// The `q=` each page-opening call actually carried, decoded back to text.
+    /// Declare the connection single-use, so the client does not pool it.
     ///
+    /// The reply strings above carry no `Connection` header. Without one an HTTP/1.1 client may
+    /// keep the socket and send its next request on it, but every mock here closes after replying —
+    /// so the reuse lands on a dead socket. Gated with the three mocks that call it, all of which
+    /// are `webfetch`-only, so `clippy -D warnings` is clean on both sides of the feature.
+    #[cfg(feature = "webfetch")]
+    fn close_connection(reply: String) -> String {
+        reply.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+    }
+
+    /// The header goes into the HEADER terminator, not into the body, and only the first time.
+    ///
+    /// The three mock tests drive this only through a whole live RPC, so a mock that silently
+    /// stopped calling it — or a body that happened to contain `\r\n\r\n` — would still look
+    /// green. This pins the string the reply has to carry: the split must be the header/body
+    /// boundary, and a body carrying its own blank line must not have it rewritten.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_single_use_header_lands_in_the_header_terminator_only() {
+        let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"a\":1}";
+        let closed = close_connection(reply.to_string());
+        assert_eq!(
+            closed,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nConnection: close\r\n\r\n{\"a\":1}",
+            "the header must join the header block, leaving the body intact"
+        );
+        // Once per reply: a body of its own with a blank line keeps its shape.
+        let body_with_break = "HTTP/1.1 200 OK\r\n\r\npre\r\n\r\npost";
+        assert_eq!(
+            close_connection(body_with_break.to_string()),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npre\r\n\r\npost"
+        );
+        // A reply with no terminator at all is handed back unchanged rather than mangled.
+        assert_eq!(
+            close_connection("HTTP/1.1 200 OK".to_string()),
+            "HTTP/1.1 200 OK"
+        );
+    }
+
+    /// SERVE the endpoint and FETCH from it, then read the reply off the socket.
+    ///
+    /// The row above pins the function in isolation and the RPC rows go through the tool, but
+    /// neither looks at the bytes on the wire — so a mock that served one of its other reply
+    /// strings without `close_connection` would leave every one of them green while the pooling
+    /// bug came back. This opens the socket by hand and asserts the served header directly.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_server_actually_serves_the_single_use_header() {
+        use std::io::{BufRead, BufReader, Write};
+        let (endpoint, _, _) = fake_browser_server(NavPolicy::Obey);
+        let authority = endpoint
+            .trim_start_matches("http://")
+            .trim_end_matches("/sse");
+        let mut stream = std::net::TcpStream::connect(authority).expect("connect to the mock");
+        // An `initialize` body, so the mock takes its 200 branch rather than the no-session 400.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        write!(
+            stream,
+            "POST /sse HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write the request");
+        stream.flush().ok();
+
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        // Read the header block exactly, stopping at the blank line: asserting on the whole
+        // stream would also match a `Connection: close` that leaked into the body.
+        loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).unwrap_or(0) > 0,
+                "socket closed early"
+            );
+            if line.trim_end().is_empty() {
+                break;
+            }
+            head.push_str(&line);
+        }
+        assert!(
+            head.contains("Connection: close"),
+            "the served reply must declare the connection single-use, headers were: {head:?}"
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "the 200 branch was served: {head:?}"
+        );
+    }
+
+    /// The `q=` each page-opening call actually carried, decoded back to text.    ///
     /// Both tools count: the FIRST search lands on the session it just created — `create_session`
     /// is passed the url and no navigate follows — while a later search has to navigate. Reading
     /// only navigates would therefore lose the first query entirely.

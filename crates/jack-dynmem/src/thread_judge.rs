@@ -1377,11 +1377,11 @@ pub fn sufficiency_verdict(p: Option<f64>, bar: f64) -> SufficiencyVerdictKind {
 
 /// How far one **insufficient** verdict widens the live window, as a factor (#838).
 ///
-/// One bounded step, deliberately: **2×** the budget and the tail cap. The verdict says the recalled
-/// context cannot answer this cue, so more of the conversation has to ride verbatim — but the
-/// operator's bounded-growth rule still holds, which is what a factor buys and "keep everything"
-/// does not. [`widen_limits`] then caps the result well below the model window, so widening can never
-/// itself become the over-window defect.
+/// One bounded step, deliberately: **2×** the tail cap. The verdict says the recalled context cannot
+/// answer this cue, so more of the conversation has to ride verbatim — but the operator's
+/// bounded-growth rule still holds, which is what a factor buys and "keep everything" does not.
+/// [`widen_limits`] then caps the result well below the model window, so widening can never itself
+/// become the over-window defect.
 pub const WIDEN_FACTOR: usize = 2;
 
 /// Whether a verdict permits the fold to commit (#549, **revised by #838: all three do**).
@@ -1446,10 +1446,22 @@ pub fn widen_limits(
     let tail_token_cap = (limits.tail_token_cap * WIDEN_FACTOR)
         .min(ceiling)
         .max(limits.tail_token_cap);
-    let budget = (limits.budget * WIDEN_FACTOR)
-        .min(ceiling)
-        .max(tail_token_cap)
-        .max(limits.budget);
+    // #838: the TRIGGER does not DOUBLE — only the tail cap widens by the factor. Widening the
+    // trigger too was the defect this arm still carried: `budget` is what `should_virtualize` gates
+    // on, so doubling it opened a dead band between the old and the new budget where the fold never
+    // engaged at all and the request went out UNFOLDED, in full. Measured on a 32k window the band
+    // was 16,000–18,000 history tokens (12.5% of the window) and at 200k it is 100,000–143,856
+    // (~44k tokens), so the gate's most emphatic answer bought the *largest* possible request
+    // exactly there — bounded growth turning into unbounded growth at the one point the verdict says
+    // more context is needed. Keeping the trigger folds at the session's own engage point whatever
+    // the verdict, and the verdict sizes what is kept beneath it: strictly more than `Sufficient`,
+    // still a tail, never the history.
+    //
+    // The trigger can still move *down* to the floor, and must: a trigger below the widened cap
+    // could not free anything, so the fold would re-fire on every request and release nothing — the
+    // same reason the threshold ruler has it. That floor is the only way `budget` ever moves here,
+    // which is what keeps it off the multiple that caused the band.
+    let budget = limits.budget.max(tail_token_cap);
     (budget != limits.budget || tail_token_cap != limits.tail_token_cap).then_some(FoldLimits {
         budget,
         tail_count: limits.tail_count,
@@ -1539,6 +1551,12 @@ mod tests {
     ///
     /// The whole point of the change: an insufficient verdict must buy more context without buying
     /// an over-window request. The bounds are asserted as arithmetic, not trusted.
+    ///
+    /// The trigger does **not** double (see [`widen_limits`]): a trigger raised to 2× switches the
+    /// fold off between the two budgets, so the widened limits keep the session's own engage point
+    /// and only the tail grows beneath it. The trigger may still move by the **floor** — it is
+    /// always at least the widened cap, because a trigger under the cap cannot free anything — so
+    /// that case is asserted as the floor, not as "unmoved".
     #[test]
     fn an_insufficient_verdict_widens_by_one_bounded_step() {
         let limits = FoldLimits {
@@ -1547,15 +1565,20 @@ mod tests {
             tail_token_cap: 6_000,
         };
         let widened = widen_limits(limits, 200_000, 32_000).expect("room to widen");
-        assert_eq!(
+        assert_ne!(
             widened.budget,
             limits.budget * WIDEN_FACTOR,
-            "the trigger doubles — one step, not unbounded"
+            "the trigger must not double — that is what gated the fold off below it"
+        );
+        assert_eq!(
+            widened.budget,
+            widened.tail_token_cap.max(limits.budget),
+            "the trigger only ever moves to the widened cap's floor, never to a multiple"
         );
         assert_eq!(
             widened.tail_token_cap,
             limits.tail_token_cap * WIDEN_FACTOR,
-            "the verbatim tail doubles with it"
+            "the verbatim tail is what widens — one step, not unbounded"
         );
         assert_eq!(
             widened.tail_count, limits.tail_count,
