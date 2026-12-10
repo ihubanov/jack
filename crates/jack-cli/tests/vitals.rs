@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 19] = [
+const CHECK_IDS: [&str; 20] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -69,6 +69,9 @@ const CHECK_IDS: [&str; 19] = [
     "gate-verdict-source",
     "gate-verdict-rate",
     "binary-not-replaced",
+    // #859: beside the binary row, as `run_all` places it — both are facts about the INSTALL
+    // rather than about a live session.
+    "libgomp-present",
     "lesson-store-loads",
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
     // rows and an inert arm is exactly what the pair is there to name.
@@ -745,8 +748,11 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // test pass while hiding a real defect — with no judge configured, `judge_config()` falls back
     // to the loopback `DEFAULT_JUDGE_URL`, the probe found nothing there, and the check reported
     // FAIL, so `jack vitals` exited 1 on a healthy fresh install. An unassumed default is a SKIP
-    // (#679's `configured` flag), exactly like an unset node.
-    let envs: [(&str, &str); 0] = [];
+    // `JACK_RERANK=skip`: the reranker is declined here, which keeps `libgomp-present` (#859) from
+    // being a coin toss. The row reads the HOST's package state through `ldconfig`, so on an image
+    // without libgomp it would FAIL a case that asserts nothing fails, and this suite cannot add
+    // the package. Declining the tier is what turns a miss into the WARN the row is built to give.
+    let envs: [(&str, &str); 1] = [("JACK_RERANK", "skip")];
 
     let (code, report) = scratch.vitals_json(&envs);
     assert_eq!(code, Some(0), "a SKIP must not gate: {report}");
@@ -809,6 +815,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // there are no consent counters to read.
     // `dynmem-index` (#861) skips for the same reason one step further out: this install leaves
     // `JACK_DYNMEM_STORE` unset, so the backend is jsonl and there is no index to be fresh.
+    // The count stays 17 of TWENTY (#859 added a row without adding a skip): `libgomp-present`
+    // joins `binary-not-replaced` and `memory-mode` as the third row that reports on an install
+    // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
+    // not, because `JACK_RERANK=skip` above has already declined the tier.
     assert_eq!(report["skipped"], json!(17));
     assert_eq!(report["failed"], json!(0));
 
