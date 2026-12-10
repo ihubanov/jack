@@ -29,6 +29,18 @@
 //! wake the lead on every chunk. That is the point of the debounce: the expensive thing is a
 //! **wake**, not a judge call.
 //!
+//! ## A no-change event does not wake (#915)
+//!
+//! "[`Verdict::Stalled`] wakes" is not the whole rule: a stall is re-emitted on EVERY look once the
+//! window has passed, so a merely quiet job woke the turn once an interval forever. A REPEAT of the
+//! same verdict with unchanged evidence is therefore not a wake — the first stalled is genuine news
+//! (nothing is arriving) and every identical one after it is folded, as is a `needs-attention` whose
+//! fatal signature stays in the window. `done-*` is never folded: it states how the watch ended.
+//!
+//! The fold is not silent. Every delivered report names how many identical events were absorbed
+//! before it, so a watch that has been quiet for a while reads as quiet rather than as dead, and the
+//! count is what a reader uses to see the wake it skipped.
+//!
 //! ## Obvious cases never reach the judge
 //!
 //! Four cheap short-circuits run first, each cheaper and surer than a round trip:
@@ -230,6 +242,11 @@ pub struct WatchOutcome {
     pub evidence: String,
     /// Which look produced it — a stale in-flight verdict can never look current.
     pub look: u32,
+    /// How many identical no-change looks were folded into this one before it (#915).
+    ///
+    /// Zero for an ordinary report. A run of them is not silent: the next report that differs (or
+    /// the ending) says how many were absorbed, the way a monitor counts its unchanged windows.
+    pub folded: u32,
 }
 
 impl WatchOutcome {
@@ -244,6 +261,7 @@ impl WatchOutcome {
             reason: reason.into(),
             evidence: evidence.into(),
             look,
+            folded: 0,
         }
     }
 
@@ -593,20 +611,34 @@ impl Budget {
 /// filled the transcript with identical blocks. Posting only on a CHANGE is both quieter and what
 /// the operator asked for, and it keeps the blip case: A, B, A re-posts the second A because it
 /// differs from the last posted B.
+///
+/// #915: a repeat is COUNTED, not just dropped, and the run rides the next delivery (or the ending),
+/// so a watch that has been quiet for a while reads as quiet rather than as dead.
 #[derive(Debug, Default)]
 struct Seen {
     /// The most recently reported observation, as (verdict hash, evidence hash, length).
     last: Option<(u64, u64, usize)>,
+    /// Identical repeats folded since the last delivery (#915).
+    folded: u32,
     /// Occurrences seen per fatal signature, so "once" is per occurrence and not per string.
     fatal: std::collections::BTreeMap<&'static str, usize>,
 }
 
+/// What [`Seen::report`] decided about one outcome.
+///
+/// #915: a repeat is COUNTED rather than merely dropped, so the next delivery — or the ending — can
+/// say how many identical events a quiet or stuck watch emitted in the meantime.
+enum Report {
+    /// Not a repeat: deliver it, carrying any folded run that preceded it.
+    Deliver(WatchOutcome),
+    /// An identical repeat, folded. The outcome is still handed back so the status row can be
+    /// refreshed with it (it is the current look); the count is the run so far.
+    Fold { outcome: WatchOutcome, folded: u32 },
+}
+
 impl Seen {
-    /// Report this outcome, or swallow it as a repeat. A terminal verdict is never a repeat.
-    fn report(&mut self, outcome: WatchOutcome) -> Option<WatchOutcome> {
-        if outcome.verdict.is_terminal() {
-            return Some(outcome);
-        }
+    /// Report this outcome, or fold it as a repeat. A terminal verdict is never a repeat.
+    fn report(&mut self, mut outcome: WatchOutcome) -> Report {
         // The verdict is part of the key, not just the evidence. Silence carries NO evidence at all,
         // so a stalled look and the `no new output` ignores before it keyed identically — the stall
         // that fires when the window expires was swallowed as a repeat of an ignore and never woke
@@ -617,11 +649,28 @@ impl Seen {
             fnv(outcome.evidence.as_bytes()),
             outcome.evidence.len(),
         );
-        if self.last == Some(key) {
-            return None;
+        // A terminal verdict states how the watch ended, which is never a repeat even when its
+        // closing residue repeats the last window's bytes — and the watch is over, so there is no
+        // successor to fold against either. It still CARRIES the run, so an ending after a quiet
+        // stretch reports how many identical events were folded before it.
+        if !outcome.verdict.is_terminal() {
+            if self.last == Some(key) {
+                self.folded = self.folded.saturating_add(1);
+                return Report::Fold {
+                    outcome,
+                    folded: self.folded,
+                };
+            }
+            self.last = Some(key);
         }
-        self.last = Some(key);
-        Some(outcome)
+        outcome.folded = std::mem::take(&mut self.folded);
+        Report::Deliver(outcome)
+    }
+
+    /// Take the folded count without reporting anything — for the ending, whose verdict is terminal
+    /// by construction.
+    fn take_folded(&mut self) -> u32 {
+        std::mem::take(&mut self.folded)
     }
 }
 
@@ -1249,6 +1298,45 @@ impl WatchOutputTool {
             Err(err) => return Outcome::error(err),
         };
 
+        // #915: no silent duplicate pollers. A second watcher on the same `(source, target)` is
+        // REPLACED when the session can stop the old one, and refused by name when it cannot —
+        // exactly what `Monitor` already does for the same command. Either way the model is told,
+        // never silently doubled: re-arming one watch seven times used to leave seven near-copies,
+        // each running the remote probe twice a cycle.
+        //
+        // Routed through `registry.stop`, so the replacement goes down the ONE stop path (the
+        // supervisor honours it at its next tick and still emits its `stopped` verdict). This runs
+        // AFTER validation and `resolve` — replacing first would stop a live watcher for a call
+        // that is then refused — and BEFORE the live-cap check, so a replacement is never refused
+        // for the slot it is about to free.
+        //
+        // The key is `(source, target)`, not the target alone: a `job` named `deploy` and a
+        // `command` whose text is `deploy` are different resources. `file` handles both the model's
+        // relative spelling and the resolved path in `same_watch`, so `./run.log` and `run.log`
+        // are one watcher.
+        let replaced = match registry
+            .live()
+            .into_iter()
+            .find(|watch| same_watch(watch, source, &target, ctx))
+        {
+            None => None,
+            Some(existing) => {
+                if registry.stop(existing.id()) {
+                    Some(existing)
+                } else {
+                    return Outcome::error(format!(
+                        "WatchOutput: `{}` is already live on this target ({}, \"{}\") and this \
+                         session cannot stop it — stop it yourself (`action: stop`, id `{}`), or \
+                         wait for a terminal verdict.",
+                        existing.id(),
+                        existing.status_line(),
+                        existing.description(),
+                        existing.id()
+                    ));
+                }
+            }
+        };
+
         let record = Arc::new(Watch {
             id: id.clone(),
             description,
@@ -1290,13 +1378,22 @@ impl WatchOutputTool {
             judge,
             SpawnSpec::from_ctx(ctx),
         );
+        let mut content = format!(
+            "WatchOutput armed `{id}` on the {} `{target}` — goal: {goal}. Only \
+             needs-attention, done-*, and stalled wake you; read the rest with `status`. Log: {}",
+            source.as_str(),
+            path.display()
+        );
+        if let Some(old) = &replaced {
+            content.push_str(&format!(
+                "\nReplaced the previous watch on the same target: {} ({}s, \"{}\").",
+                old.id(),
+                old.age_secs(),
+                old.description()
+            ));
+        }
         Outcome::ok_with_data(
-            format!(
-                "WatchOutput armed `{id}` on the {} `{target}` — goal: {goal}. Only \
-                 needs-attention, done-*, and stalled wake you; read the rest with `status`. Log: {}",
-                source.as_str(),
-                path.display()
-            ),
+            content,
             json!({
                 "id": id,
                 "source": source.as_str(),
@@ -1304,6 +1401,7 @@ impl WatchOutputTool {
                 "goal": goal,
                 "status": "armed",
                 "path": path.display().to_string(),
+                "replaced": replaced.as_ref().map(|watch| watch.id().to_string()),
             }),
         )
     }
@@ -1395,6 +1493,26 @@ fn live_list(registry: &WatchRegistry) -> String {
 fn next_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!("watch-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Whether a live watcher and this arm call are the same target (#915).
+///
+/// The key is `(source, target)` — a `job` named `deploy` and a `command` whose text is `deploy`
+/// are different resources, and folding them would stop a live watcher for a call that watches
+/// something else. A `command` is also compared whitespace-normalised, so re-typing a poll loop
+/// with different spacing is the same poller and not a second one (the same normalisation
+/// `Monitor::same_watch` uses). A `file` compares the model's spelling AND the resolved path, so
+/// `./run.log` and `run.log` are one log whichever way the second call spells it.
+fn same_watch(watch: &Watch, source: Source, target: &str, ctx: &ToolContext) -> bool {
+    if watch.source() != source {
+        return false;
+    }
+    let norm = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match source {
+        Source::Command => norm(watch.target()) == norm(target),
+        Source::File => watch.target() == target || watch.output_path() == ctx.cwd.join(target),
+        Source::Job => watch.target() == target,
+    }
 }
 
 fn epoch_secs() -> u64 {
@@ -1711,6 +1829,10 @@ fn supervise(
         }
         publish(&watch, &registry, &mut seen, outcome);
     };
+    // #915: the ending carries the folded run — the look ceiling and a stop both break out of the
+    // loop past `publish`, and a quiet watch's count must still reach the ending's report.
+    let mut outcome = outcome;
+    outcome.folded = outcome.folded.saturating_add(seen.take_folded());
     watch.news.fetch_add(1, Ordering::Relaxed);
     emit(&watch, &registry, outcome);
     if let Some(mut child) = child {
@@ -1741,9 +1863,24 @@ fn matched_hints(hints: &[String], text: &str) -> Vec<String> {
 }
 
 /// Publish one collected outcome unless it repeats. A wake is for news alone.
+///
+/// #915: a repeat is folded rather than merely dropped, and its run is carried forward so the next
+/// delivery says how many identical events a quiet or stuck watch emitted. `folded` is also left on
+/// the watcher's `latest` for the status row, so the fold is visible without a wake.
 fn publish(watch: &Watch, registry: &WatchRegistry, seen: &mut Seen, outcome: WatchOutcome) {
-    let Some(outcome) = seen.report(outcome) else {
-        return;
+    let outcome = match seen.report(outcome) {
+        Report::Deliver(outcome) => outcome,
+        Report::Fold {
+            mut outcome,
+            folded,
+        } => {
+            outcome.folded = folded;
+            *watch
+                .latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+            return;
+        }
     };
     if outcome.verdict.is_news() {
         watch.news.fetch_add(1, Ordering::Relaxed);
@@ -1980,8 +2117,15 @@ pub fn report_block(watch: &Watch) -> String {
         return out;
     }
     for outcome in outcomes {
+        // #915: a run of identical no-change events is folded, so the delivery that follows it says
+        // how many were absorbed — the fold must never read as if the watch had been silent.
+        let folded = if outcome.folded == 0 {
+            String::new()
+        } else {
+            format!(" ({} identical event(s) folded)", outcome.folded)
+        };
         out.push_str(&format!(
-            "  {} — {}\n",
+            "  {} — {}{folded}\n",
             outcome.verdict.as_str(),
             outcome.reason
         ));
@@ -2231,12 +2375,15 @@ mod tests {
         let mut seen = Seen::default();
         let ev = "same bytes";
         let out = |look| WatchOutcome::new(Verdict::NeedsAttention, "r", ev, look);
-        assert!(seen.report(out(1)).is_some());
+        assert!(matches!(seen.report(out(1)), Report::Deliver(_)));
         assert!(
-            seen.report(out(2)).is_none(),
+            matches!(seen.report(out(2)), Report::Fold { folded: 1, .. }),
             "the second identical look is not news"
         );
-        assert!(seen.report(out(3)).is_none(), "nor is the third");
+        assert!(
+            matches!(seen.report(out(3)), Report::Fold { folded: 2, .. }),
+            "nor is the third, and the run is counted"
+        );
     }
 
     #[test]
@@ -2246,13 +2393,15 @@ mod tests {
         let mut seen = Seen::default();
         let posts = (1..=10)
             .filter(|look| {
-                seen.report(WatchOutcome::new(
-                    Verdict::NeedsAttention,
-                    "the judge flagged this",
-                    "* Post Run actions/checkout@v6",
-                    *look,
-                ))
-                .is_some()
+                matches!(
+                    seen.report(WatchOutcome::new(
+                        Verdict::NeedsAttention,
+                        "the judge flagged this",
+                        "* Post Run actions/checkout@v6",
+                        *look,
+                    )),
+                    Report::Deliver(_)
+                )
             })
             .count();
         assert_eq!(posts, 1, "ten identical polls are one notice");
@@ -2264,13 +2413,19 @@ mod tests {
         // return, because what matters is that it differs from what is CURRENTLY on the pane.
         let mut seen = Seen::default();
         let out = |ev: &str, look| WatchOutcome::new(Verdict::NeedsAttention, "r", ev, look);
-        assert!(seen.report(out("a", 1)).is_some());
-        assert!(seen.report(out("b", 2)).is_some(), "a change is news");
+        assert!(matches!(seen.report(out("a", 1)), Report::Deliver(_)));
         assert!(
-            seen.report(out("a", 3)).is_some(),
+            matches!(seen.report(out("b", 2)), Report::Deliver(_)),
+            "a change is news"
+        );
+        assert!(
+            matches!(seen.report(out("a", 3)), Report::Deliver(_)),
             "the return of a is news"
         );
-        assert!(seen.report(out("a", 4)).is_none(), "and then it is not");
+        assert!(
+            matches!(seen.report(out("a", 4)), Report::Fold { .. }),
+            "and then it is not"
+        );
     }
 
     #[test]
@@ -2280,12 +2435,11 @@ mod tests {
         // command's exit and never that it had gone quiet.
         let mut seen = Seen::default();
         let silent = |verdict, look| WatchOutcome::new(verdict, "r", String::new(), look);
-        assert!(seen
-            .report(silent(Verdict::Ignore, 1))
-            .is_some_and(|o| o.verdict == Verdict::Ignore));
-        let stalled = seen
-            .report(silent(Verdict::Stalled, 2))
-            .expect("the stall is news even one look after an ignore");
+        let first = seen.report(silent(Verdict::Ignore, 1));
+        assert!(matches!(&first, Report::Deliver(o) if o.verdict == Verdict::Ignore));
+        let Report::Deliver(stalled) = seen.report(silent(Verdict::Stalled, 2)) else {
+            panic!("the stall is news even one look after an ignore");
+        };
         assert_eq!(stalled.verdict, Verdict::Stalled);
     }
 
@@ -2574,6 +2728,125 @@ mod tests {
         );
     }
 
+    /// #915: a second watcher on the SAME `(source, target)` REPLACES the first instead of doubling
+    /// it, and the result names the watch it replaced. The reported failure was seven near-copies of
+    /// one watch, each running a remote probe twice a cycle.
+    #[tokio::test]
+    async fn arming_the_same_target_replaces_the_live_watch() {
+        let dir = fixture("dup");
+        std::fs::write(dir.join("run.log"), "x\n").unwrap();
+        let registry = WatchRegistry::new(&dir, "dup");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_millis(200));
+        let ctx = ctx(&dir);
+
+        let first = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "run.log",
+                       "goal": "the run finishes", "description": "the live one"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = first else {
+            panic!("the first arm succeeds: {first:?}");
+        };
+        let first_id = data.expect("arm carries data")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The same log, spelled relatively and with different whitespace-free noise: same watcher.
+        let second = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "run.log",
+                       "goal": "the run finishes", "description": "the replacement"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("the replacement arms: {second:?}");
+        };
+        let data = data.expect("the replacement carries data");
+        assert_ne!(data["id"], json!(first_id), "a NEW watcher is armed");
+        assert_eq!(
+            data["replaced"],
+            json!(first_id),
+            "the replaced watch is named in the data"
+        );
+        assert!(
+            content.contains("Replaced the previous watch on the same target"),
+            "the replacement is stated: {content}"
+        );
+        assert!(
+            content.contains(&first_id),
+            "and the old watcher is named: {content}"
+        );
+
+        assert!(
+            until(|| {
+                registry
+                    .all()
+                    .iter()
+                    .find(|watch| watch.id() == first_id)
+                    .is_some_and(|watch| watch.is_finished())
+            }),
+            "the first watcher was stopped"
+        );
+        assert_eq!(
+            registry.live_count(),
+            1,
+            "exactly one watcher on the target, not two"
+        );
+        assert_eq!(
+            registry.all().len(),
+            2,
+            "the stopped row is kept for status"
+        );
+    }
+
+    /// #915: a DIFFERENT target is a different resource and must not stop the first watcher.
+    #[tokio::test]
+    async fn arming_a_different_target_leaves_the_first_watch_live() {
+        let dir = fixture("other");
+        std::fs::write(dir.join("one.log"), "x\n").unwrap();
+        std::fs::write(dir.join("two.log"), "x\n").unwrap();
+        let registry = WatchRegistry::new(&dir, "other");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_millis(200));
+        let ctx = ctx(&dir);
+
+        let first = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "one.log", "goal": "g"}),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(first, Outcome::Ok { .. }),
+            "the first arm: {first:?}"
+        );
+        let first_id = registry.live()[0].id().to_string();
+
+        let second = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "two.log", "goal": "g"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = second else {
+            panic!("a different target arms: {second:?}");
+        };
+        assert!(
+            data.expect("data")["replaced"].is_null(),
+            "nothing was replaced"
+        );
+        assert_eq!(registry.live_count(), 2, "both watchers stay live");
+        assert!(
+            registry.live().iter().any(|watch| watch.id() == first_id),
+            "the first watcher is untouched"
+        );
+    }
+
     #[tokio::test]
     async fn stop_interrupts_a_sleeping_supervisor() {
         let dir = fixture("stop");
@@ -2810,5 +3083,192 @@ mod tests {
         let registry = WatchRegistry::new(std::env::temp_dir(), "r");
         registry.lock().push(watch);
         assert_eq!(registry.live_count(), 0, "finished watchers are not live");
+    }
+
+    /// #915: a merely quiet job must not wake the turn once an interval forever. The stall tier
+    /// re-emits `stalled` on every look past the window, so three quiet looks in a row are ONE
+    /// wake — the first — and the fold count rides the report the model eventually reads.
+    ///
+    /// No model here: the registry and its notify closure are driven directly, because the defect is
+    /// in the emit path, not in how a driver renders a report.
+    #[tokio::test]
+    async fn three_stalled_looks_are_one_wake_naming_the_fold() {
+        let dir = fixture("fold-stall");
+        std::fs::write(dir.join("run.log"), "starting\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let registry =
+            WatchRegistry::new(&dir, "fs").with_notify(Arc::new(move |watch: &Watch| {
+                let _ = tx.send(watch.id().to_string());
+            }));
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            // Short look interval and a zero-ish stall window, so every look after the first is a
+            // stall: nothing is ever written again.
+            .with_interval(Duration::from_millis(120))
+            .with_stall(Duration::from_millis(1));
+        let ctx = ctx(&dir);
+
+        let armed = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "run.log",
+                       "goal": "the run finishes", "description": "a quiet run"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(armed, Outcome::Ok { .. }), "the arm: {armed:?}");
+
+        // Three looks is what the issue measured. Wait for the watcher to have looked three times
+        // AND for the fold to have been counted.
+        assert!(
+            until(|| registry.all().first().is_some_and(|w| {
+                w.counters().0 >= 3 && w.latest().is_some_and(|o| o.folded >= 1)
+            })),
+            "the watcher has looked three times and folded a repeat"
+        );
+
+        // Every wake so far must be one, and it must be the FIRST stall.
+        let mut wakes = Vec::new();
+        while let Ok(id) = rx.recv_timeout(Duration::from_millis(300)) {
+            wakes.push(id);
+        }
+        assert_eq!(
+            wakes.len(),
+            1,
+            "three quiet looks are one wake, not three: {wakes:?}"
+        );
+
+        // The fold is not silent: the report the model eventually reads names the run. The count
+        // rides the ENDING (the same place a monitor puts its unchanged-window count), so stop the
+        // watcher and read the closing report.
+        let id = registry.live()[0].id().to_string();
+        let stopped = tool.call(json!({"action": "stop", "id": id}), &ctx).await;
+        assert!(
+            matches!(stopped, Outcome::Ok { .. }),
+            "the stop: {stopped:?}"
+        );
+        assert!(until(|| registry.live_count() == 0), "the stop ends it");
+
+        let block = report_block(&registry.all()[0]);
+        assert_eq!(
+            block.matches("stalled").count(),
+            1,
+            "one stalled line in the report, the folded ones are gone: {block}"
+        );
+        let stopped_line = block
+            .lines()
+            .find(|line| line.contains("stopped"))
+            .unwrap_or_default();
+        assert!(
+            stopped_line.contains("identical event(s) folded"),
+            "the report names the folded count: {block}"
+        );
+        assert!(
+            !stopped_line.contains("(0 identical event(s) folded)"),
+            "the count is the real run, not a placeholder: {block}"
+        );
+    }
+
+    /// #915: the same fold for `needs-attention` — a fatal signature that stays in the window
+    /// re-fires on every look, and a repeat with unchanged evidence is not a second wake.
+    ///
+    /// Driven through `publish` with a real watcher rather than a file on disk: a file source
+    /// consumes its bytes, so its second look is an empty window, not the same signature again.
+    /// The emit path is what the defect is in.
+    #[test]
+    fn an_unchanged_needs_attention_is_folded() {
+        let dir = fixture("fold-attn");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let registry =
+            WatchRegistry::new(&dir, "fa").with_notify(Arc::new(move |watch: &Watch| {
+                let _ = tx.send(watch.id().to_string());
+            }));
+        let watch = Arc::new(Watch {
+            id: "watch-attn".into(),
+            description: "a crashing run".into(),
+            target: "run.log".into(),
+            source: Source::File,
+            goal: "the run finishes".into(),
+            hints: Vec::new(),
+            path: dir.join("run.log"),
+            armed_at: epoch_secs(),
+            outcomes: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            latest: Mutex::new(None),
+            looks: AtomicU64::new(0),
+            news: AtomicU64::new(0),
+            interval: DEFAULT_INTERVAL,
+            stall: DEFAULT_STALL,
+            line_trigger: DEFAULT_LINE_TRIGGER,
+            max_looks: None,
+            budget: Mutex::new(Budget::new(1)),
+        });
+        registry.lock().push(Arc::clone(&watch));
+
+        let mut seen = Seen::default();
+        // The same fatal line re-seen on three consecutive looks: identical verdict, identical
+        // evidence. Only the first is a wake.
+        for look in 1..=3 {
+            publish(
+                &watch,
+                &registry,
+                &mut seen,
+                WatchOutcome::new(
+                    Verdict::NeedsAttention,
+                    "`traceback` — a known fatal signature",
+                    "Traceback: boom",
+                    look,
+                ),
+            );
+        }
+
+        let mut wakes = Vec::new();
+        while let Ok(id) = rx.recv_timeout(Duration::from_millis(200)) {
+            wakes.push(id);
+        }
+        assert_eq!(wakes.len(), 1, "the identical attention line woke once");
+        assert_eq!(watch.counters().1, 1, "and only one was counted as news");
+
+        // The count rides the ENDING — the same place a monitor puts its unchanged-window count.
+        // `report_block` drains the recorded outcomes, so it is only readable once the watch has
+        // finished; asking it while the watch is live finds nothing to render.
+        assert!(registry.stop(watch.id()), "stopped");
+        wait_finished(&watch);
+        publish(
+            &watch,
+            &registry,
+            &mut seen,
+            WatchOutcome::new(
+                Verdict::DoneFailure,
+                "the run exited 1",
+                "Traceback: boom",
+                4,
+            ),
+        );
+        let block = report_block(&watch);
+        assert!(
+            block.contains("identical event(s) folded"),
+            "the folded count is reported: {block}"
+        );
+    }
+
+    /// #915: `done-*` is never folded — it states how the watch ended, even when its closing
+    /// residue repeats the last window's bytes.
+    #[test]
+    fn a_terminal_verdict_is_never_folded() {
+        let mut seen = Seen::default();
+        let out = |verdict, ev: &str, look| WatchOutcome::new(verdict, "r", ev, look);
+        assert!(matches!(
+            seen.report(out(Verdict::Stalled, "", 1)),
+            Report::Deliver(_)
+        ));
+        assert!(matches!(
+            seen.report(out(Verdict::Stalled, "", 2)),
+            Report::Fold { folded: 1, .. }
+        ));
+        // The ending repeats the same bytes and is still delivered, carrying the folded run.
+        let Report::Deliver(done) = seen.report(out(Verdict::DoneFailure, "", 3)) else {
+            panic!("a terminal verdict is never folded");
+        };
+        assert_eq!(done.folded, 1, "and it carries the run that preceded it");
     }
 }

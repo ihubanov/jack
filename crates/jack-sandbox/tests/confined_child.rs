@@ -256,15 +256,33 @@ fn spec(root: &Path) -> SandboxSpec {
 }
 
 /// Spawn the helper once, optionally through the real sandbox. `args` are `argv[1..]`.
+///
+/// `ETXTBSY` is retried. `helper_in` has just `fs::copy`d the helper, and exec can land while
+/// that copy is still open for write on another thread — the kernel then answers `ExecutableFileBusy`
+/// (errno 26) and the spawn panics before the sandbox is ever judged. It surfaced on the hosted
+/// runner as `spawn sandbox-child: Os { code: 26, kind: ExecutableFileBusy }`, one case per run,
+/// reading exactly like a broken sandbox. Only THAT errno is retried, so a real exec refusal still
+/// fails loudly, and the budget is bounded so a genuinely busy file cannot hang the suite.
 fn run(root: &Path, helper: &Path, args: &[String], sandboxed: bool) -> Output {
-    let mut cmd = Command::new(helper);
-    cmd.current_dir(root).args(args);
-    if sandboxed {
-        LinuxSandbox
-            .apply(&mut cmd, &spec(root))
-            .expect("apply sandbox");
+    let mut attempt = 0u32;
+    loop {
+        let mut cmd = Command::new(helper);
+        cmd.current_dir(root).args(args);
+        if sandboxed {
+            LinuxSandbox
+                .apply(&mut cmd, &spec(root))
+                .expect("apply sandbox");
+        }
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
+                // 50 x 20ms is a second of clear budget for a copy to close its write end.
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("spawn sandbox-child: {e:?}"),
+        }
     }
-    cmd.output().expect("spawn sandbox-child")
 }
 
 /// The helper's contract: 0 = escaped, 2 = denied, 64 = bad invocation.
