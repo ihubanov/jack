@@ -705,9 +705,12 @@ pub enum HookOutcome {
     /// The hook **could not run at all** — a spawn error, or the shell's `command not found` /
     /// `not executable` exits `127` and `126`. Distinct from [`Self::Failed`] because there is no
     /// hook answer at all, only the absence of one: a guard whose script is missing reports `127`,
-    /// and letting that pass silently is the #715 bug. A `PreToolUse` guard that is `Unrunnable`
-    /// therefore **fails closed** at the [`crate::PRE_TOOL_USE`] gate (see
-    /// `SubagentHookSeam::pre_tool_use_gate`), while [`Self::Failed`] stays fail-open.
+    /// and letting that pass silently is the #715 bug.
+    ///
+    /// Both `Unrunnable` and [`Self::Failed`] are **fail-open** at the [`crate::PRE_TOOL_USE`]
+    /// gate, which warns once per reason and lets the call run (#124): a broken hook is a defect in
+    /// the hook, and refusing every tool call over it costs more than the guard is worth. The two
+    /// stay distinct so the warning can say "skipped" (it never ran) instead of "failed".
     Unrunnable {
         /// The command, the concrete cause, and the exit code when there was one.
         reason: String,
@@ -720,7 +723,8 @@ pub enum HookOutcome {
 /// result is returned in order. A `command` hook that has no `command`, exits non-zero (**other
 /// than `2`**), or times out is reported as [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — it
 /// never blocks the calling turn (plan §5). A hook that never came back at all — a spawn error, or
-/// the shell's own `127`/`126` — is [`HookOutcome::Unrunnable`] instead (#715). A child that exits
+/// the shell's own `127`/`126` — is [`HookOutcome::Unrunnable`] instead (#715), which the gate also
+/// treats as fail-open (#124). A child that exits
 /// **`2`** (or prints a deny control object) yields [`HookOutcome::Blocked`]. The caller (the turn
 /// engine) holds the payload and decides what to do with the outcomes; each command's stdout is
 /// interpreted by [`interpret_control`] into a [`HookOutcome`], but this crate never aborts a tool
