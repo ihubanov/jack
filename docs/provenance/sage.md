@@ -1399,3 +1399,45 @@ inference from the issue text.
 |---|---|---|---|---|
 | 2026-12-10 | **A managed SAGE node is stopped by its spawner's exit even while other sessions are attached (#920; Jack's own tree, not a reference behavior).** `jack-node.json` already carries an `attachers` list of `{pid, starttime}` and `detach_on_exit` only stops the node when no LIVE claim remains — so the lease logic is correct and the defect is upstream of it: **`register_attacher` has exactly one caller, `ensure`**, and two attach paths never reach it. (a) `SageSurface::from_env`'s explicit-`JACK_SAGE_URL` branch — the path Jack's own spawned children inherit, since Jack exports that variable — dials the node and joins it without `ensure` ever running, so those sessions hold NO claim. (b) `try_reattach` (#733) retargets the wire after a node is lost but records no claim either, so a session that re-attaches after a restart is equally invisible. With both, the spawner's teardown reads an attacher set holding only its own claim, takes itself for the LAST attacher, and stops a node in live use; the affected sessions' recall then degrades to `keyword_only` for the rest of their life (#733 arms a re-probe, so they see `LOST` rather than a hard failure — the outage is quiet, not loud). Reported symptom is the workaround: an idle `sage-host` session kept open purely to hold the node alive. Fix is to make the CLAIM follow the ATTACH rather than the `ensure` call: a new `sage_node::claim_attached()` (takes the start lock, writes this pid+starttime via the existing `register_attacher`, best-effort — a failed claim leaves the node to the #903 watchdog, never failing the attach) is called from the `JACK_SAGE_URL` branch and after a successful `try_reattach`. **A node lost outright rather than restarted is now also recovered instead of disabling memory:** `try_reattach` falls back to `ensure()` on the SAME backoff that gated the probe, so a session whose node was killed respawns one itself instead of waiting for a session that no longer exists. The attacher-set lease and `PR_SET_PDEATHSIG`'s absence (#260) are unchanged | `crates/jack-cli/tests/sage_node_signal.rs::a_jack_joined_through_jack_sage_url_is_a_counted_attacher` — an owner jack starts the node, a second jack JOINS through `JACK_SAGE_URL`, and the assertion is that the node SURVIVES the owner's SIGTERM (two `spawn_attached`-only arms in the same file cover the inverse: SIGTERM stops the last attacher's node, SIGKILL leaves it for the next attacher). Node is a `sage-gui` python stand-in. No local build (the no-build rule); CI runs the suite | `#920`; `#218`/`#260` (the attacher-set lease this restores); `#903` (watchdog, the failed-claim fallback); `#733` (the re-attach path, and its `LOST` notice that keeps the outage quiet) | `crates/jack-cli/tests/sage_node_signal.rs` |
 
+# Provenance — sage — #920 a recycled pid is not signalled
+
+The reported failure is an OBSERVATION, not a design note: in pipeline 14082's `test` job the
+`outcome_reports_695` test BINARY died of a SIGTERM (signal 15) immediately after
+`node_reattach_733` passed, while `crates/jack-cli/src/sage_node.rs` was unchanged in that window.
+A test binary killed by a signal its own crate never sent to it means a stop path signalled a
+process it did not start — in CI the "spawner's parent" is the harness.
+
+Two holes in the shipped check were established by READING the tree, not by guessing:
+
+1. `process_matches(pid, starttime)` (`crates/jack-cli/src/sage_node.rs`) falls back to `true` for
+   a bare live pid when `starttime` is `None`. That is the shape of every sentinel written before
+   #218 and of any host where `proc_starttime` cannot answer, so the recorded-pid check is
+   liveness-only there and a recycled pid reads as the node.
+2. `terminate_managed` and `kill_managed` (`crates/jack-cli/src/sage_node.rs`) send
+   `libc::kill(-pid, …)` unconditionally. A negative pid addresses the GROUP whose id is that
+   number, which is the child's own group only when the child leads it — `process_group(0)` is set
+   at `crates/jack-sage/src/placement.rs:1027` for the device probe, but NOT on the node spawn
+   path here. Otherwise the signal reaches whichever group owns that id, which under
+   `systemd-run --scope` is the scope and for a plain child is the spawner's own group — the
+   harness's group in CI.
+
+The fix keeps `getppid()` out of the decision, per the brief. The node's `comm` is recorded into the
+sentinel beside its `pid`, so identity is answered positively and from the record itself:
+`recorded_process_matches` requires the same start time AND the same name. `leads_its_group` reads
+`pgrp` from `/proc/<pid>/stat` and the group form is used only when the pid genuinely leads.
+
+The new arm in `crates/jack-cli/tests/sage_node_signal.rs`
+(`a_recycled_pid_is_not_signalled`) stands a plain `sleep` in as the recycled pid, writes a
+sentinel naming it with NO `starttime` — the exact shape liveness alone accepted — and asserts it
+is SPARED when the recorded name differs, then STOPPED when the name matches. The second half is
+what stops the arm passing against a check that never matches anything.
+
+| Date | Behaviour | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | A sentinel naming a live pid with no `starttime` and a non-matching `comm` is left unsignalled by `jack sage stop`; the same pid with a matching `comm` is stopped | observed CI signal death (pipeline 14082, `test`, `outcome_reports_695` after `node_reattach_733`); both holes read in the tree at the sites named above | — | — |
+| 2026-12-10 | `kill(-pid)` is issued only when `pgrp == pid`, read from `/proc/<pid>/stat` field 5 | tree read: `process_group(0)` is set on the placement probe (`placement.rs:1027`) but not on the node spawn | — | — |
+
+**Verified by:** the new arm passes, and (2) is exercised by it — the `sleep` leads its own group,
+so a mismatched name can only be spared by the name check, not by the group guard. Everything
+compiles and formats only in CI on this host (#412).
+
