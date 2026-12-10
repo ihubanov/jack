@@ -84,6 +84,20 @@ VALUE_KNOB = [
     r"env\s+override\b",
 ]
 
+# Endpoint configuration that is only correct on the host that wrote it — a URL, a model id, a key.
+# The bundled profile ships SWITCHES; these would point the next installer at a machine it has
+# never seen, so `render_profile` drops them and the operator (or `install.sh`) supplies its own.
+# `JACK_MODEL_TIMEOUT_SECS` is deliberately NOT here: it is a duration, the same everywhere.
+HOST_SPECIFIC = frozenset(
+    {
+        "JACK_API_KEY",
+        "JACK_BASE_URL",
+        "JACK_EMBED_MODEL",
+        "JACK_EMBED_URL",
+        "JACK_MODEL",
+    }
+)
+
 
 def polarity(text: str) -> str:
     """`on` / `off` / `unset` / `?` from a definition comment — never from a guess."""
@@ -220,6 +234,45 @@ def check_evidence(root: pathlib.Path, name: str, evidence: str) -> str:
     if not (root / first).exists():
         return f"{name}: evidence path `{first}` does not exist"
     return ""
+
+
+def render_profile(rows: dict[str, dict]) -> str:
+    """Render `profiles/full.env` — the `full` profile, from the rows tagged `recommended` (#88).
+
+    Derived, never hand-maintained: the doc that describes the maintainers' setup and this file
+    are then the same fact in two renderings, and `opts/docs-gate` reds if they drift.
+
+    Only JACK_* rows ship. The `SAGE_*` embedding variables are endpoint configuration (a host,
+    a model id, a vector width) rather than feature switches, so they cannot be derived from the
+    switch scan and stay in the doc's endpoint section.
+
+    A tagged row can still be **host-specific** — an endpoint URL, a model id, a key, a path —
+    and such a value is only correct on the host that wrote it. Shipping one would hand the next
+    installer a pointer to a machine it has never seen, so [`HOST_SPECIFIC`] rows are dropped: a
+    profile sets switches, and endpoints stay the operator's. The rendering names what was
+    dropped and why, so a reader does not think one was forgotten.
+    """
+    tagged = sorted(n for n, r in rows.items() if r.get("recommended"))
+    dropped = sorted(n for n in tagged if n in HOST_SPECIFIC)
+    shipped = [n for n in tagged if n not in HOST_SPECIFIC]
+    out = [
+        "# Jack profile: full — the settings the maintainers run every day (#88).",
+        "#",
+        "# GENERATED from the rows tagged `recommended` in ops/feature-switches.tsv — do not",
+        "# hand-edit. Regenerate with ops/feature-switches-gen.py, whose gate reds while this",
+        "# file and the curation disagree.",
+        "#",
+        "# Install it with `jack config profile full` (or `install.sh --profile full`), and see",
+        "# which profile is active with `jack vitals` (row `settings-profile`).",
+        "",
+    ]
+    if dropped:
+        out.append("# Not set here — host-specific, so the installer supplies its own:")
+        out.extend(f"#   {name}=..." for name in dropped)
+        out.append("")
+    out.extend(f"export {name}={rows[name]['recommended']}" for name in shipped)
+    out.append("")
+    return "\n".join(out)
 
 
 def render(root: pathlib.Path, tsv: pathlib.Path) -> tuple[str, list[str]]:
