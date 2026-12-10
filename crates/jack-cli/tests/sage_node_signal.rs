@@ -617,3 +617,88 @@ fn a_jack_joined_through_jack_sage_url_is_a_counted_attacher() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #920: a sentinel that names a pid which is no longer ours must not take a signal.
+///
+/// The recorded pid alone cannot answer that. `starttime` is absent from every sentinel written
+/// before #218 (and from any host that could not read one), so `process_matches` fell back to plain
+/// LIVENESS: a pid recycled onto an unrelated process read as the node and was signalled. The name
+/// now recorded into the sentinel makes the check positive, so the recorded pid cannot be answered
+/// by anything else that merely happens to own the number.
+///
+/// This is the CI shape from pipeline 14082, where `outcome_reports_695` died of SIGTERM right after
+/// `node_reattach_733` passed: the recycled pid was the TEST HARNESS (the plain parent), so the
+/// signal landed on the binary running every other test. The stand-in plain process here is a
+/// `sleep` — one no part of this tree started.
+#[test]
+fn a_recycled_pid_is_not_signalled() {
+    let dir = scratch("recycled");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    let mut plain = Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("spawn a plain process");
+    let pid = u64::from(plain.id());
+
+    // A sentinel naming that pid, with NO starttime — exactly the shape liveness alone accepted —
+    // and a `comm` that is not the plain process's own (`sage-gui`).
+    let write = |comm: &str| {
+        std::fs::write(
+            sentinel(&dir),
+            serde_json::json!({
+                "pid": pid,
+                "comm": comm,
+                "addr": "127.0.0.1:9",
+                "ports": {},
+                "attachers": [],
+            })
+            .to_string(),
+        )
+        .expect("write sentinel");
+    };
+    let stop = || {
+        Command::new(env!("CARGO_BIN_EXE_jack"))
+            .args(["sage", "stop"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("JACK_CONFIG_DIR", &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run jack sage stop")
+    };
+
+    // (1) Wrong name: the pid is alive but is NOT the recorded node, so it must be spared.
+    write("sage-gui");
+    let first = stop();
+    assert!(
+        first.success(),
+        "`sage stop` must succeed on a stale sentinel ({first})"
+    );
+    assert!(
+        matches!(plain.try_wait(), Ok(None)),
+        "the plain process (pid {pid}) was signalled although the sentinel named a different \
+         process — a bare-liveness match, which in CI is the test harness (#920)"
+    );
+
+    // (2) The same pid WITH the matching name IS ours, so it must be stopped — otherwise the arm
+    // above would pass on a check that never matches anything.
+    write("sleep");
+    let second = stop();
+    assert!(
+        second.success(),
+        "`sage stop` must succeed on a matching sentinel ({second})"
+    );
+    let gone = wait_gone(pid, 5);
+    if !gone {
+        let _ = plain.kill();
+    }
+    let _ = plain.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        gone,
+        "the plain process (pid {pid}) matched the recorded name and must have been stopped"
+    );
+}
