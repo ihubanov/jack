@@ -5751,6 +5751,11 @@ impl Agent {
         // question — so the two bounded arms cannot add up to a spin. The run's, not the user
         // turn's: a headless run has no later prompt in which a fresh budget could start.
         let mut waiting_continues: u32 = 0;
+        // **#132**: how many times this unattended run has refused a stop because the reply itself
+        // said a requirement was still unmet. The RUN's, and deliberately NOT bounded by a fixed
+        // count alone: the arm re-arms itself on every round while wall-clock budget remains, and
+        // this counter exists so the trace says which refusal it was.
+        let mut declared_unmet_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -8483,6 +8488,56 @@ impl Agent {
                 // failure, is in the same position — the correction turn would re-run a login that
                 // is blocked on the operator, or retry a tool that has already errored. Deferred for
                 // the identical reason.
+                // **#132: a reply that says the task is still not met does not end an unattended
+                // run that still has time.** Placed AHEAD of the refusal-budget arm below and
+                // deliberately not drawing on it: our own budgets must never end a job early, so a
+                // fixed `max_refusals` of 3 cannot be what stops this. What stops it is the task's
+                // own wall clock — `budget_remains` reads the `-p` caller's `--timeout`, and the
+                // run's ordinary budget check ends it once that is gone. Interactive runs never
+                // reach here: a reader is attached and the remainder is already theirs to answer.
+                if decision.axis == crate::verify::AXIS_DECLARED_UNMET
+                    && self.config.dispatch.headless
+                    && self
+                        .plan_gate
+                        .lock_ok()
+                        .budget_remains(std::time::Instant::now())
+                {
+                    declared_unmet_continues += 1;
+                    // #659/#661: counted like every other refusal the model is TOLD about, so the
+                    // run's tally and the terminal frame report it instead of the arm staying
+                    // invisible in the trace.
+                    self.stop_gate.lock_ok().count_refusal();
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} declared-unmet={} of=wall-clock budget=time \
+                         action=continue reason={}",
+                        decision.axis, declared_unmet_continues, decision.reason
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the reply says a requirement is still unmet and this run is headless \
+                             with time left — continuing instead of ending (declared-unmet {})",
+                            declared_unmet_continues
+                        ));
+                    }
+                    // The reason first: it is the model's own finding, restated for it. The
+                    // narration says what to do differently about it.
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\n{}",
+                                decision.reason,
+                                crate::narration::DECLARED_UNMET_CONTINUE
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as every sibling arm: a streamed retry can drop the very tool
+                    // call the continuation is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
                     jack_provider::debug::log(&format!(
                         "stop-gate-refusal: axis={} refusal={} of={budget} \
@@ -14551,9 +14606,28 @@ impl Agent {
         };
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
+        //
+        // **#132**: axis (D) is asked only where a continuation is worth having — an UNATTENDED run
+        // with wall-clock budget left. An interactive run already hands the remainder to a reader,
+        // so continuing past the model's own admission is a different decision there; and a run with
+        // no budget left has nothing to continue INTO. `run_budget` is the `-p` caller's `--timeout`,
+        // and `budget_remains` reads "no declared ceiling" as remaining, so an unattended run that
+        // set none keeps the arm rather than silently losing it.
+        let declared_unmet_armed = self.config.dispatch.headless
+            && self
+                .plan_gate
+                .lock_ok()
+                .budget_remains(std::time::Instant::now());
         let proposed = std::thread::scope(|scope| {
             match scope
-                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, refusals == 0))
+                .spawn(|| {
+                    crate::verify::evaluate(
+                        judge.as_ref(),
+                        &context,
+                        refusals == 0,
+                        declared_unmet_armed,
+                    )
+                })
                 .join()
             {
                 Ok(evaluation) => evaluation,
