@@ -264,7 +264,14 @@ impl TurnAssembler {
         // #417: a reply with no call whose whole visible text is tool-call markers is a *narrated*
         // call, never a final answer. The predicate is deliberately exact (markers and whitespace
         // only), so ordinary prose — including a one-word answer — is never caught.
-        let marker_only_reply = !has_tool_use && crate::markup::is_bare_marker_reply(&visible_text);
+        // #417: also when the whole visible text was markup the scan STRIPPED as malformed
+        // (`visible_text` empty, `malformed_markup` set). Occurrence 1 is exactly that shape —
+        // `parameter` outside an `invoke`, then stray closes — and the visible text is empty only
+        // because every token was recognised and removed. Reading the stripped result alone would
+        // call it ordinary text and route it to the #398 arm.
+        let marker_only_reply = !has_tool_use
+            && (crate::markup::is_bare_marker_reply(&visible_text)
+                || (malformed_markup && visible_text.trim().is_empty()));
         AssistantTurn {
             message_id: self.message_id,
             model: self.model,
