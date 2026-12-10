@@ -391,7 +391,7 @@ impl SessionPeer {
         session_id: &str,
         cwd: &Path,
         name: Option<String>,
-        on_message: impl Fn(Frame) + Send + 'static,
+        on_message: impl Fn(Frame) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
         // The path (#168 `--messaging-socket-path`, or the per-uid default) was resolved by
@@ -431,10 +431,14 @@ impl SessionPeer {
         // stub would report a served inbox on a host where none can exist.
         #[cfg(unix)]
         {
-            // #876: the item is recorded and its receipt written BEFORE `on_message`, because the
-            // receipt answers the SENDER's question ("did it land") and must not wait on — or be
-            // lost to — anything the journal step does. Code acks; the model is no longer asked
-            // to, and cannot forget to.
+            // #908: the ack is already on the wire by the time this runs — the inbox writes it
+            // before handing the frame over — so nothing here can delay the sender.
+            //
+            // #876: the item is recorded and its RICHER receipt (naming the item and its count)
+            // is written after, on the sender's own `replyTo` socket, which is a different
+            // connection from the one being acknowledged. A sender therefore learns both that it
+            // landed (the receipt on this connection) and how it was taken, and the model is no
+            // longer asked to ack at all.
             let peer_inbox = self.peer_inbox.clone();
             inbox.serve(move |frame| {
                 if let Some(inbox_state) = &peer_inbox {
@@ -445,7 +449,7 @@ impl SessionPeer {
                         ..
                     } = &frame
                     else {
-                        return Frame::unrecognised();
+                        return;
                     };
                     let socket = jack_peer::client::socket_path(reply_to).to_owned();
                     let item = inbox_state.record(from, &socket, text);
@@ -459,20 +463,10 @@ impl SessionPeer {
                         item.items.len(),
                         if item.items.len() == 1 { "" } else { "s" }
                     ));
-                    let sent = std::thread::spawn({
-                        let socket = socket.clone();
-                        let receipt = receipt.clone();
-                        move || {
-                            let _ = jack_peer::client::send(&socket, &receipt);
-                        }
-                    });
+                    let _ = jack_peer::client::send(&socket, &receipt);
                     inbox_state.mark_receipted(item.id);
-                    // Join so the ack is on the wire before this connection closes; the peer's
-                    // own read of it must not race the close. Bounded by that socket alone.
-                    let _ = sent.join();
                 }
                 on_message(frame);
-                Frame::delivered()
             });
         }
         // No serve call consumes the callback on the refusing targets. The `?` above returns
@@ -597,7 +591,6 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let handle = inbox.serve(move |frame| {
             tx.send(frame).unwrap();
-            Frame::delivered()
         });
 
         let identity = Arc::new(OnceLock::new());
@@ -651,7 +644,6 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let handle = inbox.serve(move |frame| {
             tx.send(frame).unwrap();
-            Frame::delivered()
         });
 
         let identity = Arc::new(OnceLock::new());
