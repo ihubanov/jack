@@ -1341,12 +1341,6 @@ impl GroupGuard {
         }
     }
 
-    /// The group this guard owns.
-    #[must_use]
-    pub(crate) fn group(&self) -> u32 {
-        self.group
-    }
-
     /// Stop owning the group without killing it — the exit path keeps the child instead.
     pub(crate) fn disarm(&self) {
         self.armed

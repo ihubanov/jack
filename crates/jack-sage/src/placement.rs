@@ -2283,8 +2283,9 @@ sleep 600
             ),
         );
         let devices = devices_from(&engine, Duration::from_secs(5));
+        // `as_ref` so the message below can still borrow it: `map` would consume `devices`.
         assert_eq!(
-            devices.map(|d| d.len()),
+            devices.as_ref().map(|d| d.len()),
             Some(1),
             "the stand-in still reports its device: {devices:?}"
         );

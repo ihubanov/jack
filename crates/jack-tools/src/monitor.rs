@@ -560,8 +560,8 @@ impl Tool for MonitorTool {
         #[cfg(not(unix))]
         let process_group = None;
         // #914: the TOOL owns this group too, so dropping the tool ends the watch even when the
-        // sampler is still parked on a cap that will never fire. `owned` is shared with every
-        // clone of the tool, which is what makes the drop reach a watch armed by a cloneless
+        // sampler is still parked on a cap that will never fire. `owned` is shared by every handle
+        // to the tool, which is what makes the drop reach a watch armed by a cloneless
         // `Arc<MonitorTool>` the session holds.
         #[cfg(unix)]
         if let Ok(mut owned) = self.owned.lock() {
@@ -2064,7 +2064,7 @@ mod tests {
         let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
         let tool = live_sink_tool(Arc::clone(&sink));
 
-        let armed = tool.call(&json!({"command": ENDLESS}), &ctx(&dir)).await;
+        let armed = tool.call(json!({"command": ENDLESS}), &ctx(&dir)).await;
         assert!(armed.is_ok(), "the endless watch arms: {armed:?}");
         let group = sink.only_group();
         assert!(
@@ -2093,7 +2093,7 @@ mod tests {
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let armed = tool
-            .call(&json!({"command": "sleep 1000 & wait"}), &ctx(&dir))
+            .call(json!({"command": "sleep 1000 & wait"}), &ctx(&dir))
             .await;
         assert!(armed.is_ok(), "the watch arms: {armed:?}");
         let group = sink.only_group();
