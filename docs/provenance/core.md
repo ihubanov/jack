@@ -1992,6 +1992,7 @@ knowable and how each one is reachable.
 | 2026-12-10 | "No more input" reaches the loop as `InputEvent::Quit` from two producers: the live reader's empty queue (EOF) and the headless runner's exhausted list (`-p` completion); they are distinguishable by whether a terminal is attached | `tui.rs` `next_input` `unwrap_or(InputEvent::Quit)`; `headless.rs` `next_input` empty-queue arm | — | — |
 | 2026-12-10 | A scope/OOM kill leaves no signal in the victim (the cgroup kills after `SIGKILL`), and the count is readable at `<cgroup path>/memory.events` as `oom_kill` | `cat /sys/fs/cgroup<self scope>/memory.events` → `oom 0` / `oom_kill 0`; `/proc/self/cgroup` `0::/user.slice/…` | — | — |
 | 2026-12-10 | An explicit `/exit`, the panic hook and stdin EOF are all reachable in `interactive.rs` and each ends a session for a different reason, so three causes are recordable there | `interactive.rs` `"quit" \| "exit"` arm; `set_hook` closure; the terminal check preceding the TUI | — | — |
+| 2026-12-10 | `clippy -D warnings` enforces `missing_docs` on an enum variant's FIELDS, and `self as u8` is a non-primitive cast on any variant-carrying enum — so the atomic cell needs an explicit `const fn disc()`, and every payload field needs its own doc | `cargo clippy --workspace --all-targets -D warnings` on the branch gave `E0605` x11 (`Cause as u8`) and then `missing_docs` x3 at `exit_reason.rs:49,56` | — | — |
 
 ## What was built from it
 
