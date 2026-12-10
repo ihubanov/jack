@@ -2277,12 +2277,6 @@ impl SageSurface {
         committed
     }
 
-    /// §13.8: drop every fact staged this turn (an unverified turn commits nothing).
-    #[cfg(feature = "live-transport")]
-    pub(crate) fn drop_staged(&self) -> usize {
-        self.sage.client().drop_staged()
-    }
-
     /// #919: the unverified turn end — commit the grounded staged facts, drop the rest, and
     /// return how many ungrounded ones were dropped.
     ///

@@ -41,6 +41,24 @@ never be read as stored. The mixed branch now says `kept {kept} grounded fact(s)
 above the arm says "landed"/"nothing landed" rather than "stored"/"nothing was stored" — the comment
 is in the same slice and a source scan does not honour `//`. The behavioural test pins `kept 3 …`.
 
+**Removing the old call orphaned the surface method.** `finish_turn` was
+`drop_staged`'s only caller, so replacing it with `commit_grounded_staged` left
+`SageSurface::drop_staged` (`sage.rs:2282`) with no caller and `-D warnings` redded the
+`jack-cli --features tui` leg on dead code. The method is deleted; the `SageTransport`
+trait impl (`sage.rs:977`) stays because `commit_grounded_staged` still reaches the
+transport tier, and a trait impl is not dead-code checked on its own.
+
+**The new tests did not compile, then did not pass, and both were found by running them.**
+Two defects the commit was pushed with, both now fixed. (1) `serve_write_node` takes
+`submit: &str` (`wire.rs:6114`) while `accepted_submit()` returns `String`, so passing it
+unborrowed was `E0308` at both call sites; every neighbouring test already spelled it
+`&http_response(…)`, which is what the shape wanted. (2) With `stored: None` the fake
+node's read-back holds nothing, so a grounded commit came back `Rejected { "the write was
+NOT confirmed" }` — the committed write needs `Some(OBSERVED_STATUS_FILTER)`, the filter
+the read-back queries with. Both are only visible by executing the served endpoint:
+`cargo test -p jack-sage --lib <name>` in the `egress_tests` module, which the first
+attempt at this missed by using `--exact` without the module path.
+
 **Not observed.** Whether the node itself ever rejects a `grounded` submit differently from an
 ungrounded one — the flag is Jack-side and is not sent on the wire. Also unmeasured: any recall
 outcome for a kept-but-ungrounded sibling, and the real-world rate of grounded versus asserted

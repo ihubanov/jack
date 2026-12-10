@@ -5757,7 +5757,7 @@ mod egress_tests {
     /// and the asserted-with-nothing half is what gets dropped.
     #[test]
     fn an_unverified_turn_commits_the_grounded_records_only() {
-        let (endpoint, seen) = serve_write_node(accepted_submit(), None);
+        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
         let t = transport(&endpoint);
         stage(
             &t,
@@ -5814,7 +5814,7 @@ mod egress_tests {
     /// or the node would see a field it never agreed to.
     #[test]
     fn grounded_never_reaches_the_submit_body() {
-        let (endpoint, seen) = serve_write_node(accepted_submit(), None);
+        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
         let t = transport(&endpoint);
         stage(
             &t,
