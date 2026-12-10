@@ -23,12 +23,16 @@ root="$(dirname "$here")"
 doc="$root/docs/feature-switches.md"
 gen="$here/feature-switches-gen.py"
 tsv="$here/feature-switches.tsv"
+profile="$root/profiles/full.env"
 
 # One check of one curation file. `$1` is the tsv to judge; empty means the real one.
+# `$2`, when set, is a profile file to diff instead of the committed one (the self-test's RED).
 check() {
     local use_tsv="${1:-$tsv}"
-    local tmp fail=0
+    local use_prof="${2:-$profile}"
+    local tmp tmp_prof fail=0
     tmp="$(mktemp)"
+    tmp_prof="$(mktemp)"
 
     # 1. The table must be the generator's OWN output for this curation.
     if ! python3 "$gen" --root "$root" --tsv "$use_tsv" --out "$tmp" >/dev/null; then
@@ -40,12 +44,24 @@ check() {
         printf 'docs/feature-switches.md does not match this curation\n' >&2
         fail=1
     fi
-    # 2. Every curated row must still be honest.
+    # 2. `profiles/full.env` must be the generator's OWN rendering of the same curation (#88).
+    #    The profile is what `jack config profile full` INSTALLS, so a hand-edit here ships values
+    #    the doc and the tsv do not have; it is checked with the table, in the same pass.
+    if python3 "$gen" --root "$root" --tsv "$use_tsv" --profile-out "$tmp_prof" >/dev/null; then
+        if ! diff -u "$use_prof" "$tmp_prof" >&2; then
+            printf 'profiles/full.env does not match this curation\n' >&2
+            fail=1
+        fi
+    else
+        printf 'the generator itself failed on the profile\n' >&2
+        fail=1
+    fi
+    # 3. Every curated row must still be honest.
     if ! python3 "$gen" --root "$root" --tsv "$use_tsv" --out "$tmp" --check >/dev/null; then
         printf 'the curation does not satisfy the generator checks (see the FAIL lines above)\n' >&2
         fail=1
     fi
-    rm -f "$tmp"
+    rm -f "$tmp" "$tmp_prof"
     return "$fail"
 }
 
@@ -67,7 +83,12 @@ if [ "${1:-}" = "--self-test" ]; then
     check "$work/stale.tsv" >/dev/null 2>&1 && {
         echo "self-test: a stale row stayed green" >&2; exit 1; }
 
-    echo "self-test: green baseline, RED on both a missing row and a stale row"
+    # RED 3 — a profile that lost a switch the curation tags.
+    grep -v '^export JACK_COMPANION=' "$profile" > "$work/full.env"
+    check "$tsv" "$work/full.env" >/dev/null 2>&1 && {
+        echo "self-test: a profile missing a tagged switch stayed green" >&2; exit 1; }
+
+    echo "self-test: green baseline, RED on a missing row, a stale row and a stale profile"
     exit 0
 fi
 
