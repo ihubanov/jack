@@ -5774,31 +5774,6 @@ pub async fn run_interactive(
                             detail,
                         })
                         .await;
-                        // #913: a turn that ends with background work still running says so, and
-                        // says HOW to reach it. Without it the reply simply stops while a shell
-                        // grinds on behind an idle-looking bar, and the operator has no thread to
-                        // pull — the "hard to find" complaint itself. Drawn only when there IS such
-                        // work (the dead-key class #145/T-50), and with the live binding, so a
-                        // rebind renames it and an unbound action says so instead of naming a dead
-                        // chord.
-                        let running = ui.background_task_count();
-                        if running > 0 {
-                            let key = keymap
-                                .composer_binding(ComposerKey::ToggleBackgroundTasks)
-                                .map(|k| k.label());
-                            let tail = match key {
-                                Some(key) => format!("{key} to see it"),
-                                None => "no key bound to the list".to_string(),
-                            };
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: format!(
-                                    "{running} background {} still running \u{b7} {tail}",
-                                    if running == 1 { "task" } else { "tasks" }
-                                ),
-                            })
-                            .await;
-                        }
                         // #851: a fired LOOP holds an overlap mark for exactly this window — from
                         // the fire until the turn it caused ends. Without this clear the mark could
                         // only ever lift by staleness, so a healthy loop would stall a full

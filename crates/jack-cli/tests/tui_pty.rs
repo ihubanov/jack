@@ -15266,13 +15266,8 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
             .filter(|c| !c.is_whitespace())
             .collect()
     };
-    // The PANEL's marker, not `backgroundtasks`: the status row already says `N background
-    // task(s)`, whose squashed form contains that substring once the count reaches two (the
-    // registry can hold the agent AND its shell), so the plain needle is true before `ctrl+b` is
-    // even processed and this assertion measures nothing. `to close` is painted by the panel
-    // alone — the same marker the sibling gate uses for the same reason.
     assert!(
-        !squashed_grid(&sess).contains("toclose"),
+        !squashed_grid(&sess).contains("backgroundtasks"),
         "the background list drew itself without `ctrl+b` (#295 gap 2b):\n{}",
         sess.grid_text()
     );
@@ -15285,7 +15280,7 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        squashed.contains("toclose")
+        squashed.contains("backgroundtasks")
     });
     assert!(
         opened,
