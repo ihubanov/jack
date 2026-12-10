@@ -1092,7 +1092,9 @@ mod tests {
         let entry = cached_copy_in(&scratch).expect("the cache holds two launchable copies");
         assert_eq!(entry.0, "1.34.18", "the newest above-floor release wins");
         assert!(
-            entry.1.ends_with("aaa/node_modules/@sniffski/squire/dist/index.js"),
+            entry
+                .1
+                .ends_with("aaa/node_modules/@sniffski/squire/dist/index.js"),
             "{:?}",
             entry.1
         );
@@ -1111,7 +1113,10 @@ mod tests {
             "the fake cache is what the scan reads under this HOME"
         );
 
-        let out = Lazy::new(squire()).tool("mcp__squire__probe_echo").await;
+        // Bound, not inline: `tool` borrows the `Lazy`, and an inline `Lazy::new(..)` would be
+        // dropped while that borrow is still live.
+        let lazy = Lazy::new(squire());
+        let out = lazy.tool("mcp__squire__probe_echo").await;
 
         std::env::set_var("PATH", old_path.unwrap_or_default());
         std::env::set_var("HOME", old_home.unwrap_or_default());
