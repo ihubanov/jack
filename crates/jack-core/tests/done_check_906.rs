@@ -675,6 +675,14 @@ impl jack_provider::debug::DebugSink for LineSink {
     }
 }
 
+/// The #918 rows both assert on the process-wide sink, and the continuation line carries no run id
+/// — so two headless rows running at once each see the other's line. Serialised rather than made
+/// unique: the line is what a debug reader greps, so its shape is not the test's to change.
+async fn headless_gate() -> tokio::sync::MutexGuard<'static, ()> {
+    static G: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    G.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+}
+
 fn line_sink() -> Arc<LineSink> {
     static SINK: std::sync::OnceLock<Arc<LineSink>> = std::sync::OnceLock::new();
     SINK.get_or_init(|| {
@@ -732,6 +740,7 @@ const ASKING_REPLY: &str = "The re-check is dispatched and the plugin list is lo
 /// Before the fix the run ended `Waiting` on turn two and the assertion below was `Waiting`.
 #[tokio::test]
 async fn a_headless_run_continues_past_a_question_instead_of_ending() {
+    let _gate = headless_gate().await;
     let sink = line_sink();
     // The sink is process-wide, so mark it: the rows in this file run concurrently and each must
     // read only the lines ITS run wrote.
@@ -809,6 +818,93 @@ async fn a_headless_run_continues_past_a_question_instead_of_ending() {
         "the line says why it continued: {}",
         lines[0]
     );
+    assert!(
+        lines[0].contains("assumption=best-stated-reading"),
+        "the line names the assumption taken: {}",
+        lines[0]
+    );
+}
+
+/// The benchmark harness runs with `JACK_VERIFY_WAITING_END=0`, and the reply below defers a
+/// decision without ending in `?`.
+const DEFERRING_REPLY: &str = "I wired the loader to the shipped server, which serves the map \
+     from a static table; the shipped server does no computation; if you would rather ship a real \
+     implementation, that is a different trade-off and I would want your call on it.";
+
+fn harness_settings() -> VerificationSettings {
+    // Exactly the benchmark's switch state: the interactive waiver OFF, the headless half ON.
+    VerificationSettings {
+        waiting_end: false,
+        ..done_check_settings()
+    }
+}
+
+/// **The acceptance, part 2.** The reported `end_turn`: the harness runs with
+/// `JACK_VERIFY_WAITING_END=0`, so the reply is never read at all under the switch that used to
+/// gate the read, `waiting_on_user` stays false, and the plain `end_turn` is accepted — the run
+/// stopped 15 minutes into 480 with the choice handed to nobody.
+///
+/// So this row is the same continuation as the first one, driven under the OFF `waiting_end`: it is
+/// the configuration the defect was measured in.
+#[tokio::test]
+async fn a_headless_run_continues_past_a_deferred_choice_with_the_interactive_switch_off() {
+    let _gate = headless_gate().await;
+    let sink = line_sink();
+    let before_lines = headless_continuations(&sink).len();
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack wire loader")))
+            .with_script(text_turn(DEFERRING_REPLY))
+            .with_script(tool_turn("c1", "Bash", bash("jack build loader")))
+            .with_script(text_turn(
+                "Assuming you want the real implementation: the loader computes the map.",
+            )),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "the loader is wired to a server",
+        Some(0),
+    )])]);
+    let recorder = Recorder::default();
+    let result = Agent::new(
+        Box::new(provider),
+        config_headless(harness_settings(), true),
+    )
+    .with_tools(
+        vec![tool_definition("Bash")],
+        Box::new(ReplayRunner::replaying(vec![ok("wired"), ok("built")])),
+    )
+    .with_verify_judge(Some(Arc::new(PermissiveJudge) as Arc<dyn JudgeTransport>))
+    .with_criteria_deriver(Some(
+        Arc::new(SpannedDeriver::new(deriver)) as Arc<dyn CriteriaDeriver>
+    ))
+    .run_with(vec![user(LOGIN_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run completes");
+
+    let feedback: Vec<String> = meta_feedback(&result.messages)
+        .into_iter()
+        .filter(|text| text.starts_with("[no-operator]"))
+        .collect();
+    assert_eq!(
+        feedback.len(),
+        1,
+        "the deferred choice bought exactly one continuation round under the harness switches: {feedback:?}"
+    );
+    assert!(
+        !matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "the run does not end on the deferred choice: {:?}",
+        result.outcome
+    );
+    assert!(
+        result.turns > 2,
+        "the run walked past the deferring turn: {}",
+        result.turns
+    );
+    let lines: Vec<String> = headless_continuations(&sink)
+        .into_iter()
+        .skip(before_lines)
+        .collect();
+    assert_eq!(lines.len(), 1, "one continuation, one line: {lines:?}");
     assert!(
         lines[0].contains("assumption=best-stated-reading"),
         "the line names the assumption taken: {}",

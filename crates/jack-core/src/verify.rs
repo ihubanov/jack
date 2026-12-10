@@ -300,11 +300,14 @@ pub struct VerificationSettings {
     /// meaning precisely so the operator's benchmark harness can drop this without also throwing
     /// away #906.
     ///
-    /// **This switch is downstream of `waiting_end` and cannot arm without it**: the reply is only
-    /// read at all when `waiting_end` is set (`crates/jack-core/src/agent.rs:14042`), so
-    /// `waiting_on_user` is false under `JACK_VERIFY_WAITING_END=0` and this arm never fires. That
-    /// is the right dependency — #918 continues #906's exit, it does not create one — but it means
-    /// turning `waiting_end` off is enough to restore the whole pre-#906-#918 path.
+    /// **This switch is NOT downstream of `waiting_end`** (#918 part 2). The first cut read the
+    /// reply only when `waiting_end` was set, so `waiting_on_user` stayed false under
+    /// `JACK_VERIFY_WAITING_END=0` and the arm could not fire. That is exactly the operator's
+    /// benchmark configuration, so the arm was dormant in the runs it exists for and the reported
+    /// `end_turn` was still accepted. The read is now armed by EITHER switch
+    /// (`crates/jack-core/src/agent.rs`), and the two keys guard different things: `waiting_end`
+    /// governs the interactive waiver, this one the headless continuation. Dropping either leaves
+    /// the other working; with both off nothing is read, as before.
     pub waiting_headless: bool,
 }
 
