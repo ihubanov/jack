@@ -15,9 +15,9 @@
 //!   on stderr, exit 1. The layout for a *found* server is **not** in the sweep; Jack prints a
 //!   declared block (see [`describe`]) and that exact rendering is a declared non-coverage.
 //! - **`mcp add`** — a missing name is the observed `error: missing required argument 'name'`,
-//!   exit 1. A supplied server is **written** as a `mcpServers` entry in the layer `--scope` names
-//!   (default `local`) — #917, see [`add`]. The confirmation sentence is not in the sweep, so it
-//!   names the file written and is a declared non-coverage.
+//!   exit 1. Persisting a new server to a config file is **not established** and Jack does not
+//!   write it: a supplied server is accepted-and-ignored (the same non-coverage `--agent`/`--agents`
+//!   took in #169).
 //! - **`mcp reset-project-choices`** — the observed two-line confirmation, exit 0. Jack has no
 //!   project-scoped approval store, so the reset is a confirmed no-op. The observed sentence names
 //!   the upstream product; Jack renders its **own** name there (the same voice rename `about` and
@@ -60,7 +60,7 @@ pub enum McpCommand {
         name: String,
     },
     // Add an MCP server. A MISSING name is refused with the observed sentence; a supplied server is
-    // WRITTEN to a settings layer (#917) — see `add`.
+    // accepted-and-ignored (persistence is a declared non-coverage).
     /// Add an MCP server.
     Add {
         /// Any tokens after `add` — options and the positional name/command/args. Captured raw
@@ -157,6 +157,7 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
                     transport: TransportConfig::Stdio {
                         command: command.clone(),
                         args: server.args.clone(),
+                        env: Default::default(),
                     },
                 };
                 match turn::spawn_and_connect(&config).await {
@@ -230,231 +231,38 @@ fn describe(server: &dump::DiscoveredServer) -> String {
     out
 }
 
-/// `mcp add [options] <name> <commandOrUrl> [args…]` — a MISSING name is the observed refusal;
-/// a supplied server is **written to a settings layer** as a `mcpServers` entry (#917).
-///
-/// Persistence is what makes the rest of the MCP surface reachable at all: discovery reads
-/// `mcpServers` out of the four layers, so before this `add` returned 0 and the server was gone.
-/// The scope picks the file — `-s local` (the observed default) is the project-local layer,
-/// `project` the project layer, `user` the config home — matching the `(local, user, or project)`
-/// the pinned `--help` prints. Only that one file is read/merged/written, so a server added at one
-/// scope never disturbs another, and unrelated keys in the file survive.
+/// `mcp add [options] <name> <command> [args…]` — a MISSING name is the observed refusal. A
+/// supplied name is accepted-and-ignored: Jack does not persist servers (declared non-coverage).
 ///
 /// The options (`-t/--transport`, `-s/--scope`, `-e/--env`, `-H/--header`, `--client-id`,
-/// `--client-secret`, `--callback-port`) each take a value (per the observed `--help`), so parsing
-/// mirrors clap: an option consumes the next token as its value unless it is inline
-/// (`--transport=http`), and `--` ends the options. The name is the first positional reached; an
-/// option's value is never mistaken for it.
-///
-/// `--transport` decides the entry SHAPE: `stdio` (the observed default) writes a `command` plus
-/// `args`, while `http`/`sse` write `type` and a `url` — the same `{name: {command, args}}` /
-/// `{name: {type, url}}` shapes discovery already parses, so what `add` writes is exactly what a
-/// session connects. `-e`/`-H` collect into `env`/`headers`; `--client-id`, `--client-secret` and
-/// `--callback-port` ride along as the scalars of their own names. No OAuth flow is started — those
-/// three are recorded, and the connection performs whatever they enable on its own.
+/// `--client-secret`, `--callback-port`) are part of the surface but carry no established runtime.
+/// Each takes a value (per the observed `--help`), so parsing mirrors clap: an option consumes the
+/// next token as its value unless it is inline (`--transport=http`), and `--` ends the options. The
+/// name is the first positional reached; an option's value is never mistaken for it.
 fn add(extra: &[String]) -> ExitCode {
-    let Some(ctx) = dump::context() else {
-        return ExitCode::from(2);
-    };
-    add_to(extra, &ctx.layers)
-}
-
-/// [`add`] over an explicit layer set, so the unit tests stay off the process cwd.
-fn add_to(extra: &[String], layers: &jack_config::SettingsLayers) -> ExitCode {
-    let mut scope = "local".to_string();
-    let mut transport = "stdio".to_string();
-    let mut env: Vec<String> = Vec::new();
-    let mut headers: Vec<String> = Vec::new();
-    let mut client_id: Option<String> = None;
-    let mut client_secret: Option<String> = None;
-    let mut callback_port: Option<String> = None;
-    let mut positionals: Vec<String> = Vec::new();
-
+    let mut has_name = false;
     let mut iter = extra.iter();
     while let Some(tok) = iter.next() {
         if tok == "--" {
-            // Everything after the separator is positional, verbatim (a command's own flags).
-            positionals.extend(iter.by_ref().cloned());
+            // Everything after the separator is positional; the first is the name.
+            has_name = iter.next().is_some();
             break;
         }
-        // Past the name and the command/url, a dash-led token belongs to the command's own
-        // argv (`add demo node srv.js --port 7`), not to `add` — the observed surface puts no
-        // option after them. Before that point a dash is an option here.
-        if positionals.len() >= 2 {
-            positionals.push(tok.clone());
-            continue;
-        }
-        if let Some(rest) = tok.strip_prefix('-') {
-            // `--opt=value` inline form; otherwise the value is the next token. An option with no
-            // value left is left at its default rather than failing — the observed `--help` is the
-            // only contract on these, and a missing value is not an observed refusal.
-            // `rest` still carries the second dash of a long option (`--transport` -> `-transport`),
-            // and the match below is on the bare name, so both dash forms normalise to one key.
-            let (key, inline) = match rest.split_once('=') {
-                Some((key, value)) => (key.trim_start_matches('-'), Some(value.to_string())),
-                None => (rest.trim_start_matches('-'), None),
-            };
-            // Backstop for the names the pinned help shows, so one option's value is never taken
-            // for the next option (`-s user` must not be read as `-s` then `-u`).
-            let aliased = match key {
-                "s" | "scope" => "local-or-flag:scope",
-                "t" | "transport" => "local-or-flag:transport",
-                "e" | "env" => "local-or-flag:env",
-                "H" | "header" => "local-or-flag:header",
-                other => other,
-            };
-            let slot = aliased.trim_start_matches("local-or-flag:");
-            let takes_value = !matches!(slot, "client-secret" | "h" | "help");
-            let value = if !takes_value {
-                None
-            } else {
-                match inline {
-                    Some(value) => Some(value),
-                    None => iter.next().cloned(),
-                }
-            };
-            match (slot, value) {
-                ("scope", Some(value)) => scope = value,
-                ("transport", Some(value)) => transport = value,
-                ("env", Some(value)) => env.push(value),
-                ("header", Some(value)) => headers.push(value),
-                ("client-id", Some(value)) => client_id = Some(value),
-                ("client-secret", _) => client_secret = Some(String::new()),
-                ("callback-port", Some(value)) => callback_port = Some(value),
-                _ => {}
+        if tok.starts_with('-') {
+            if !tok.contains('=') {
+                let _ = iter.next(); // skip the option's value
             }
         } else {
-            positionals.push(tok.clone());
+            has_name = true;
+            break;
         }
     }
-
-    let Some((name, rest)) = positionals.split_first() else {
+    if !has_name {
         eprintln!("error: missing required argument 'name'");
         return ExitCode::from(1);
-    };
-
-    let mut entry = serde_json::Map::new();
-    match transport.as_str() {
-        "http" | "sse" => match rest.first() {
-            Some(url) => {
-                entry.insert("type".to_string(), serde_json::Value::String(transport));
-                entry.insert("url".to_string(), serde_json::Value::String(url.clone()));
-            }
-            None => {
-                eprintln!("error: missing required argument 'commandOrUrl'");
-                return ExitCode::from(1);
-            }
-        },
-        _ => {
-            let Some((command, args)) = rest.split_first() else {
-                eprintln!("error: missing required argument 'commandOrUrl'");
-                return ExitCode::from(1);
-            };
-            entry.insert(
-                "command".to_string(),
-                serde_json::Value::String(command.clone()),
-            );
-            if !args.is_empty() {
-                entry.insert(
-                    "args".to_string(),
-                    serde_json::Value::Array(
-                        args.iter()
-                            .map(|arg| serde_json::Value::String(arg.clone()))
-                            .collect(),
-                    ),
-                );
-            }
-        }
     }
-    // `KEY=value` (the observed `-e API_KEY=…` shape); a pair with no `=` is kept whole as the key
-    // so the value is not silently invented.
-    let pairs = |items: &[String]| {
-        let mut map = serde_json::Map::new();
-        for item in items {
-            let (key, value) = item.split_once('=').unwrap_or((item.as_str(), ""));
-            map.insert(
-                key.to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
-        }
-        map
-    };
-    if !env.is_empty() {
-        entry.insert("env".to_string(), serde_json::Value::Object(pairs(&env)));
-    }
-    if !headers.is_empty() {
-        entry.insert(
-            "headers".to_string(),
-            serde_json::Value::Object(pairs(&headers)),
-        );
-    }
-    for (key, value) in [
-        ("clientId", client_id),
-        ("clientSecret", client_secret),
-        ("callbackPort", callback_port),
-    ] {
-        if let Some(value) = value {
-            entry.insert(key.to_string(), serde_json::Value::String(value));
-        }
-    }
-
-    let path = match scope.as_str() {
-        "user" => &layers.user,
-        "project" => &layers.project,
-        "local" => &layers.local,
-        other => {
-            eprintln!("error: unknown scope '{other}' (expected local, user, or project)");
-            return ExitCode::from(1);
-        }
-    };
-
-    let mut root = match jack_config::read_layer(path) {
-        Ok(Some(value)) => value,
-        Ok(None) => serde_json::Value::Object(serde_json::Map::new()),
-        Err(err) => {
-            eprintln!("error: {}: {err}", path.display());
-            return ExitCode::from(1);
-        }
-    };
-    // A layer that is not a JSON object cannot hold `mcpServers`; replace rather than fail, which
-    // is what lets a hand-edited-to-broken file be repaired by the next `add`.
-    if !root.is_object() {
-        root = serde_json::Value::Object(serde_json::Map::new());
-    }
-    let Some(object) = root.as_object_mut() else {
-        unreachable!("just ensured the root is an object");
-    };
-    let servers = object
-        .entry("mcpServers")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !servers.is_object() {
-        *servers = serde_json::Value::Object(serde_json::Map::new());
-    }
-    let Some(servers) = servers.as_object_mut() else {
-        unreachable!("just ensured mcpServers is an object");
-    };
-    servers.insert(name.clone(), serde_json::Value::Object(entry));
-
-    if let Some(parent) = path.parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            eprintln!("error: {}: {err}", parent.display());
-            return ExitCode::from(1);
-        }
-    }
-    let body = match serde_json::to_string_pretty(&root) {
-        Ok(body) => body,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(err) = std::fs::write(path, format!("{body}\n")) {
-        eprintln!("error: {}: {err}", path.display());
-        return ExitCode::from(1);
-    }
-    // The observed `add` confirmation is not in the sweep, so this names the file it wrote rather
-    // than inventing a sentence — the path is the useful half and is a declared non-coverage.
-    eprintln!("Added MCP server '{name}' to {}", path.display());
+    // Accepted-and-ignored (see the fn doc) — the observed missing-arg refusal above is the whole
+    // established contract.
     ExitCode::SUCCESS
 }
 
@@ -472,154 +280,15 @@ fn reset_project_choices() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// A four-layer set under one temp dir, so a unit test never touches the process cwd.
-    fn layers(dir: &Path) -> jack_config::SettingsLayers {
-        jack_config::SettingsLayers {
-            managed: dir.join("managed.json"),
-            user: dir.join("user/settings.json"),
-            project: dir.join("project/settings.json"),
-            local: dir.join("project/settings.local.json"),
-        }
-    }
-
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jack-917-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn tokens(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_string()).collect()
-    }
-
-    /// The discovered-shape round trip: what `add` writes, `add` can read back — off the SAME
-    /// builder `mcp list` and a session use, not a private parser.
-    fn discovered(layers: &jack_config::SettingsLayers) -> Vec<(String, Value)> {
-        let ctx = dump::Context {
-            cwd: PathBuf::from("/tmp"),
-            config_home: PathBuf::from("/tmp"),
-            layers: layers.clone(),
-        };
-        discover_server_configs(&ctx, None, false, &[]).unwrap()
-    }
-
-    use crate::dump::discover_server_configs;
-    use serde_json::{json, Value};
-    use std::path::{Path, PathBuf};
-
     #[test]
     fn add_without_a_name_is_refused_with_the_observed_wording() {
-        let dir = temp("noname");
-        let layers = layers(&dir);
-        assert_eq!(add_to(&[], &layers), ExitCode::from(1));
+        assert_eq!(add(&[]), ExitCode::from(1));
         // Options alone are still no name.
-        assert_eq!(
-            add_to(&tokens(&["-t", "stdio"]), &layers),
-            ExitCode::from(1)
-        );
-        // And nothing was created by a refused invocation.
-        assert!(!layers.local.exists());
+        assert_eq!(add(&["-t".into(), "stdio".into()]), ExitCode::from(1));
     }
 
     #[test]
-    fn a_stdio_server_is_written_to_the_local_layer_and_discovered_back() {
-        let dir = temp("stdio");
-        let layers = layers(&dir);
-        assert_eq!(
-            add_to(&tokens(&["demo", "node", "srv.js", "--port", "7"]), &layers),
-            ExitCode::SUCCESS
-        );
-
-        // Written to the DEFAULT scope, the project-LOCAL layer (the observed `(default:
-        // "local")`).
-        assert!(layers.local.exists());
-        assert!(!layers.user.exists());
-        assert!(!layers.project.exists());
-
-        let servers = discovered(&layers);
-        assert_eq!(servers.len(), 1);
-        let (name, entry) = &servers[0];
-        assert_eq!(name, "demo");
-        assert_eq!(entry.get("command").unwrap(), "node");
-        assert_eq!(
-            entry.get("args").unwrap(),
-            &json!(["srv.js", "--port", "7"])
-        );
-        // No `type` on a stdio entry: the transport is implied, so a spurious key would be a lie
-        // about how the server is reached.
-        assert!(entry.get("type").is_none());
-    }
-
-    #[test]
-    fn the_scope_flag_picks_the_layer_and_the_others_are_untouched() {
-        let dir = temp("scope");
-        let layers = layers(&dir);
-        assert_eq!(
-            add_to(&tokens(&["-s", "user", "one", "node"]), &layers),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            add_to(&tokens(&["one", "node"]), &layers),
-            ExitCode::SUCCESS
-        );
-        assert!(layers.user.exists());
-        assert!(layers.local.exists());
-        let names = |path: &Path| {
-            let value = jack_config::read_layer(path).unwrap().unwrap();
-            value["mcpServers"].as_object().unwrap().len()
-        };
-        assert_eq!(names(&layers.user), 1);
-        assert_eq!(names(&layers.local), 1);
-        // An unknown scope is refused rather than silently defaulted.
-        assert_eq!(
-            add_to(&tokens(&["-s", "galaxy", "two", "node"]), &layers),
-            ExitCode::from(1)
-        );
-    }
-
-    #[test]
-    fn an_http_transport_writes_a_type_and_url_and_env_survives() {
-        let dir = temp("http");
-        let layers = layers(&dir);
-        assert_eq!(
-            add_to(
-                &tokens(&[
-                    "--transport",
-                    "http",
-                    "-e",
-                    "API_KEY=abc",
-                    "remote",
-                    "https://h/mcp"
-                ]),
-                &layers
-            ),
-            ExitCode::SUCCESS
-        );
-        let servers = discovered(&layers);
-        let (_, entry) = &servers[0];
-        assert_eq!(entry.get("type").unwrap(), "http");
-        assert_eq!(entry.get("url").unwrap(), "https://h/mcp");
-        assert!(entry.get("command").is_none());
-        assert_eq!(entry.get("env").unwrap()["API_KEY"], "abc");
-    }
-
-    #[test]
-    fn unrelated_keys_and_a_second_server_both_survive() {
-        let dir = temp("merge");
-        let layers = layers(&dir);
-        std::fs::create_dir_all(layers.local.parent().unwrap()).unwrap();
-        std::fs::write(&layers.local, r#"{"theme":"dark"}"#).unwrap();
-        assert_eq!(
-            add_to(&tokens(&["one", "node"]), &layers),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            add_to(&tokens(&["two", "node"]), &layers),
-            ExitCode::SUCCESS
-        );
-        let value = jack_config::read_layer(&layers.local).unwrap().unwrap();
-        assert_eq!(value["theme"], "dark");
-        assert_eq!(value["mcpServers"].as_object().unwrap().len(), 2);
+    fn add_with_a_name_is_accepted() {
+        assert_eq!(add(&["demo".into(), "node".into()]), ExitCode::SUCCESS);
     }
 }

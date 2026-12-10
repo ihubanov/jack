@@ -187,10 +187,6 @@ pub enum Verdict {
     DoneFailure,
     /// Nothing new arrived for the stall window, or the judge budget is spent.
     Stalled,
-    /// The watched file was deleted or moved after it had existed (#869).
-    TargetGone,
-    /// The producer the watcher waits on has exited without ever reaching the goal (#869).
-    EndedWithoutMarker,
     /// A stop was honoured on request.
     Stopped,
 }
@@ -206,8 +202,6 @@ impl Verdict {
             Self::DoneSuccess => "done-success",
             Self::DoneFailure => "done-failure",
             Self::Stalled => "stalled",
-            Self::TargetGone => "target-gone",
-            Self::EndedWithoutMarker => "ended-without-marker",
             Self::Stopped => "stopped",
         }
     }
@@ -215,18 +209,11 @@ impl Verdict {
     /// Whether this verdict is worth a wake.
     ///
     /// The issue's rule, in one place so no caller can drift from it: `progress` sets a field only.
-    /// A vanished target and a dead producer are news because both are CERTAIN: nothing further is
-    /// coming, and before #869 each one was indistinguishable from `stalled` silence.
     #[must_use]
     pub fn is_news(self) -> bool {
         matches!(
             self,
-            Self::NeedsAttention
-                | Self::DoneSuccess
-                | Self::DoneFailure
-                | Self::Stalled
-                | Self::TargetGone
-                | Self::EndedWithoutMarker
+            Self::NeedsAttention | Self::DoneSuccess | Self::DoneFailure | Self::Stalled
         )
     }
 
@@ -234,15 +221,10 @@ impl Verdict {
     ///
     /// `needs-attention` is deliberately **not** terminal: the job usually keeps running and the
     /// model decides whether to stop it. `stalled` is not terminal either — a spent budget still
-    /// leaves a live job to wake later. `target-gone` is not terminal either: a rotation recreates
-    /// the log, and `seen` folds the identical verdict so a still-missing file cannot re-wake on
-    /// every look. A dead producer is terminal — it is the one shape nothing can follow.
+    /// leaves a live job to wake later.
     #[must_use]
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::DoneSuccess | Self::DoneFailure | Self::EndedWithoutMarker | Self::Stopped
-        )
+        matches!(self, Self::DoneSuccess | Self::DoneFailure | Self::Stopped)
     }
 }
 
@@ -360,8 +342,6 @@ struct Window {
     restarted: bool,
     /// Whether the window realigned past bytes (a job log outran the looks).
     skipped: bool,
-    /// Whether the watched log disappeared after it had been read (#869).
-    gone: bool,
     /// The look number the verdict is filed under.
     look: u32,
 }
@@ -373,7 +353,6 @@ impl Window {
             since_new_output: Duration::ZERO,
             restarted: false,
             skipped: false,
-            gone: false,
             look,
         }
     }
@@ -393,13 +372,6 @@ struct WatchSource {
     read_from: u64,
     /// Job logs realign to the tail when they outrun the looks; scanned sources read in order.
     realign: bool,
-    /// Whether the log has ever been opened, which separates "not created yet" from "deleted under
-    /// us": only the second is an event, and a command's log legitimately does not exist before its
-    /// first write.
-    ever_opened: bool,
-    /// Set by a `poll` that finds a previously-read log gone (#869); cleared when it comes back, so
-    /// a rotation recreates the file and the watcher simply resumes.
-    gone: bool,
 }
 
 impl WatchSource {
@@ -410,9 +382,8 @@ impl WatchSource {
     /// The align happens HERE, not on the first `poll`: aligning at the first look skips everything
     /// written between arming and that look, which is exactly the window a caller arms to catch.
     fn new(path: PathBuf, realign: bool, start_at_end: bool) -> Self {
-        let existing = std::fs::metadata(&path);
         let read_from = if start_at_end {
-            existing.as_ref().map_or(0, |meta| meta.len())
+            std::fs::metadata(&path).map_or(0, |meta| meta.len())
         } else {
             0
         };
@@ -420,8 +391,6 @@ impl WatchSource {
             path,
             read_from,
             realign,
-            ever_opened: existing.is_ok(),
-            gone: false,
         }
     }
 
@@ -435,11 +404,7 @@ impl WatchSource {
         let mut file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // #869: a log that WAS here and is not any more is an event, not silence. A path
-                // that has never existed stays an early look, or every command watch would report
-                // its own not-yet-written log as gone on the first look.
-                self.gone = self.ever_opened;
-                return Ok((String::new(), false, false));
+                return Ok((String::new(), false, false))
             }
             Err(err) => {
                 return Err(format!(
@@ -448,8 +413,6 @@ impl WatchSource {
                 ))
             }
         };
-        self.gone = false;
-        self.ever_opened = true;
         let len = file
             .metadata()
             .map_err(|err| format!("cannot stat the watched log {}: {err}", self.path.display()))?
@@ -506,14 +469,6 @@ impl WatchSource {
             Ok(read) => buf[..read].iter().filter(|byte| **byte == b'\n').count(),
             Err(_) => 0,
         }
-    }
-
-    /// Whether the last `poll` found a previously-read log gone (#869).
-    ///
-    /// A method rather than a wider `poll` tuple: the flag is the supervisor's business alone, and
-    /// every other reader of the source would have to thread a fourth return value it ignores.
-    fn is_gone(&self) -> bool {
-        self.gone
     }
 }
 
@@ -781,16 +736,6 @@ fn run_look(
 ) -> WatchOutcome {
     let look = window.look;
     let evidence = window.text.clone();
-    // 0. The target vanished (#869). The old behaviour was to call the resulting silence `stalled`
-    // on every look forever, which reads as a quiet job rather than a missing file.
-    if window.gone {
-        return WatchOutcome::new(
-            Verdict::TargetGone,
-            "the watched file is gone — it was deleted or moved after it had existed".to_string(),
-            evidence,
-            look,
-        );
-    }
     // 1. The fatal tier: cheap, deterministic, the reason a grep loop was needed at all.
     let lowered = evidence.to_lowercase();
     if let Some(signature) = fatal_hit(&lowered, seen) {
@@ -1789,9 +1734,6 @@ fn supervise(
     let mut next_look = Instant::now() + watch.interval;
     let mut look: u32 = 0;
     let mut ended: Option<Ending> = None;
-    // #869: a job's producer is not our child, so the seam is asked instead. Once it is gone
-    // nothing further can print, which shortens the wait exactly as a command's exit does.
-    let mut producer_dead = false;
 
     // The last window that actually carried output, kept for the exit report (see below).
     let mut last_text = String::new();
@@ -1805,16 +1747,8 @@ fn supervise(
                 look,
             );
         }
-        if !producer_dead && child.is_none() && matches!(watch.source, Source::Job) {
-            producer_dead = spec
-                .ctx
-                .background
-                .as_ref()
-                .and_then(|background| background.is_running(&watch.target))
-                == Some(false);
-        }
         // A command's exit shortens the wait the same way a burst does — nothing else is coming.
-        let exited = child_ended(&mut child, &mut ended) || producer_dead;
+        let exited = child_ended(&mut child, &mut ended);
         if !exited && Instant::now() < next_look && source.pending_lines() < watch.line_trigger {
             std::thread::sleep(TICK);
             continue;
@@ -1840,11 +1774,6 @@ fn supervise(
         let mut window = Window::empty(look);
         window.restarted = restarted;
         window.skipped = skipped;
-        // A command reports its own exit, which outranks an absent target; only a job or file watch
-        // has nothing else to say it, so only there is the missing log an event.
-        if child.is_none() && source.is_gone() {
-            window.gone = true;
-        }
         if !text.is_empty() {
             last_new = Instant::now();
             window.text = cap_window(&text);
@@ -1894,13 +1823,6 @@ fn supervise(
                 outcome.evidence = last_text.clone();
             }
             outcome = command_end(ending, outcome);
-        } else if producer_dead && !outcome.verdict.is_terminal() {
-            // Same evidence carry as above: this look usually read nothing, and the last window
-            // that had bytes is the only thing that can say the run concluded anything.
-            if outcome.evidence.is_empty() && !last_text.is_empty() {
-                outcome.evidence = last_text.clone();
-            }
-            outcome = producer_exit(outcome);
         }
         if outcome.verdict.is_terminal() {
             break outcome;
@@ -2095,31 +2017,6 @@ fn command_end(ending: Ending, judged: WatchOutcome) -> WatchOutcome {
     WatchOutcome::new(verdict, reason, judged.evidence, judged.look)
 }
 
-/// Turn a look into the report that its producer has exited (#869).
-///
-/// The judge is believed when the log itself states a conclusion; otherwise the exit IS the news —
-/// `ended-without-marker`, which is the shape that used to sit out a 30-minute stall window with
-/// the producer already dead.
-fn producer_exit(judged: WatchOutcome) -> WatchOutcome {
-    let (verdict, reason) = match stated_conclusion(&judged.evidence) {
-        Some(Conclusion::Success) => (
-            Verdict::DoneSuccess,
-            "the producer has exited and the log concludes success".to_string(),
-        ),
-        Some(Conclusion::Failure) => (
-            Verdict::DoneFailure,
-            "the producer has exited and the log concludes a failure".to_string(),
-        ),
-        None => (
-            Verdict::EndedWithoutMarker,
-            "the producer has exited without the goal ever being reported — nothing further is \
-             coming, so this is not a stall"
-                .to_string(),
-        ),
-    };
-    WatchOutcome::new(verdict, reason, judged.evidence, judged.look)
-}
-
 /// Start a watched command: own session, session scratch, confinement, both streams into the log.
 fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Result<Child, String> {
     let stdout = std::fs::File::create(&source.path).map_err(|err| {
@@ -2265,7 +2162,6 @@ mod tests {
             since_new_output: since,
             restarted: false,
             skipped: false,
-            gone: false,
             look,
         };
         let request = LookRequest {
@@ -3060,32 +2956,17 @@ mod tests {
         assert!(message.contains("no watcher registry"));
     }
 
-    /// A background seam whose single job's liveness is a flag the test can flip, so
-    /// producer-exit is testable without a live child (#869).
-    ///
-    /// The flag is shared rather than a `ctx` field because the supervisor clones the whole
-    /// context when it arms: replacing `ctx.background` afterwards cannot reach it.
-    struct Jobs(PathBuf, Arc<AtomicBool>, bool);
-    impl Jobs {
-        /// A seam that always reports its job running.
-        fn running(dir: PathBuf) -> Self {
-            Self(dir, Arc::new(AtomicBool::new(true)), true)
-        }
-    }
-    impl crate::BackgroundShells for Jobs {
-        fn output_dir(&self) -> PathBuf {
-            self.0.clone()
-        }
-        fn is_running(&self, _job_id: &str) -> Option<bool> {
-            // The bool is whether this seam can answer at all; `false` is the honest `None`.
-            self.2.then(|| self.1.load(Ordering::Relaxed))
-        }
-        fn started(&self, _job: &crate::ShellJob) {}
-        fn finished(&self, _completion: crate::ShellCompletion) {}
-    }
-
     #[tokio::test]
     async fn a_job_source_reads_the_job_log() {
+        struct Jobs(PathBuf);
+        impl crate::BackgroundShells for Jobs {
+            fn output_dir(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn started(&self, _job: &crate::ShellJob) {}
+            fn finished(&self, _completion: crate::ShellCompletion) {}
+        }
+
         let dir = fixture("job");
         std::fs::write(dir.join("shell-1.log"), "building\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3100,7 +2981,7 @@ mod tests {
         let tool =
             WatchOutputTool::new(registry.clone(), slot).with_interval(Duration::from_millis(100));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs::running(dir.path().to_path_buf())));
+        ctx.background = Some(Arc::new(Jobs(dir.to_path_buf())));
 
         let armed = tool
             .call(
@@ -3384,109 +3265,5 @@ mod tests {
             panic!("a terminal verdict is never folded");
         };
         assert_eq!(done.folded, 1, "and it carries the run that preceded it");
-    }
-    #[tokio::test]
-    async fn a_watch_on_a_deleted_log_reports_target_gone_and_keeps_watching() {
-        let dir = fixture("gone");
-        std::fs::write(dir.join("run.log"), "working\n").unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let registry =
-            WatchRegistry::new(&*dir, "g").with_notify(Arc::new(move |watch: &Watch| {
-                if let Some(latest) = watch.latest() {
-                    let _ = tx.send(latest.verdict);
-                }
-            }));
-        let slot = JudgeSlot::new();
-        slot.set(FakeJudge::new(Some(Verdict::Ignore)));
-        // A long interval and a long stall: before #869 the deletion was only ever reported as
-        // `stalled`, and only once the stall window had elapsed.
-        let tool = WatchOutputTool::new(registry.clone(), slot)
-            .with_interval(Duration::from_millis(50))
-            .with_stall(Duration::from_secs(600));
-        let ctx = ctx(&dir);
-        let armed = tool
-            .call(
-                json!({"action": "arm", "source": "file", "target": "run.log", "goal": "the run finishes"}),
-                &ctx,
-            )
-            .await;
-        assert!(matches!(armed, Outcome::Ok { .. }), "arms: {armed:?}");
-
-        std::fs::remove_file(dir.join("run.log")).unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))
-                .expect("deletion wakes"),
-            Verdict::TargetGone
-        );
-        // Not terminal: a rotation recreates the log and the same watcher picks it back up.
-        assert!(registry.all()[0]
-            .latest()
-            .is_some_and(|o| !o.verdict.is_terminal()));
-        std::fs::write(dir.join("run.log"), "rotated\n").unwrap();
-        assert!(until(|| registry.all()[0]
-            .latest()
-            .is_some_and(|o| o.verdict != Verdict::TargetGone)));
-    }
-
-    #[tokio::test]
-    async fn a_producer_that_exits_without_the_marker_is_reported_at_once() {
-        let dir = fixture("producer");
-        std::fs::write(dir.join("shell-9.log"), "building\nstep 2 ok\n").unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let registry =
-            WatchRegistry::new(&*dir, "pe").with_notify(Arc::new(move |watch: &Watch| {
-                if let Some(latest) = watch.latest() {
-                    let _ = tx.send(latest.verdict);
-                }
-            }));
-        let slot = JudgeSlot::new();
-        // The judge sees only `progress` here, so nothing but the producer's exit can end the watch.
-        slot.set(FakeJudge::new(Some(Verdict::Progress)));
-        let tool = WatchOutputTool::new(registry.clone(), slot)
-            .with_interval(Duration::from_millis(50))
-            .with_stall(Duration::from_secs(600));
-        let running = Arc::new(AtomicBool::new(true));
-        let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs(
-            dir.path().to_path_buf(),
-            running.clone(),
-            true,
-        )));
-        let armed = tool
-            .call(
-                json!({"action": "arm", "target": "shell-9", "goal": "the build finishes"}),
-                &ctx,
-            )
-            .await;
-        assert!(matches!(armed, Outcome::Ok { .. }), "arms: {armed:?}");
-
-        // The job ends with no conclusion marker in the log at all.
-        running.store(false, Ordering::Relaxed);
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))
-                .expect("the exit wakes"),
-            Verdict::EndedWithoutMarker
-        );
-        assert!(
-            until(|| registry.live().is_empty()),
-            "a dead producer ends the watch, so the slot is freed"
-        );
-    }
-
-    #[test]
-    fn a_command_watch_still_reports_its_own_exit_over_a_missing_log() {
-        // The path gate: a command's log is deleted as its child exits, and the exit is the
-        // stronger fact — the watcher must say how the run ENDED, not that the file vanished.
-        let window = Window {
-            text: "done\n".to_string(),
-            since_new_output: Duration::ZERO,
-            restarted: false,
-            skipped: false,
-            gone: true,
-            look: 2,
-        };
-        assert!(!window.is_empty(), "the window is judged, not the absence");
-        let gone_early = Window::empty(1);
-        assert!(!gone_early.gone, "a fresh window starts not-gone");
     }
 }

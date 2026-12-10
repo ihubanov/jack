@@ -167,6 +167,91 @@ fn remember_last_good_at(base: &std::path::Path, version: &str) {
 /// as an npm `EBADENGINE` several layers down unless it is named here first.
 const NODE_FLOOR: (u32, u32) = (22, 12);
 
+/// The lowest Squire that carries the reCAPTCHA solver and the default-on captcha tools (#555).
+///
+/// Duplicated from `jack_tools::bundled_squire`, which owns the launch decision but is a private
+/// module behind `webfetch` — jack-cli does not enable that feature, so it cannot name it here.
+const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 13);
+
+/// Whether `version` is at or above [`SOLVER_FLOOR`]. Anything that does not parse is below it.
+fn meets_solver_floor(version: &str) -> bool {
+    // Read positionally with a default, so a short string like `1.34` answers instead of
+    // panicking on the missing part.
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let found = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    found >= SOLVER_FLOOR
+}
+
+/// A Squire already unpacked in the `npx` cache, as `(version, dist entry point)` (#842).
+///
+/// The cache is the operator's own earlier install, so launching from it means the first browser
+/// request after an upgrade never waits on npm. Newest release first, never below the solver
+/// floor, and a directory whose entry point is missing is skipped rather than launched.
+fn cached_copy() -> Option<(String, std::path::PathBuf)> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    cached_copy_in(&home)
+}
+
+/// [`cached_copy`] against scoped overrides, falling back to the process environment (#842).
+///
+/// A `HOME` override wins over the real one, which is what lets a test point the scan at a fake
+/// cache without `std::env::set_var`.
+fn cached_copy_with_env(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Option<(String, std::path::PathBuf)> {
+    match env.get("HOME") {
+        Some(home) => cached_copy_in(std::path::Path::new(home)),
+        None => cached_copy(),
+    }
+}
+
+/// [`cached_copy`] against an explicit home, so the scan can be pinned without the runner's cache.
+fn cached_copy_in(home: &std::path::Path) -> Option<(String, std::path::PathBuf)> {
+    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for dir in std::fs::read_dir(home.join(".npm/_npx")).ok()? {
+        let Ok(dir) = dir else { continue };
+        let root = dir.path().join("node_modules/@sniffski/squire");
+        // The entry point, not merely the directory: a half-written install has the folder and no
+        // `dist`, and launching that fails exactly where the cache was meant to save the wait.
+        let entry = root.join("dist/index.js");
+        if !entry.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(version) = manifest.get("version").and_then(Value::as_str) else {
+            continue;
+        };
+        // A cache entry older than the floor answers an empty reply on a Google widget, so it
+        // would spend the mandatory engine fallback silently — the same reason a pin below the
+        // floor is refused.
+        if !meets_solver_floor(version) {
+            continue;
+        }
+        found.push((version.to_string(), entry));
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(version_key(&a.0)));
+    found.into_iter().next()
+}
+
+/// A release's parts, for ordering one cached copy against another.
+fn version_key(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
 /// The first call spawns the server, and a **cold** `npx` install of a new release took 56-157 s
 /// on the owner's measurement (157 s on the operator's laptop). The usual stdio connect is ~120 s,
 /// which is not enough, so the budget here is well clear of the worst case or a slow first run
@@ -244,11 +329,29 @@ fn ensure_node_floor() -> Result<(), String> {
     ensure_node_floor_with("node")
 }
 
+/// [`ensure_node_floor`] under scoped overrides, so the probe resolves `node` on the SAME `PATH`
+/// the launch will use (#842) — never on one path to approve and another to spawn.
+fn ensure_node_floor_env(env: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    if env.is_empty() {
+        return ensure_node_floor();
+    }
+    ensure_node_floor_with_env("node", env)
+}
+
 /// [`ensure_node_floor`] over a named binary, so the absent-Node arm is testable with a command
 /// that cannot exist instead of trusting the runner's toolchain.
 fn ensure_node_floor_with(node: &str) -> Result<(), String> {
+    ensure_node_floor_with_env(node, &Default::default())
+}
+
+/// [`ensure_node_floor_with`] with the child environment applied to the version probe.
+fn ensure_node_floor_with_env(
+    node: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
     let output = std::process::Command::new(node)
         .arg("--version")
+        .envs(env)
         .output()
         .map_err(|err| {
             format!(
@@ -339,6 +442,7 @@ pub(crate) fn squire() -> Builtin {
             transport: TransportConfig::Stdio {
                 command: "npx".to_string(),
                 args: vec!["-y".to_string(), launch_spec()],
+                env: Default::default(),
             },
         },
         defs,
@@ -356,6 +460,12 @@ pub(crate) struct Lazy {
     /// The connected server's own roster, bridged to model-facing definitions. Empty until the
     /// server connects, and never populated for a start that failed (the manifest then stands).
     connected_defs: std::sync::OnceLock<Vec<ToolDefinition>>,
+    /// `PATH`/`HOME` overrides for this start, or the process environment when empty (#842).
+    ///
+    /// The cache SCAN reads `HOME` and the spawned child reads both, so one map serves the two:
+    /// a caller that pins a fake home here cannot end up scanning one home and launching from
+    /// another.
+    env: std::collections::BTreeMap<String, String>,
 }
 
 impl Lazy {
@@ -366,7 +476,19 @@ impl Lazy {
             builtin,
             session: tokio::sync::OnceCell::new(),
             connected_defs: std::sync::OnceLock::new(),
+            env: Default::default(),
         }
+    }
+
+    /// Scoped `PATH`/`HOME` for this start, instead of the process environment (#842).
+    ///
+    /// The overrides reach the cache scan and the child alike, and — unlike `std::env::set_var` —
+    /// they disturb no other test sharing the binary.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
     }
 
     /// The server's advertised definitions (manifest descriptors, no connection).
@@ -423,10 +545,14 @@ impl Lazy {
     /// command line it was configured with.
     async fn connect_with(&self, spec: String, name: &str) -> Result<ServerSession, String> {
         let mut config = self.builtin.config.clone();
-        if launches_through_npx(&config) {
-            if let TransportConfig::Stdio { args, .. } = &mut config.transport {
+        // Read BEFORE the mutable borrow below: `launches_through_npx` inspects the very
+        // transport that the `if let` is already borrowing through.
+        let rewrite_args = launches_through_npx(&config);
+        if let TransportConfig::Stdio { args, env, .. } = &mut config.transport {
+            if rewrite_args {
                 *args = vec!["-y".to_string(), spec.clone()];
             }
+            env.extend(self.env.clone());
         }
         let connect = crate::turn::spawn_and_connect(&config);
         let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
@@ -444,6 +570,36 @@ impl Lazy {
                 };
                 format!(
                     "built-in MCP server `{name}` did not finish starting within {}s ({hint})",
+                    FIRST_CALL_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|err| format!("built-in MCP server `{name}` could not start: {err}"))?;
+        Ok(session)
+    }
+
+    /// Start the server from an already-unpacked copy instead of handing npm a spec (#842).
+    ///
+    /// `node <entry>` is the same program `npx -y <spec>` ends up running — `npx` only resolves and
+    /// installs the package first — so the child, the transport and the handshake are unchanged and
+    /// only the install is skipped.
+    async fn connect_entry(
+        &self,
+        entry: &std::path::Path,
+        name: &str,
+    ) -> Result<ServerSession, String> {
+        let mut config = self.builtin.config.clone();
+        if let TransportConfig::Stdio { command, args, env } = &mut config.transport {
+            *command = "node".to_string();
+            *args = vec![entry.to_string_lossy().into_owned()];
+            env.extend(self.env.clone());
+        }
+        let connect = crate::turn::spawn_and_connect(&config);
+        let session: ServerSession = tokio::time::timeout(FIRST_CALL_TIMEOUT, connect)
+            .await
+            .map_err(|_| {
+                format!(
+                    "built-in MCP server `{name}` did not finish starting within {}s (a cached \
+                     Squire did not complete the MCP handshake)",
                     FIRST_CALL_TIMEOUT.as_secs()
                 )
             })?
@@ -481,23 +637,20 @@ impl Lazy {
                 // that has nothing to do with this server.
                 let floats = launches_through_npx(&self.builtin.config);
                 if floats {
-                    ensure_node_floor().map_err(|err| {
+                    ensure_node_floor_env(&self.env).map_err(|err| {
                         format!("built-in MCP server `{name}` could not start: {err}")
                     })?;
                 }
                 let (spec, version) = self.spec_and_version();
                 let pinned = resolved_pin().is_some();
-                if floats {
-                    // Every install of a new release looks like a hang for its first minute, so
-                    // the notice is owed only to the launch that can actually install.
-                    //
-                    // #746: this is the exact call that painted over the composer row. It is the
-                    // first Squire call of a session, so it lands with the TUI already drawing —
-                    // `emit_notice` hands the line to the renderer as a transcript note whenever
-                    // one is installed, and keeps the stderr write for headless runs.
-                    emit_notice(&install_notice(&spec));
-                }
-                let mut session = self.connect_with(spec.clone(), &name).await;
+                // #842: the operator's own cache already holds a Squire, so first use after an
+                // upgrade launches that instead of waiting minutes for npm. Only for the floating
+                // tag — an explicit pin names the release the operator wants, cache or not.
+                let cached = if floats && !pinned {
+                    cached_copy_with_env(&self.env)
+                } else {
+                    None
+                };
                 // #315: which release actually came up. A pin names itself; a floating tag does
                 // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
                 // to come from npm. Remembering the FAILED `latest` here would poison the fallback
@@ -511,6 +664,33 @@ impl Lazy {
                     Some(version)
                 } else {
                     None
+                };
+                let mut session = match &cached {
+                    Some((cached_version, entry)) => {
+                        emit_notice(&format!(
+                            "using Squire {cached_version} from the local cache; npm is not \
+                             contacted"
+                        ));
+                        let launched = self.connect_entry(entry, &name).await;
+                        if launched.is_ok() {
+                            resolved = Some(cached_version.clone());
+                        }
+                        launched
+                    }
+                    None => {
+                        // Every install of a new release looks like a hang for its first minute, so
+                        // the notice is owed only to the launch that can actually install — which
+                        // is exactly the launch the cache missed.
+                        //
+                        // #746: this is the exact call that painted over the composer row. It is the
+                        // first Squire call of a session, so it lands with the TUI already drawing —
+                        // `emit_notice` hands the line to the renderer as a transcript note whenever
+                        // one is installed, and keeps the stderr write for headless runs.
+                        if floats {
+                            emit_notice(&install_notice(&spec));
+                        }
+                        self.connect_with(spec.clone(), &name).await
+                    }
                 };
                 if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
@@ -612,7 +792,7 @@ mod tests {
         std::env::remove_var(VERSION_ENV);
         assert_eq!(launch_spec(), "@sniffski/squire@latest");
         match &squire().config.transport {
-            TransportConfig::Stdio { command, args } => {
+            TransportConfig::Stdio { command, args, .. } => {
                 assert_eq!(command, "npx");
                 assert_eq!(
                     args,
@@ -821,6 +1001,7 @@ mod tests {
             transport: TransportConfig::Stdio {
                 command: "python3".to_string(),
                 args: Vec::new(),
+                env: Default::default(),
             },
         };
         assert!(!launches_through_npx(&stub));
@@ -877,6 +1058,7 @@ mod tests {
                 transport: TransportConfig::Stdio {
                     command: "python3".to_string(),
                     args: vec![probe.display().to_string()],
+                    env: Default::default(),
                 },
             },
             defs: Vec::new(),
@@ -908,6 +1090,184 @@ mod tests {
         std::fs::remove_file(&log).ok();
     }
 
+    /// #842: a first call with a Squire already in the operator's cache never reaches npm.
+    ///
+    /// The proof is by starvation rather than by inspection: `PATH` holds ONLY `node`, so no `npm`
+    /// and no `npx` is reachable at all. A pass therefore cannot have installed anything. The fake
+    /// cache entry is an ordinary JS stdio server that answers the handshake, so the same test also
+    /// pins the arm that `node <entry>` — not `npx -y <spec>` — is what launches it.
+    #[tokio::test]
+    async fn a_cached_copy_launches_without_touching_npm() {
+        let scratch = std::env::temp_dir().join(format!(
+            "jack-842-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Two cached releases, the newer one written second: the scan must still pick it, which is
+        // what pins the ordering rather than merely "some copy was found".
+        for (dir, version) in [("zzz", "1.34.13"), ("aaa", "1.34.18")] {
+            let root = scratch.join(format!(".npm/_npx/{dir}/node_modules/@sniffski/squire"));
+            std::fs::create_dir_all(root.join("dist")).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                format!(r#"{{"name":"@sniffski/squire","version":"{version}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(root.join("dist/index.js"), FAKE_SQUIRE_JS).unwrap();
+        }
+        // A third, below the solver floor: a working-looking copy that must not be chosen, or a
+        // Google widget answers empty and the engine fallback is spent silently.
+        let low = scratch.join(".npm/_npx/low/node_modules/@sniffski/squire");
+        std::fs::create_dir_all(low.join("dist")).unwrap();
+        std::fs::write(
+            low.join("package.json"),
+            r#"{"name":"@sniffski/squire","version":"1.34.12"}"#,
+        )
+        .unwrap();
+        std::fs::write(low.join("dist/index.js"), FAKE_SQUIRE_JS).unwrap();
+
+        let entry = cached_copy_in(&scratch).expect("the cache holds two launchable copies");
+        assert_eq!(entry.0, "1.34.18", "the newest above-floor release wins");
+        assert!(
+            entry
+                .1
+                .ends_with("aaa/node_modules/@sniffski/squire/dist/index.js"),
+            "{:?}",
+            entry.1
+        );
+
+        // The live half needs a real `node`, and one that clears the same floor the launch does:
+        // `ensure_node_floor` runs before the cache is consulted, so an old Node would refuse
+        // before ever reaching the cached arm. Placed AFTER the scan assertions above so those
+        // still prove the selection on a runner whose Node is too old.
+        let node = [
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file());
+        let Some(node) = node else {
+            eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
+            return;
+        };
+        let Ok(report) = std::process::Command::new(node).arg("--version").output() else {
+            eprintln!("SKIP (#842): `{node} --version` did not run");
+            return;
+        };
+        let raw = String::from_utf8_lossy(&report.stdout);
+        let mut parts = raw.trim().trim_start_matches('v').split('.');
+        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if (major, minor) < NODE_FLOOR {
+            eprintln!(
+                "SKIP (#842): node {major}.{minor} is below the {NODE_FLOOR:?} floor, so only the \
+                 scan assertions above ran"
+            );
+            return;
+        }
+
+        // `PATH` = a directory holding only `node`. `HOME` = the scratch home, so the scan reads
+        // the fake cache rather than whatever the runner really has.
+        //
+        // Both travel on the `Lazy` rather than through `std::env::set_var` (#842): every test in
+        // this binary shares one process, so a process-wide `PATH` starved the siblings of `git`
+        // and every other binary for as long as this test ran. Here the overrides reach exactly
+        // two processes — the version probe and the launched child.
+        let path_dir = scratch.join("bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::os::unix::fs::symlink(node, path_dir.join("node")).unwrap();
+        let env: std::collections::BTreeMap<String, String> = [
+            ("PATH".to_string(), path_dir.to_string_lossy().into_owned()),
+            ("HOME".to_string(), scratch.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            cached_copy_with_env(&env).is_some(),
+            "the fake cache is what the scan reads under this HOME"
+        );
+
+        // Bound, not inline: `tool` borrows the `Lazy`, and an inline `Lazy::new(..)` would be
+        // dropped while that borrow is still live.
+        let lazy = Lazy::new(squire()).with_env(env);
+        let out = lazy.tool("mcp__squire__probe_echo").await;
+
+        let tool = out.expect("a cached Squire starts with no npm on PATH at all");
+        // The bare suffix, not equality: since #116 EVERY MCP tool is registered under
+        // `mcp__<server>__<name>`, so the advertised name is `mcp__squire__probe_echo`. Comparing
+        // the suffix keeps the assertion about what this test is for — the cached copy launched and
+        // answered — rather than about the prefix, which #116's own tests already pin.
+        assert!(
+            tool
+                .name()
+                .strip_suffix("probe_echo")
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("__")),
+            "the cached copy must advertise probe_echo (bare or `mcp__squire__`-prefixed), got {:?}",
+            tool.name()
+        );
+        // Resolving the name is not enough: the cached copy is only proven to WORK when its served
+        // endpoint is actually fetched. This is the task's own check, not a sub-goal — the test
+        // names `probe_echo` and must call it, or a copy that handshakes and lists tools but whose
+        // `tools/call` is broken passes. A real round trip over the stdio transport is also what
+        // pins the #116 prefix being *stripped* on the wire: the fake server knows only
+        // `probe_echo`, so a forwarded `mcp__squire__probe_echo` would error here.
+        let ctx = jack_tools::ToolContext {
+            workspace_root: scratch.clone(),
+            cwd: scratch.clone(),
+            call_id: "cached-copy-probe".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let called = tool
+            .call(serde_json::json!({ "text": "cache-ok" }), &ctx)
+            .await;
+        assert!(
+            called.is_ok(),
+            "the cached copy answered `tools/list` but not `tools/call`: {called:?}"
+        );
+        // The fake's `tools/call` replies with the single text block "ok"; a non-empty body proves
+        // the result actually came back over the wire rather than an empty Ok.
+        let jack_tools::Outcome::Ok { content, .. } = &called else {
+            unreachable!("is_ok was just asserted");
+        };
+        assert_eq!(
+            content, "ok",
+            "the served endpoint's own reply is carried through"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// A JS stdio MCP server standing in for a cached Squire: it answers the handshake and
+    /// advertises the same `probe_echo` the checked-in Python probe does.
+    const FAKE_SQUIRE_JS: &str = r#"
+const tools = [{ name: "probe_echo", description: "Echo the text back.",
+  inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }];
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  const send = (result) => process.stdout.write(JSON.stringify(
+    { jsonrpc: "2.0", id: msg.id, result }) + "\n");
+  if (msg.method === "initialize") {
+    send({ protocolVersion: "2024-11-05", capabilities: { tools: {} },
+           serverInfo: { name: "squire", version: "1.34.18" } });
+  } else if (msg.method === "tools/list") {
+    send({ tools });
+  } else if (msg.method === "tools/call") {
+    send({ content: [{ type: "text", text: "ok" }] });
+  } else if (msg.id !== undefined) {
+    send({});
+  }
+});
+"#;
+
     /// The failing arm: a launch command that cannot run reports the cause on the call and does
     /// not poison the session's other tools.
     #[tokio::test]
@@ -919,6 +1279,7 @@ mod tests {
                 transport: TransportConfig::Stdio {
                     command: "/nonexistent-jack-315-binary".to_string(),
                     args: Vec::new(),
+                    env: Default::default(),
                 },
             },
             defs: Vec::new(),
