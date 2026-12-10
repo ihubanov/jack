@@ -3637,13 +3637,15 @@ feature-compile:
       printf 'FEATURE_COMPILE_RESULT=compiled %s leg(s)\n' "$(wc -l < plan.sh)" > feature-compile-result.txt
     # Only once everything compiled: run the cheap in-process suite for the same legs. `--lib`
     # keeps it off the pty and the network; `--no-fail-fast` so one red does not hide the rest.
+    # It is a CARGO flag, so it has to precede the `--`: handed to libtest instead, the whole leg
+    # dies at startup with `error: Unrecognized option: 'no-fail-fast'` before running a test.
     - |
       set -o pipefail
       if [ ! -s plan.sh ]; then exit 0; fi
       while IFS= read -r cmd; do
         run=$(printf '%s\n' "$cmd" | sed 's/^cargo build/cargo test --lib/; s/ --all-targets//')
         echo "== $run"
-        $run -- --no-fail-fast
+        $run --no-fail-fast
       done < plan.sh
       echo "FEATURE_COMPILE=green"
   artifacts:

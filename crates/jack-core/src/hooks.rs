@@ -1242,6 +1242,114 @@ mod tests {
         );
     }
 
+    /// #905 regression: a `PreToolUse` deny on a command whose **pipeline feeds stdin into `ssh`**
+    /// wedged the whole session. The turn never returned, one thread spun at 100% CPU, the debug
+    /// log stopped, and only SIGKILL ended it (notes 45838/45839/45849 on #905). A plainly denied
+    /// command is fine, so the trigger is the command TEXT and not the denial itself.
+    ///
+    /// The turn runs on its own OS thread and is awaited over a channel on purpose: the wedge is a
+    /// SYNCHRONOUS loop on the turn's thread, so `tokio::time::timeout` inside the same runtime
+    /// could never fire — the thread that would have to wake it is the one spinning. Only a
+    /// `recv_timeout` from a thread that is still free is a live watchdog.
+    #[test]
+    fn a_hook_denied_ssh_pipeline_turn_returns() {
+        // Verbatim from the notes: the observed hang shape, plus a deny reason naming the local
+        // `/work` path the over-broad guard tripped on.
+        const HANGING_COMMAND: &str = "cd /work/project && \
+             git archive HEAD 2>/dev/null | ssh -o ConnectTimeout=10 example-host \
+             'cat > /work/x.tar'";
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let outcome = runtime.block_on(async {
+                let cwd = temp_dir("deny-ssh-pipeline");
+                let tool_marker = cwd.join("tool-ran");
+                let command = "cat >/dev/null; printf '{\"hookSpecificOutput\":{\
+                     \"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\
+                     \"permissionDecisionReason\":\"guard: do not pipe stdout into a build host \
+                     that mounts /work\"}}'";
+                let config = hooks_config(command, &[PRE_TOOL_USE, POST_TOOL_USE]);
+                let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
+                let scripts = StubProvider::new(Quirks::VANILLA)
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: TOOL_CALL_ID.into(),
+                            name: Some("Bash".into()),
+                            arguments_json: json!({ "command": HANGING_COMMAND }).to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::TextDelta {
+                            text: "done".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]);
+                let agent = Agent::new(
+                    Box::new(scripts),
+                    AgentConfig {
+                        model: "stub-model".into(),
+                        ..Default::default()
+                    },
+                )
+                .with_tools(
+                    vec![bash_tool()],
+                    Box::new(MarkerRunner {
+                        marker: tool_marker.clone(),
+                    }),
+                )
+                // ARMED on purpose. The install default leaves the poll nudge OFF, and off is
+                // exactly what makes this test pass on a broken tree: `observe` returns before
+                // `refused_rule` ever runs. Armed, the hook denial takes the same path the
+                // operator's session took.
+                .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                    nudge: true,
+                    convert: false,
+                });
+                let result = agent
+                    .run_with(user_message(), Some(&observer))
+                    .await
+                    .expect("stub turn runs");
+                (tool_marker, result)
+            });
+            let _ = tx.send(outcome);
+        });
+        let (tool_marker, result) = match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!(
+                "the denied turn never returned ({err}) — #905: a hook-blocked call whose command \
+                 pipes stdin into ssh wedges the turn thread"
+            ),
+        };
+        assert!(
+            !tool_marker.exists(),
+            "a denied call must never reach the tool runner"
+        );
+        let denial = result
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { content, is_error: true, .. }
+                        if content.as_str().is_some_and(|text| text.contains("/work"))
+                )
+            });
+        assert!(
+            denial,
+            "the model-visible tool_result must carry the hook's reason: {:?}",
+            result.messages
+        );
+    }
+
     /// #878 acceptance, PostToolUse arm: a hook printing the NESTED `additionalContext` form (§8.2)
     /// reaches the model **as its own hook-context message**, in a real turn, with the `tool_result`
     /// left byte-identical.
