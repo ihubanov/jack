@@ -3466,6 +3466,9 @@ impl HttpSageTransport {
         schedule: &[Duration],
     ) -> Result<Value, SageError> {
         let body = self.submit_body(request)?;
+        // #909: the domain this body carries, kept here as well so a refusal can NAME it. Same
+        // function `submit_body` uses, so the two cannot disagree about what was asked for.
+        let domain = self.write_domain(request);
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -3481,6 +3484,13 @@ impl HttpSageTransport {
             // the list is the node's own, so it is quoted, never reconstructed.
             if let Some(line) = Self::submit_ignored_fields_line(tool, &parsed) {
                 jack_provider::debug::log(&line);
+            }
+            // #909: the companion does not own the domain this write targeted. Checked before the
+            // generic classifier because ownership is a governance fact — neither a retry nor a
+            // fallback path changes it, so the refusal must reach the caller as its own named
+            // error, not a bare `Rejected` the model can only read as a transient submit failure.
+            if let Some(refused) = domain_claim_error(tool, status, &parsed, &domain) {
+                return Err(refused);
             }
             match classify_submit(status, &parsed) {
                 // 2xx, not indeterminate (or an empty/200 body): the write committed.
@@ -4593,6 +4603,29 @@ fn classify_board_refusal(status: u16, body: &str) -> SageError {
     }
 }
 
+/// Does a submit answer say the companion does **not own** the domain it targeted (#909)?
+///
+/// Keyed on the structured `reason_code`, never on the prose: the same words appear in the
+/// `remedy` of every write refusal, and only the code says which refusal this is. Observed
+/// verbatim: `403 {"reason_code":"domain_claim_restricted", …}`.
+fn domain_claim_refused(status: u16, body: &Value) -> bool {
+    status == 403
+        && body.get("reason_code").and_then(Value::as_str) == Some("domain_claim_restricted")
+}
+
+/// The #909 ownership refusal as its own error, `None` when this answer is something else.
+///
+/// Separate from [`classify_submit`] because only this layer knows the domain the body carried:
+/// the warning the CLI raises off it must name the domain that was actually refused, not a guess
+/// at the configured one. `domain` is the exact value `submit_body` put on the wire.
+fn domain_claim_error(tool: &str, status: u16, body: &Value, domain: &str) -> Option<SageError> {
+    domain_claim_refused(status, body).then(|| SageError::DomainClaimRestricted {
+        tool: tool.into(),
+        domain: domain.to_string(),
+        detail: format!("HTTP {status}: {body}"),
+    })
+}
+
 /// Does a register answer say the principal is awaiting approval? The pinned node answers
 /// **201** with `{"status":"pending_review","approval_required":true}`. A body that is not JSON,
 /// or names neither field, is not a pending verdict (so the 202 success shape is unaffected).
@@ -4948,6 +4981,96 @@ mod egress_tests {
 
         let other = classify_board_refusal(500, "boom");
         assert!(other.to_string().contains("HTTP 500: boom"), "got {other}");
+    }
+
+    /// #909: a `403 reason_code=domain_claim_restricted` is the ownership refusal, and it must
+    /// arrive as its own error NAMING the refused domain — the write failed, the session will keep
+    /// failing, and the operator needs to know which domain to fix.
+    #[test]
+    fn a_domain_claim_refusal_is_named_with_its_domain() {
+        // The exact body captured live against the pinned node.
+        let body: Value = serde_json::from_str(
+            r#"{"detail":"This memory write is blocked by effective access policy.","reason_code":"domain_claim_restricted","remedy":"Submit to a domain this agent already owns, or ask a local administrator to assign or reassign a non-shared domain; this profile cannot claim an unowned domain.","retryable":false,"status":403,"title":"Memory write access denied","type":"https://sage.dev/errors/domain-write-denied"}"#,
+        )
+        .expect("the captured refusal is JSON");
+        assert!(domain_claim_refused(403, &body));
+
+        let err = domain_claim_error("sage_remember", 403, &body, "stranger.agents.facts")
+            .expect("a restricted claim must be its own error");
+        assert_eq!(
+            err.domain_claim_restricted(),
+            Some("stranger.agents.facts"),
+            "the refused domain is carried structurally"
+        );
+        let text = err.to_string();
+        for needle in [
+            "stranger.agents.facts",
+            "JACK_SAGE_DOMAIN",
+            "administrator",
+            "Permanent for this session until restart",
+        ] {
+            assert!(text.contains(needle), "must name `{needle}`: {text}");
+        }
+        assert!(
+            matches!(err, SageError::DomainClaimRestricted { .. }),
+            "it must be its own variant, not a bare Rejected: {err:?}"
+        );
+    }
+
+    /// #909 control: a 403 for some OTHER reason stays an ordinary answer, so the generic
+    /// `Fail`/`GrantMissing` wording cannot regress. The discriminator is the structured
+    /// `reason_code` — the prose shared by every write refusal decides nothing — and a
+    /// `domain_claim_restricted` body on a non-403 is not the claim either.
+    #[test]
+    fn an_ordinary_403_is_not_a_domain_claim_refusal() {
+        for body in [
+            json!({"reason_code": "missing_write_grant", "status": 403}),
+            json!({"detail": "This memory write is blocked by effective access policy.", "status": 403}),
+            json!({"reason_code": "principal_pending_review", "status": 403}),
+        ] {
+            assert!(!domain_claim_refused(403, &body), "{body}");
+            assert_eq!(domain_claim_error("sage_remember", 403, &body, "d"), None);
+            // The submit classifier still owns these, unchanged.
+            assert_eq!(classify_submit(403, &body), SubmitClass::Fail);
+        }
+        let claim = json!({"reason_code": "domain_claim_restricted"});
+        assert_eq!(domain_claim_error("sage_remember", 500, &claim, "d"), None);
+    }
+
+    /// #909: the refusal reaches the CALLER as its own error from the real submit path, carrying
+    /// the domain the body actually asked for — not a guess at the config's. This is the wiring
+    /// check: without it the classifier above could be correct and never reached.
+    ///
+    /// A claim refusal is a governance fact, so it must not be retried either: one scripted answer
+    /// is all the server is given, and a second attempt would block.
+    #[test]
+    fn a_refused_submit_returns_the_domain_it_asked_for() {
+        let refused = http_response(
+            "403 Forbidden",
+            r#"{"detail":"This memory write is blocked by effective access policy.","reason_code":"domain_claim_restricted","status":403}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![refused]);
+        let t = transport(&endpoint);
+        let mut request = RememberRequest::new("a fact");
+        request.domain = Some("stranger.agents.facts".into());
+
+        let err = t
+            .submit_with_schedule(&request, &[Duration::ZERO])
+            .expect_err("a refused write must not report success");
+        assert_eq!(
+            err.domain_claim_restricted(),
+            Some("stranger.agents.facts"),
+            "the error must name the refused domain, got: {err}"
+        );
+        assert!(
+            !err.is_transport(),
+            "a refusal is an answer, not a dead node: {err}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a claim refusal is not retried"
+        );
     }
 
     /// #364: the lane decision is the NODE's own stamp on the embed it just produced. A body

@@ -1883,7 +1883,12 @@ impl SageSurface {
                 );
                 Outcome::ok_with_data(note, data)
             }
-            Err(err) => Outcome::error(format!("remember_fact failed: {err}")),
+            Err(err) => {
+                // #909: a domain-claim refusal is permanent, so it also earns the one session
+                // warning; the error below is unchanged and still tells the model the write failed.
+                announce_domain_refusal(&err);
+                Outcome::error(format!("remember_fact failed: {err}"))
+            }
         }
     }
 
@@ -2171,6 +2176,10 @@ impl SageSurface {
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
         let committed = self.sage.client().commit_remember(request);
+        if let Err(err) = &committed {
+            // #909: one session warning on the first ownership refusal; the error is unchanged.
+            announce_domain_refusal(err);
+        }
         if committed.is_ok() {
             // #690: the store just changed, so nothing recalled before this commit may be
             // replayed from the turn's memo.
@@ -2221,6 +2230,10 @@ impl SageSurface {
     #[cfg(feature = "live-transport")]
     pub(crate) fn commit_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
         let committed = self.sage.client().commit_staged();
+        if let Err(err) = &committed {
+            // #909: one session warning on the first ownership refusal; the error is unchanged.
+            announce_domain_refusal(err);
+        }
         if committed.is_ok() {
             // #690: the turn's staged facts just became durable, so the memo is stale.
             self.recall_cache.clear();
@@ -2396,10 +2409,14 @@ impl SageSurface {
                     });
                 Outcome::ok_with_data(content, value)
             }
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_reflect failed: {err}")),
-            },
+            Err(err) => {
+                // #909: same one-line session warning as the write paths; the error is unchanged.
+                announce_domain_refusal(&err);
+                match Self::startup_grace_error(&err) {
+                    Some(msg) => Outcome::error(msg),
+                    None => Outcome::error(format!("sage_reflect failed: {err}")),
+                }
+            }
         }
     }
 
@@ -2417,10 +2434,14 @@ impl SageSurface {
                 format!("SAGE turn recorded for topic: {}", request.topic),
                 value,
             ),
-            Err(err) => match Self::startup_grace_error(&err) {
-                Some(msg) => Outcome::error(msg),
-                None => Outcome::error(format!("sage_turn failed: {err}")),
-            },
+            Err(err) => {
+                // #909: same one-line session warning as the write paths; the error is unchanged.
+                announce_domain_refusal(&err);
+                match Self::startup_grace_error(&err) {
+                    Some(msg) => Outcome::error(msg),
+                    None => Outcome::error(format!("sage_turn failed: {err}")),
+                }
+            }
         }
     }
 }
@@ -3045,6 +3066,61 @@ fn commit_failure_reason(err: &str) -> String {
     } else {
         err.to_string()
     }
+}
+
+/// #909: the ONE session line for a domain-claim refusal, or `None` when this is not one.
+///
+/// The node's refusal is permanent for the session — the companion does not OWN the base domain
+/// the write targeted — so the operator must learn it once, with the domain and the two ways out.
+/// The error itself is returned unchanged beside this line (see [`announce_domain_refusal`]), so
+/// the model still sees that the write failed.
+///
+/// Ungated: the model-facing `remember` tool exists in a default build too, so the call sites do.
+fn domain_refusal_line(err: &SageError) -> Option<String> {
+    let domain = err.domain_claim_restricted()?;
+    Some(format!(
+        "warning: the SAGE node refuses memory writes: this companion does not own the domain \
+         `{domain}`, every write to it will be refused and nothing is being stored. Fix: set \
+         {env} to a domain this companion owns, or have a local administrator assign/reassign \
+         the domain to the companion. Permanent for this session — it keeps failing until you \
+         restart.",
+        env = DOMAIN_ENV
+    ))
+}
+
+/// The env var the warning names as the first remedy.
+const DOMAIN_ENV: &str = "JACK_SAGE_DOMAIN";
+
+/// The once-per-process latch for [`domain_refusal_line`].
+///
+/// One write refusal is a *state*, and a refused write happens on most turns: a line per write
+/// would bury the transcript the line exists to warn (the same reasoning as `vitals::warn_once`).
+static DOMAIN_REFUSAL_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// #909: raise the refusal warning **through a given emitter**, at most once per process.
+///
+/// The emitter is a parameter so a test can drive the once-guard through a counter without
+/// capturing real stderr; the production caller passes [`crate::notice_sink::emit`].
+fn warn_domain_refusal_once_with(err: &SageError, emit: impl Fn(&str)) {
+    let Some(line) = domain_refusal_line(err) else {
+        return;
+    };
+    DOMAIN_REFUSAL_WARNED.call_once(|| emit(&line));
+}
+
+/// #909: raise the refusal warning on the session channel (TUI transcript, else stderr).
+///
+/// Never on stderr while a screen may be drawn: a refused write can land mid-session, and raw
+/// bytes there are painted under the frame ratatui does not repaint (#746). `notice_sink` is
+/// `live-transport`-gated (the TUI implies that feature and only the interactive launcher installs
+/// a sink), so the no-feature build writes stderr directly — there is no screen to protect there.
+fn announce_domain_refusal(err: &SageError) {
+    warn_domain_refusal_once_with(err, |line| {
+        #[cfg(feature = "live-transport")]
+        crate::notice_sink::emit(line);
+        #[cfg(not(feature = "live-transport"))]
+        eprintln!("{line}");
+    });
 }
 
 /// Arm §13 turn-end memory capture (#303 S2) over a **live** session surface.
@@ -5860,6 +5936,52 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #909: the session warning is ONE line, `warning: ` prefixed, naming the refused domain and
+    /// both remedies, and saying it is permanent for the session. Nothing else belongs in it: the
+    /// operator reads it once, in a transcript, and has to act on it.
+    #[test]
+    fn the_domain_refusal_line_names_the_domain_and_both_remedies() {
+        let err = SageError::DomainClaimRestricted {
+            tool: "sage_remember".into(),
+            domain: "someone-else.agents.facts".into(),
+            detail: "HTTP 403: refused".into(),
+        };
+        let line = domain_refusal_line(&err).expect("a refusal earns the line");
+        assert!(line.starts_with("warning: "), "must be one warning line: {line}");
+        assert!(!line.contains('\n'), "exactly one line: {line}");
+        for needle in [
+            "someone-else.agents.facts",
+            "JACK_SAGE_DOMAIN",
+            "administrator",
+            "until you restart",
+        ] {
+            assert!(line.contains(needle), "must name `{needle}`: {line}");
+        }
+        // An ordinary rejection is not this refusal and must add no line.
+        let other = SageError::Rejected {
+            tool: "sage_remember".into(),
+            detail: "HTTP 500: boom".into(),
+        };
+        assert_eq!(domain_refusal_line(&other), None);
+    }
+
+    /// #909: two consecutive refusals in one process emit exactly ONE warning — never one per
+    /// write, never one per turn. Driven through the emitter seam with a counter, so the guard is
+    /// what is asserted rather than whatever the process happened to print.
+    #[test]
+    fn two_domain_refusals_emit_exactly_one_warning() {
+        let count = std::cell::Cell::new(0usize);
+        let refusal = SageError::DomainClaimRestricted {
+            tool: "sage_remember".into(),
+            domain: "someone-else.agents.observations".into(),
+            detail: "HTTP 403: refused".into(),
+        };
+        for _ in 0..2 {
+            warn_domain_refusal_once_with(&refusal, |_| count.set(count.get() + 1));
+        }
+        assert_eq!(count.get(), 1, "the second refusal must stay silent");
+    }
 
     /// #697: only an explicit `off` switches the memory tier off.
     ///
