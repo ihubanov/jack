@@ -105,7 +105,10 @@ mod tests {
         // The rule is hand-wrapped prose, so a phrase straddles a line break. Assert against a
         // flattened copy: the wrapping is presentation, the wording is what carries the rule.
         let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("status question is not a work order"), "{body}");
+        assert!(
+            flat.contains("status question is not a work order"),
+            "{body}"
+        );
         assert!(flat.contains("are we there yet?"), "{body}");
         for shape in [
             "where the work has got to",
