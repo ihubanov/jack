@@ -97,9 +97,12 @@ Four things `--plugin-dir` cannot give a user, and each is a rung of this issue:
    this page supplies the version **precedence** interop needs (§4.7).
 3. **Enabling.** `--dump-hooks` proves the hook block is **parsed**; §2 does not show it firing. A
    plugin's hooks and MCP servers must be separately switched on (§8).
-4. **MCP.** `.mcp.json` at the plugin root is **not read at all** today — a plugin whose whole value
-   is its MCP server (`squire`) contributes no tools from `--plugin-dir`. This is the single largest
-   functional gap and the one the acceptance check turns on (§10).
+4. **MCP.** `.mcp.json` at the plugin root **is read** — a plugin's servers are bridged into a turn
+   under the qualified name `plugin_<plugin>_<server>` (#159/#160), discovered for every launch path
+   through the one shared builder and reported by `--dump-mcp` (#917), so a plugin whose whole value
+   is its MCP server contributes its tools from `--plugin-dir`. An earlier revision of this page
+   listed this as the single largest functional gap ("not read at all"); that reading is superseded,
+   and the acceptance check it turned on (§10) now passes on the shared builder.
 
 ---
 
