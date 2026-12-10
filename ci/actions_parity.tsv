@@ -20,25 +20,27 @@ bundle-session-smoke-macos	bundle-session-smoke-macos
 bundle-smoke	bundle-smoke
 bundle-smoke-arm64	-	# consumes build-arm64, so it lands with it
 bundle-smoke-macos	bundle-smoke-macos
-ci-freshness	ci-freshness
+ci-freshness	ci-freshness	dead
 clean-room-guard-selftest	clean-room-guard-selftest
 conformance	conformance
 docs-gate	docs-gate
 dynmem-resident-budget	dynmem-resident-budget
 export-test-compile	export-test-compile
 fact-promotion-gate	fact-promotion-gate
+feature-compile	feature-compile
 feature-grep-tool	feature-grep-tool
 feature-herdr	feature-herdr
 feature-linux-sandbox	feature-linux-sandbox
-feature-live-transport	feature-live-transport
+feature-live-transport	feature-live-transport	dead
 feature-mcp-remote	feature-mcp-remote
-feature-tui	feature-tui
+feature-tui	feature-tui	dead
 feature-webfetch	feature-webfetch
 first-set-gate	first-set-gate
 flag-gated-gate	flag-gated-gate
 fmt-clippy	fmt-clippy
 fresh-node-activation-gate	fresh-node-activation-gate
 gate-verdict	gate-verdict
+small-gates	-	# FOLDED (#884): a GitLab-only driver; every one of its 21 member gates is ported as its own Actions job
 gh-workflow-lint	gh-workflow-lint
 hunch-zipapp	hunch-zipapp
 install-smoke	install-smoke
@@ -46,23 +48,24 @@ ip-provenance	ip-provenance
 ip-provenance-report	ip-provenance-report
 ip-publication	ip-publication
 kanban-e2e	kanban-e2e
-licence-coherence	licence-coherence
+licence-coherence	licence-coherence	dead
 lint-gates	lint-gates
 m5-report	m5-report
-m6-peer-gate-selftest	m6-peer-gate-selftest
-m7-crown-jewels-report	m7-crown-jewels-report
-m7-crown-jewels-selftest	m7-crown-jewels-selftest
-m8-clean-container-gate-selftest	m8-clean-container-gate-selftest
+m6-peer-gate-selftest	m6-peer-gate-selftest	dead
+m7-crown-jewels-report	m7-crown-jewels-report	dead
+m7-crown-jewels-selftest	m7-crown-jewels-selftest	dead
+m8-clean-container-gate-selftest	m8-clean-container-gate-selftest	dead
 m8-evidence-drift	m8-evidence-drift
 m8-evidence-staleness	m8-evidence-staleness
-memory-receipt-gate	memory-receipt-gate
-mr-closing-guard	mr-closing-guard
+memory-receipt-gate	memory-receipt-gate	dead
+mr-closing-guard	mr-closing-guard	dead
 msrv-floor	msrv-floor
 msrv-tightness	msrv-tightness
 no-local-build-selftest	no-local-build-selftest
 openai-adapter-gate	openai-adapter-gate
-openai-observe	openai-observe
+openai-observe	openai-observe	dead
 peer-gate-two-jack	peer-gate-two-jack
+platform-cfg-paths	platform-cfg-paths	dead	# never a GitLab JOB: a `small-gates` member only; the port is per-gate
 plugin-confinement	plugin-confinement
 plugin-freshness	plugin-freshness
 plugin-payload-kinds	plugin-payload-kinds
@@ -73,6 +76,7 @@ publish-push-selftest	publish-push-selftest
 publish-route-probe	publish-route-probe
 publish-surface	publish-surface
 release-testkit-gate	release-testkit-gate
+run-mode-proof	run-mode-proof
 runner-smoke	runner-smoke
 sage-bundle	sage-bundle
 sage-node	sage-node
@@ -82,16 +86,16 @@ sage-url-ownership	sage-url-ownership
 skills-advertised-gate	skills-advertised-gate
 squire-stub-gate	squire-stub-gate
 surface-coverage-gate	surface-coverage-gate
-system-prompt	system-prompt
-task-board-gate	task-board-gate
+system-prompt	system-prompt	dead
+task-board-gate	task-board-gate	dead
 test	test
 test-macos-census	test-macos-census
 tool-descriptions-gate	tool-descriptions-gate
-tui-parity	tui-parity
+tui-parity	tui-parity	dead
 twin-pipeline-live	-	# reads the live GitLab pipelines API for twin evidence
 vendor-voice-gate	vendor-voice-gate
 version-gate	version-gate
 windows-msvc-check	-	# LEFT OUT of internal.yml on purpose: the GitHub port keeps Windows out. .github/workflows/windows.yml is a separate hosted-runner workflow, out of scope.
 workspace-trust-gate	workspace-trust-gate
-worktree-gc-gate	worktree-gc-gate
+worktree-gc-gate	worktree-gc-gate	dead
 worktree-gc-live	worktree-gc-live

@@ -193,16 +193,23 @@ def collect_actions_jobs(path: str) -> set[str]:
     return {str(k) for k in jobs}
 
 
-def read_parity(path: str) -> dict[str, tuple[str, str]]:
-    """gitlab_job -> (actions_job, trailing_reason).
+def read_parity(path: str) -> dict[str, tuple[str, str, bool]]:
+    """gitlab_job -> (actions_job, trailing_reason, dead).
 
     Blank lines and `#` lines are skipped. A row is two tab-separated columns; an inline
     `#` comment after the target is the stated reason for a `-`.
+
+    A THIRD column may be the literal `dead`: it means the GitLab job itself has been REMOVED
+    (folded into another job, or into a combined-gates driver), while the Actions twin it names
+    still exists. Such a row is a live twin for the orphan rule but must not be reported as a
+    stale row, because the GitLab job really is gone on purpose. Without this the only way to
+    clear a folded job out of `.gitlab-ci.yml` would be to delete its row, which would orphan
+    the working Actions job instead.
     """
     if not os.path.exists(path):
         raise ParityError(f"parity mapping not found: {path}")
 
-    rows: dict[str, tuple[str, str]] = {}
+    rows: dict[str, tuple[str, str, bool]] = {}
     with open(path, "r", encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, 1):
             line = raw.rstrip("\n")
@@ -219,11 +226,14 @@ def read_parity(path: str) -> dict[str, tuple[str, str]]:
             if len(cols) < 2:
                 raise ParityError(f"{path}:{lineno}: expected `gitlab_job<TAB>actions_job`, got {line!r}")
             gitlab_job, actions_job = cols[0].strip(), cols[1].strip()
+            dead = len(cols) > 2 and cols[2].strip() == "dead"
+            if len(cols) > 2 and not dead:
+                raise ParityError(f"{path}:{lineno}: third column must be `dead`, got {cols[2]!r}")
             if not gitlab_job or not actions_job:
                 raise ParityError(f"{path}:{lineno}: empty column in {line!r}")
             if gitlab_job in rows:
                 raise ParityError(f"{path}:{lineno}: duplicate row for {gitlab_job}")
-            rows[gitlab_job] = (actions_job, reason.strip())
+            rows[gitlab_job] = (actions_job, reason.strip(), dead)
     return rows
 
 
@@ -235,7 +245,7 @@ def read_parity(path: str) -> dict[str, tuple[str, str]]:
 def verdict(
     gitlab_jobs: Iterable[str],
     actions_jobs: Iterable[str],
-    rows: dict[str, tuple[str, str]],
+    rows: dict[str, tuple[str, str, bool]],
     deferred: Iterable[str] = (),
 ) -> list[str]:
     """Every reason the port is incomplete. An empty list means complete.
@@ -244,11 +254,18 @@ def verdict(
     that is the land-in-order case (this checker first, the workflow later) and the twin
     verdict is the honest one -- the job really is not there. `deferred` names those rows so
     the message says why and they are not counted as phantoms.
+
+    A `dead` row is a GitLab job deliberately removed while its Actions twin still exists
+    (see `read_parity`): it stays a live twin for the orphan rule and is exempt from the
+    stale-row rule.
     """
     gitlab_jobs = set(gitlab_jobs)
     actions_jobs = set(actions_jobs)
     deferred = set(deferred)
     problems: list[str] = []
+
+    def is_dead(job: str) -> bool:
+        return rows[job][2]
 
     for job in sorted(gitlab_jobs - set(rows)):
         problems.append(f"GitLab job has no Actions twin: {job}")
@@ -258,11 +275,13 @@ def verdict(
         )
 
     for job in sorted(set(rows) - gitlab_jobs):
+        if is_dead(job):
+            continue
         problems.append(f"mapping row names a GitLab job that does not exist: {job}")
 
     mapped_actions: set[str] = set()
     for job in sorted(rows):
-        target, reason = rows[job]
+        target, reason, dead = rows[job]
         if target == "-":
             if not reason:
                 problems.append(f"`-` row carries no reason: {job}")
@@ -279,18 +298,23 @@ def verdict(
     return problems
 
 
-def report(gitlab_jobs: set[str], actions_jobs: set[str], rows: dict[str, tuple[str, str]]) -> int:
-    deferred = sorted(t for t, _ in rows.values() if t != "-" and t not in actions_jobs)
+def report(
+    gitlab_jobs: set[str], actions_jobs: set[str], rows: dict[str, tuple[str, str, bool]]
+) -> int:
+    deferred = sorted(t for t, _, _ in rows.values() if t != "-" and t not in actions_jobs)
     problems = verdict(gitlab_jobs, actions_jobs, rows, deferred)
     if deferred:
         print(f"NOTE: {len(deferred)} mapped twin(s) not in this workflow (still to land): "
               + ", ".join(deferred))
-    pairs = sum(1 for t, _ in rows.values() if t != "-")
+    pairs = sum(1 for t, _, _ in rows.values() if t != "-")
+    dead = sum(1 for _, _, d in rows.values() if d)
 
     print(f"gitlab jobs:  {len(gitlab_jobs)}")
     print(f"actions jobs: {len(actions_jobs)}")
     print(f"mapped pairs: {pairs}")
     print(f"not ported:   {len(rows) - pairs}")
+    if dead:
+        print(f"folded away:  {dead} GitLab job(s) removed, twin kept")
 
     if not problems:
         print("PARITY OK: every GitLab job has an Actions twin and no Actions job is an orphan")
@@ -327,7 +351,7 @@ _BASE_ACTIONS = {
         "build-three": {"runs-on": ["self-hosted"]},
     },
 }
-_BASE_ROWS = {j: (j, "") for j in ("lint-one", "test-two", "build-three")}
+_BASE_ROWS = {j: (j, "", False) for j in ("lint-one", "test-two", "build-three")}
 
 
 def _probe_gitlab() -> set[str]:
@@ -372,7 +396,7 @@ def self_test() -> int:
 
     ghost_rows = dict(_BASE_ROWS)
     ghost_gitlab = {*_probe_gitlab(), "fourth-job"}
-    ghost_rows["fourth-job"] = ("ghost-target", "")
+    ghost_rows["fourth-job"] = ("ghost-target", "", False)
     expect(
         "phantom target reds",
         verdict(ghost_gitlab, _probe_actions(), ghost_rows),
@@ -381,7 +405,7 @@ def self_test() -> int:
     )
 
     stale_rows = dict(_BASE_ROWS)
-    stale_rows["deleted-job"] = ("deleted-job", "")
+    stale_rows["deleted-job"] = ("deleted-job", "", False)
     expect(
         "stale row reds",
         verdict(_probe_gitlab(), _probe_actions(), stale_rows),
@@ -389,11 +413,23 @@ def self_test() -> int:
         True,
     )
 
+    # A `dead` row has the same "GitLab job is gone" shape, but the job went on purpose (folded
+    # into another), so it must stay GREEN and still keep its twin mapped -- deleting the row
+    # instead would orphan the working Actions job, which is why the third column exists at all.
+    dead_rows = dict(_BASE_ROWS)
+    dead_rows["folded-job"] = ("test-two", "", True)
+    expect(
+        "dead row is not reported stale",
+        verdict(_probe_gitlab(), _probe_actions(), dead_rows),
+        [],
+        False,
+    )
+
     # A row whose target is not in the workflow YET is a missing twin, not a phantom: that is
     # the land-in-order case (checker first, workflow later) and it must still red, worded as
     # a missing twin so the caller sees the job that is actually absent.
     deferred_rows = dict(_BASE_ROWS)
-    deferred_rows["build-three"] = ("build-three-typo", "")
+    deferred_rows["build-three"] = ("build-three-typo", "", False)
     expect(
         "deferred target reds as a missing twin",
         verdict(_probe_gitlab(), _probe_actions(), deferred_rows, ["build-three"]),
@@ -402,7 +438,7 @@ def self_test() -> int:
     )
 
     reasonless_rows = dict(_BASE_ROWS)
-    reasonless_rows["build-three"] = ("-", "")
+    reasonless_rows["build-three"] = ("-", "", False)
     expect(
         "reasonless `-` reds",
         verdict(_probe_gitlab(), _probe_actions(), reasonless_rows),
@@ -448,7 +484,7 @@ def run_check(gitlab_file: str, actions_file: str, parity_file: str) -> tuple[in
     gitlab_jobs = collect_gitlab_jobs(gitlab_doc, os.path.dirname(os.path.abspath(gitlab_file)) or ".")
     actions_jobs = collect_actions_jobs(actions_file)
     rows = read_parity(parity_file)
-    deferred = sorted(t for t, _ in rows.values() if t != "-" and t not in actions_jobs)
+    deferred = sorted(t for t, _, _ in rows.values() if t != "-" and t not in actions_jobs)
     problems = verdict(gitlab_jobs, actions_jobs, rows, deferred)
     return report(gitlab_jobs, actions_jobs, rows), problems
 
