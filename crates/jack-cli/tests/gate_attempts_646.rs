@@ -347,10 +347,8 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
 
     // (1) Both block at the same point. Neither is a success, and the pair stops in the same place
     // in the run — which it could not if the export had reached the gate. "The same point" is
-    // measured by the TURN COUNT alone: #649 names each refusal for the rung that produced it, so
-    // the two arms legitimately end differently, and since #919 the emitter's `subtype` is
-    // rung-named as well (`evidence_gap` for the spent allowance, `error` for the unreachable
-    // judge). The subtypes are therefore pinned PER ARM below rather than compared across the pair.
+    // measured by the turn count and by the emitter's subtype, NOT by the outcome name: #649 names
+    // each refusal for the rung that produced it, so the two arms legitimately end differently.
     for (label, end) in [("exporting", &exporting_end), ("control", &control_end)] {
         assert_ne!(
             end.get("subtype").and_then(|v| v.as_str()),
@@ -359,22 +357,14 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
         );
     }
     assert_eq!(
+        exporting_end.get("subtype"),
+        control_end.get("subtype"),
+        "the two arms must block at the same point"
+    );
+    assert_eq!(
         exporting_end.get("num_turns"),
         control_end.get("num_turns"),
         "the two arms must stop on the same turn of the run"
-    );
-    // #919: `subtype` carries the same rung information `outcome` does, so it is asserted per arm.
-    // `evidence_gap` is the spent-allowance ending — not a success (nothing proved the rest) and
-    // deliberately not an error either, so a harness does not retry a run that did its work.
-    assert_eq!(
-        exporting_end.get("subtype").and_then(|v| v.as_str()),
-        Some("evidence_gap"),
-        "the exporting arm spent the refusal budget, which #919 files as an evidence gap"
-    );
-    assert_eq!(
-        control_end.get("subtype").and_then(|v| v.as_str()),
-        Some("error"),
-        "the control arm is refused on rung 4 (no judge answered), which stays an error"
     );
 
     // The ending names the rung, and the arms no longer share one (#649 A.2). This is the fact the

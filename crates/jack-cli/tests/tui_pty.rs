@@ -60,10 +60,6 @@
 
 #![cfg(all(feature = "tui", unix))]
 
-// The shared scratch-dir drop guard (#900). `ScratchDir` is reached through the module path at each
-// use site, so no glob import can collide with a local name in a 21k-line file.
-mod common;
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::raw::{c_char, c_int, c_void};
@@ -1140,14 +1136,6 @@ struct Session {
     /// must return to. Sampled while the child is parked on a pipe, so it is the real pre-launch
     /// state and not whatever the child had already done to the tty (see `Session::start_with`).
     pre: Option<(libc::tcflag_t, libc::tcflag_t)>,
-    /// A scratch home this session OWNS and removes when it is dropped (#900).
-    ///
-    /// Only helpers that take the home on the caller's behalf set this (`boot_reply`, `boot_accept`
-    /// and friends): the guard has to outlive the helper's own frame, and the returned `Session` is
-    /// the only thing that does. A gate that binds its own home leaves this `None`, so the two
-    /// cannot both remove — and a gate that keeps reading the home after the child starts still
-    /// reads a directory that exists.
-    home: Option<common::ScratchDir>,
 }
 
 /// The `(iflag, lflag)` the child's OWN tty currently has, read from the slave side.
@@ -1481,16 +1469,7 @@ impl Session {
             raw,
             grid,
             pre,
-            home: None,
         }
-    }
-
-    /// Adopt `home` as a scratch directory this session owns and removes when it is dropped (#900).
-    ///
-    /// For a helper that created the home on the caller's behalf — see the `home` field this sets.
-    fn keeping_home(mut self, home: common::ScratchDir) -> Self {
-        self.home = Some(home);
-        self
     }
 
     /// As [`Session::start_sized`], but with an explicit WIDTH as well.
@@ -2029,36 +2008,32 @@ fn gate157_a_peer_inbox_path_fits_the_sun_path_budget() {
     }
 }
 
-/// A scratch config home for ONE gate — unique **per call**, and removed when it is dropped
-/// (#900; `JACK_KEEP_SCRATCH=1` keeps it).
+/// A scratch config home for ONE gate — unique **per call**.
 ///
 /// It used to key on the process id alone, so every pty gate in this binary resolved the same home,
 /// and `start_full` passes that home to each child as **both** `JACK_CONFIG_DIR` and `HOME`. A gate
 /// that wrote a settings layer therefore rebound the keys of whichever gate started after it
 /// (#291: gate46's `cycle-mode: ctrl+g` left `shift+tab` with no composer action).
-/// The return type is a guard that must OUTLIVE the body: passed in call position it is dropped at
-/// the end of the statement, so bind it (`let home = temp_home()`) wherever the home is used after
-/// the child starts. `Deref`/`AsRef<Path>` keep the `&home` call sites as they were.
-fn temp_home() -> common::ScratchDir {
+fn temp_home() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    common::ScratchDir::new(short_root().join(format!(
+    let home = short_root().join(format!(
         "jack-tui-pty-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    )))
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    home
 }
 
 /// A config home no other gate touches — for gates that READ the transcript directory and must
-/// not pick up another session's file. Removed on drop (#900).
-fn private_home(tag: &str) -> common::ScratchDir {
-    common::ScratchDir::new(short_root().join(format!("jack-tui-pty-{}-{tag}", std::process::id())))
-}
-
-/// A scratch home for ONE gate under `short_root()` under an arbitrary `label`, removed on drop
-/// (#900) — the shape the gates that want a self-describing dir use.
-fn scratch_home(label: &str) -> common::ScratchDir {
-    common::ScratchDir::new(short_root().join(format!("{label}-{}", std::process::id())))
+/// not pick up another session's file.
+fn private_home(tag: &str) -> std::path::PathBuf {
+    let home = short_root().join(format!("jack-tui-pty-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    home
 }
 
 /// Serialize the sessions: `forkpty` from a concurrently-forking test harness is fragile, so one
@@ -2148,11 +2123,7 @@ fn a_multibyte_prompt_glyph_survives_a_split_read() {
 /// composer is up. Each gate runs its own session so a failure in one cannot mask another.
 fn boot_reply(reply: &str) -> Session {
     let base_url = serve_sse(reply);
-    let home = temp_home();
-    let sess = Session::start(&base_url, &home);
-    // The home is a LOCAL here, so without this the guard would take the directory with it as this
-    // function returns and the child would run on under a home that no longer exists (#900).
-    let sess = sess.keeping_home(home);
+    let sess = Session::start(&base_url, &temp_home());
     // The composer prompt `❯` — not the old `? for shortcuts` hint: #145 stopped drawing that hint
     // (it named a feature with no dispatch), so waiting on it would hang forever. A boot with no
     // composer cannot measure anything, so this FAILS — handing back an idle session would let every
@@ -2565,8 +2536,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
         "{\"command\":\"echo TSHPROBE\"}",
         "FINAL_ANSWER_WWW",
     );
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -2658,8 +2628,7 @@ fn gate28_a_long_tool_result_folds_to_its_badge_and_expands_uncapped() {
         "{\"command\":\"seq -f RES%g 1 40\"}",
         "FINAL_199_QQQ",
     );
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -2951,8 +2920,7 @@ fn gate15_text_tool_text_render_in_order() {
         "{\"command\":\"echo TTMARK\"}",
         "FINALMARK_BBB",
     );
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -3922,7 +3890,8 @@ fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();
     // A DEDICATED home: `sole_session_id` must resume THIS gate's session only. (`temp_home()` is
     // per call since #291, so it would isolate too; the dedicated dir keeps the scenario explicit.)
-    let home = scratch_home("jack-tui-pty-resume");
+    let home = short_root().join(format!("jack-tui-pty-resume-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home (gate31)");
     let base = serve_sse("PRIORREPLY_ZZZ");
     // Turn 1: create the session and let it persist to `home`.
     {
@@ -4223,8 +4192,7 @@ fn a_settled_frame_wait_never_returns_a_frame_still_arriving() {
 fn gate19_an_unknown_slash_command_is_refused_by_jack_never_reaching_the_provider() {
     let _serial = pty_lock();
     let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -4261,8 +4229,7 @@ fn gate19_an_unknown_slash_command_is_refused_by_jack_never_reaching_the_provide
 fn gate20_quit_ends_the_session() {
     let _serial = pty_lock();
     let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -4607,8 +4574,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
         &cmd,
         [lead, "STREAM_BETA_222 ".to_string(), GAMMA.to_string()],
     );
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -4924,8 +4890,7 @@ fn gate33_input_history_recalls_a_submitted_prompt() {
 fn gate34_a_large_paste_is_shown_as_a_placeholder_and_expanded_on_submit() {
     let _serial = pty_lock();
     let (base_url, captured) = serve_capturing("ACK_ZZZ");
-    let home = temp_home();
-    let sess = Session::start(&base_url, &home);
+    let sess = Session::start(&base_url, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -5098,8 +5063,7 @@ fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
         format!("{MID}\n{TAIL}"),
         format!("_DONE\n{FINAL}"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -5198,7 +5162,9 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
     let _serial = pty_lock();
     // A home that can hold NO trust record: created empty, owned by this gate. (`temp_home()` is
     // per call since #291; this gate keeps its own path so the trust scenario does not lean on it.)
-    let home = scratch_home("jack-pty-t38");
+    let home = short_root().join(format!("jack-pty-t38-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
 
     let base_url = serve_sse("unused");
     let sess = Session::start_untrusted(&base_url, &home);
@@ -5417,8 +5383,8 @@ fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
         .env("JACK_VERIFY_GATE", "0")
         .env("JACK_MODEL", "org/DeepSeek-V4.1-Flash")
         .env("JACK_API_KEY", "placeholder")
-        .env("JACK_CONFIG_DIR", home.path())
-        .env("HOME", home.path())
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
         .output()
         .expect("run jack --resume");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -5711,8 +5677,7 @@ fn next_cup_row(bytes: &[u8]) -> Option<usize> {
 fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_the_provider() {
     let _serial = pty_lock();
     let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -5761,8 +5726,7 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     // `!` shell mode never reaches the provider; a hanging server keeps any stray call from
     // finishing while staying honest that we did not script a reply.
     let base = serve_hang();
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -6259,8 +6223,7 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
 fn gate54_exit_ends_the_session() {
     let _serial = pty_lock();
     let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -6289,8 +6252,7 @@ fn gate54_exit_ends_the_session() {
 fn gate47_disable_slash_commands_refuses_interactive_builtins() {
     let _serial = pty_lock();
     let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start_with(&base, &home, &["--disable-slash-commands"]);
+    let sess = Session::start_with(&base, &temp_home(), &["--disable-slash-commands"]);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -6341,8 +6303,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     const REPLY: &str = "ANSWERMARK_X9";
     let reasoning = format!("{REASON_A}\n{REASON_B}\n");
     let base = serve_bodies(Some(thinking_turn_body(&reasoning, REPLY)), None);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }
@@ -6651,8 +6612,7 @@ fn gate52_tool_results_render_per_kind() {
         tool_use_turn_body("call_perkind_todo", "TodoWrite", &todos),
         text_turn_body("PERKIND_TURN_DONE"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -7522,8 +7482,7 @@ fn accept_332_steer_typed_during_a_tool_call_reaches_the_same_turn() {
     });
     // Accept-mode boot: the scripted `Bash` call must actually run, and a permission prompt
     // would hold the turn open with no tool result instead of the post-tool round under test.
-    let home = temp_home();
-    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    let sess = boot_accept(&url, &temp_home(), &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "run the check");
 
     // Wait until the Bash call is on screen — the turn is live and the tool is still running.
@@ -9381,8 +9340,7 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
         tool_use_turn_body("crd_fail", "Bash", &fail),
         text_turn_body("CRD_ANSWER_FAIL"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -9523,8 +9481,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         body("pill_c", "PILCMD_C"),
         text_turn_body("PILL_ANSWER"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -9605,8 +9562,7 @@ fn gate68_prompt_fold_is_reading_ordered() {
         thinking_turn_body(a, "RO_ANSWER_A"),
         thinking_turn_body(b, "RO_ANSWER_B"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -9665,8 +9621,7 @@ fn gate69_ctrl_o_expands_everything_once() {
     let tool_b = tool_use_turn_body("g_b", "Bash", "{\"command\":\"echo GLOBAL_TOOL_2\"}");
     let think_body = thinking_turn_body(a, "GLOBAL_ANSWER");
     let base = serve_seq(vec![tool_a, tool_b, think_body]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -9749,8 +9704,7 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     // ONE body per request and a text body ENDS the turn, so the sequence needs TWO prompts: the
     // first turn's prose is also what breaks the runs, leaving the solo call in a run of its own.
     let base = serve_seq(vec![tool_a, tool_b, prose, solo, think]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     // #653: a painted composer is NOT an armed key reader. This wait is a DIAGNOSTIC for "no
     // composer at all" only — the arming is `submit_prompt`'s echo-await below, because the
     // renderer draws this same `❯` glyph while the launch is still inert (`starting…`).
@@ -9948,8 +9902,7 @@ fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
     }
     seq.push(text_turn_body("G71_ANSWER"));
     let base = serve_seq(seq);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10030,8 +9983,7 @@ fn gate76_a_failed_call_is_visible_on_the_collapsed_run_summary() {
         ok("g76_c", "G76_OK_C"),
         text_turn_body("G76_ANSWER"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10135,8 +10087,7 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
         text_turn_body(&reply),
         text_turn_body("PILL_SECOND_ZZZ"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10213,8 +10164,7 @@ fn gate62_output_during_a_selection_does_not_move_the_view() {
         text_turn_body(&reply),
         text_turn_body("SEL_SECOND_ZZZ"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10304,8 +10254,7 @@ fn gate63_a_completed_selection_copies_its_text_with_osc52() {
     // 175 ASCII chars: no whitespace, so the pane's word wrap must break it mid-token.
     let token = format!("COPYTOKEN{}", "Q".repeat(170));
     let base = serve_seq(vec![text_turn_body(&token)]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10436,8 +10385,7 @@ fn a_prompt_typed_mid_turn_is_shown_queued_and_reaches_the_next_request() {
     const STEER: &str = "STEER_379_DROP_THE_EPERM_LINE";
     // Sleeps, so the turn is mid-tool while the operator types.
     let (base, captured) = serve_slow_tool_capturing("sleep 2");
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -10526,8 +10474,7 @@ fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
     const QUEUED: &str = "QUEUED_891_GHOST_ROW";
     // Long enough that the pending row is inspectable twice before the tool returns.
     let (base, _captured) = serve_slow_tool_capturing("sleep 3");
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -11084,8 +11031,16 @@ fn accept_371_esc_stops_a_running_foreground_agent() {
 /// capability is NOT a test outcome: a machine where git cannot init a throwaway repo cannot verify
 /// a worktree feature, so this PANICS (the gate FAILS) rather than quietly skipping. `git --version`
 /// is asserted first so the failure names the missing capability, not a downstream parse error.
-fn scratch_git_repo() -> common::ScratchDir {
-    let repo = scratch_home("jack-wt-gate");
+fn scratch_git_repo() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let repo = short_root().join(format!(
+        "jack-wt-gate-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("scratch git repository");
     let git_version = std::process::Command::new("git")
         .arg("--version")
         .output()
@@ -11188,14 +11143,12 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     // #330: a host without a usable git FAILS this gate (see `scratch_git_repo`) — it used to
     // `return` here, which reported green having measured nothing.
     let repo = scratch_git_repo();
-    let repo_path = repo.path().to_path_buf();
     let base_url = serve_sse("ok");
     let home = temp_home();
-    trust_dir(&home, &repo_path); // the repo the launch starts in — what `main` decides trust from
-                                  // #880: the checkout is under the managed root, NOT `<repo>/.jack/worktrees` — the data dir
-                                  // is the child's `JACK_CONFIG_DIR` (the scratch home), then the repo's own slug, then the name.
-    let checkout =
-        jack_config::worktree::repo_root(&home.join("worktrees"), &repo_path).join("gate");
+    trust_dir(&home, &repo); // the repo the launch starts in — what `main` decides trust from
+                             // #880: the checkout is under the managed root, NOT `<repo>/.jack/worktrees` — the data dir
+                             // is the child's `JACK_CONFIG_DIR` (the scratch home), then the repo's own slug, then the name.
+    let checkout = jack_config::worktree::repo_root(&home.join("worktrees"), &repo).join("gate");
 
     // #799: a WIDE frame, because the header is the proof below and it is ONE clipped line.
     // `jack · <session> · <model> · <cwd> · <branch>` over the checkout path measures ~135 cells
@@ -11209,7 +11162,7 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
         true,
         &[],
         false,
-        Some(&repo_path),
+        Some(&repo),
         WIDE_COLS,
         ROWS,
     );
@@ -11243,7 +11196,10 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
     // #880: the root is `<data dir>/worktrees/<repo slug>/<name>`, and the header abbreviates the
     // data dir to `~`, so the literal `/worktrees/gate` of the old flat layout is gone. The TAIL —
     // `<repo slug>/gate` — is what survives the abbreviation and is unique to this checkout.
-    let tail = format!("{}/gate", jack_config::worktree::slug_for(&repo_path));
+    let tail = format!(
+        "{}/gate",
+        jack_config::worktree::slug_for(std::path::Path::new(&repo))
+    );
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(&tail)),
         "the session header does not name the checkout — the session did not run in its \
@@ -11269,6 +11225,7 @@ fn gate_worktree_flag_grows_the_checkout_and_roots_the_session_in_it() {
         "the --worktree session did not exit after the quit keys; grid=\n{}",
         sess.grid_text()
     );
+    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// GATE — a `--worktree` launch outside a repository REFUSES; it never runs in the shared tree.
@@ -11426,14 +11383,12 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
     let _serial = pty_lock();
     // #330: a host without a usable git FAILS this gate (see `scratch_git_repo`), never skips it.
     let repo = scratch_git_repo();
-    let repo_path = repo.path().to_path_buf();
     let home = temp_home();
     // #880: the checkout is under the managed root, NOT `<repo>/.jack/worktrees` — the data dir
     // is the child's `JACK_CONFIG_DIR` (the scratch home), then the repo's own slug, then the name.
-    let checkout =
-        jack_config::worktree::repo_root(&home.join("worktrees"), &repo_path).join("gate");
+    let checkout = jack_config::worktree::repo_root(&home.join("worktrees"), &repo).join("gate");
     let inside = checkout.join("inside.txt").display().to_string();
-    let outside = repo_path.join("outside.txt").display().to_string();
+    let outside = repo.join("outside.txt").display().to_string();
     let enter = serde_json::json!({"name": "gate"}).to_string();
     let exit = serde_json::json!({"action": "remove", "discard_changes": true}).to_string();
     let w_inside = serde_json::json!({"file_path": inside, "content": "in"}).to_string();
@@ -11455,7 +11410,7 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
     // checkout is a subpath of that same root, so the runtime's workspace trust — resolved once at
     // launch for the repo — still covers every tool call made after the move. Without this the
     // launch would stop at the trust dialog and the gate would measure the wrong thing.
-    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&repo_path));
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, Some(&repo));
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -11528,7 +11483,7 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
             .unwrap_or_default()
     );
     assert!(
-        !repo_path.join("inside.txt").exists(),
+        !repo.join("inside.txt").exists(),
         "the Write landed in the ORIGINAL tree, so the session never moved"
     );
 
@@ -11557,11 +11512,12 @@ fn gate_worktree_tools_enter_and_exit_move_the_session() {
         sess.grid_text()
     );
     assert!(
-        repo_path.join("outside.txt").is_file(),
+        repo.join("outside.txt").is_file(),
         "after ExitWorktree the session's Write did not land back in {} — the cwd was not \
          restored",
-        repo_path.display()
+        repo.display()
     );
+    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// GATE 77 (#431) — the team lifecycle is on the INTERACTIVE surface AND wired behind it.
@@ -12375,8 +12331,8 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
         // model the process refuses before the request leaves it, which is a different gate.
         .env("JACK_MODEL", "org/DeepSeek-V4.1-Flash")
         .env("JACK_API_KEY", "placeholder")
-        .env("JACK_CONFIG_DIR", home.path())
-        .env("HOME", home.path())
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
         .output()
         .expect("run jack -p");
     assert!(
@@ -13976,8 +13932,11 @@ fn wait_transcript(secs: u64, home: &std::path::Path, id: &str, needles: &[&str]
 }
 
 /// A directory the child can `cd` into and that the trust record covers.
-fn trusted_workdir(tag: &str) -> common::ScratchDir {
-    scratch_home(&format!("jack-534-work-{tag}"))
+fn trusted_workdir(tag: &str) -> std::path::PathBuf {
+    let dir = short_root().join(format!("jack-534-work-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch workdir");
+    dir
 }
 
 #[test]
@@ -14209,8 +14168,9 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
 /// Build a `--plugin-dir` root carrying one `commands/<stem>.md` (#535), returning its path.
 ///
 /// The E1 shape: a manifest directory (`plugin.json`) naming the plugin, beside `commands/`.
-fn plugin_root_with_command(tag: &str, plugin: &str, stem: &str, body: &str) -> common::ScratchDir {
-    let root = scratch_home(&format!("jack-tui-pty-plugin-{tag}"));
+fn plugin_root_with_command(tag: &str, plugin: &str, stem: &str, body: &str) -> std::path::PathBuf {
+    let root = short_root().join(format!("jack-tui-pty-plugin-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     let manifest = root.join(".claude-plugin");
     std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
     std::fs::write(
@@ -14940,8 +14900,7 @@ fn gate100_ctrl_t_draws_the_models_task_list() {
         tool_use_turn_body("call_u7_todo", "TodoWrite", &todos),
         text_turn_body("U7_TURN_DONE"),
     ]);
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -15065,8 +15024,16 @@ fn gate101_a_header_never_fuses_into_a_rule_on_a_six_row_frame() {
     let opens_with_rule = |r: &str| r.trim().chars().take_while(|c| *c == rule).count() >= 8;
 
     let base_url = serve_sse("ok");
-    let home = temp_home();
-    let sess = Session::start_sized(&base_url, &home, &[], true, &[], true, None, SHORT_ROWS);
+    let sess = Session::start_sized(
+        &base_url,
+        &temp_home(),
+        &[],
+        true,
+        &[],
+        true,
+        None,
+        SHORT_ROWS,
+    );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared on a {} row frame; {}",
@@ -15385,8 +15352,7 @@ fn gate103_jacks_answer_opens_with_its_own_header_row() {
     };
 
     let base_url = serve_sse(REPLY);
-    let home = temp_home();
-    let sess = Session::start_full(&base_url, &home, &[], true, &[], true, None);
+    let sess = Session::start_full(&base_url, &temp_home(), &[], true, &[], true, None);
     // Precondition, as in every other gate: a frame with no composer cannot witness anything.
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -15470,7 +15436,7 @@ fn type_and_submit(sess: &Session, text: &str) {
 ///
 /// `private_home` is the harness's per-tag scratch home (#291), so one gate can neither read
 /// nor pollute the operator's real sessions and two gates cannot see each other's.
-fn resume_home(tag: &str) -> common::ScratchDir {
+fn resume_home(tag: &str) -> std::path::PathBuf {
     private_home(&format!("693-{tag}"))
 }
 
@@ -17071,8 +17037,7 @@ fn gate122_a_literal_send_text_brief_submits_after_the_pause() {
 fn gate209_a_literal_multiline_brief_on_an_idle_session_starts_exactly_one_turn() {
     let _serial = pty_lock();
     let (base, _captured, count) = serve_capturing_counted("ACK_888LL");
-    let home = temp_home();
-    let sess = Session::start(&base, &home);
+    let sess = Session::start(&base, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -18959,7 +18924,7 @@ fn gate141_in_place_resume_releases_the_previous_sessions_handle_and_lock() {
     // The store is rooted at the SAME cwd the child inherits, so it resolves the child's project
     // and speaks about the very lock files the switch touched.
     let cwd = std::env::current_dir().expect("the test's cwd");
-    let store = jack_core::session::SessionStore::new(home.path().to_path_buf(), cwd);
+    let store = jack_core::session::SessionStore::new(home.clone(), cwd);
 
     let base = serve_sse("UNUSED_ZZZ");
     let sess = Session::start_full(
@@ -19086,8 +19051,7 @@ fn gate141_in_place_resume_releases_the_previous_sessions_handle_and_lock() {
 fn gate142_alt_enter_inserts_a_newline_instead_of_submitting() {
     let _serial = pty_lock();
     let (base_url, captured) = serve_capturing("ACK138");
-    let home = temp_home();
-    let sess = Session::start(&base_url, &home);
+    let sess = Session::start(&base_url, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -19149,8 +19113,7 @@ fn gate142_alt_enter_inserts_a_newline_instead_of_submitting() {
 fn gate143_ctrl_j_inserts_a_newline_instead_of_submitting() {
     let _serial = pty_lock();
     let (base_url, captured) = serve_capturing("ACK139");
-    let home = temp_home();
-    let sess = Session::start(&base_url, &home);
+    let sess = Session::start(&base_url, &temp_home());
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -19458,7 +19421,9 @@ fn gate146_a_pasted_image_path_attaches_the_file() {
 #[test]
 fn gate147_a_resumed_session_still_draws_the_startup_splash() {
     let _serial = pty_lock();
-    let home = scratch_home("jack-tui-pty-splash");
+    let home = short_root().join(format!("jack-tui-pty-splash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home (gate147)");
     let base = serve_sse("PRIORREPLY_SPL");
     // The id the later legs resume. Bound here, assigned in turn 1 once the turn is on disk: all
     // three legs are the SAME session, which is what makes the replay (and so the lock handover)
@@ -20340,7 +20305,8 @@ fn gate155_agents_is_a_table_of_one_row_per_agent_fitting_the_pane() {
     let home = private_home("agents-796");
 
     // A plugin root with 22 agents, more than fit one screen: the issue's own scale.
-    let root = scratch_home("jack-tui-pty-796");
+    let root = short_root().join(format!("jack-tui-pty-796-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     let manifest = root.join(".claude-plugin");
     std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
     std::fs::write(
@@ -20847,7 +20813,7 @@ fn peer799_ready(
     tag: &str,
 ) -> (
     String,
-    common::ScratchDir,
+    std::path::PathBuf,
     std::path::PathBuf,
     Session,
     Arc<Mutex<Vec<u8>>>,
@@ -20927,7 +20893,7 @@ fn gate156_a_peer_message_wakes_an_idle_session_and_holds_for_a_draft() {
     sess.quit();
 
     // Leg 2 — a DRAFT in the composer: no wake, and the ✉ marker says why.
-    let (_sid2, _home2, sock2, sess2, captured2) = peer799_ready("gate156-draft");
+    let (_, _, sock2, sess2, captured2) = peer799_ready("gate156-draft");
     sess2.send(b"typing799");
     std::thread::sleep(Duration::from_millis(150));
     let held_nonce = "GATE154_DRAFT_NONCE";
@@ -21377,7 +21343,8 @@ fn seed_transcript_846(home: &std::path::Path) {
 #[test]
 fn gate161_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
     let _serial = pty_lock();
-    let home = scratch_home("jack-tui-pty-meta846");
+    let home = short_root().join(format!("jack-tui-pty-meta846-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home (gate161)");
     seed_transcript_846(&home);
     let base = serve_sse("REPLY_846");
     let sess = Session::start_with(&base, &home, &["--resume", SID_846]);
@@ -21534,45 +21501,6 @@ const NODE_LAG_881: u64 = 20;
 /// #881: the budget the composer must accept a key within while that node is still away.
 const INPUT_DEADLINE_881: u64 = 8;
 
-/// Seed a COMPLETE but tiny managed-judge store into `home`, so the judge seed on the startup path
-/// finds it `Present` and writes nothing (#900).
-///
-/// The node's prepare step calls `seed_judge_model_store`, and its `Present` short-circuit is a
-/// layout check: the pinned manifest at `manifests/registry.ollama.ai/library/sage-memory-judge/v17b`
-/// parses and every blob it names exists at the declared size. It does NOT re-hash
-/// (`store_entry_complete` — hashing an 833 MB blob on every start buys nothing), so a stand-in blob
-/// of the right size satisfies it.
-///
-/// Without this the seed falls through to the source stores, takes the first that answers —
-/// `$HOME/.jack/sage/ollama-models` on a developer box — and **copies** from it, because the
-/// hardlink fails when the scratch root is tmpfs. Measured on the build host: 796 MB left in the
-/// scratch home, of which 833,591,776 bytes was the single `v17b` blob, plus ~105 s of the load
-/// budget. A fresh machine, with no store to find at all, paid the same copy from the registry.
-/// This fixture is a few hundred bytes and copies nothing.
-fn seed_tiny_judge_store(home: &std::path::Path) {
-    // 64 lowercase hex digits per digest; the values are arbitrary because nothing re-hashes here.
-    const CONFIG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const LAYER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let store = home.join("sage").join("ollama-models");
-    let blobs = store.join("blobs");
-    std::fs::create_dir_all(&blobs).expect("fixture store blobs");
-    let config = b"{}";
-    let layer = b"stand-in judge layer\n";
-    std::fs::write(blobs.join(format!("sha256-{CONFIG}")), config).expect("fixture config blob");
-    std::fs::write(blobs.join(format!("sha256-{LAYER}")), layer).expect("fixture layer blob");
-    let manifest = serde_json::json!({
-        "config": { "digest": format!("sha256:{CONFIG}"), "size": config.len() },
-        "layers": [{ "digest": format!("sha256:{LAYER}"), "size": layer.len() }],
-    });
-    let dir = store.join("manifests/registry.ollama.ai/library/sage-memory-judge");
-    std::fs::create_dir_all(&dir).expect("fixture manifest dir");
-    std::fs::write(
-        dir.join("v17b"),
-        serde_json::to_vec(&manifest).expect("manifest json"),
-    )
-    .expect("fixture manifest");
-}
-
 /// A port free right now — bound, then released for the stub node to take.
 fn a_free_port_881() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind for a free port");
@@ -21644,11 +21572,9 @@ fn write_slow_node_881(home: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn gate163_a_cold_start_is_input_live_before_the_node_judge_and_mcp_finish() {
     let _serial = pty_lock();
-    let home = scratch_home("jack-tui-pty-cold881");
+    let home = short_root().join(format!("jack-tui-pty-cold881-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate162)");
-    // This gate pays the same judge seed, and the copy is noise in a `starting…`-is-cleared arm
-    // measured in seconds (#900).
-    seed_tiny_judge_store(&home);
     let port = a_free_port_881();
     let stub = write_slow_node_881(&home);
     // A DEAD pid, so the session STARTS the node instead of attaching to one.
@@ -21740,12 +21666,20 @@ const DUPLICATE_POLL_886: u64 = 50;
 #[test]
 fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
     let _serial = pty_lock();
-    let home = temp_home();
-    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate164)");
-    // The judge-model seed runs on this path, and without a store to find it copies one in —
-    // 796 MB measured, most of it the 833 MB judge blob, plus ~105 s of the load budget. A seeded
-    // fixture store makes the seed short-circuit at `Present` (#900).
-    seed_tiny_judge_store(&home);
+    let home = short_root().join(format!("jack-tui-pty-enter886-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate163)");
+    // The judge-model seed runs on this path and, with no local store to reuse, COPIES ~1 GB of
+    // blobs into the scratch home — ~105 s on the build host, because /tmp is tmpfs and the hardlink
+    // attempt fails across filesystems. Linking the scratch store at the operator's real managed
+    // store makes the seed find the pinned entry already present, so it writes nothing. With no
+    // such store (a fresh machine) the link is skipped and LOAD_BUDGET_886 absorbs the copy.
+    if let Some(real) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let real = real.join(".jack/sage/ollama-models");
+        if real.is_dir() {
+            let _ = std::os::unix::fs::symlink(&real, home.join("sage/ollama-models"));
+        }
+    }
     let port = a_free_port_881();
     let stub = write_slow_node_881(&home);
     // A DEAD pid, so the session STARTS the node instead of attaching to one.
@@ -22176,186 +22110,4 @@ fn gate165_a_dead_input_loop_reports_itself_and_exits() {
         "#893: the session exited without telling the operator why; raw tail = {:?}",
         tail.chars().rev().take(900).collect::<String>()
     );
-}
-
-/// GATE 213 — #900, ACCEPTANCE: a pty session leaves NO new `jack-*` entry in `TMPDIR`.
-///
-/// The measured defect: every `temp_home()`/`private_home()` home was created and never removed, so
-/// each gate leaked one ~800 MB `jack-tui-pty-enter886-<pid>` into the shared temp dir on the PASS
-/// path, and 18,072 stale entries filled the build host's `/tmp`. The homes are `ScratchDir`s now
-/// (#900); this gate is the assertion the issue asked for, so the leak cannot come back silently.
-///
-/// It drives the REAL path rather than reading the guard: a session is booted, made to touch its
-/// own home through a `Bash` call, watched until the home is provably in use, and quit. The census
-/// counts `TMPDIR` entries named `jack-*` before and after — a count, as the issue states it, not a
-/// set: a re-run of this gate on the same pid legitimately reuses `jack-tui-pty-<pid>-<n>` names.
-///
-/// `JACK_KEEP_SCRATCH=1` inverts the expectation by design (every guard keeps), so the zero-delta
-/// assertion is made only when that variable is NOT truthy.
-#[test]
-fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
-    let _serial = pty_lock();
-    // The census runs in a temp dir PRIVATE to this gate, not the process-wide one. `cargo test`
-    // runs these gates in parallel threads of one process, so a sibling's session can create a
-    // `jack-*` entry while this gate is mid-flight: pipeline 14066 counted
-    // `jack-tui-pty-34796-45` from a parallel gate (656 vs 655) and reddened a correct product.
-    // Handing the child its OWN `TMPDIR` scopes the count to what THIS session creates, which is
-    // exactly what the issue asked to assert.
-    let census_root = common::ScratchDir::new(
-        short_root().join(format!("jack-900-census-{}", std::process::id())),
-    );
-    let census_dir = census_root.join("tmp");
-    std::fs::create_dir_all(&census_dir).expect("per-gate temp dir");
-    let before = temp_census_900(&census_dir);
-    let before_names: Vec<String> = before
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-
-    let home = temp_home();
-    let home_path = home.path().to_path_buf();
-    // The probe writes a marker into the session's OWN config dir and echoes that path, so the
-    // captured request proves the directory was really in use — a session that never started (and
-    // so never made one) cannot satisfy the census by accident.
-    let input = serde_json::json!({
-        "command": format!(
-            "p={}; echo SCRATCH900=$p; : > $p/gate900",
-            home_path.display()
-        ),
-    })
-    .to_string();
-    let (base_url, captured) = serve_seq_capturing(vec![
-        tool_use_turn_body("call_900", "Bash", &input),
-        text_turn_body("G900_DONE"),
-    ]);
-    // The home stays OUTSIDE the census dir on purpose: it is this gate's own guard and outlives
-    // the body, so counting it would make the delta a constant 1.
-    let census_env = census_dir.display().to_string();
-    let sess = Session::start_full(
-        &base_url,
-        &home,
-        &[],
-        true,
-        &[("TMPDIR", census_env.as_str())],
-        true,
-        None,
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-    sess.submit_prompt("report the home");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("G900_DONE")),
-        "the probe turn never finished; grid:\n{}",
-        sess.grid_text()
-    );
-    let sent = captured
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|body| String::from_utf8_lossy(body).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        sent.contains("SCRATCH900="),
-        "the shell never reported the home, so the session's own dir was never in use"
-    );
-
-    // Quit and let the child really go: the drop guard runs with the harness's own frames, and the
-    // census must not race a still-draining child that could recreate a name.
-    //
-    // The wait is on the suite's own EXIT OBSERVABLES, not on `common::pid_alive`. That helper only
-    // asks whether `/proc/<pid>` exists, and nobody `waitpid`s this harness's forked child: when it
-    // exits it stays a ZOMBIE table entry for the rest of the process, so `pid_alive` answers
-    // `true` forever and a `quit()` that worked perfectly still ran the 30 s out (job 369380: "the
-    // session did not exit, so its teardown was never observed"). Two suite observables are used
-    // instead: the child handing the alternate screen back (`ESC[?1049l`, what gate2 and gate3
-    // await on exit), then `process_is_gone`, which reads the state and counts `Z`/`X` as gone.
-    sess.quit();
-    await_or_block!(
-        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
-        "the session never gave the alternate screen back on quit, so its teardown was never \
-         observed; raw tail = {:?}",
-        String::from_utf8_lossy(&sess.raw_bytes())
-            .chars()
-            .rev()
-            .take(600)
-            .collect::<String>()
-    );
-    assert!(
-        wait_process_gone(sess.pid, 30),
-        "the session did not exit, so its teardown was never observed"
-    );
-    drop(sess);
-
-    let after = temp_census_900(&census_dir);
-    if keep_scratch_900() {
-        eprintln!(
-            "jack: JACK_KEEP_SCRATCH is set — {} jack-* entries kept, delta {} expected non-zero",
-            after.len(),
-            after.len().saturating_sub(before.len())
-        );
-        return;
-    }
-    let survivors: Vec<String> = after
-        .iter()
-        .map(|path| path.display().to_string())
-        .filter(|name| !before_names.contains(name))
-        .collect();
-    assert_eq!(
-        after.len(),
-        before.len(),
-        "the session left {} new scratch entr(ies) in {}: {survivors:?}",
-        after.len().saturating_sub(before.len()),
-        census_dir.display()
-    );
-}
-
-/// Every session scratch LEAF under the census dir, sorted — the census [`gate215`] counts.
-///
-/// Not the top-level `jack-*` entries: the layout is `TMPDIR/jack-<uid>/s/<leaf>`, and the per-uid
-/// root and its `s` segment are deliberately left in place after a session ends (see
-/// `jack_core::scratch::discard`). Counting depth 1 therefore reports a constant delta of 1 for a
-/// pristine `TMPDIR` — the empty `jack-<uid>` — while never looking at the leaf that the cleanup is
-/// actually about. Walking to the leaf is what makes the delta mean "this session leaked".
-fn temp_census_900(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("jack-"))
-                })
-                .flat_map(|uid_root| {
-                    std::fs::read_dir(uid_root.join("s"))
-                        .map(|entries| {
-                            entries
-                                .flatten()
-                                .map(|entry| entry.path())
-                                .collect::<Vec<std::path::PathBuf>>()
-                        })
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    found.sort();
-    found
-}
-
-/// Is `JACK_KEEP_SCRATCH` truthy? Spelled as the guard spells it, so the gate and the guards agree.
-fn keep_scratch_900() -> bool {
-    std::env::var("JACK_KEEP_SCRATCH")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }

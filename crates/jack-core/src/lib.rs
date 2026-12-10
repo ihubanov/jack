@@ -146,10 +146,6 @@ pub mod language_pin;
 // judge call — all through the debug sink, all after the step they name has returned, so this module
 // can never change when a step runs, how long it waits, or what the run exits with.
 pub mod exit_stage;
-// #829: WHY a run ended, recorded at the first point it is knowable — a `jack-exit: cause=` line
-// and a per-session record the next start reports once. The stage timings above say where the exit
-// spent its time; this says what started it. Both are observation only.
-pub mod exit_reason;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;
@@ -326,9 +322,11 @@ pub use agents::{
     SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist,
     AGENT_TYPES_POINTER, AGENT_TYPES_REMINDER_HEADER, BACKGROUND_RELAY_PROMPT,
     EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT, FIND_AGENTS_TOOL_NAME,
-    GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT, STATUSLINE_SETUP_SUBAGENT_PROMPT,
-    STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT,
-    VERIFICATION_WHEN_TO_USE,
+    GENERAL_PURPOSE_SUBAGENT_PROMPT, INCIDENT_DEBUG_SUBAGENT_PROMPT, INCIDENT_DEBUG_WHEN_TO_USE,
+    MAGIC_DOCS_SUBAGENT_PROMPT, MAGIC_DOCS_WHEN_TO_USE, PLAN_SUBAGENT_PROMPT,
+    RUNBOOK_DEPLOY_SUBAGENT_PROMPT, RUNBOOK_DEPLOY_WHEN_TO_USE, STATUSLINE_SETUP_SUBAGENT_PROMPT,
+    STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, TEST_WRITER_SUBAGENT_PROMPT,
+    TEST_WRITER_WHEN_TO_USE, VERIFICATION_SUBAGENT_PROMPT, VERIFICATION_WHEN_TO_USE,
 };
 pub use deferred::{ToolSelection, ToolSelector};
 pub use dispatch::{

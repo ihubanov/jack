@@ -2461,7 +2461,8 @@ mod tests {
 
     #[test]
     fn rotation_is_detected_and_reread_from_the_start() {
-        let dir = crate::scratch::ScratchDir::scratch("jack-watch-rot");
+        let dir = std::env::temp_dir().join(format!("jack-watch-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("j.log");
         std::fs::write(&path, "a".repeat(200)).unwrap();
         let mut source = WatchSource::new(path.clone(), false, true);
@@ -2475,7 +2476,8 @@ mod tests {
 
     #[test]
     fn an_absent_log_is_empty_not_an_error() {
-        let dir = crate::scratch::ScratchDir::scratch("jack-watch-abs");
+        let dir = std::env::temp_dir().join(format!("jack-watch-abs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut source = WatchSource::new(dir.join("not-yet.log"), false, true);
         let (text, restarted, _) = source.poll().unwrap();
         assert!(text.is_empty() && !restarted);
@@ -2574,9 +2576,15 @@ mod tests {
         check()
     }
 
-    /// A fixture directory, unique per test and removed when the guard drops (#900).
-    fn fixture(name: &str) -> crate::scratch::ScratchDir {
-        crate::scratch::ScratchDir::scratch(&format!("jack-watch-{name}"))
+    /// A fixture directory, unique per test.
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-watch-{name}-{}-{}",
+            std::process::id(),
+            next_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[tokio::test]
@@ -2585,10 +2593,9 @@ mod tests {
         let log = dir.join("run.log");
         std::fs::write(&log, "starting\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let registry =
-            WatchRegistry::new(&*dir, "s").with_notify(Arc::new(move |watch: &Watch| {
-                let _ = tx.send((watch.id().to_string(), watch.latest()));
-            }));
+        let registry = WatchRegistry::new(&dir, "s").with_notify(Arc::new(move |watch: &Watch| {
+            let _ = tx.send((watch.id().to_string(), watch.latest()));
+        }));
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_millis(120));
         let ctx = ctx(&dir);
@@ -2630,10 +2637,9 @@ mod tests {
         let log = dir.join("run.log");
         std::fs::write(&log, "x\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let registry =
-            WatchRegistry::new(&*dir, "p").with_notify(Arc::new(move |watch: &Watch| {
-                let _ = tx.send(watch.id().to_string());
-            }));
+        let registry = WatchRegistry::new(&dir, "p").with_notify(Arc::new(move |watch: &Watch| {
+            let _ = tx.send(watch.id().to_string());
+        }));
         let judge = FakeJudge::new(Some(Verdict::Progress));
         let slot = JudgeSlot::new();
         slot.set(judge.clone());
@@ -2673,7 +2679,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_watcher_reports_its_exit_code() {
         let dir = fixture("cmd");
-        let registry = WatchRegistry::new(&*dir, "c");
+        let registry = WatchRegistry::new(&dir, "c");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_millis(60));
         let ctx = ctx(&dir);
@@ -2704,7 +2710,7 @@ mod tests {
     #[tokio::test]
     async fn a_successful_command_is_a_done_success() {
         let dir = fixture("cmdok");
-        let registry = WatchRegistry::new(&*dir, "co");
+        let registry = WatchRegistry::new(&dir, "co");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_millis(60));
         let ctx = ctx(&dir);
@@ -2729,7 +2735,7 @@ mod tests {
     async fn arming_the_same_target_replaces_the_live_watch() {
         let dir = fixture("dup");
         std::fs::write(dir.join("run.log"), "x\n").unwrap();
-        let registry = WatchRegistry::new(dir.path(), "dup");
+        let registry = WatchRegistry::new(&dir, "dup");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_millis(200));
         let ctx = ctx(&dir);
@@ -2804,7 +2810,7 @@ mod tests {
         let dir = fixture("other");
         std::fs::write(dir.join("one.log"), "x\n").unwrap();
         std::fs::write(dir.join("two.log"), "x\n").unwrap();
-        let registry = WatchRegistry::new(dir.path(), "other");
+        let registry = WatchRegistry::new(&dir, "other");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_millis(200));
         let ctx = ctx(&dir);
@@ -2846,7 +2852,7 @@ mod tests {
         let dir = fixture("stop");
         let log = dir.join("run.log");
         std::fs::write(&log, "x\n").unwrap();
-        let registry = WatchRegistry::new(&*dir, "st");
+        let registry = WatchRegistry::new(&dir, "st");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
         let ctx = ctx(&dir);
         let armed = tool
@@ -2875,7 +2881,7 @@ mod tests {
     async fn a_status_row_shows_the_goal_and_an_unknown_stop_names_what_is_live() {
         let dir = fixture("stat");
         std::fs::write(dir.join("run.log"), "x\n").unwrap();
-        let registry = WatchRegistry::new(&*dir, "s2");
+        let registry = WatchRegistry::new(&dir, "s2");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
         let ctx = ctx(&dir);
         let armed = tool
@@ -2909,7 +2915,7 @@ mod tests {
     #[tokio::test]
     async fn missing_target_and_bad_input_are_refused_before_arming() {
         let dir = fixture("bad");
-        let registry = WatchRegistry::new(&*dir, "b");
+        let registry = WatchRegistry::new(&dir, "b");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
         let ctx = ctx(&dir);
 
@@ -2970,18 +2976,17 @@ mod tests {
         let dir = fixture("job");
         std::fs::write(dir.join("shell-1.log"), "building\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let registry =
-            WatchRegistry::new(&*dir, "j").with_notify(Arc::new(move |watch: &Watch| {
-                if let Some(latest) = watch.latest() {
-                    let _ = tx.send(latest.verdict);
-                }
-            }));
+        let registry = WatchRegistry::new(&dir, "j").with_notify(Arc::new(move |watch: &Watch| {
+            if let Some(latest) = watch.latest() {
+                let _ = tx.send(latest.verdict);
+            }
+        }));
         let slot = JudgeSlot::new();
         slot.set(FakeJudge::new(Some(Verdict::Progress)));
         let tool =
             WatchOutputTool::new(registry.clone(), slot).with_interval(Duration::from_millis(100));
         let mut ctx = ctx(&dir);
-        ctx.background = Some(Arc::new(Jobs(dir.to_path_buf())));
+        ctx.background = Some(Arc::new(Jobs(dir.clone())));
 
         let armed = tool
             .call(
@@ -3021,7 +3026,7 @@ mod tests {
         let dir = fixture("pace");
         let log = dir.join("run.log");
         std::fs::write(&log, "x\n").unwrap();
-        let registry = WatchRegistry::new(&*dir, "p2");
+        let registry = WatchRegistry::new(&dir, "p2");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
             .with_interval(Duration::from_secs(600))
             .with_line_trigger(3);
@@ -3092,7 +3097,7 @@ mod tests {
         std::fs::write(dir.join("run.log"), "starting\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let registry =
-            WatchRegistry::new(dir.path(), "fs").with_notify(Arc::new(move |watch: &Watch| {
+            WatchRegistry::new(&dir, "fs").with_notify(Arc::new(move |watch: &Watch| {
                 let _ = tx.send(watch.id().to_string());
             }));
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
@@ -3173,7 +3178,7 @@ mod tests {
         let dir = fixture("fold-attn");
         let (tx, rx) = std::sync::mpsc::channel();
         let registry =
-            WatchRegistry::new(dir.path(), "fa").with_notify(Arc::new(move |watch: &Watch| {
+            WatchRegistry::new(&dir, "fa").with_notify(Arc::new(move |watch: &Watch| {
                 let _ = tx.send(watch.id().to_string());
             }));
         let watch = Arc::new(Watch {

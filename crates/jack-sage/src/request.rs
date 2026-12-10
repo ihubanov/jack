@@ -126,16 +126,6 @@ pub struct RememberRequest {
     /// ("evidence is refused, never silently dropped"). With the arm off it is never forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_id: Option<String>,
-    /// #919: whether this record was **grounded in something the turn itself read or ran** — the
-    /// model cited the evidence (the `source` path it read, or the `evidence` describing the call
-    /// that passed) — as opposed to a claim the model simply asserted.
-    ///
-    /// Like `evidence_source`, this is **client-side only**: the submit body is built field by
-    /// field and never includes it, so it cannot be smuggled into the memory. It exists so a turn
-    /// that does not verify can still **keep** what was grounded instead of dropping the whole
-    /// buffer — measured on the issue, eight grounded findings died with one failed verify.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub grounded: bool,
 }
 
 impl RememberRequest {
@@ -152,7 +142,6 @@ impl RememberRequest {
             replacement_reason: None,
             evidence_source: None,
             evidence_id: None,
-            grounded: false,
         }
     }
 }

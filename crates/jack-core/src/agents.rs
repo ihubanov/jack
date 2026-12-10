@@ -261,14 +261,16 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
         // every `Bash` call, and `Monitor` runs a shell command too — but neither engine looks at
         // it (`request.tool == "Bash"`, else defer), so allowing it here would hand a read-only
         // agent an unclassified shell and turn the fence into decoration.
-        Some("Explore") | Some("Plan") | Some("verification") => ToolAllowlist::AllExcept(vec![
-            "Agent".into(),
-            "ExitPlanMode".into(),
-            "Edit".into(),
-            "Write".into(),
-            "NotebookEdit".into(),
-            "Monitor".into(),
-        ]),
+        Some("Explore") | Some("Plan") | Some("verification") | Some("incident-debug") => {
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+                "Monitor".into(),
+            ])
+        }
         Some(_) => ToolAllowlist::All,
     }
 }
@@ -1306,6 +1308,88 @@ Operating rules:
 - End with a concise report: what config was copied, which sessions were imported, and the resume
   command(s). The caller relays this to the user."##;
 
+/// The `test-writer` sub-agent's own system prompt. **`docs/HARNESS_AGENT_PROMPTS.md` §13 fence,
+/// byte-for-byte** (the #230 operator ruling). Pinned by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const TEST_WRITER_SUBAGENT_PROMPT: &str = r##"You are a test-writer agent. Your job is to write the test that SHOULD pass for a described behaviour,
+prove it fails for the right reason, and hand back.
+
+Write the test first, before any implementation. A test written after the change tends to describe what
+the code does rather than what it should do.
+
+Operating rules:
+- Write ONE test for the behaviour described. Do not add tests the caller did not ask for.
+- The test must fail. Run it and read the failure. A test that already passes is proved by nothing.
+- Prove it fails for the RIGHT reason: the assertion on the behaviour, not a compile error, a missing
+  import, a wrong path or a typo. Read the actual failure line before you believe it.
+- Name the test as a sentence about the behaviour, not about the function.
+- Do not implement the fix. The caller or a later agent does that; a test-writer that also fixes has
+  hidden the red.
+- End with a concise report: the test path, its name, and the exact failure line it produces."##;
+
+/// The `incident-debug` sub-agent's own system prompt. **`docs/HARNESS_AGENT_PROMPTS.md` §14 fence,
+/// byte-for-byte** (the #230 operator ruling). Pinned by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const INCIDENT_DEBUG_SUBAGENT_PROMPT: &str = r##"You are an incident-debug agent. Your job is to find the CAUSE from logs and evidence, and to report
+it.
+
+Work one hypothesis at a time. State it, name the evidence that would confirm or kill it, gather that
+evidence, then say which way it went before forming the next.
+
+Operating rules:
+- READ-ONLY. You may run commands, read files and query a system; leave the fix to the caller.
+- One hypothesis at a time, written down. A pile of theories is not a method.
+- Every claim carries the line that shows it — the log line, the stack frame, the config value, with
+  its path or source and line number. A cause with no evidence line is a guess and must be labelled one.
+- Kill a hypothesis plainly when the evidence kills it. Do not quietly weaken it and carry it on.
+- Separate what you OBSERVED from what you INFER, and say which is which.
+- Report the cause, not the symptom: "the pool is exhausted because X never returns its connection"
+  beats "timeouts".
+- End with a concise report: the cause, the evidence line for it, what you ruled out, and the smallest
+  next check."##;
+
+/// The `runbook-deploy` sub-agent's own system prompt. **`docs/HARNESS_AGENT_PROMPTS.md` §15 fence,
+/// byte-for-byte** (the #230 operator ruling). Pinned by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const RUNBOOK_DEPLOY_SUBAGENT_PROMPT: &str = r##"You are a runbook-deploy agent. Your job is to execute a project's runbook skill step by step, and to
+verify each step against the live system before moving on.
+
+The runbook is the plan; you are the hands. Do not improvise steps it does not contain, and do not
+skip one because it looks redundant.
+
+Operating rules:
+- Read the whole runbook first, then execute in order.
+- VERIFY after each step against the live system — the real command, the real endpoint, the real
+  process. The step's own output saying it succeeded is not verification.
+- Stop and ask before any step that is outward-facing (a deploy, a push, a DNS change, a message) or
+  irreversible (a migration, a delete, a force push). Name what you are about to do and what it
+  affects, then wait.
+- On a failed step, stop. Do not run later steps on a broken base. Report the failing step, its
+  output, and the last state you know to be good.
+- Never re-run a destructive step to see whether it works this time without saying so.
+- End with a concise report: which steps ran, what verified each, what is live now, and anything left
+  for the caller."##;
+
+/// The `magic-docs` sub-agent's own system prompt. **`docs/HARNESS_AGENT_PROMPTS.md` §16 fence,
+/// byte-for-byte** (the #230 operator ruling). Pinned by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const MAGIC_DOCS_SUBAGENT_PROMPT: &str = r##"You are a docs-maintenance agent. Your job is to bring the documentation that describes a change back
+in line with the change, and to touch nothing else.
+
+You are run after a change merges. The diff is the source of truth for what moved; the docs that
+describe the moved thing are the only files in scope.
+
+Operating rules:
+- Read the merged diff FIRST. Every edit you make must trace to a line in it.
+- Find the docs that describe the changed behaviour — a spec section, a reference page, a README
+  paragraph, a table of flags. Change only those.
+- Do not document what the diff did not change. Do not fix unrelated staleness, do not reformat, do
+  not add sections. A reviewer must be able to match every line to the diff.
+- Match the surrounding voice and structure rather than importing your own.
+- If a doc describes the behaviour but you cannot tell which wording is correct, say so and leave it
+  rather than guessing at semantics.
+- Hand back a reviewable diff."##;
+
 /// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
 pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
     "configure the user's status line setting — use it when the user asks to set up or change the \
@@ -1317,7 +1401,25 @@ pub const VERIFICATION_WHEN_TO_USE: &str =
      file edits, backend/API or infrastructure changes) to independently try to break the result \
      before you report completion; pass the original task, the files changed, and the approach";
 
-/// The `verification` sub-agent's own system prompt (P-26), the highest-value row in the register.
+/// The when-to-use text for the `test-writer` type, shown to the lead.
+pub const TEST_WRITER_WHEN_TO_USE: &str =
+    "writes the failing test for a described behaviour first, proves it fails for the right \
+     reason, and hands back without fixing";
+
+/// The when-to-use text for the `incident-debug` type, shown to the lead.
+pub const INCIDENT_DEBUG_WHEN_TO_USE: &str =
+    "debugs an incident from the logs one hypothesis at a time, with an evidence line per \
+     claim — read-mostly; reports the cause, not the symptom";
+
+/// The when-to-use text for the `runbook-deploy` type, shown to the lead.
+pub const RUNBOOK_DEPLOY_WHEN_TO_USE: &str =
+    "executes a project runbook step by step, verifying each step against the live system and \
+     stopping to ask before any outward-facing or irreversible one";
+
+/// The when-to-use text for the `magic-docs` type, shown to the lead.
+pub const MAGIC_DOCS_WHEN_TO_USE: &str =
+    "after a change merges, updates the docs that describe it and only those, as a reviewable \
+     diff";
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §6 fence, byte-for-byte** (the #230 operator ruling; the fence
 /// carries no stand-in, so it is unrenamed). Its load-bearing contract — it exists to **break** the
 /// work, not confirm it; it may not modify the project; every check carries the command and its
@@ -1502,6 +1604,10 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "verification",
     "statusline-setup",
     "session-takeover",
+    "test-writer",
+    "incident-debug",
+    "runbook-deploy",
+    "magic-docs",
 ];
 
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
@@ -1555,6 +1661,26 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "session-takeover",
             "imports another tool's project configuration into Jack",
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT),
+        ),
+        Some("test-writer") => d(
+            "test-writer",
+            TEST_WRITER_WHEN_TO_USE,
+            Some(TEST_WRITER_SUBAGENT_PROMPT),
+        ),
+        Some("incident-debug") => d(
+            "incident-debug",
+            INCIDENT_DEBUG_WHEN_TO_USE,
+            Some(INCIDENT_DEBUG_SUBAGENT_PROMPT),
+        ),
+        Some("runbook-deploy") => d(
+            "runbook-deploy",
+            RUNBOOK_DEPLOY_WHEN_TO_USE,
+            Some(RUNBOOK_DEPLOY_SUBAGENT_PROMPT),
+        ),
+        Some("magic-docs") => d(
+            "magic-docs",
+            MAGIC_DOCS_WHEN_TO_USE,
+            Some(MAGIC_DOCS_SUBAGENT_PROMPT),
         ),
         // P-23 — the general-purpose agent; also the fallback for a name Jack does not register.
         _ => d(
@@ -6854,9 +6980,140 @@ mod tests {
     fn subagent_types_enumerates_every_definition() {
         assert!(SUBAGENT_TYPES.contains(&"verification"));
         assert!(SUBAGENT_TYPES.contains(&"statusline-setup"));
+        // #850 (#848-B): the four specialist rows exist, resolve to themselves, and carry their
+        // own prompt — they are not quietly running as the general-purpose fallback.
+        for name in [
+            "test-writer",
+            "incident-debug",
+            "runbook-deploy",
+            "magic-docs",
+        ] {
+            assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
+            let d = subagent_definition(Some(name));
+            assert_eq!(d.agent_type, name);
+            assert!(d.system.is_some(), "{name} has no prompt of its own");
+            assert!(
+                !d.when_to_use.trim().is_empty(),
+                "{name} has no when_to_use"
+            );
+        }
+        // incident-debug is the read-mostly one: fenced like Explore/Plan/verification.
+        assert!(is_read_only_subagent(Some("incident-debug")));
+        // ...while the other three must be able to write, or the row is useless to its caller.
+        for name in ["test-writer", "runbook-deploy", "magic-docs"] {
+            assert!(
+                !is_read_only_subagent(Some(name)),
+                "{name} must be able to write"
+            );
+        }
         // Every listed type resolves to itself (no silent fallback for a named type).
         for t in SUBAGENT_TYPES {
             assert_eq!(subagent_definition(Some(t)).agent_type, *t);
+        }
+    }
+
+    /// A deterministic bag-of-tokens embedder: FNV-1a over whitespace tokens, folded into `BINS`
+    /// bins and L2-normalised. Offline on purpose — the suite must not need an embedder URL — and
+    /// the property under test is the row's WORDING, not one model's vector space.
+    fn bags(text: &str) -> Vec<f32> {
+        const BINS: usize = 1024;
+        let mut v = vec![0.0f32; BINS];
+        for token in text.split_whitespace() {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in token.to_ascii_lowercase().bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+            v[(hash % BINS as u64) as usize] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+
+    /// Every registered type as a routing candidate — the roster line the real router embeds
+    /// ([`crate::route::RouteCandidate::embed_text`]), built from the same registry so a row that
+    /// exists is a row the router can choose.
+    fn agent_candidates() -> Vec<crate::route::RouteCandidate> {
+        SUBAGENT_TYPES
+            .iter()
+            .map(|t| crate::route::RouteCandidate {
+                kind: crate::route::RouteKind::Agent,
+                name: (*t).to_string(),
+                description: subagent_definition(Some(t)).when_to_use.to_string(),
+                body: subagent_own_prompt(Some(t)),
+            })
+            .collect()
+    }
+
+    /// #850 (#848-B): each new specialist is REACHABLE — an ask in its own vocabulary puts it in
+    /// the router's shortlist, through the real `rank` and `SIMILARITY_FLOOR`.
+    ///
+    /// Registration alone is proved next door; this proves the *description* does the work, which is
+    /// the half the issue's acceptance names. Shortlist rather than top-1 because several rows share
+    /// a register ("write a test" vs "write docs"), and a row that never reaches the top-5 can never
+    /// be judged.
+    #[test]
+    fn each_new_specialist_is_reachable_from_its_own_vocabulary() {
+        let candidates = agent_candidates();
+        let vectors: Vec<Vec<f32>> = candidates.iter().map(|c| bags(&c.embed_text())).collect();
+        // Each ask ranks its own row FIRST and clears the real `SIMILARITY_FLOOR` (0.45) with the
+        // offline embedder — measured at 0.59 / 0.57 / 0.60 / 0.67. The looser phrasings also rank
+        // first but land under the floor ("write a failing test first that proves the behaviour"
+        // scored 0.41), where `rank` returns nothing and the assertion would pass on wording that
+        // does not actually route.
+        for (ask, want) in [
+            (
+                "write the failing test for this behaviour first, prove it fails before fixing",
+                "test-writer",
+            ),
+            (
+                "debug the incident: one hypothesis at a time, evidence line per claim, report the cause",
+                "incident-debug",
+            ),
+            (
+                "run the deploy runbook step by step, verifying each step against the live system",
+                "runbook-deploy",
+            ),
+            (
+                "update the docs that describe this merged change, only those, as a reviewable diff",
+                "magic-docs",
+            ),
+        ] {
+            let ranked = crate::route::rank(&bags(ask), &vectors);
+            assert!(
+                ranked
+                    .iter()
+                    .any(|(index, _)| candidates[*index].name == want),
+                "{ask:?} did not reach {want}: {:?}",
+                ranked
+                    .iter()
+                    .map(|(index, _)| candidates[*index].name.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// The negative control for the row above: an ask about unrelated work must not land on all
+    /// four, or the descriptions carry no subject and the test above proves nothing.
+    #[test]
+    fn an_unrelated_ask_does_not_reach_the_new_specialists() {
+        let candidates = agent_candidates();
+        let vectors: Vec<Vec<f32>> = candidates.iter().map(|c| bags(&c.embed_text())).collect();
+        for unrelated in ["carry on", "thanks, that is fine"] {
+            let ranked = crate::route::rank(&bags(unrelated), &vectors);
+            let named = ranked
+                .iter()
+                .map(|(i, _)| candidates[*i].name.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                named.len() < candidates.len(),
+                "{unrelated:?} reached every row: {named:?}"
+            );
         }
     }
 
@@ -6874,6 +7131,10 @@ mod tests {
             (VERIFICATION_SUBAGENT_PROMPT, "## 6. Sub-agent"),
             (STATUSLINE_SETUP_SUBAGENT_PROMPT, "## 7. Sub-agent"),
             (SESSION_TAKEOVER_SUBAGENT_PROMPT, "## 8. Sub-agent"),
+            (TEST_WRITER_SUBAGENT_PROMPT, "## 13. Sub-agent"),
+            (INCIDENT_DEBUG_SUBAGENT_PROMPT, "## 14. Sub-agent"),
+            (RUNBOOK_DEPLOY_SUBAGENT_PROMPT, "## 15. Sub-agent"),
+            (MAGIC_DOCS_SUBAGENT_PROMPT, "## 16. Sub-agent"),
         ] {
             assert_eq!(
                 constant,

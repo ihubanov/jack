@@ -1014,6 +1014,9 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     /// The owner the store tests arm with — the same id they then fire as.
     fn me() -> Owner {
@@ -1023,8 +1026,15 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
-        crate::scratch::ScratchDir::scratch(&format!("jack-schedule-626-{tag}"))
+    fn scratch(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "jack-schedule-626-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
     }
 
     #[test]
