@@ -87,7 +87,7 @@ pub(crate) fn context() -> Option<Context> {
 /// process env there would let a session discover servers from a different layer set than the one
 /// it was launched with.
 #[must_use]
-#[cfg(any(feature = "live-transport", test))]
+#[cfg(feature = "live-transport")]
 pub(crate) fn context_for(config_home: &Path, cwd: &Path) -> Option<Context> {
     Some(Context {
         cwd: cwd.to_path_buf(),
@@ -240,7 +240,7 @@ pub(crate) fn discover_servers(
 ///
 /// Precedence, strictness, plugin qualification and the first-wins rule are all the ones
 /// [`discover_servers`] documents — they live here, and the doc there stays the reference.
-#[cfg(any(feature = "live-transport", test))]
+#[cfg(feature = "live-transport")]
 pub(crate) fn discover_server_configs(
     ctx: &Context,
     mcp_config: Option<&str>,
@@ -260,7 +260,7 @@ pub(crate) fn discover_server_configs(
 /// `disabledMcpServers`. Connecting a discovered `squire` as well would double it under an override
 /// and resurrect it when disabled — so both the launch and `--dump-tools` use this shape, and the
 /// listing surfaces keep reporting the discovered set whole.
-#[cfg(any(feature = "live-transport", test))]
+#[cfg(feature = "live-transport")]
 pub(crate) fn discover_session_servers(
     ctx: &Context,
     mcp_config: Option<&str>,
