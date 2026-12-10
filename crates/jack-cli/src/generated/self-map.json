@@ -728,6 +728,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_RERANK",
+          "path": "crates/jack-cli/src/vitals.rs"
+        },
+        {
           "name": "JACK_RERANK_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
