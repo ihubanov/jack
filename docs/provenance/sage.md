@@ -1479,3 +1479,34 @@ feature it compiles EMPTY and `cargo test` prints a green `0 passed ... 520 filt
 so a mismatched name can only be spared by the name check, not by the group guard. Everything
 compiles and formats only in CI on this host (#412).
 
+## The second victim: `vitals_watch_708`
+
+PR #115 stayed red after that fix, in a DIFFERENT test. `vitals_watch_708` carries its own
+`write_sentinel` (a private `Home` method), and it had the same defect: `pid: std::process::id()`,
+no `starttime`, no `comm`. So the harness was the node there too, and teardown SIGTERMed it.
+
+Reproduced the same way — the whole invocation under `strace -e trace=kill,tkill,tgkill` with no
+`setsid`, on the Jetson, `--test-threads 1`, only this file:
+
+```
+3424572 kill(3424548, SIGTERM)   = 0
+3424548 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=3424572, si_uid=1000} ---
+error: test failed, to rerun pass `-p jack-cli --test vitals_watch_708`
+Caused by: process didn't exit successfully: ... (signal: 15, SIGTERM: termination signal)
+```
+
+3424548 is the TEST BINARY (`--- rc=101`, and the log's own pid line says so) and 3424572 the jack
+child it spawned — a plain-pid kill again, so the group guard of the previous fix is not what this
+file needed. `--test-threads 1` is why it reads as a hang rather than a failure: the death lands
+mid-suite, the harness prints no `FAILED` line and no panic, and the NEXT test never starts.
+
+The fixture now stands a `sleep` in for the node exactly as `outcome_reports_695.rs` does, recording
+pid, `starttime` (field 22 of `/proc/<pid>/stat`, taken after the LAST `)`) and `comm`, and reaps it
+after the run. `try_wait` doubles as the proof the CLI left the stand-in alone unless it stopped it.
+
+| Date | Behaviour | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | `vitals_watch_708`'s own sentinel named the harness (pid only, no starttime/comm), so the teardown SIGTERMed the test binary and the next test in the single-threaded suite never ran | strace of the live Jetson run, `si_pid` in the `SIGTERM` delivery line, rc=101 `signal: 15` | — | — |
+| 2026-12-10 | The file spawns a `sleep` stand-in carrying pid + starttime + comm and reaps it, matching `outcome_reports_695.rs` | same fixture shape, now applied here | — | — |
+
+
