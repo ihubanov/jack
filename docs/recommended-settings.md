@@ -5,9 +5,28 @@ until each has proven itself on its own. This page is the configuration the main
 every day. It switches on memory (SAGE) with semantic recall, the background companion, the
 verification and anti-loop checks, and the tool-use helpers.
 
-It works the same on Linux, macOS and Windows (WSL2). Put it in your env file
-(`~/.config/jack/env`, loaded from your login profile; the platform guides show how) and start a
-new Jack session.
+It works the same on Linux, macOS and Windows (WSL2) — start a new Jack session after installing
+it.
+
+## Install it as a profile
+
+The feature switches below ship as a bundled profile, so you do not have to copy this page:
+
+```bash
+jack config profile full      # installs the switches into features.env and starts naming it
+jack config profile           # reports the active profile and where it lives
+jack vitals                   # `settings-profile` lists every switch that disagrees with it
+```
+
+`install.sh --profile full` runs the same step for you, so a fresh install can arrive already
+configured. `features.env` is sourced from your login profile and holds only the switches; your
+own `env` file still holds the endpoints, so re-running the command never overwrites them.
+
+The profile is generated from [feature-switches.md](feature-switches.md)'s curation rather than
+hand-maintained, so the switches it sets and the values on this page cannot drift apart.
+
+The **endpoints** in section 1 are the exception. They are host-specific — a URL, a model id, a
+vector width — so no shipped profile can carry them and you set them yourself.
 
 Every switch below is listed, with its status, in [feature-switches.md](feature-switches.md).
 Most are marked *experimental*: they are used daily, but have not yet earned a place in the
