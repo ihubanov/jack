@@ -1209,6 +1209,40 @@ mod tests {
             "the cached copy must advertise probe_echo (bare or `mcp__squire__`-prefixed), got {:?}",
             tool.name()
         );
+        // Resolving the name is not enough: the cached copy is only proven to WORK when its served
+        // endpoint is actually fetched. This is the task's own check, not a sub-goal — the test
+        // names `probe_echo` and must call it, or a copy that handshakes and lists tools but whose
+        // `tools/call` is broken passes. A real round trip over the stdio transport is also what
+        // pins the #116 prefix being *stripped* on the wire: the fake server knows only
+        // `probe_echo`, so a forwarded `mcp__squire__probe_echo` would error here.
+        let ctx = jack_tools::ToolContext {
+            workspace_root: scratch.clone(),
+            cwd: scratch.clone(),
+            call_id: "cached-copy-probe".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let called = tool
+            .call(serde_json::json!({ "text": "cache-ok" }), &ctx)
+            .await;
+        assert!(
+            called.is_ok(),
+            "the cached copy answered `tools/list` but not `tools/call`: {called:?}"
+        );
+        // The fake's `tools/call` replies with the single text block "ok"; a non-empty body proves
+        // the result actually came back over the wire rather than an empty Ok.
+        let jack_tools::Outcome::Ok { content, .. } = &called else {
+            unreachable!("is_ok was just asserted");
+        };
+        assert_eq!(
+            content, "ok",
+            "the served endpoint's own reply is carried through"
+        );
         std::fs::remove_dir_all(&scratch).ok();
     }
 
