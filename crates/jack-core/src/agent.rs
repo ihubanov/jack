@@ -8735,6 +8735,10 @@ impl Agent {
                     // Bounded by its own counter so a model that only ever asks still ends, and
                     // the reply is told plainly that nobody is attached — otherwise it re-asks the
                     // same question in different words and spends the budget.
+                    // #918 part 2: NOT conditioned on `waiting_end`. The two switches guard
+                    // different things — `waiting_end` governs the interactive waiver, this one the
+                    // headless continuation — so a harness that drops the first must not silence
+                    // the second. Everything else here is unchanged.
                     if self.config.dispatch.headless
                         && self.config.verify.waiting_headless
                         && decision.waiting_on_user
@@ -14039,9 +14043,14 @@ impl Agent {
         // next move to the operator — the reported defect, still intact through this exit. One read
         // now serves the pre-check, the surface arm, the criterion filter and the ending, so no two
         // of them can describe a different text than the one that was built.
-        let reply = settings
-            .waiting_end
-            .then(|| self.last_assistant_text(messages));
+        // #918 part 2: the reply is read when EITHER arm is armed. `waiting_end` alone is not
+        // enough — the benchmark harness runs with `JACK_VERIFY_WAITING_END=0`, so a read gated on
+        // that switch alone left `waiting_on_user` permanently false and the headless arm below
+        // dormant in exactly the runs it exists for. The headless half reads it on its own account;
+        // with both switches off nothing is read, as before.
+        let read_reply =
+            settings.waiting_end || (self.config.dispatch.headless && settings.waiting_headless);
+        let reply = read_reply.then(|| self.last_assistant_text(messages));
         // Whether this reply hands the next move to the operator, from the SAME string the filter is
         // handed. Only read when the switch is armed, so an off switch still reads nothing.
         let awaits_operator = || reply.as_deref().is_some_and(crate::verify::is_waiting_turn);
