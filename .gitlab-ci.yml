@@ -1848,11 +1848,28 @@ test:
       # reject it, then requires a compiled+executed run to be accepted. No compile, ~50 ms, and a
       # guard that can only ever pass is a claim rather than a gate.
       python3 scripts/ci-test-integrity.py --self-test
-      python3 scripts/ci-test-integrity.py \
-        --trace target/test-trace.log \
-        --sources crates \
-        --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}" \
-        --test-cmd "cargo test --workspace --features jack-tui/tui,jack-cli/tui"
+      # #914: the run is checked for SURVIVORS on the way out. A test that leaks an endless
+      # `while :` loop or a `sleep 600` is otherwise invisible — the job is green, the process
+      # is reparented to init, and on this host one such shell held the shared build `flock` for
+      # 61 minutes and queued three other lanes behind it. `ops/test-orphan-check.sh` runs the
+      # suite in its own session and reds the job if anything outlives it.
+      #
+      # OPT-IN, deliberately: a survivor set that changes with machine state must not red every
+      # pipeline until it has been measured on this runner. Set `JACK_ORPHAN_CHECK: "1"` in the
+      # job variables to turn it on and read what it names; flip the default in the same change
+      # that proves the set is empty TWICE in a row. The wrapper passes the command's own status
+      # through, so it cannot launder a red suite into a green one.
+      cmd="python3 scripts/ci-test-integrity.py"
+      cmd="$cmd --trace target/test-trace.log"
+      cmd="$cmd --sources crates"
+      cmd="$cmd --base '${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}'"
+      cmd="$cmd --test-cmd 'cargo test --workspace --features jack-tui/tui,jack-cli/tui'"
+      if [ "${JACK_ORPHAN_CHECK:-}" = "1" ]; then
+        bash ops/test-orphan-check.sh --self-test
+        eval "bash ops/test-orphan-check.sh -- $cmd"
+      else
+        eval "$cmd"
+      fi
     # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
     # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
     # count below the floor — and PROVE the refusal fires, because a guard only ever seen to pass

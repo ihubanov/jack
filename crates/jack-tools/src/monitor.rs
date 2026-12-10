@@ -281,6 +281,37 @@ pub struct MonitorTool {
     shell: String,
     /// Whether scripts are confined, resolved once from `JACK_SANDBOX` exactly as `Bash` does.
     confinement: bool,
+    /// #914: the watches this TOOL still owns, so dropping it ends them.
+    ///
+    /// The sampler thread, not a timer, is the thing that must not outlive its owner — and the
+    /// strongest owner a tool can name is itself. Dropping the tool drops this, which signals every
+    /// group it armed. A session that drops the tool (or a test whose runtime ends) therefore
+    /// leaves nothing behind, which the cap alone could never guarantee.
+    owned: Arc<Mutex<Vec<u32>>>,
+}
+
+/// #914: dropping the tool ends every watch it still owns.
+///
+/// The cap is a timer inside a sampler thread, and a dropped runtime or a session exit does not
+/// wait for it — so the group is signalled here as well. Groups are removed as each watch closes,
+/// so only genuinely live ones are left to kill, and an already-dead group is ESRCH.
+///
+/// Every field is shared (`Arc`), so this fires with the LAST clone: a watch armed by one clone and
+/// still listed in the shared `owned` is taken down when the session finally drops its copy.
+impl Drop for MonitorTool {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let groups = self
+                .owned
+                .lock()
+                .map(|mut owned| std::mem::take(&mut *owned))
+                .unwrap_or_default();
+            for group in groups {
+                crate::bash::kill_group_of(group);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for MonitorTool {
@@ -299,6 +330,7 @@ impl MonitorTool {
     pub fn new(sink: Arc<dyn MonitorSink>) -> Self {
         Self {
             sink: Some(sink),
+            owned: Arc::new(Mutex::new(Vec::new())),
             sample_interval: SAMPLE_INTERVAL,
             shell: crate::bash::profile_shell(),
             // #428: the same resolved answer `Bash` uses — a monitor must not be a way to run a
@@ -317,6 +349,7 @@ impl MonitorTool {
     pub fn unwired() -> Self {
         Self {
             sink: None,
+            owned: Arc::new(Mutex::new(Vec::new())),
             sample_interval: SAMPLE_INTERVAL,
             shell: crate::bash::profile_shell(),
             confinement: crate::bash::confinement_from_process(),
@@ -526,6 +559,14 @@ impl Tool for MonitorTool {
         let process_group = Some(child.id());
         #[cfg(not(unix))]
         let process_group = None;
+        // #914: the TOOL owns this group too, so dropping the tool ends the watch even when the
+        // sampler is still parked on a cap that will never fire. `owned` is shared by every handle
+        // to the tool, which is what makes the drop reach a watch armed by a cloneless
+        // `Arc<MonitorTool>` the session holds.
+        #[cfg(unix)]
+        if let Ok(mut owned) = self.owned.lock() {
+            owned.push(child.id());
+        }
         // Announce the job NOW, not at its first window: the first sample can be a whole interval
         // away, and a session that shows running work must see this one while nothing has printed.
         sink.started(MonitorJob {
@@ -617,7 +658,16 @@ impl Tool for MonitorTool {
         let script = command.clone();
         let path = output_path.clone();
         let limit = Duration::from_secs(timeout_secs);
+        let tool_owned = Arc::clone(&self.owned);
         std::thread::spawn(move || {
+            // #914: the watch is OWNED by this sampler. Whatever ends it — its own cap, the script
+            // exiting, a sink that stops it, or this thread being dropped with the runtime — the
+            // whole process group goes with it. Before this the group was killed on exactly one
+            // path (the cap) and merely *forgotten* on the others, so a watch whose cap had not yet
+            // fired was left reparented to init: `an_endless_watch_is_told_its_cap` returned on a
+            // 1 s cap it never waited out and the `while :` loop outlived the test binary, holding
+            // an inherited `flock` on a shared build lock for 61 minutes.
+            let owner = crate::bash::GroupGuard::new(child.id());
             // #564: `pending` used to be emptied with `std::mem::take`, which hands the grown
             // buffer to the event and leaves a fresh empty one for the drains to grow again to
             // the same size — once per window, forever. Taking the buffer to the event and
@@ -675,8 +725,7 @@ impl Tool for MonitorTool {
                     Ok(Some(status)) => break MonitorExit::Exited(status.code()),
                     Ok(None) if Instant::now() >= deadline => {
                         let _ = child.kill();
-                        #[cfg(unix)]
-                        crate::bash::kill_group_of(child.id());
+                        owner.kill_now();
                         let _ = child.wait();
                         break MonitorExit::TimedOut(timeout_secs);
                     }
@@ -704,6 +753,13 @@ impl Tool for MonitorTool {
             let window = take(&pending);
             #[cfg(unix)]
             crate::bash::untrack_group_of(child.id());
+            // #914: the watch is over, so its group is no longer anyone's to stop — the guard below
+            // must not fire after a later `Bash` reuses the same pid as a group id.
+            owner.disarm();
+            #[cfg(unix)]
+            if let Ok(mut owned) = tool_owned.lock() {
+                owned.retain(|group| *group != child.id());
+            }
             // #491: the terminal residue is a window like any other, so it gets the same line —
             // otherwise the closing output would be missing from `--debug` while the mid-stream
             // windows were all there, and a tail lost to the #431 race would look like one.
@@ -1573,6 +1629,106 @@ mod tests {
         assert_eq!(schema["properties"]["command"]["minLength"], json!(1));
     }
 
+    /// #914: an endless scanner — the `while :` loop from the incident.
+    const ENDLESS: &str = "while :; do sleep 0.2; done";
+
+    /// #914: kills every process group its sink armed, when the row ends.
+    ///
+    /// A `#[tokio::test]` runtime is dropped the instant the row returns, and the sampler thread
+    /// goes with it — so a watch whose cap has not fired is never killed by its own timer. Before
+    /// this the endless-loop row returned at once on a 1 s cap it never waited out, and the
+    /// `while :` loop was reparented to init; on the build host one held an inherited `flock` on
+    /// the shared build lock for 61 minutes and queued three other lanes behind it.
+    ///
+    /// The sink records each armed group where it hears about it — exactly what the product
+    /// `MonitorRelay` does with `MonitorJob::process_group` — so a row needs no per-test
+    /// bookkeeping: declare the reaper BEFORE the sink and the runtime, so it drops after both.
+    ///
+    /// This is test hygiene on top of the product fix, not instead of it: the product guard
+    /// (`bash::GroupGuard`) is what makes the watch itself kill its group, and the reaper catches
+    /// the residue of a row that returns mid-watch.
+    #[cfg(unix)]
+    struct Reaper {
+        groups: Arc<Mutex<Vec<u32>>>,
+    }
+
+    #[cfg(unix)]
+    impl Reaper {
+        fn new() -> Self {
+            Self {
+                groups: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn groups(&self) -> Arc<Mutex<Vec<u32>>> {
+            Arc::clone(&self.groups)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            let groups = self
+                .groups
+                .lock()
+                .map(|groups| groups.clone())
+                .unwrap_or_default();
+            for group in groups {
+                crate::bash::kill_group_of(group);
+            }
+        }
+    }
+
+    /// #914: every live member of `group`, from `/proc`. A zombie has already exited, so it counts
+    /// as gone — this asserts about processes that are still RUNNING.
+    ///
+    /// `pid (comm) state ppid pgrp`, and `comm` may contain spaces and parens, so the fields are
+    /// read after the LAST `)`.
+    #[cfg(target_os = "linux")]
+    fn group_members(group: u32) -> Vec<u32> {
+        let mut members = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return members;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next() else { continue };
+            let _ppid = fields.next();
+            if fields.next().and_then(|f| f.parse::<u32>().ok()) == Some(group)
+                && !matches!(state, "Z" | "X")
+            {
+                members.push(pid);
+            }
+        }
+        members
+    }
+
+    /// #914: wait up to two seconds for `group` to be gone, returning whether it was.
+    #[cfg(target_os = "linux")]
+    fn wait_for_group_gone(group: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if group_members(group).is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        group_members(group).is_empty()
+    }
+
     /// A sink with the same live-set registry the product sink keeps, so the tool's live-set and
     /// duplicate arms are exercised through the trait (#471) rather than against a stub that could
     /// never answer `live()`.
@@ -1581,16 +1737,28 @@ mod tests {
         live: Arc<Mutex<Vec<LiveWatch>>>,
         stopped: Arc<Mutex<Vec<String>>>,
         can_stop: bool,
+        /// #914: the armed process groups, as `MonitorRelay` keeps them.
+        groups: Arc<Mutex<Vec<u32>>>,
     }
 
     impl LiveSink {
-        fn new(dir: PathBuf, can_stop: bool) -> Arc<Self> {
+        fn new(dir: PathBuf, can_stop: bool, groups: Arc<Mutex<Vec<u32>>>) -> Arc<Self> {
             Arc::new(Self {
                 dir,
                 live: Arc::new(Mutex::new(Vec::new())),
                 stopped: Arc::new(Mutex::new(Vec::new())),
                 can_stop,
+                groups,
             })
+        }
+
+        /// #914: the group of the one live watch, for an assertion about its lifetime.
+        fn only_group(&self) -> u32 {
+            self.groups
+                .lock()
+                .ok()
+                .and_then(|groups| groups.first().copied())
+                .expect("the watch armed a process group")
         }
 
         fn ids(&self) -> Vec<String> {
@@ -1611,6 +1779,13 @@ mod tests {
         }
 
         fn started(&self, job: MonitorJob) {
+            // #914: the group is recorded where the product sink keeps it, so a row can assert on
+            // the watch's lifetime and the `Reaper` can take it down when the row ends.
+            if let Some(group) = job.process_group {
+                if let Ok(mut groups) = self.groups.lock() {
+                    groups.push(group);
+                }
+            }
             if let Ok(mut live) = self.live.lock() {
                 live.push(LiveWatch {
                     id: job.id,
@@ -1663,7 +1838,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_arm_result_lists_every_live_watch() {
         let dir = temp_dir("live-set");
-        let sink = LiveSink::new(dir.join("jobs"), true);
+        #[cfg(unix)]
+        let reaper = Reaper::new();
+        #[cfg(unix)]
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        #[cfg(not(unix))]
+        let sink = LiveSink::new(dir.join("jobs"), true, Default::default());
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let first = tool
@@ -1720,7 +1900,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_identical_watch_replaces_the_live_one() {
         let dir = temp_dir("replace");
-        let sink = LiveSink::new(dir.join("jobs"), true);
+        #[cfg(unix)]
+        let reaper = Reaper::new();
+        #[cfg(unix)]
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        #[cfg(not(unix))]
+        let sink = LiveSink::new(dir.join("jobs"), true, Default::default());
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let first = tool
@@ -1770,7 +1955,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_duplicate_is_refused_when_the_session_cannot_stop_it() {
         let dir = temp_dir("refuse");
-        let sink = LiveSink::new(dir.join("jobs"), false);
+        #[cfg(unix)]
+        let reaper = Reaper::new();
+        #[cfg(unix)]
+        let sink = LiveSink::new(dir.join("jobs"), false, reaper.groups());
+        #[cfg(not(unix))]
+        let sink = LiveSink::new(dir.join("jobs"), false, Default::default());
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let first = tool
@@ -1806,13 +1996,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_endless_watch_is_told_its_cap() {
         let dir = temp_dir("cap");
-        let sink = LiveSink::new(dir.join("jobs"), true);
+        #[cfg(unix)]
+        let reaper = Reaper::new();
+        #[cfg(unix)]
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        #[cfg(not(unix))]
+        let sink = LiveSink::new(dir.join("jobs"), true, Default::default());
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let endless = tool
             .call(
                 json!({
-                    "command": "while :; do sleep 0.2; done",
+                    "command": ENDLESS,
                     "description": "scan for the merge",
                     "timeoutSeconds": 1,
                 }),
@@ -1844,6 +2039,94 @@ mod tests {
             !content.contains("no exit condition"),
             "a bounded command is not warned: {content}"
         );
+
+        // #914: and the endless watch must be GONE within 2 s of this row returning. Before the
+        // fix this row was the leaker: it returned at once on a 1 s cap it never waited out, the
+        // runtime was dropped, and the `while :` loop was reparented to init — where on the build
+        // host it held an inherited `flock` on the shared build lock for 61 minutes.
+        let group = sink.only_group();
+        assert!(
+            wait_for_group_gone(group),
+            "the endless watch outlived its test: group {group} still has a live member"
+        );
+    }
+
+    /// #914: dropping the TOOL ends a live endless watch, with no cap ever having fired.
+    ///
+    /// The cap here is the default 1200 s, so nothing but the drop can end this watch inside the
+    /// row. A Jack session that exits or crashes drops its tool, and that must be enough — a monitor
+    /// must not be able to outlive its owner.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_tool_kills_a_live_endless_watch() {
+        let dir = temp_dir("drop-tool");
+        let reaper = Reaper::new();
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let armed = tool
+            .call(
+                json!({"command": ENDLESS, "description": "endless watch"}),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(armed.is_ok(), "the endless watch arms: {armed:?}");
+        let group = sink.only_group();
+        assert!(
+            !group_members(group).is_empty(),
+            "the watch is running before the drop"
+        );
+
+        drop(tool);
+        assert!(
+            wait_for_group_gone(group),
+            "dropping the tool left the watch running (group {group})"
+        );
+    }
+
+    /// #914: a DESCENDANT of the watch is killed with it, not just the shell that started it.
+    ///
+    /// `sh -c 'sleep 1000 & wait'` is the shape that leaked: the shell is one process and the
+    /// `sleep` is another, so a kill aimed at the direct child alone leaves the real work behind and
+    /// reparented to init. The group is what has to be signalled.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_descendant_of_the_watch_is_killed_with_the_group() {
+        let dir = temp_dir("descendant");
+        let reaper = Reaper::new();
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        let tool = live_sink_tool(Arc::clone(&sink));
+
+        let armed = tool
+            .call(
+                json!({"command": "sleep 1000 & wait", "description": "descendant watch"}),
+                &ctx(&dir),
+            )
+            .await;
+        assert!(armed.is_ok(), "the watch arms: {armed:?}");
+        let group = sink.only_group();
+
+        // The `sleep` is a MEMBER of the group, not its leader: by here there must be more than the
+        // shell in it, or the assertion below would pass while proving nothing.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut members = Vec::new();
+        while Instant::now() < deadline {
+            members = group_members(group);
+            if members.len() > 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            members.len() > 1,
+            "the watch forked a child to kill: {members:?}"
+        );
+
+        drop(tool);
+        assert!(
+            wait_for_group_gone(group),
+            "the watch's child survived its owner (group {group}, members {members:?})"
+        );
     }
 
     /// The default cap is stated at arm time: an omitted `timeoutSeconds` is a 1200 s bound, not
@@ -1851,7 +2134,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_default_cap_is_stated_when_no_timeout_is_given() {
         let dir = temp_dir("default-cap");
-        let sink = LiveSink::new(dir.join("jobs"), true);
+        #[cfg(unix)]
+        let reaper = Reaper::new();
+        #[cfg(unix)]
+        let sink = LiveSink::new(dir.join("jobs"), true, reaper.groups());
+        #[cfg(not(unix))]
+        let sink = LiveSink::new(dir.join("jobs"), true, Default::default());
         let tool = live_sink_tool(Arc::clone(&sink));
 
         let implicit = tool
