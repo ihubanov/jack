@@ -16460,8 +16460,15 @@ mod tests {
 
         // An EMPTY Enter is a redraw, never a decision — this is the #899 stall, asserted first so
         // the field is still empty when it runs.
-        assert_eq!(ui.apply_question_key(QuestionKey::Select), None, "empty Enter");
-        assert!(ui.question_is_typing(), "an empty Enter closed the field (#899)");
+        assert_eq!(
+            ui.apply_question_key(QuestionKey::Select),
+            None,
+            "empty Enter"
+        );
+        assert!(
+            ui.question_is_typing(),
+            "an empty Enter closed the field (#899)"
+        );
 
         // Typing is a redraw too.
         for c in "Mauve".chars() {

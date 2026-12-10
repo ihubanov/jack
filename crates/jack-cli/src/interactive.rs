@@ -7514,12 +7514,10 @@ impl jack_tools::Asker for UiAsker {
             return None;
         }
         match answer.await {
-            Ok(jack_tui::QuestionOutcome::Answered { selections }) => {
-                Some(jack_tools::Answer {
-                    selections,
-                    discuss: false,
-                })
-            }
+            Ok(jack_tui::QuestionOutcome::Answered { selections }) => Some(jack_tools::Answer {
+                selections,
+                discuss: false,
+            }),
             // A free-text answer is reported as that question's label: the one free-text result
             // observed came back through the ordinary `"<q>"="<answer>"` pair, so this stays inside
             // the captured contract rather than inventing a second reply shape.

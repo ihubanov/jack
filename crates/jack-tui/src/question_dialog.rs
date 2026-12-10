@@ -698,7 +698,7 @@ mod tests {
         let mut dialog = single();
         let _ = dialog.apply(QuestionKey::Down);
         let _ = dialog.apply(QuestionKey::Down); // onto "3. Type something."
-        // #899: the row OPENS a field; it does not report an empty free-text answer.
+                                                 // #899: the row OPENS a field; it does not report an empty free-text answer.
         assert_eq!(
             dialog.apply(QuestionKey::Select),
             QuestionOutcome::Continue,
@@ -812,7 +812,10 @@ mod tests {
             DialogQuestion {
                 question: "Which database?".into(),
                 header: "Database".into(),
-                options: vec![choice("Postgres", "Relational"), choice("SQLite", "Embedded")],
+                options: vec![
+                    choice("Postgres", "Relational"),
+                    choice("SQLite", "Embedded"),
+                ],
                 multi_select: false,
             },
             DialogQuestion {

@@ -12542,7 +12542,8 @@ fn gate213_type_something_opens_an_inline_field_and_answers_with_it() {
     );
 
     // The typed text reached the MODEL, through the ordinary answer pair.
-    let want = "User has answered your questions: \"Which colour should the banner be?\"=\"Mauv\". \
+    let want =
+        "User has answered your questions: \"Which colour should the banner be?\"=\"Mauv\". \
                 You can now continue with the user's answers in mind.";
     let want_json = want.replace('"', "\\\"");
     let bodies: Vec<String> = seen
