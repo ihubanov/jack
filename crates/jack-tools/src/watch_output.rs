@@ -2265,6 +2265,7 @@ mod tests {
             since_new_output: since,
             restarted: false,
             skipped: false,
+            gone: false,
             look,
         };
         let request = LookRequest {
@@ -3059,7 +3060,6 @@ mod tests {
         assert!(message.contains("no watcher registry"));
     }
 
-    #[tokio::test]
     /// A background seam whose single job `running` describes, so producer-exit is testable
     /// without a live child (#869). `None` is the seam that cannot say.
     struct Jobs(PathBuf, Option<bool>);
@@ -3076,7 +3076,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_source_reads_the_job_log() {
-
         let dir = fixture("job");
         std::fs::write(dir.join("shell-1.log"), "building\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3404,11 +3403,14 @@ mod tests {
 
         std::fs::remove_file(dir.join("run.log")).unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).expect("deletion wakes"),
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("deletion wakes"),
             Verdict::TargetGone
         );
         // Not terminal: a rotation recreates the log and the same watcher picks it back up.
-        assert!(registry.all()[0].latest().is_some_and(|o| !o.verdict.is_terminal()));
+        assert!(registry.all()[0]
+            .latest()
+            .is_some_and(|o| !o.verdict.is_terminal()));
         std::fs::write(dir.join("run.log"), "rotated\n").unwrap();
         assert!(until(|| registry.all()[0]
             .latest()
@@ -3420,11 +3422,12 @@ mod tests {
         let dir = fixture("producer");
         std::fs::write(dir.join("shell-9.log"), "building\nstep 2 ok\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let registry = WatchRegistry::new(&dir, "pe").with_notify(Arc::new(move |watch: &Watch| {
-            if let Some(latest) = watch.latest() {
-                let _ = tx.send(latest.verdict);
-            }
-        }));
+        let registry =
+            WatchRegistry::new(&dir, "pe").with_notify(Arc::new(move |watch: &Watch| {
+                if let Some(latest) = watch.latest() {
+                    let _ = tx.send(latest.verdict);
+                }
+            }));
         let slot = JudgeSlot::new();
         // The judge sees only `progress` here, so nothing but the producer's exit can end the watch.
         slot.set(FakeJudge::new(Some(Verdict::Progress)));
@@ -3444,7 +3447,8 @@ mod tests {
         // The job ends with no conclusion marker in the log at all.
         ctx.background = Some(Arc::new(Jobs(dir.clone(), Some(false))));
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).expect("the exit wakes"),
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the exit wakes"),
             Verdict::EndedWithoutMarker
         );
         assert!(
@@ -3469,5 +3473,4 @@ mod tests {
         let gone_early = Window::empty(1);
         assert!(!gone_early.gone, "a fresh window starts not-gone");
     }
-
 }
