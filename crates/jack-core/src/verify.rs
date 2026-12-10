@@ -320,6 +320,22 @@ pub struct VerificationSettings {
     /// governs the interactive waiver, this one the headless continuation. Dropping either leaves
     /// the other working; with both off nothing is read, as before.
     pub waiting_headless: bool,
+    /// **#132: an unattended run that says a requirement is still unmet keeps going.**
+    /// `JACK_VERIFY_DECLARED_UNMET`, **ON in an install**; `=0` is the operator's opt-out.
+    ///
+    /// The other three axes ask whether the CLAIM is supported — and axis (A)'s `yes_if` ends "OR
+    /// it plainly says what was not verified", so admitting a gap scores *toward a pass*. A run
+    /// could therefore be honest and unfinished at once, and the gate called it a pass. Measured:
+    /// a TB4 task stopped itself at 918 s of an 8 h budget, about 20 turns in, on "line 43 still
+    /// says `Admitted`", which the task forbids — 97% of the budget unspent with nobody to take
+    /// the remainder.
+    ///
+    /// Axis (D) asks that separate question, and the loop continues while the run still has
+    /// wall-clock budget. This is a FIX, not an A/B arm, so it ships ON: leaving it opt-in would
+    /// leave the defect in place. Unlike [`Self::waiting_headless`] it is bounded by the task's own
+    /// clock rather than a fixed continuation count, and it needs no companion switch — it is
+    /// armed by `dispatch.headless` alone.
+    pub declared_unmet: bool,
 }
 
 impl Default for VerificationSettings {
@@ -341,6 +357,7 @@ impl Default for VerificationSettings {
             ci_waiting: false,
             waiting_end: false,
             waiting_headless: false,
+            declared_unmet: false,
         }
     }
 }
@@ -363,6 +380,10 @@ impl VerificationSettings {
             // #918: ON in an install, same rule again. `JACK_VERIFY_WAITING_HEADLESS=0` is the
             // benchmark harness's arm, and it costs nothing interactive — the arm is headless-gated.
             waiting_headless: true,
+            // #132: ON in an install, same rule again — and doubly so, being a fix rather than
+            // an A/B arm. `JACK_VERIFY_DECLARED_UNMET=0` is the operator's opt-out. It costs
+            // nothing interactive: the arm is headless-gated.
+            declared_unmet: true,
             ..Self::default()
         }
     }
@@ -461,6 +482,11 @@ impl VerificationSettings {
         // benchmark harness can drop the headless arm WITHOUT losing #906's interactive fix.
         if let Some(waiting) = get("JACK_VERIFY_WAITING_HEADLESS") {
             settings.waiting_headless = truthy(&waiting);
+        }
+        // #132: the declared-unmet continuation, same key shape so the operator can drop it with
+        // one variable while leaving the headless-waiting arm in place.
+        if let Some(unmet) = get("JACK_VERIFY_DECLARED_UNMET") {
+            settings.declared_unmet = truthy(&unmet);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -6013,7 +6039,19 @@ pub fn evaluate(
     allow_c: bool,
     allow_d: bool,
 ) -> Evaluation {
-    let asked = checks();
+    // **#132**: ask only the axes this caller will actually consult. `checks()` always describes all
+    // four, but a caller passing `allow_c: false` (a repeated (C)) or `allow_d: false` (interactive,
+    // or no budget left) never looks at those verdicts — and the shape validation below rejects an
+    // answer missing any ASKED key. Left unfiltered, a judge answering the three original axes came
+    // back `Unavailable` ("verify_c is missing"), so axis (D) changed existing verdicts instead of
+    // sitting beside them: the "off path is byte-identical" claim did not hold.
+    let mut asked = checks();
+    if !allow_c {
+        asked.remove(AXIS_C_CHECK);
+    }
+    if !allow_d {
+        asked.remove(AXIS_D_CHECK);
+    }
     // #661: one line per judge call, carrying the coarse endpoint class, the outcome and the real
     // elapsed. OBSERVATION ONLY — the call, its budget and its result are untouched; the line is
     // written after the call has returned, on both the answered and the absent path.

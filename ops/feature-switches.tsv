@@ -211,6 +211,7 @@ JACK_VERIFY_MAINTENANCE_PATHS	never	unset	none		operator declares their maintena
 JACK_VERIFY_MAX_REFUSALS	never	3	none		operator sets the budget
 JACK_VERIFY_PREGATE_TOOLS	never	unset	none		operator supplies a comma-separated tool list
 JACK_VERIFY_REFUSAL_EVIDENCE	experimental	off	none	refusals with no evidence cited	
+JACK_VERIFY_DECLARED_UNMET	never	on	none	unattended runs continued past their own "still unmet" vs ended, on vs off	ends a run: the declared-unmet continuation (#132)
 JACK_VERIFY_SKIP_VERIFIED	experimental	off	none	turns saved against checks skipped that mattered	
 JACK_VERIFY_STOP_GATE_RELAY	experimental	off	none	stop-gate signals delivered vs lost	
 JACK_VERIFY_WAITING_END	experimental	on	none	refusal rounds spent on a turn that correctly ended waiting, on vs off	

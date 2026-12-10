@@ -8496,6 +8496,7 @@ impl Agent {
                 // run's ordinary budget check ends it once that is gone. Interactive runs never
                 // reach here: a reader is attached and the remainder is already theirs to answer.
                 if decision.axis == crate::verify::AXIS_DECLARED_UNMET
+                    && self.config.verify.declared_unmet
                     && self.config.dispatch.headless
                     && self
                         .plan_gate
@@ -14613,7 +14614,8 @@ impl Agent {
         // no budget left has nothing to continue INTO. `run_budget` is the `-p` caller's `--timeout`,
         // and `budget_remains` reads "no declared ceiling" as remaining, so an unattended run that
         // set none keeps the arm rather than silently losing it.
-        let declared_unmet_armed = self.config.dispatch.headless
+        let declared_unmet_armed = settings.declared_unmet
+            && self.config.dispatch.headless
             && self
                 .plan_gate
                 .lock_ok()
@@ -29241,6 +29243,7 @@ mod tests {
                     waiting_end: false,
                     // #918: off, likewise — and these rows are not headless anyway.
                     waiting_headless: false,
+                    declared_unmet: false,
                 },
                 ..Default::default()
             },

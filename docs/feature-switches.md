@@ -251,6 +251,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
+| `JACK_VERIFY_DECLARED_UNMET` | #132 | on | The #132 declared-unmet continuation: an unattended run whose own reply says a requirement is still unmet is continued while wall-clock budget remains, instead of ending. `=0` is the operator opt-out. | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_WAITING_END` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_WAITING_HEADLESS` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
@@ -351,6 +352,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | refusals with no evidence cited |
 | `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
+| `JACK_VERIFY_DECLARED_UNMET` | unattended runs continued past their own "still unmet" vs ended |
 | `JACK_VERIFY_WAITING_END` | refusal rounds spent on a turn that correctly ended waiting, on vs off |
 | `JACK_VERIFY_WAITING_HEADLESS` | turns ended on a question in a headless run that could have continued, on vs off |
 | `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
