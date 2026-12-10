@@ -1079,12 +1079,13 @@ mod tests {
             .unwrap();
             std::fs::write(root.join("dist/index.js"), FAKE_SQUIRE_JS).unwrap();
         }
-        // A third, below the floor: it must lose to both even though it sorts highest.
+        // A third, below the solver floor: a working-looking copy that must not be chosen, or a
+        // Google widget answers empty and the engine fallback is spent silently.
         let low = scratch.join(".npm/_npx/low/node_modules/@sniffski/squire");
         std::fs::create_dir_all(low.join("dist")).unwrap();
         std::fs::write(
             low.join("package.json"),
-            r#"{"name":"@sniffski/squire","version":"1.34.19"}"#,
+            r#"{"name":"@sniffski/squire","version":"1.34.12"}"#,
         )
         .unwrap();
         std::fs::write(low.join("dist/index.js"), FAKE_SQUIRE_JS).unwrap();
