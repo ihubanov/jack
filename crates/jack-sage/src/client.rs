@@ -101,6 +101,10 @@ pub struct StagedCommit {
     /// Records the read-back observed held `proposed`: in the store and recallable, but the
     /// memory gate has not settled them into durable knowledge.
     pub held: usize,
+    /// #919: staged records a **non-verifying** turn discarded because the model grounded them in
+    /// nothing — it cited neither the check that passed nor a source it had read. A grounded
+    /// record is committed even here; only these are dropped.
+    pub ungrounded_dropped: usize,
 }
 
 impl StagedCommit {
@@ -155,6 +159,16 @@ pub trait SageTransport {
     /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
     fn drop_staged(&self) -> usize {
         0
+    }
+
+    /// #919: the **unverified** turn end — commit only what the model grounded and drop the rest.
+    ///
+    /// A turn that failed to verify used to discard its whole staging buffer, so facts the model
+    /// had actually established (a path it read, a check that passed) died with it. Grounding is
+    /// independent of the turn's own verdict: the check ran whether or not the goal proved out.
+    /// Returns how many ungrounded records were dropped.
+    fn commit_grounded_staged(&self) -> Result<StagedCommit, SageError> {
+        Ok(StagedCommit::default())
     }
 }
 
@@ -244,6 +258,16 @@ impl<T: SageTransport> SageClient<T> {
     /// §13.8 drop of every staged fact (an unverified turn commits nothing).
     pub fn drop_staged(&self) -> usize {
         self.transport.drop_staged()
+    }
+
+    /// #919: the unverified turn end — commit the grounded staged facts, drop the rest, and
+    /// report the counts.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure; the buffer is drained either way.
+    pub fn commit_grounded_staged(&self) -> Result<StagedCommit, SageError> {
+        self.transport.commit_grounded_staged()
     }
 
     /// `sage_reflect` (spec §4): submit a per-task fitness reflection.
