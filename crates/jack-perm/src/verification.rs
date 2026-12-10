@@ -160,6 +160,28 @@ const REFUSAL_VCS: &str = "it is a version-control write (add/commit/push)";
 /// Reason text: a command would modify the project.
 const REFUSAL_PROJECT: &str = "it would modify the project or write outside a temp dir";
 
+/// Text filters a verifier needs but `Explore` / `Plan` must not have (#118).
+///
+/// They are read-only *by default* and write only through a flag (`sed -i`, `sort -o`), which is
+/// exactly the shape [`crate::READ_ONLY_COMMANDS`] cannot express — that list is shared with the
+/// read-only agents and a test pins it against widening. A TB4 verifier lost 9 calls to this gap:
+/// `sed -n '1,200p' …` and a `grep` of the build output were refused as confinement, and the grep
+/// is precisely the check that would have caught the task's 5 failing assertions.
+///
+/// The flag-less forms are allowed; [`VERIFIER_WRITE_FLAGS`] refuses the writing ones so `sed -i`
+/// is still a project write rather than silently mutating the tree under verification.
+const VERIFIER_READ_ONLY_COMMANDS: &[&str] = &["sed", "awk", "sort"];
+
+/// The *writing* options of [`VERIFIER_READ_ONLY_COMMANDS`], refused as a project write.
+///
+/// Only `sort -o` needs this: `sed -i` is already caught by [`is_mutation`], and adding it here
+/// as well would leave two rules to keep in step. `uniq` is left out because its write form is
+/// positional (`uniq in out`), which a flag comparison cannot see.
+///
+/// `awk`'s `print > "file"` is the standing hole of this classifier — arbitrary execution its
+/// syntax cannot look inside, like the `$( … )` and backtick forms the tokenizer refuses.
+const VERIFIER_WRITE_FLAGS: &[(&str, &[&str])] = &[("sort", &["-o", "--output"])];
+
 /// Reason text: a command is not recognised as a permitted check.
 const REFUSAL_UNRECOGNISED: &str = "it is not a read-only or build/test/gate command";
 
@@ -513,7 +535,7 @@ fn classify_command(word: &str, args: &[String], workspace_root: &Path) -> Resul
         return Err(Refusal::ProjectWrite);
     }
     // A write-capable *option* of an allowlisted command (`git diff --output`, `xxd -r`, #246).
-    if crate::readonly::has_write_option(base, &arg_refs) {
+    if crate::readonly::has_write_option(base, &arg_refs) || writes_via_flag(base, &arg_refs) {
         return Err(Refusal::ProjectWrite);
     }
     if base == "git" {
@@ -542,16 +564,38 @@ fn classify_command(word: &str, args: &[String], workspace_root: &Path) -> Resul
         if path_is_script_target(word, workspace_root) {
             return Ok(());
         }
-        return if crate::READ_ONLY_COMMANDS.contains(&base) || TOOLCHAIN_COMMANDS.contains(&base) {
+        return if is_verifier_allowed(base) {
             Ok(())
         } else {
             Err(Refusal::Unrecognised)
         };
     }
-    if crate::READ_ONLY_COMMANDS.contains(&base) || TOOLCHAIN_COMMANDS.contains(&base) {
+    if is_verifier_allowed(base) {
         return Ok(());
     }
     Err(Refusal::Unrecognised)
+}
+
+/// Whether `base` is allowed by this posture at all — the read-only set, the toolchain, or the
+/// verifier-only text filters (#118).
+fn is_verifier_allowed(base: &str) -> bool {
+    crate::READ_ONLY_COMMANDS.contains(&base)
+        || TOOLCHAIN_COMMANDS.contains(&base)
+        || VERIFIER_READ_ONLY_COMMANDS.contains(&base)
+}
+
+/// Whether `args` select a writing form of an otherwise read-only command (`sed -i`, `sort -o`).
+fn writes_via_flag(base: &str, args: &[&str]) -> bool {
+    VERIFIER_WRITE_FLAGS
+        .iter()
+        .filter(|(cmd, _)| *cmd == base)
+        .any(|(_, flags)| {
+            args.iter().any(|arg| {
+                flags
+                    .iter()
+                    .any(|flag| *arg == *flag || arg.starts_with(&format!("{flag}=")))
+            })
+        })
 }
 
 /// Whether `base` (with `args`) would install or update a dependency store.
@@ -801,6 +845,47 @@ mod tests {
                 engine.evaluate(&req(command), &ctx()).await,
                 Decision::Allow,
                 "a verifier must be allowed to run: {command:?}"
+            );
+        }
+    }
+
+    /// #118: the exact calls a TB4 verifier lost to `failure=confinement`.
+    ///
+    /// It was checking a release build for leaked paths and secrets: `cd /app && wc -l … && sed
+    /// -n '1,200p' …` and a `grep` of `/app/dist`. Both are ordinary read-only inspection of the
+    /// task's own tree, both were refused as "not a read-only or build/test/gate command", and the
+    /// grep was precisely the check that would have caught the task's 5 failing assertions. Nine
+    /// calls went this way in two seconds, straight into the tool budget.
+    #[tokio::test]
+    async fn a_verifier_may_sed_and_filter_the_tree_without_a_confinement_refusal() {
+        let engine = verification();
+        for command in [
+            "cd /app && wc -l scripts/release.ts && sed -n '1,200p' scripts/release.ts",
+            "sed -n '1,200p' scripts/release.ts",
+            "grep -rn 'secret' /app/dist",
+            "awk '/x/ {print $1}' src/main.rs",
+            "sort src/main.rs",
+            "cut -d: -f1 /app/dist/index.js | sort",
+        ] {
+            assert_eq!(
+                engine.evaluate(&req(command), &ctx()).await,
+                Decision::Allow,
+                "a verifier must not be confined out of {command:?}"
+            );
+        }
+        // The flag-less forms are read-only; the writing ones must stay refused.
+        assert_refused(&engine, "sed -i 's/a/b/' src/main.rs", "modify the project").await;
+        assert_refused(&engine, "sort -o out.txt src/main.rs", "modify the project").await;
+    }
+
+    /// #118: the widening is the verification posture's alone — `Explore` / `Plan` keep the
+    /// narrow list, so adding `sed` here must not hand those agents the same reach.
+    #[test]
+    fn the_verifier_only_commands_do_not_widen_the_read_only_agents() {
+        for name in VERIFIER_READ_ONLY_COMMANDS {
+            assert!(
+                !crate::READ_ONLY_COMMANDS.contains(name),
+                "{name:?} is in both lists, so the verifier's own set says nothing"
             );
         }
     }
