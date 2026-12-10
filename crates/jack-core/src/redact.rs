@@ -944,6 +944,106 @@ fn scrub_netrc_password(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// #905: `redact_for_log` must TERMINATE on the exact command texts and deny reasons the hang
+    /// notes record. The tag is the point: a loop that stops advancing repeats one push forever, so
+    /// the failure is not a wrong string but a test that never finishes (and, live, 5 GB of it in
+    /// 40 s before the cgroup OOM).
+    ///
+    /// Every string below is copied verbatim from notes 45838/45839/45849 — the shapes that wedged
+    /// three lanes: a pipeline feeding stdin into ssh, the `<` form, and a deny reason naming the
+    /// local `/work` path. The suite has no per-test timeout, so termination is the assertion.
+    #[test]
+    fn log_redaction_terminates_on_the_905_command_shapes() {
+        let cases = [
+            "cd /work/project && git archive HEAD 2>/dev/null | \
+             ssh -o ConnectTimeout=10 example-host 'cat > /work/x.tar'",
+            "cd /work/838-r && cat \
+             crates/jack-core/src/agent.rs | ssh example-host \
+             'cat > ~/Documents/tmp/838-r/crates/jack-core/src/agent.rs && ls -l' | grep -v \
+             '^total'",
+            "ssh example-host 'cat > file' < localfile",
+            "guard: do not pipe stdout into a build host that mounts /work",
+            // The separator/quote/assignment alphabets `is_token_separator` and the value scanners
+            // walk, in the combination the pipeline commands produce.
+            "a|b>c<d&&e;f=g h:i,j'k\"l(m)n{o}p[q]r",
+        ];
+        for case in cases {
+            let out = redact_for_log(case);
+            assert!(!out.is_empty(), "redaction emptied {case:?}");
+        }
+        // Idempotence: a second pass over already-redacted text must also terminate and must not
+        // re-expand. This is the shape a repeat pushes forever.
+        for case in cases {
+            let once = redact_for_log(case);
+            let twice = redact_for_log(&once);
+            assert_eq!(once, twice, "redaction is not idempotent for {case:?}");
+        }
+    }
+
+    /// #905: the deny REASON is what a hook-blocked call returns, and it reaches
+    /// [`redact_tool_output`] → [`redact_secrets`] — the UNCAPPED path. The sibling test above uses
+    /// `redact_for_log`, which truncates to `LOG_COMMAND_CAP` (200 chars) FIRST, so a scan bug that
+    /// only bites past 200 characters is invisible to it. That is why this test exists separately and
+    /// why its inputs are long.
+    ///
+    /// A watchdog thread runs each case and the test fails rather than hangs: an un-terminating scan
+    /// shows up live as a spinning thread that allocates until the cgroup OOM (5 GB in 40 s, #905),
+    /// never as a wrong string, so a plain assertion would never return to report it.
+    #[test]
+    fn tool_output_redaction_terminates_on_the_905_deny_reasons() {
+        let long_path = "/work/project";
+        let cases: Vec<String> = vec![
+            // The exact command texts and deny reasons the #905 notes record.
+            format!(
+                "cd {long_path} && git archive HEAD 2>/dev/null | \
+                 ssh -o ConnectTimeout=10 example-host 'cat > /work/x.tar'"
+            ),
+            format!(
+                "cd {long_path} && cat crates/jack-core/src/agent.rs | ssh example-host \
+                 'cat > ~/Documents/tmp/905/crates/jack-core/src/agent.rs && ls -l' | grep -v '^total'"
+            ),
+            "ssh example-host 'cat > file' < localfile".to_string(),
+            "main-protect: refusing to push to main/master. Push a feature branch and open an MR."
+                .to_string(),
+            format!("guard: do not pipe stdout into a build host that mounts {long_path}"),
+            // Scan terminations that a step-wise scanner gets wrong: a trailing escape, an
+            // unterminated `${`, a `$` that is not a variable, and a bare `://` with no userinfo.
+            format!("{long_path} && cat f | ssh host 'cat > x' \\"),
+            format!("{long_path} && echo ${{UNCLOSED and $ and ${{"),
+            "https://".to_string(),
+            "ssh://host/x cat".to_string(),
+            "a|b>c<d&&e;f=g h:i,j'k\"l(m)n{o}p[q]r".to_string(),
+            // The credential shapes, which stop mid-value: an empty quoted value, an `=` at the very
+            // end, and NETRC keywords with no value to follow them.
+            format!("{long_path} TOKEN= KEY=\"\" password: machine default password"),
+            format!("{long_path} password="),
+        ];
+        for case in cases {
+            let text = case.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(redact_secrets(&text));
+            });
+            let out = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("redaction did not terminate within 10s for {case:?}"));
+            assert!(!out.is_empty(), "redaction emptied {case:?}");
+            // A second pass runs over text the first pass already rewrote, which is the shape a
+            // repeat pushes forever if the mask is re-read as a value.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let for_second = out.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(redact_secrets(&for_second));
+            });
+            let twice = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| {
+                    panic!("the second redaction pass did not terminate for {case:?}")
+                });
+            assert_eq!(twice, out, "redaction is not idempotent for {case:?}");
+        }
+    }
+
     #[test]
     fn known_token_prefixes_are_masked() {
         let body36 = "a".repeat(36);
