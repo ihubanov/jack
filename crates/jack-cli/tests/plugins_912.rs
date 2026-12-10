@@ -143,6 +143,29 @@ fn a_symlink_to_a_plugin_dir_loads_once_alongside_it() {
     );
 }
 
+/// The discovery case from the issue: the project plugin is added by the launch wrapper as an
+/// ABSOLUTE `$PWD/.jack/plugin`, and a relaunch from a copied `/proc/<pid>/cmdline` spells the same
+/// directory a second way. `realpath` is what collapses the two spellings; matching the raw text
+/// would not. `cwd` is the scratch root, so `./.jack/plugin` reaches the very same directory.
+#[test]
+fn a_project_plugin_also_passed_relative_loads_once() {
+    let home = Scratch::new("discovery");
+    let project = home.path.join(".jack").join("plugin");
+    plugin_root(&project, "dup");
+
+    let control = dumped_plugin_skills(&home.path, &[project.as_path()]);
+    assert_eq!(control, vec!["dup:probe".to_string()], "the control");
+
+    let repeated = dumped_plugin_skills(&home.path, &[
+        project.as_path(),
+        Path::new("./.jack/plugin"),
+    ]);
+    assert_eq!(
+        repeated, control,
+        "the same directory by an absolute and a relative spelling must load once: {repeated:?}"
+    );
+}
+
 /// First sighting wins: three distinct roots with the middle one repeated keep their ARGUMENT
 /// order, and the repeat contributes nothing. Sorting, or moving the survivor to the end, would
 /// reorder a roster and break a dispatch that resolves by declaration order.
