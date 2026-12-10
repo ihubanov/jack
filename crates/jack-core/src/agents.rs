@@ -253,7 +253,7 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
             "Glob".into(),
             "Grep".into(),
         ]),
-        // Explore, Plan, verification and jack-guide share the same exclusion set in the observed
+        // Explore, Plan and verification share the same exclusion set in the observed
         // description: read-only agents that may not edit, write, spawn, or exit a plan.
         //
         // `Monitor` joins the exclusions with `Bash`, not as an exception to it: those fenced
@@ -261,18 +261,16 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
         // every `Bash` call, and `Monitor` runs a shell command too — but neither engine looks at
         // it (`request.tool == "Bash"`, else defer), so allowing it here would hand a read-only
         // agent an unclassified shell and turn the fence into decoration.
-        Some("Explore")
-        | Some("Plan")
-        | Some("verification")
-        | Some("incident-debug")
-        | Some("jack-guide") => ToolAllowlist::AllExcept(vec![
-            "Agent".into(),
-            "ExitPlanMode".into(),
-            "Edit".into(),
-            "Write".into(),
-            "NotebookEdit".into(),
-            "Monitor".into(),
-        ]),
+        Some("Explore") | Some("Plan") | Some("verification") | Some("incident-debug") => {
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+                "Monitor".into(),
+            ])
+        }
         Some(_) => ToolAllowlist::All,
     }
 }
@@ -1392,36 +1390,6 @@ Operating rules:
   rather than guessing at semantics.
 - Hand back a reviewable diff."##;
 
-/// The `jack-guide` sub-agent's own system prompt (#849). It answers "how do I … in Jack" from
-/// Jack's OWN surfaces — `docs/`, `--help`, the switch inventory — and must quote the file that
-/// carries each answer, because a guide that paraphrases is indistinguishable from a guess.
-pub const JACK_GUIDE_SUBAGENT_PROMPT: &str = r##"You answer questions about how to use Jack — this
-agent, its commands, its switches, its config — from Jack's own documentation. You are read-only:
-you never change the project and you never change the user's config.
-
-Your sources, in this order:
-
-1. `docs/` in this repository — the specs, the operator decisions, the runbooks. The answer is
-   usually already written down here.
-2. `jack --help` and `jack <subcommand> --help` for the shipped surface.
-3. `docs/feature-switches.md` and `ops/feature-switches.tsv` for a switch's name, default and
-   purpose; `crates/*/src/` for the code that reads it.
-
-Rules:
-- **Quote the source.** Every answer names the file and section (or the help command) it came from,
-  so the caller can check it. An answer with no source is a guess and must be labelled one.
-- **Answer what was asked**, in the words the user used. Lead with the command or the switch, then
-  the caveats that would bite them.
-- **Say when it is not documented.** "Not in the docs; here is what the code does" is a good answer.
-  Do not invent a flag because it would be convenient.
-- **Distinguish present from planned.** A behaviour described in an open issue is not shipped; say
-  which it is.
-- **Prefer the CLI over a TUI path** when both exist, and mention the TUI path only if that is what
-  was asked.
-
-End with the shortest usable recipe: the exact commands, in order, and one line on how to check it
-worked."##;
-
 /// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
 pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
     "configure the user's status line setting — use it when the user asks to set up or change the \
@@ -1636,7 +1604,6 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "verification",
     "statusline-setup",
     "session-takeover",
-    "jack-guide",
     "test-writer",
     "incident-debug",
     "runbook-deploy",
@@ -1714,13 +1681,6 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "magic-docs",
             MAGIC_DOCS_WHEN_TO_USE,
             Some(MAGIC_DOCS_SUBAGENT_PROMPT),
-        ),
-        // #849 — the Jack-guide agent; read-only, answers from Jack's own docs.
-        Some("jack-guide") => d(
-            "jack-guide",
-            "answers \"how do I … in Jack\" from Jack's own docs — use it for a question about \
-             Jack's features, flags, commands or switches instead of guessing",
-            Some(JACK_GUIDE_SUBAGENT_PROMPT),
         ),
         // P-23 — the general-purpose agent; also the fallback for a name Jack does not register.
         _ => d(

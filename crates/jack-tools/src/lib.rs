@@ -153,6 +153,15 @@ pub trait BackgroundShells: Send + Sync {
     /// The directory this session's job output files belong in (created by the caller).
     fn output_dir(&self) -> PathBuf;
 
+    /// Whether the job is still running, or `None` when this seam cannot say (#869).
+    ///
+    /// A watcher tailing a job's log has no child of its own to wait on, so without this it cannot
+    /// tell a quiet job from a dead one and sits out the whole stall window after the producer has
+    /// already exited. `None` keeps a seam that does not track jobs honest rather than guessing.
+    fn is_running(&self, _job_id: &str) -> Option<bool> {
+        None
+    }
+
     /// A job has started: record it so the session shows it as running.
     fn started(&self, job: &ShellJob);
 
