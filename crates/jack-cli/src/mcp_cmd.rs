@@ -277,13 +277,22 @@ fn add_to(extra: &[String], layers: &jack_config::SettingsLayers) -> ExitCode {
             positionals.extend(iter.by_ref().cloned());
             break;
         }
+        // Past the name and the command/url, a dash-led token belongs to the command's own
+        // argv (`add demo node srv.js --port 7`), not to `add` — the observed surface puts no
+        // option after them. Before that point a dash is an option here.
+        if positionals.len() >= 2 {
+            positionals.push(tok.clone());
+            continue;
+        }
         if let Some(rest) = tok.strip_prefix('-') {
             // `--opt=value` inline form; otherwise the value is the next token. An option with no
             // value left is left at its default rather than failing — the observed `--help` is the
             // only contract on these, and a missing value is not an observed refusal.
+            // `rest` still carries the second dash of a long option (`--transport` -> `-transport`),
+            // and the match below is on the bare name, so both dash forms normalise to one key.
             let (key, inline) = match rest.split_once('=') {
-                Some((key, value)) => (key, Some(value.to_string())),
-                None => (rest, None),
+                Some((key, value)) => (key.trim_start_matches('-'), Some(value.to_string())),
+                None => (rest.trim_start_matches('-'), None),
             };
             // Backstop for the names the pinned help shows, so one option's value is never taken
             // for the next option (`-s user` must not be read as `-s` then `-u`).
