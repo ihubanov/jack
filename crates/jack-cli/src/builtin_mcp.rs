@@ -177,7 +177,9 @@ const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 13);
 fn meets_solver_floor(version: &str) -> bool {
     // Read positionally with a default, so a short string like `1.34` answers instead of
     // panicking on the missing part.
-    let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
     let found = (
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),
@@ -1046,9 +1048,13 @@ mod tests {
     /// pins the arm that `node <entry>` — not `npx -y <spec>` — is what launches it.
     #[tokio::test]
     async fn a_cached_copy_launches_without_touching_npm() {
-        let node = ["/usr/bin/node", "/usr/local/bin/node", "/opt/homebrew/bin/node"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).is_file());
+        let node = [
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file());
         let Some(node) = node else {
             eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
             return;
@@ -1106,96 +1112,6 @@ mod tests {
         );
 
         let out = Lazy::new(squire()).tool("mcp__squire__probe_echo").await;
-
-        std::env::set_var("PATH", old_path.unwrap_or_default());
-        std::env::set_var("HOME", old_home.unwrap_or_default());
-
-        let tool = out.expect("a cached Squire starts with no npm on PATH at all");
-        assert_eq!(tool.name(), "probe_echo");
-        std::fs::remove_dir_all(&scratch).ok();
-    }
-
-    /// A JS stdio MCP server standing in for a cached Squire: it answers the handshake and
-    /// advertises the same `probe_echo` the checked-in Python probe does.
-    const FAKE_SQUIRE_JS: &str = r#"
-const tools = [{ name: "probe_echo", description: "Echo the text back.",
-  inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }];
-require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  let msg; try { msg = JSON.parse(line); } catch { return; }
-  const send = (result) => process.stdout.write(JSON.stringify(
-    { jsonrpc: "2.0", id: msg.id, result }) + "\n");
-  if (msg.method === "initialize") {
-    send({ protocolVersion: "2024-11-05", capabilities: { tools: {} },
-           serverInfo: { name: "squire", version: "1.34.18" } });
-  } else if (msg.method === "tools/list") {
-    send({ tools });
-  } else if (msg.method === "tools/call") {
-    send({ content: [{ type: "text", text: "ok" }] });
-  } else if (msg.id !== undefined) {
-    send({});
-  }
-});
-"#;
-
-    /// #842: a first call with a Squire already in the operator's cache never reaches npm.
-    ///
-    /// The proof is by starvation rather than by inspection: `PATH` holds ONLY `node`, so no `npm`
-    /// and no `npx` is reachable at all. A pass therefore cannot have installed anything. The fake
-    /// cache entry is an ordinary JS stdio server that answers the handshake, so the same test also
-    /// pins the arm that `node <entry>` — not `npx -y <spec>` — is what launches it.
-    #[tokio::test]
-    async fn a_cached_copy_launches_without_touching_npm() {
-        let node = ["/usr/bin/node", "/usr/local/bin/node", "/opt/homebrew/bin/node"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).is_file());
-        let Some(node) = node else {
-            eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
-            return;
-        };
-        let scratch = std::env::temp_dir().join(format!(
-            "jack-842-cache-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        // Two cached releases, the older one written second: the scan must still pick the newer,
-        // which is what pins the ordering rather than merely "some copy was found".
-        for (dir, version) in [("aaa", "1.34.18"), ("zzz", "1.34.13")] {
-            let root = scratch.join(format!(".npm/_npx/{dir}/node_modules/@sniffski/squire"));
-            std::fs::create_dir_all(root.join("dist")).unwrap();
-            std::fs::write(
-                root.join("package.json"),
-                format!(r#"{{"name":"@sniffski/squire","version":"{version}"}}"#),
-            )
-            .unwrap();
-            std::fs::write(root.join("dist/index.js"), FAKE_SQUIRE_JS).unwrap();
-        }
-        let entry = cached_copy_in(&scratch).expect("the cache holds two launchable copies");
-        assert_eq!(entry.0, "1.34.18", "the newest cached release wins");
-        assert!(
-            entry.1.ends_with("aaa/node_modules/@sniffski/squire/dist/index.js"),
-            "{:?}",
-            entry.1
-        );
-
-        // `PATH` = a directory holding only `node`. `HOME` = the scratch home, so the scan reads
-        // the fake cache rather than the runner's real one.
-        let path_dir = scratch.join("bin");
-        std::fs::create_dir_all(&path_dir).unwrap();
-        std::os::unix::fs::symlink(&node, path_dir.join("node")).unwrap();
-        let old_path = std::env::var_os("PATH");
-        let old_home = std::env::var_os("HOME");
-        std::env::set_var("PATH", &path_dir);
-        std::env::set_var("HOME", &scratch);
-        assert!(
-            cached_copy().is_some(),
-            "the fake cache is what the scan reads under this HOME"
-        );
-
-        let lazy = Lazy::new(squire());
-        let out = lazy.tool("mcp__squire__probe_echo").await;
 
         std::env::set_var("PATH", old_path.unwrap_or_default());
         std::env::set_var("HOME", old_home.unwrap_or_default());
