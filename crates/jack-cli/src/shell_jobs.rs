@@ -61,14 +61,6 @@ impl BackgroundShells for ShellJobs {
         self.dir.clone()
     }
 
-    fn is_running(&self, job_id: &str) -> Option<bool> {
-        self.tasks
-            .snapshot()
-            .iter()
-            .find(|entry| entry.id == job_id)
-            .map(|entry| entry.status.is_live())
-    }
-
     fn started(&self, job: &ShellJob) {
         // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
         // in the registry's side tables so `TaskEntry` stays plain data.
