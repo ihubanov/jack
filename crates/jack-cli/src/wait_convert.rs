@@ -69,15 +69,21 @@ impl WatchArmer {
 impl WaitArmer for WatchArmer {
     fn arm(&self, conversion: &WaitConversion) -> Result<String, String> {
         let key = conversion.key();
-        // ONE watcher per change key for the session. A remembered id that has since finished is
-        // re-armed rather than reused: reusing it would end the turn against a watcher that can no
-        // longer wake anyone.
+        // ONE watcher per change key for the session. A remembered id that has since finished or
+        // been STOPPED is re-armed rather than reused: reusing it would end the turn against a
+        // watcher that can no longer wake anyone.
+        //
+        // `is_stopped` and not just `is_finished` (#915): the tool's own same-target dedupe stops a
+        // live watcher on the target, and `stop` only raises a flag — the supervisor honours it at
+        // its next tick. So between the two, an id can be live and finished by neither measure
+        // while already unable to report again. Handing that id back would end the turn against a
+        // dead watcher.
         if let Some(id) = self.armed().get(&key).cloned() {
             let live = self
                 .registry
                 .all()
                 .iter()
-                .any(|watch| watch.id() == id && !watch.is_finished());
+                .any(|watch| watch.id() == id && !watch.is_finished() && !watch.is_stopped());
             if live {
                 return Ok(id);
             }
@@ -398,5 +404,22 @@ mod tests {
 
         assert_ne!(first, second, "a finished watcher cannot wake anyone");
         assert_eq!(registry.live_count(), 1, "and the replacement is live");
+    }
+
+    /// #915: a watcher the tool's same-target dedupe STOPPED is reused only if it can still wake
+    /// someone. `stop` raises a flag the supervisor honours at its next tick, so the row is briefly
+    /// live and finished by neither measure while already unable to report again.
+    #[test]
+    fn a_stopped_watcher_is_replaced_rather_than_reused() {
+        let dir = fixture("stopped");
+        let (registry, _wakes) = registry(&dir);
+        let armer = armer(&dir, registry.clone());
+        let conversion = short_wait();
+
+        let first = armer.arm(&conversion).expect("armed");
+        assert!(registry.stop(&first), "the dedupe stops it");
+        let second = armer.arm(&conversion).expect("re-armed");
+
+        assert_ne!(first, second, "a stopped watcher cannot wake anyone");
     }
 }
