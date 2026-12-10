@@ -61,12 +61,12 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/run/SKILL.md"),
     },
     BundledSkill {
-        name: "simplify",
-        body: include_str!("../bundled/simplify/SKILL.md"),
-    },
-    BundledSkill {
         name: "security-review",
         body: include_str!("../bundled/security-review/SKILL.md"),
+    },
+    BundledSkill {
+        name: "simplify",
+        body: include_str!("../bundled/simplify/SKILL.md"),
     },
     BundledSkill {
         name: "skillify",
