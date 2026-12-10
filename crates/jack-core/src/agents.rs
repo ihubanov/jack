@@ -261,17 +261,18 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
         // every `Bash` call, and `Monitor` runs a shell command too — but neither engine looks at
         // it (`request.tool == "Bash"`, else defer), so allowing it here would hand a read-only
         // agent an unclassified shell and turn the fence into decoration.
-        Some("Explore") | Some("Plan") | Some("verification") | Some("incident-debug")
-        | Some("jack-guide") => {
-            ToolAllowlist::AllExcept(vec![
-                "Agent".into(),
-                "ExitPlanMode".into(),
-                "Edit".into(),
-                "Write".into(),
-                "NotebookEdit".into(),
-                "Monitor".into(),
-            ])
-        }
+        Some("Explore")
+        | Some("Plan")
+        | Some("verification")
+        | Some("incident-debug")
+        | Some("jack-guide") => ToolAllowlist::AllExcept(vec![
+            "Agent".into(),
+            "ExitPlanMode".into(),
+            "Edit".into(),
+            "Write".into(),
+            "NotebookEdit".into(),
+            "Monitor".into(),
+        ]),
         Some(_) => ToolAllowlist::All,
     }
 }
