@@ -119,6 +119,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_JUDGE_MODEL` | #153 | unset | The env name for the judge model override: JACK_JUDGE_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_JUDGE_PROVIDER_AUTO` | #562 | off | The env name for the automatic Hunch judge-provider selection (#562 piece B): JACK_JUDGE_PROVIDER_AUTO. | none | experimental |
 | `JACK_JUDGE_URL` | #221 | unset | The env name for the judge endpoint (#221/#224): JACK_JUDGE_URL. | none | run-ending or operator-only (never default) |
+| `JACK_KEEP_SCRATCH` | #900 | unset | The scratch-directory drop guard for this crate's tests (#900). | #900 | run-ending or operator-only (never default) |
 | `JACK_KNOWLEDGE_CUTOFF` | #187 | unset | JACK_KNOWLEDGE_CUTOFF — a direct knowledge-cutoff value for the session (P-13). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE` | #187 | unset | JACK_LANGUAGE — a configured non-default response language (P-14). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE_DRIFT_REDO` | #806 | off | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | experimental |
@@ -369,7 +370,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (133)
+### Deliberately never default-on (134)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -425,6 +426,7 @@ the operator supplies the value.
 | `JACK_JUDGE_MODE` | selects how the judge is reached |
 | `JACK_JUDGE_MODEL` | value knob: unset means no override |
 | `JACK_JUDGE_URL` | value knob: unset means no override |
+| `JACK_KEEP_SCRATCH` | a debugging arm: keeping every scratch dir would refill the temp dir |
 | `JACK_KNOWLEDGE_CUTOFF` | a knowledge-cutoff value |
 | `JACK_LANGUAGE` | the response language |
 | `JACK_LESSONS_DIR` | value knob: unset means no override |
