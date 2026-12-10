@@ -180,6 +180,13 @@ pub enum StopReason {
     ToolUse,
     /// The user interrupted the turn.
     Interrupted,
+    /// #919: the turn stopped because a **verify allowance ran out** — not because anything broke.
+    ///
+    /// Kept apart from [`Self::Error`] because of the operator rule behind the issue: *a budget
+    /// never stops the job*, and the two need different words. `Error` says "this run is
+    /// defective"; a spent budget says "the work stopped being proved, and the gap is named". The
+    /// same run under `Error` was read by a harness as a failure and retried as one.
+    BudgetExhausted,
     /// The turn ended in an error.
     Error,
 }
@@ -204,6 +211,8 @@ impl StopReason {
             StopReason::MaxTokens => Some("output limit reached"),
             StopReason::StopSequence => Some("halted early"),
             StopReason::Interrupted => Some("cancelled"),
+            // #919: says what happened and that the run may continue, rather than "failed".
+            StopReason::BudgetExhausted => Some("stopped: evidence gap"),
             StopReason::Error => Some("failed"),
         }
     }

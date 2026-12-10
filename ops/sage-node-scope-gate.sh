@@ -23,6 +23,12 @@
 #   3. CAP       the scope's `MemoryMax` is at or above a 6 G floor. 5 G is what killed the judge at
 #                4.8 G; a cap below the floor re-creates the incident INSIDE the new scope, which is
 #                the failure mode this gate exists to catch, so it is FAIL, not a warning.
+#   4. HIGH      the scope's `MemoryHigh` is set and STRICTLY below its `MemoryMax` (#916). Without
+#                it the kernel only reclaims at the hard wall, so the scope swaps first — and every
+#                zswap page is re-compressed and charged back into `memory.kernel`, a bucket
+#                `memory.stat` attributes to no leaf. Measured: 5.595 G of an 8.165 G `current`
+#                sat there, matching the scope's own `memory.zswap.current` to within 10 kB. A
+#                `high` at or above the wall reclaims nothing, so it is FAIL.
 #
 # `MemoryMax=infinity` is reported as a distinct PASS line, deliberately. It is what systemd shows
 # for the supported `JACK_SAGE_NODE_MEMORY_MAX=none` escape hatch, and a gate that is permanently
@@ -111,7 +117,7 @@ scope_props() { # scope_props <unit>
         return 0
     fi
     command -v systemctl >/dev/null 2>&1 || return 3
-    systemctl --user show "$1" -p MemoryMax -p OOMPolicy --no-pager 2>/dev/null
+    systemctl --user show "$1" -p MemoryMax -p MemoryHigh -p OOMPolicy --no-pager 2>/dev/null
 }
 
 # The unified-hierarchy cgroup path (`0::/…`) for a pid. The v1 `net_cls` line is ignored.
@@ -140,10 +146,10 @@ judge() { # judge <label> <sentinel-file> <proc-root>
     scope="$(json_field "$sentinel" scope)" || rc=$?
     if [ "$rc" -ne 0 ]; then
         case "$rc" in
-            3) say "$label: 1/3 scope: no readable sentinel at $sentinel"; return 1 ;;
-            4) say "$label: 1/3 scope: the sentinel has NO 'scope' field — a Jack that predates #603, or a record written by something else"; return 1 ;;
-            5) say "$label: 1/3 scope: 'scope' is null — this node was started in the ATTACHER's cgroup, which is the pre-#603 state #603 removed"; return 1 ;;
-            *) say "$label: 1/3 scope: could not read the sentinel ($rc)"; return 1 ;;
+            3) say "$label: 1/4 scope: no readable sentinel at $sentinel"; return 1 ;;
+            4) say "$label: 1/4 scope: the sentinel has NO 'scope' field — a Jack that predates #603, or a record written by something else"; return 1 ;;
+            5) say "$label: 1/4 scope: 'scope' is null — this node was started in the ATTACHER's cgroup, which is the pre-#603 state #603 removed"; return 1 ;;
+            *) say "$label: 1/4 scope: could not read the sentinel ($rc)"; return 1 ;;
         esac
     fi
     CHECKS_RUN=$((CHECKS_RUN + 1))
@@ -151,22 +157,22 @@ judge() { # judge <label> <sentinel-file> <proc-root>
     # per-start millisecond stamp (#749 — a start must be able to reuse an install's prefix while a
     # stopped unit still holds its exact old name), then `.scope`.
     if ! printf '%s' "$scope" | grep -Eq '^jack-sage-node-[0-9a-f]{16}-[0-9]+-[0-9]+\.scope$'; then
-        say "$label: 1/3 scope: '$scope' is not a Jack node scope unit (expected jack-sage-node-<16 hex>-<start stamp>-<seq>.scope)"
+        say "$label: 1/4 scope: '$scope' is not a Jack node scope unit (expected jack-sage-node-<16 hex>-<start stamp>-<seq>.scope)"
         return 1
     fi
 
     # 2) the KERNEL agrees ---------------------------------------------------------------------------
     if ! pid="$(json_field "$sentinel" pid)"; then
-        say "$label: 2/3 placement: the sentinel records no pid, so the scope cannot be checked against the kernel"
+        say "$label: 2/4 placement: the sentinel records no pid, so the scope cannot be checked against the kernel"
         return 1
     fi
     case "$pid" in
-        '' | *[!0-9]*) say "$label: 2/3 placement: the sentinel's pid '$pid' is not a number"; return 1 ;;
+        '' | *[!0-9]*) say "$label: 2/4 placement: the sentinel's pid '$pid' is not a number"; return 1 ;;
     esac
     rc=0
     cg="$(cgroup_of "$proot" "$pid")" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        say "$label: 2/3 placement: no readable $proot/$pid/cgroup — the node is not running, so its placement CANNOT be verified (this is not a pass)"
+        say "$label: 2/4 placement: no readable $proot/$pid/cgroup — the node is not running, so its placement CANNOT be verified (this is not a pass)"
         return 1
     fi
     CHECKS_RUN=$((CHECKS_RUN + 1))
@@ -174,12 +180,12 @@ judge() { # judge <label> <sentinel-file> <proc-root>
     # and reporting it as a generic "wrong unit" would hide what actually happened.
     case "$cg" in
         */run-r*.scope | */session-*.scope | */run-*.scope)
-            say "$label: 2/3 placement: the node is in ATTACHER scope '$cg' — a cap on that session reaches the node and can OOM it (#603)"
+            say "$label: 2/4 placement: the node is in ATTACHER scope '$cg' — a cap on that session reaches the node and can OOM it (#603)"
             return 1
             ;;
     esac
     if [ "${cg##*/}" != "$scope" ]; then
-        say "$label: 2/3 placement: the kernel says '$cg' but the sentinel claims '$scope' — the sentinel is a claim, this is the fact"
+        say "$label: 2/4 placement: the kernel says '$cg' but the sentinel claims '$scope' — the sentinel is a claim, this is the fact"
         return 1
     fi
 
@@ -190,39 +196,67 @@ judge() { # judge <label> <sentinel-file> <proc-root>
     rc=0
     props="$(scope_props "$scope")" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        say "$label: 3/3 cap: cannot read the properties of '$scope' (no user systemd manager, or no systemctl) — the cap CANNOT be verified (this is not a pass)"
+        say "$label: 3/4 cap: cannot read the properties of '$scope' (no user systemd manager, or no systemctl) — the cap CANNOT be verified (this is not a pass)"
         return 1
     fi
     cap="$(printf '%s\n' "$props" | sed -n 's/^MemoryMax=//p' | head -1)"
     oom="$(printf '%s\n' "$props" | sed -n 's/^OOMPolicy=//p' | head -1)"
     CHECKS_RUN=$((CHECKS_RUN + 1))
     [ -n "$cap" ] || {
-        say "$label: 3/3 cap: '$scope' reports NO MemoryMax property — the node, its judge and its reranker are unbounded and a busy box can OOM the whole scope"
+        say "$label: 3/4 cap: '$scope' reports NO MemoryMax property — the node, its judge and its reranker are unbounded and a busy box can OOM the whole scope"
         return 1
     }
     case "$cap" in
         infinity)
-            say "$label: 3/3 cap: OK (unbounded) — MemoryMax=infinity: NO cap is in force (JACK_SAGE_NODE_MEMORY_MAX=none); nothing can starve the judge, and nothing protects the host either"
+            say "$label: 3/4 cap: OK (unbounded) — MemoryMax=infinity: NO cap is in force (JACK_SAGE_NODE_MEMORY_MAX=none); nothing can starve the judge, and nothing protects the host either"
             ;;
         *)
             if ! want="$(bytes_of "$cap")"; then
-                say "$label: 3/3 cap: MemoryMax='$cap' is not a size this gate can parse"
+                say "$label: 3/4 cap: MemoryMax='$cap' is not a size this gate can parse"
                 return 1
             fi
             local have_b floor_b
             have_b="$want"
             if ! floor_b="$(bytes_of "${FLOOR_G}G")"; then
-                say "$label: 3/3 cap: the gate's own floor '${FLOOR_G}G' does not parse — refusing to report a comparison it cannot make"
+                say "$label: 3/4 cap: the gate's own floor '${FLOOR_G}G' does not parse — refusing to report a comparison it cannot make"
                 return 1
             fi
             if [ "$have_b" -lt "$floor_b" ]; then
-                say "$label: 3/3 cap: MemoryMax=$cap is BELOW the ${FLOOR_G}G floor — the 2026-11-17 incident killed the judge at 4.8G under a 5G cap (maintainer note 32479)"
+                say "$label: 3/4 cap: MemoryMax=$cap is BELOW the ${FLOOR_G}G floor — the 2026-11-17 incident killed the judge at 4.8G under a 5G cap (maintainer note 32479)"
                 return 1
             fi
-            say "$label: 3/3 cap: OK — MemoryMax=$cap (>= ${FLOOR_G}G), OOMPolicy=${oom:-<unset>}"
+            say "$label: 3/4 cap: OK — MemoryMax=$cap (>= ${FLOOR_G}G), OOMPolicy=${oom:-<unset>}"
             ;;
     esac
-    printf '%s: PASS (%d/3 checks): %s in %s, pid %s\n' "$PROG" "$CHECKS_RUN" "$scope" "$cg" "$pid"
+
+    # 4) a reclaim threshold BELOW the wall (#916) ----------------------------------------------
+    # `unbounded` (MemoryMax=infinity) has no ratio to reclaim against, so it is reported and
+    # skipped rather than red — the same treatment the cap arm gives it.
+    if [ "$cap" = "infinity" ]; then
+        say "$label: 4/4 high: skipped (unbounded, nothing to reclaim below)"
+    else
+        CHECKS_RUN=$((CHECKS_RUN + 1))
+        local high high_b cap_b
+        high="$(printf '%s\n' "$props" | sed -n 's/^MemoryHigh=//p' | head -1)"
+        if [ -z "$high" ] || [ "$high" = "max" ] || [ "$high" = "infinity" ]; then
+            say "$label: 4/4 high: '$scope' has NO MemoryHigh (or 'max') — the kernel reclaims only AT the wall, so the scope swaps into it first and the compressed pages are charged back as kernel memory (#916)"
+            return 1
+        fi
+        if ! high_b="$(bytes_of "$high")"; then
+            say "$label: 4/4 high: MemoryHigh='$high' is not a size this gate can parse"
+            return 1
+        fi
+        if ! cap_b="$(bytes_of "$cap")"; then
+            say "$label: 4/4 high: the cap '$cap' does not parse, so MemoryHigh cannot be compared to it"
+            return 1
+        fi
+        if [ "$high_b" -ge "$cap_b" ]; then
+            say "$label: 4/4 high: MemoryHigh=$high is AT OR ABOVE MemoryMax=$cap — a threshold at the wall reclaims nothing"
+            return 1
+        fi
+        say "$label: 4/4 high: OK — MemoryHigh=$high is below MemoryMax=$cap"
+    fi
+    printf '%s: PASS (%d/4 checks): %s in %s, pid %s\n' "$PROG" "$CHECKS_RUN" "$scope" "$cg" "$pid"
     return 0
 }
 
@@ -284,6 +318,7 @@ do_self_test() {
     # 0) THE POSITIVE ARM. Without this every negative below would "pass" for free: a checker that
     #    always fails would look like a rigorous gate.
     write_fixture good "\"$good_unit\"" "$uni_ok" "MemoryMax=8589934592
+MemoryHigh=6442450944
 OOMPolicy=continue"
     run good
     if [ "$RC" -ne 0 ]; then
@@ -333,6 +368,21 @@ OOMPolicy=continue"
     rm -rf "$tmp/dead/proc/4242"
     expect_red dead "CANNOT be verified"
 
+    # 8b) #916: a cap with NO MemoryHigh at all — the scope reclaims only at the wall.
+    write_fixture nohigh "\"$good_unit\"" "$uni_ok" "MemoryMax=8589934592
+OOMPolicy=continue"
+    expect_red nohigh "NO MemoryHigh"
+
+    # 8c) #916: a MemoryHigh AT the wall, which reclaims nothing.
+    write_fixture higheq "\"$good_unit\"" "$uni_ok" "MemoryMax=8589934592
+MemoryHigh=8589934592"
+    expect_red higheq "AT OR ABOVE MemoryMax"
+
+    # 8d) #916: `MemoryHigh=max` is what systemd reports for an unset soft limit.
+    write_fixture highmax "\"$good_unit\"" "$uni_ok" "MemoryMax=8589934592
+MemoryHigh=max"
+    expect_red highmax "NO MemoryHigh"
+
     # 9) the size parser itself, both directions — a floor check that cannot parse is a floor check
     #    that never fires.
     local got
@@ -345,7 +395,7 @@ OOMPolicy=continue"
         say "SELF-TEST FAILED: $fails case(s) wrong"
         return 1
     fi
-    say "SELF-TEST PASSED: the positive fixture passes and 7 seeded violations are RED for their own reasons, with no systemd involved"
+    say "SELF-TEST PASSED: the positive fixture passes and 10 seeded violations are RED for their own reasons, with no systemd involved"
     return 0
 }
 

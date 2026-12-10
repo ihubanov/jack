@@ -1767,7 +1767,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     &result,
                     &last_text,
                     started.elapsed().as_millis() as u64,
-                    verdict.subtype(),
+                    terminal_subtype(&result, verdict),
                     &mut frame_seq,
                     herdr_stream,
                     (run_turns, run_usage),
@@ -5395,18 +5395,10 @@ fn build_init(prep: &Prepared, permission_mode: &str) -> SessionInit {
 /// in as `run_totals`, while `result` supplies only this turn's answer and its own `outcome`. Those
 /// two are deliberately separate: a relay replaces `result`, so reading the counts off it would
 /// report the last turn's spend as the run's.
-#[allow(clippy::too_many_arguments)]
-fn emit_result(
-    prep: &Prepared,
-    result: &RunResult,
-    final_text: &str,
-    duration_ms: u64,
-    terminal_subtype: &str,
-    seq: &mut u64,
-    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
-    run_totals: (u32, jack_core::UsageTotals),
-) {
-    let stop_reason = match result.outcome {
+/// The `stop_reason` a run ending maps to (#919: lifted out of [`emit_result`] so a test can drive
+/// the mapping without building a whole `Prepared`).
+fn stop_reason_of(outcome: &TurnOutcome) -> StopReason {
+    match outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
         // #441: a bound stop is not `EndTurn` (the report is PARTIAL) and not a clean finish; the
@@ -5414,7 +5406,6 @@ fn emit_result(
         TurnOutcome::MaxTurns
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
-        | TurnOutcome::BudgetExhausted { .. }
         | TurnOutcome::ChildBound(_)
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
         // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
@@ -5428,7 +5419,26 @@ fn emit_result(
         // #833: the turn ended WAITING on a CI run — not a finish, because the evidence has not
         // concluded, but the plain-English cause riding `failure_detail` says nothing is wrong.
         | TurnOutcome::Waiting { .. } => StopReason::Error,
-    };
+        // #919: a spent verify allowance is its OWN stop reason, not `Error`. The operator rule
+        // behind the issue is that a budget never stops the job: the run did work and then stopped
+        // being able to PROVE the rest, and the named gap rides `failure_detail`. Filing it as an
+        // error made every consumer of this field read — and retry — it as a defect.
+        TurnOutcome::BudgetExhausted { .. } => StopReason::BudgetExhausted,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_result(
+    prep: &Prepared,
+    result: &RunResult,
+    final_text: &str,
+    duration_ms: u64,
+    terminal_subtype: &str,
+    seq: &mut u64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+    run_totals: (u32, jack_core::UsageTotals),
+) {
+    let stop_reason = stop_reason_of(&result.outcome);
     let terminal = ResultEvent::from_run(
         prep.session_id.clone(),
         final_text.to_string(),
@@ -6559,6 +6569,25 @@ impl ToolRunner for McpRunner {
     }
 }
 
+/// #919: the `result` `subtype` for a finished run — the verdict's, except for a spent allowance.
+///
+/// A `BudgetExhausted` run was previously `NotEndTurn`, whose subtype is `"error"`; since
+/// `ResultEvent::with_subtype` also derives `is_error` from `subtype != "success"`
+/// (`jack-tui/stream_json.rs`), that one word made the whole run report as a defect — a harness
+/// read it as a failure and retried it. The operator rule behind the issue is the opposite: a
+/// budget never stops the job. The run stopped being able to PROVE its remaining work, which the
+/// named gap in `failure_detail` already says, so the ending is `"evidence_gap"`: not a success
+/// (nothing proved the rest) and not an error either.
+///
+/// `"success"` still requires the verdict's own success, so an EMPTY or degenerate turn that also
+/// spent a budget stays `"error"` — it produced no answer at all (#193, §4.4 #543, #658).
+fn terminal_subtype(result: &RunResult, verdict: TurnVerdict) -> &'static str {
+    match (&result.outcome, verdict.is_success()) {
+        (TurnOutcome::BudgetExhausted { .. }, false) => "evidence_gap",
+        _ => verdict.subtype(),
+    }
+}
+
 /// Print the turn's transcript in the requested format.
 ///
 /// `session_id` is included in the JSON result so the turn is resumable by id (spec
@@ -6575,7 +6604,7 @@ fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict
     if format == "json" {
         let mut record = serde_json::json!({
             "type": "result",
-            "subtype": verdict.subtype(),
+            "subtype": terminal_subtype(result, verdict),
             "session_id": session_id,
             "num_turns": result.turns,
             "outcome": format!("{:?}", result.outcome),
@@ -8175,6 +8204,74 @@ mod engine_tests {
             resolve_mode(Some("plan"), true),
             PermissionMode::BypassPermissions
         );
+    }
+
+    // ---- #919: a spent verify allowance is a gap, not an error --------------------------------
+
+    fn run_result(outcome: TurnOutcome) -> RunResult {
+        RunResult {
+            messages: Vec::new(),
+            outcome,
+            turns: 1,
+            verified: false,
+            verified_reason: None,
+            // `LastTurnFacts` sits in jack-core's private `agent` module with no path re-export;
+            // the field's own type is enough to infer it.
+            last_turn: Default::default(),
+            nudge_error: None,
+            usage: jack_core::UsageTotals::default(),
+        }
+    }
+
+    /// The defect the issue names: a spent verify budget was filed under `Error`, so every consumer
+    /// of `stop_reason` — including a harness — read the run as a defect and retried it. The
+    /// operator rule is the opposite: a budget never stops the job.
+    #[test]
+    fn a_spent_verify_budget_is_not_filed_as_an_error() {
+        let outcome = TurnOutcome::BudgetExhausted {
+            budget: "refusal budget",
+            unproven: Some("the deploy".into()),
+        };
+        assert_eq!(
+            stop_reason_of(&outcome),
+            StopReason::BudgetExhausted,
+            "a spent allowance has its own stop reason"
+        );
+        assert_eq!(
+            stream_json::stop_reason_str(StopReason::BudgetExhausted),
+            "budget_exhausted",
+            "and its own wire word, so the two are tellable apart"
+        );
+    }
+
+    /// The `result` frame's `subtype` for that run is `evidence_gap`, not `error` — `with_subtype`
+    /// derives `is_error` from it, so `"error"` alone made the whole run a reportable failure.
+    #[test]
+    fn a_spent_verify_budget_reports_evidence_gap() {
+        let result = run_result(TurnOutcome::BudgetExhausted {
+            budget: "refusal budget",
+            unproven: None,
+        });
+        assert_eq!(
+            terminal_subtype(&result, result.verdict("test-model")),
+            "evidence_gap"
+        );
+        // The named gap still rides `failure_detail` — the ending is not silent about WHY.
+        assert!(
+            result
+                .outcome
+                .failure_detail(1)
+                .is_some_and(|detail| detail.contains("refusal budget")),
+            "the spent allowance is still named"
+        );
+    }
+
+    /// Every OTHER ending keeps the verdict's own subtype — the arm is scoped to the budget.
+    #[test]
+    fn other_endings_keep_the_verdict_subtype() {
+        let result = run_result(TurnOutcome::EndTurn);
+        assert_eq!(terminal_subtype(&result, TurnVerdict::NotEndTurn), "error");
+        assert_eq!(terminal_subtype(&result, TurnVerdict::Success), "success");
     }
 }
 

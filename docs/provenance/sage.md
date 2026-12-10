@@ -1262,3 +1262,136 @@ fixture — the surface is a status row, a banner and a CLI verb, none of which 
 | 2026-12-04 | `jack vitals` measures the judge's ROUND-TRIP against the gate's own 30 s deadline, and warns from 70 % of it — `Ready` alone cannot tell 1.2 s from 28 s, and 28 s is one judged write away from a silent hold. The probe timeout is 25 s so the warning threshold (21 s) is reachable at all | `a_judge_near_the_gate_deadline_is_reported_with_both_figures` and `a_timed_probe_keeps_the_round_trip_it_measured` in `crates/jack-sage/src/judge_server.rs` | — | — |
 | 2026-12-04 | `rejudge [--dry-run] [--limit N]` settles the **unjudged** holds through the operator decide path (`Accept`), never a resubmit — a resubmit would mint a second record for a memory that already exists, so the backlog would grow as it drained. Scored holds are left alone. `--limit` (default 25) bounds what is ACTED on, not what is read; pages are fetched at the node's own size so a long run of scored rows cannot hide the unjudged ones behind the first page | `rejudge_parses_its_flags_and_refuses_a_bad_limit` and `review_arguments_parse_into_the_three_shapes` in `crates/jack-cli/src/sage.rs` run the pure parser; the node applies a decision on its next voter tick, so a sweep does not expect the queue to shrink mid-run | — | — |
 
+# Provenance — sage — #831 the live write gate settles on the main route
+
+**What was already true when this part started.** The rule and its wiring were on `origin/main`
+before this branch: `SageMemorySink::settle_holds` (`crates/jack-cli/src/sage.rs:2317`) builds the
+main route with `second_opinion_fn(true)` and hands it to `settle_held_items` (`sage.rs:4875`),
+which calls `gate_verdict_reasoned` (`sage.rs:4890`). Rule 1 — route the gate's verdict to the main
+route — therefore needed no new production code. Confirmed by `git log origin/main..HEAD` being
+empty and `git grep` on `origin/main` finding both symbols. The branch is level with main.
+
+**The two tests the brief names already existed and already passed.** `sage.rs:8092`
+(`a_local_miss_the_main_route_calls_lasting_is_accepted_not_rejected`, p=0.10 rejected by the local
+judge and accepted on the route's `lasts`), `sage.rs:8129`
+(`an_unreachable_main_route_holds_the_write`), and the sibling `a_reject_needs_the_main_route_to_say_not_lasting`
+(`sage.rs:8109`). Observed, not assumed: each ran alone on the Jetson and reported `1 passed`,
+rc=0 (`831-gate-tests2.log:108/128/148`). They were introduced by `4a0c95964` (2026-12-07).
+
+**What was genuinely missing, and is what this branch adds.** All three of those call
+`gate_verdict` — the pure RULE. Nothing exercised `settle_held_items`, the function a turn end
+actually calls, so nothing proved the verdict is WIRED to the node: that an accept reaches the
+`decide` callback, or that a hold does not. Added two tests, `live-transport`-gated like the path
+itself: `an_unscored_row_is_settled_on_the_route_and_the_accept_is_applied` (a `p_yes` of 0 row —
+the shape the queue gives a row the judge never scored — is accepted, `decide` is called once with
+`ReviewDecision::Accept` and a note naming the arm) and
+`a_route_that_cannot_answer_leaves_the_live_row_held_and_unsent` (route `Unavailable`: nothing is
+applied, and the line carries "the route is down"). Both pass, `1 passed` each, rc=0
+(`831-gate-tests3.log:234/378`).
+
+**The harness detail worth keeping.** `jack-cli` has no library target, so `cargo test -p jack-cli
+--lib <name>` fails with *"no library targets found"* before running anything; the target is
+`--bin jack`. A runner that silently reports rc=101 for that reason looks like a test failure.
+
+**Not observed.** No live node was driven — both new tests use a closure for the route and a
+callback in place of the HTTP `decide`, exactly as the function was split to allow. Also unmeasured:
+the real per-write rate of route `Unavailable`, and how many writes the rule actually drains that
+the old local-judge gate held.
+
+Fine-grained observation of the code and the two runs above; no oracle source read.
+
+# Provenance — sage — #840 pin the bundled SAGE node at v11.25.16
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | **The pin of record moved to v11.25.16** (`55f6272a90d4ccfee29a9980b913f11e59b3621e`). `git ls-remote --tags 'refs/tags/v11.25.16*'` returns the annotated tag object `a4e8e49847e6221f8dcf774d1567c35ef9232604` and its PEELED commit `55f6272…`; the peeled commit is what `SAGE_SHA` records (the same convention the outgoing pin used), because a tag can be moved under us and the sha cannot. The tag is kept only as the human label the binary embeds for `sage-gui version`. | `git ls-remote https://github.com/l33tdawg/sage 'refs/tags/v11.25.16*'` — two lines, `refs/tags/v11.25.16` (tag object) and `refs/tags/v11.25.16^{}` (deref, matching the sha the issue names); plus a blob-filtered shallow fetch of the sha, which checked out clean. | — | — (pin only; no capture) |
+| 2026-12-10 | **The pin builds on every shipped bundle target, so the bump is target-independent.** The shipped set is read from the repo, not assumed: `scripts/release.sh` documents x86_64-unknown-linux-musl (SHIPPED default, M8/#99) and x86_64-unknown-linux-gnu with `-C target-feature=+crt-static`, and the CI bundle jobs add aarch64-apple-darwin and aarch64-unknown-linux-musl. `scripts/sage-vendor.sh` builds the node as pure Go with `CGO_ENABLED=0 go build ./cmd/sage-gui` at the pinned sha — no cgo, no per-target toolchain, so one sha covers all four; only the Rust shell varies per target. The negative is stated: no target was built locally. | Read of `scripts/sage-vendor.sh` (the `CGO_ENABLED=0` build line and the `--cross` GOOS/GOARCH arm), `scripts/release.sh` and the `--target` lines in `.gitlab-ci.yml` (`build-macos`, `build-arm64`). The executable proof is the `sage-bundle` CI job, which had not run at push time. | — | — |
+| 2026-12-10 | **`SAGE_MEMORY_GATE_RETRY_UNAVAILABLE` is recorded beside the pin and is OFF by default.** Read from upstream's v11.25.16 source (`cmd/sage-gui/write_gate.go`, `gateRetryUnavailableFromEnv`) and its `docs/reference/environment-variables.md`: the value is a positive Go duration, unset/zero/negative/invalid keeps unavailable holds until an operator review or a judge-version change, and real model abstains and operator decisions are never retried. It is a knobs section in the lock, not a code path, so it is documented there rather than gated as a Jack switch. | `grep -rn SAGE_MEMORY_GATE_RETRY_UNAVAILABLE` over the upstream tree at the pinned sha; the earlier tree (the pre-bump lock) has no occurrence. | — | — |
+| 2026-12-10 | **The change list is upstream's, and no repack is claimed.** The release body names PRs #589 (the retry switch) and #594 (taint/org-policy consumers); UPGRADING's v11.25.16 row adds app-v30 taint coverage reaching REST/MCP/CEREBRUM/Python SDK, decision-digest pinning on evidence operations and local org-policy/equivocation enforcement, and says app-v29 stays active with no consensus change, chain reset or data migration. Neither text names an embedding-format migration, so no repack is expected — their silence, not a verified absence, which is why the #695 snapshot sentinel still fires (v11.25.14 ≠ v11.25.16). | `gh api repos/l33tdawg/sage/releases/tags/v11.25.16` (body) and `docs/UPGRADING.md` in the pinned checkout. | — | — |
+
+# Provenance — sage — the domain-claim refusal (#909)
+
+#909 is filed against Jack's own provisioning and refusal reporting, so every row is an **in-tree
+change**. The rows below are established by a live node probe **and** by the tests that pin the
+behaviour; the live node is `~/.jack/sage` on the operator's machine (repaired by hand before the
+code fix, so the probe records the *shape* of the refusal, never a test dependency). No conformance
+fixture — the reference captures neither the refusal body nor the warning. Spec page:
+`docs/spec/sage/sage-ownership.md`.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | A companion profile that does not **own** the memory base domain cannot write to it, and a grant does not help: the node refuses with `403` `reason_code=domain_claim_restricted` — `detail` "This memory write is blocked by effective access policy." with `retryable:false`, because ownership is a governance fact no retry changes. A companion hits `foreign_write_restricted` on any domain it does not own, so assignment that stops at a grant leaves writes failing | Live probe: signed `POST /v1/memory/submit` with the companion key to an unowned domain returned that exact 403 body; `GET /v1/agent/me` reports `profile:"companion"`, `GET /v1/agent/me/domains/owned` reports `{"domains":[…],"scope":"authoritative_current_owner"}`, and `GET /v1/domain/<name>` carries `owner_agent_id` | `sage-ownership.md` | — |
+| 2026-12-10 | The ownership repair must NOT run inline on the attach path. It is a signed `GET /v1/agent/me/domains/owned` first, and a listener that does not answer it costs the call the full `OWNERSHIP_TIMEOUT` (5 s). Behind that stall the session's reranker `setup/status` read — what `GET …/reranker/setup/status` is *for* — had not happened yet when an already-attached session looked, so the #448 keyword-only arm lost the status read it grades. Detached onto a thread, the attach path keeps its reranker ordering. On a fresh node the genesis bootstrap already owns the domain, so the detached read is the no-op arm and nothing has to wait on it | In-tree witness: `a_keyword_only_install_never_starts_the_reranker_downloads` failed at `embed_tier_wiring.rs:824` with a ledger carrying only `/v1/dashboard/health` and `/v1/agent/me/domains/owned` — no `setup/status` line — and passed on the same tree once the repair was spawned | `sage-ownership.md` | — |
+| 2026-12-10 | Ownership is repaired only through the Root's own surface, never the companion's: `POST /v1/domain/register` answers `201` signed by `<SAGE_HOME>/agent.key` and `403 access denied` signed by the companion key, so a companion cannot enrol the domain it then needs to own. The governance pair that follows needs an 8-byte nonce and names the **expected current owner** (app-v26) | Live probe: the same `{"name":…}` body sent with each of the two keys, `201` versus `403 {"detail":"access denied"}`; the accepted repair order is register (Root) → `POST /v1/governance/propose` → `POST /v1/domain/reassign`, re-reading owned domains after | `sage-ownership.md` | — |
+| 2026-12-10 | A refused write is surfaced, not silently dropped: `SageError::DomainClaimRestricted` carries the refused domain plus both remedies in its own message, keyed on the structured `reason_code` (never the shared prose) and decided **before** the generic submit classifier, since no retry or fallback can change a governance fact. On the CLI it earns exactly ONE session notice — through `notice_sink`, behind a once-per-process latch — and the error is returned unchanged so the write is never reported as landed | In-tree witness: `a_domain_claim_refusal_is_named_with_its_domain`, `an_ordinary_403_is_not_a_domain_claim_refusal`, `the_domain_refusal_line_names_the_domain_and_both_remedies`, `two_domain_refusals_emit_exactly_one_warning`, and `a_refused_submit_returns_the_domain_it_asked_for` (the real scripted submit path, asserting no retry) | `sage-ownership.md` | — |
+| 2026-12-10 | The claim refusal must not swallow the ONE ordinary 403 the submit classifier already owns: `403 reason_code=missing_write_grant` stays `SubmitClass::GrantMissing` (with its shared-write fallback), while `principal_pending_review` and an unstructured policy-prose 403 stay `Fail`. All three share only this — none is the claim, so none may become `DomainClaimRestricted`. The assertion was over-strict rather than the classifier being wrong: it demanded a blanket `Fail`, which is true of two of the three bodies and false of `missing_write_grant` by #210's deliberate design | In-tree witness: `an_ordinary_403_is_not_a_domain_claim_refusal` failed at `wire.rs:5043` (`left GrantMissing, right Fail`) and passes per-body; `cargo test -p jack-sage --lib` 315 passed / `rc=0`, `cargo clippy -p jack-sage --all-targets -- -D warnings` `rc=0` | `sage-ownership.md` | — |
+
+# Provenance — sage — #919 a turn that fails to verify keeps the facts it grounded
+
+**The observation.** At an unverified turn end, `SageMemorySink::finish_turn` discarded the whole
+staging buffer. The pre-fix branch is on `origin/main` at
+`crates/jack-cli/src/sage.rs:2960` (`dropped: self.surface.drop_staged()`) with `committed: 0`, and
+its comment says so in as many words: *"an aborted / errored / blocked turn drops everything
+staged"*. Nothing was kept, so a fact the model had watched a check pass for — or read out of a file
+it opened — died with the verdict, even though the check itself ran and its result did **not**
+depend on the turn's goal proving out. The issue reports the volume: eight grounded findings lost in
+one session.
+
+**Where the loss is decided.** Two facts, separate:
+
+1. `sage_remember` is turn-scoped and staged — `docs/spec/sage/sage-client.md` §3.2 records the
+   model-facing text verbatim: *"It is committed at the end of this turn if the turn verifies, and
+   dropped if it does not"*. The gate on the whole buffer is the spec's rule, not a bug.
+2. The buffer had no per-record predicate, so "staged" was all-or-nothing. `RememberRequest` now
+   carries `grounded: bool` (`crates/jack-sage/src/request.rs:138`), set at the ONE staging site
+   (`sage.rs:1883`, `request.grounded = cited_grounding(input)`) and read at the turn end by
+   `HttpSageTransport::commit_grounded_staged` (`wire.rs:4022`), which partitions the buffer,
+   submits every grounded record through the same `commit_now` the verified path uses, counts the
+   read-back's `committed`/`held` exactly as `commit_staged` does, and reports the ungrounded
+   remainder as `ungrounded_dropped`.
+
+**Grounded is read off the INPUT, not off the evidence arm.** `cited_grounding` tests the
+`evidence`/`source` fields of the tool call and treats a blank or whitespace-only value as no
+citation. Keying it to `evidence_body` instead would have made the marker dead in the default
+configuration, because `JACK_SAGE_EVIDENCE` is default-OFF and `evidence_body` returns `None` when
+it is — the keep would have been shipped switched off.
+
+**The receipt had to change with it.** `TurnCommit::receipt` (`crates/jack-core/src/memory.rs:139`)
+reached its `committed > 0` arm before its `!verified && dropped > 0` arm, so a turn that kept three
+facts and dropped two would have reported the landed count and swallowed the loss; and the drop
+arm's text claimed *"none of them cited…"* for a zero `committed`. The drop arm now precedes the
+landing arm and names whichever halves are non-zero. A VERIFIED turn's wording is untouched.
+
+**The kept half does not say "stored".** `memory-receipt` slices the `held` branch as everything
+from `self.held > 0` to `self.committed > 0`, so the new arm sits INSIDE it and its wording is
+graded as held-branch text. `stored {kept} grounded fact(s)` redded the gate: a held write must
+never be read as stored. The mixed branch now says `kept {kept} grounded fact(s)`, and the comment
+above the arm says "landed"/"nothing landed" rather than "stored"/"nothing was stored" — the comment
+is in the same slice and a source scan does not honour `//`. The behavioural test pins `kept 3 …`.
+
+**Removing the old call orphaned the surface method.** `finish_turn` was
+`drop_staged`'s only caller, so replacing it with `commit_grounded_staged` left
+`SageSurface::drop_staged` (`sage.rs:2282`) with no caller and `-D warnings` redded the
+`jack-cli --features tui` leg on dead code. The method is deleted; the `SageTransport`
+trait impl (`sage.rs:977`) stays because `commit_grounded_staged` still reaches the
+transport tier, and a trait impl is not dead-code checked on its own.
+
+**The new tests did not compile, then did not pass, and both were found by running them.**
+Two defects the commit was pushed with, both now fixed. (1) `serve_write_node` takes
+`submit: &str` (`wire.rs:6114`) while `accepted_submit()` returns `String`, so passing it
+unborrowed was `E0308` at both call sites; every neighbouring test already spelled it
+`&http_response(…)`, which is what the shape wanted. (2) With `stored: None` the fake
+node's read-back holds nothing, so a grounded commit came back `Rejected { "the write was
+NOT confirmed" }` — the committed write needs `Some(OBSERVED_STATUS_FILTER)`, the filter
+the read-back queries with. Both are only visible by executing the served endpoint:
+`cargo test -p jack-sage --lib <name>` in the `egress_tests` module, which the first
+attempt at this missed by using `--exact` without the module path.
+
+**Not observed.** Whether the node itself ever rejects a `grounded` submit differently from an
+ungrounded one — the flag is Jack-side and is not sent on the wire. Also unmeasured: any recall
+outcome for a kept-but-ungrounded sibling, and the real-world rate of grounded versus asserted
+`remember_fact` calls in a session.
+
+Fragments from one session on this issue; the pre-fix shape is the `origin/main` read above, not an
+inference from the issue text.
+

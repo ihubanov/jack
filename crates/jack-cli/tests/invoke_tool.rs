@@ -1,47 +1,67 @@
 //! Tests for `jack --invoke-tool` (#46) — Jack's single-tool test surface.
 
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-fn jack(args: &[&str]) -> (Option<i32>, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .args(args)
-        .output()
-        .expect("run jack");
-    (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
+mod common;
+
+/// How long a `jack --invoke-tool` child may run before its whole group is killed (#900).
+///
+/// These are single-tool runs: the shipped surface answers in a second or two. The bound exists
+/// because an unbounded `output()` hangs the suite for as long as a surviving grandchild holds the
+/// stdout pipe open.
+const DEADLINE: Duration = Duration::from_secs(120);
 
 /// A scratch file this test owns, removed when the test ends — on the panic path too, so a
 /// failing or killed test leaves nothing behind (#644: nothing of ours accumulates on the root
 /// disk). `Deref` keeps the call sites reading as a plain path, and `AsRef<Path>` covers the ones
 /// that pass `&path` to `std::fs` (deref coercion does not satisfy a generic `AsRef` bound).
-struct ScratchFile(std::path::PathBuf);
+///
+/// The directory the file lives in is a [`common::ScratchDir`], so the whole per-test directory
+/// goes with the file rather than only the one name (#900).
+struct ScratchFile {
+    /// Kept only for its `Drop`: it removes the directory the file sits in.
+    _dir: common::ScratchDir,
+    path: PathBuf,
+}
 
 impl std::ops::Deref for ScratchFile {
-    type Target = std::path::Path;
+    type Target = Path;
 
-    fn deref(&self) -> &std::path::Path {
-        &self.0
+    fn deref(&self) -> &Path {
+        &self.path
     }
 }
 
-impl AsRef<std::path::Path> for ScratchFile {
-    fn as_ref(&self) -> &std::path::Path {
-        &self.0
+impl AsRef<Path> for ScratchFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 fn tmp(name: &str) -> ScratchFile {
-    ScratchFile(std::env::temp_dir().join(format!("jack-inv-{}-{name}", std::process::id())))
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = common::ScratchDir::new(
+        std::env::temp_dir().join(format!("jack-inv-{}-{seq}", std::process::id())),
+    );
+    let path = dir.path().join(name);
+    ScratchFile { _dir: dir, path }
+}
+
+/// Run `jack` with `args` under the [`DEADLINE`] bound.
+///
+/// The group/reaping machinery lives in [`common::run_bounded`], because the TMPDIR gate
+/// (`tui_pty`) needs the same bounded, group-killing runner to prove the leak is gone (#900).
+fn jack(args: &[&str]) -> (Option<i32>, String, String) {
+    common::run_bounded(args, DEADLINE)
 }
 
 #[test]

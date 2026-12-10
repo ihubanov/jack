@@ -178,6 +178,7 @@ impl Tool for Write {
 mod tests {
     use super::*;
     use crate::ledger::new_ledger;
+    use crate::scratch::ScratchFile;
     // Aliased: the bare name would shadow the `Write` tool this module tests.
     use std::io::Write as _;
 
@@ -196,8 +197,9 @@ mod tests {
         }
     }
 
-    fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("jack-write-{}-{name}", std::process::id()))
+    /// A scratch path this test owns; the guard removes the file when the test ends (#900).
+    fn path(name: &str) -> ScratchFile {
+        ScratchFile::new(&format!("jack-write-{name}"))
     }
 
     #[tokio::test]
@@ -322,7 +324,7 @@ mod tests {
         let ledger = new_ledger();
         ledger::record(&ledger, &artifact);
         let guarded_ctx = ToolContext {
-            workspace_root: root.clone(),
+            workspace_root: root.to_path_buf(),
             ..ctx()
         };
         let out = Write::new(ledger)
@@ -374,6 +376,7 @@ mod tests {
             "[DEBUG] the record of what this session did\n" // untouched
         );
         std::fs::remove_file(&log).ok();
+        crate::debug_sink::test_config_dir_release();
     }
 
     #[test]
