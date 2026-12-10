@@ -915,6 +915,39 @@ fn signal_is_peer_owned(sig: libc::c_int) -> bool {
 /// starts. Also called by the TUI's own signal path (which restores the terminal in its handler and
 /// must not re-raise before the node is down).
 pub(crate) extern "C" fn record_fatal_signal(sig: libc::c_int) {
+    jack_core::exit_reason::record_signal(sig, None);
+    FATAL_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// #829: the `SA_SIGINFO` half of the same handler — which also carries the SENDER.
+///
+/// Without it every `SIGTERM` read identically, so a `timeout` firing, a reaper cutting seven
+/// lanes and a closed window all looked the same in the log. The pid comes from `siginfo` and is
+/// kept only when it is positive: a kernel-generated signal leaves the field 0, and pid 0 means
+/// "no such process" rather than a sender.
+///
+/// A `SIGHUP`/`SIGTERM` whose parent is GONE (so we have been reparented to init) is recorded as
+/// [`jack_core::exit_reason::Cause::ParentDeath`] instead of a bare signal: that is the difference
+/// between "somebody asked" and "the window closed under us", and it is the shape the fleet saw.
+///
+/// Stores only, like the plain entry above, so it stays async-signal-safe — `getppid` included.
+pub(crate) extern "C" fn record_fatal_signal_info(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _ctx: *mut libc::c_void,
+) {
+    // SAFETY: the kernel hands a valid, non-null `siginfo_t` to a `SA_SIGINFO` handler and every
+    // read here is a plain field access; `getppid` is on POSIX's async-signal-safe list.
+    let sender = if info.is_null() {
+        None
+    } else {
+        Some(unsafe { (*info).si_pid() }).filter(|pid| *pid > 0)
+    };
+    if unsafe { libc::getppid() } == 1 && matches!(sig, libc::SIGHUP | libc::SIGTERM) {
+        jack_core::exit_reason::record(jack_core::exit_reason::Cause::ParentDeath);
+    } else {
+        jack_core::exit_reason::record_signal(sig, sender);
+    }
     FATAL_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
@@ -955,12 +988,22 @@ pub(crate) fn install_shutdown_teardown() {
 
 /// Arm the terminating-signal handlers the watcher above reacts to. The handler must only RECORD
 /// (an async-signal-safe store); every platform entry point below satisfies that.
+///
+/// #829: `sigaction` rather than `signal`, because `SA_SIGINFO` is what makes the signaller's pid
+/// reach the handler — `signal` installs the one-argument form, so every `SIGTERM` read
+/// identically. `sigemptyset` is on the async-signal-safe list and this runs before any thread can
+/// be signalled, so the extra setup is still safe here.
 #[cfg(unix)]
 fn arm_termination_handlers() {
-    // SAFETY: `record_fatal_signal` only stores into an atomic, which is async-signal-safe.
+    // SAFETY: `record_fatal_signal_info` only stores into atomics (plus `getppid`), which is
+    // async-signal-safe, and each `sigaction` call is given a fully-initialised `sigaction`.
     unsafe {
         for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
-            libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record_fatal_signal_info as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_SIGINFO;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
 }
