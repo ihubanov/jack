@@ -4019,6 +4019,365 @@ impl SageTransport for HttpSageTransport {
 /// identity becomes eligible for the open-task API.
 pub const REGISTER_PATH: &str = "/v1/agent/register";
 
+/// #909: the companion's own identity. It echoes `home_domain` and `profile`, and is where the
+/// governance delegation pair (`validator_id`, `governance_domain`) can be read when the node
+/// publishes it.
+pub const AGENT_ME_PATH: &str = "/v1/agent/me";
+/// #909: the authoritative ownership answer (`{"domains":[…],"scope":"authoritative_current_owner"}`).
+/// A companion may WRITE to a domain it does not own only with a grant, and gets
+/// `foreign_write_restricted` even then; only ownership makes `submit` work.
+pub const OWNED_DOMAINS_PATH: &str = "/v1/agent/me/domains/owned";
+/// #909: create a domain. The node accepts this with the **Root** key only (403 with a companion
+/// key), and the domain is born owned by Root — which is why a repair must reassign it afterwards.
+pub const DOMAIN_REGISTER_PATH: &str = "/v1/domain/register";
+/// #909: the governance proposal that carries a `domain_reassign` operation.
+pub const GOVERNANCE_PROPOSE_PATH: &str = "/v1/governance/propose";
+/// #909: apply an accepted proposal — the supported way to move a domain's owner.
+pub const DOMAIN_REASSIGN_PATH: &str = "/v1/domain/reassign";
+/// #909: the ceiling for ONE governance request. The repair is best-effort inside a session start,
+/// so every step is short; an unreachable or slow governance surface degrades instead of holding
+/// startup.
+pub const OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// #909: the domain the companion must OWN — the base every split domain hangs off, so owning it
+/// gives the leaves write authority through SAGE's `ResolveAppV23OwningAncestor`.
+///
+/// It is [`split_base_domain`] deliberately, not [`AGENT_DOMAIN`]: with `JACK_SAGE_DOMAIN` set that
+/// override is the domain Jack actually writes to, so that is the one that has to be owned.
+#[must_use]
+pub fn agent_domain() -> String {
+    split_base_domain()
+}
+
+/// What one ownership check/repair concluded (#909).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainOwnership {
+    /// The companion already owns the domain: nothing was written.
+    AlreadyOwned,
+    /// The domain was registered and reassigned to the companion, and the re-read confirms it.
+    Repaired,
+    /// The repair could not complete. `stage` names where it stopped (a stable word: `read`,
+    /// `register`, `governance`, `propose`, `reassign`, `verify`), `reason` carries the node's own
+    /// answer. Callers warn ONCE and keep the session working — a governance step needs a proposal
+    /// cooldown (~46 blocks on the observed node), so "not yet" is not a failure.
+    Degraded {
+        /// The step that stopped the repair.
+        stage: &'static str,
+        /// The node's answer, or the transport reason, quoted.
+        reason: String,
+    },
+}
+
+/// `value` as a JSON string literal (quoted and escaped).
+fn quote_json(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+/// Standard base64 **with** padding — the encoding the governance proposal's `payload` uses.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(char::from(ALPHABET[((n >> 18) & 63) as usize]));
+        out.push(char::from(ALPHABET[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// The `payload` of a `domain_reassign` proposal (#909): the base64 of the app-v26 reassign body.
+///
+/// `ExpectedOwnerID` is the CURRENT owner (Root, right after the register) — the node refuses the
+/// proposal without it, because that is what makes the operation safe against a concurrent move.
+#[must_use]
+pub fn reassign_payload(domain: &str, new_owner_id: &str, expected_owner_id: &str) -> String {
+    let plain = format!(
+        concat!(
+            r#"{{"Domain":{},"NewOwnerID":{},"ParentDomain":"","ProposalID":"","#,
+            r#""OpenToShared":false,"ExpectedOwnerID":{}}}"#
+        ),
+        quote_json(domain),
+        quote_json(new_owner_id),
+        quote_json(expected_owner_id)
+    );
+    base64_encode(plain.as_bytes())
+}
+
+/// One signed request, returning the node's status and body. Every failure — signing, transport, a
+/// non-2xx — keeps the node's own bytes so the caller can classify them.
+fn signed_exchange(
+    endpoint: &str,
+    signer: &SageSigner,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let url = format!("{endpoint}{path}");
+    let signed = signer
+        .sign(method, signed_path(&url), body)
+        .map_err(|e| format!("sign {method} {path}: {e}"))?;
+    let headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("X-Agent-Id".to_string(), signed.agent_id),
+        ("X-Nonce".to_string(), signed.nonce),
+        ("X-Timestamp".to_string(), signed.timestamp.to_string()),
+        ("X-Signature".to_string(), signed.signature),
+    ];
+    let declared: Vec<String> = jack_sandbox::egress::host_of(endpoint).into_iter().collect();
+    let refs: Vec<&str> = declared.iter().map(String::as_str).collect();
+    if jack_sandbox::egress::check_allowing(&url, &refs) == jack_sandbox::egress::Egress::Blocked {
+        return Err(format!("the egress guard blocks {url}"));
+    }
+    let response = crate::http::request_timeout(&url, method, &headers, body, OWNERSHIP_TIMEOUT);
+    response
+        .map(|response| (response.status, response.body_text()))
+        .map_err(|e| format!("{method} {path}: {e}"))
+}
+
+/// One owned-domain answer (#909). Pure, so the rule is a test rather than something only a live
+/// node can exercise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnershipAnswer {
+    /// The domain is listed as owned.
+    Owned,
+    /// The node answered with a readable list that does NOT carry the domain.
+    NotOwned,
+    /// The answer could not be read as an owned-domain list; the body is quoted.
+    Unreadable(String),
+}
+
+/// Classify a `GET /v1/agent/me/domains/owned` answer (#909).
+///
+/// `scope` is ignored on purpose: the route already answers only the authoritative current owner,
+/// so a body with a `domains` array is the whole truth whether or not it names that scope.
+#[must_use]
+pub fn classify_owned_domains(status: u16, body: &str, domain: &str) -> OwnershipAnswer {
+    if !(200..300).contains(&status) {
+        return OwnershipAnswer::Unreadable(format!("HTTP {status}: {}", body.trim()));
+    }
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return OwnershipAnswer::Unreadable(format!("unreadable body: {}", body.trim()));
+    };
+    let Some(listed) = value.get("domains").and_then(Value::as_array) else {
+        return OwnershipAnswer::Unreadable(format!("no domains list: {}", body.trim()));
+    };
+    if listed
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|held| held == domain)
+    {
+        OwnershipAnswer::Owned
+    } else {
+        OwnershipAnswer::NotOwned
+    }
+}
+
+/// Classify a `POST /v1/domain/register` answer (#909). `409` is a domain that already exists —
+/// convergence, not a refusal, because the repair only needs the domain to exist under SOME owner.
+#[must_use]
+pub fn classify_domain_register(status: u16, body: &str) -> Result<(), String> {
+    match status {
+        200..=202 | 409 => Ok(()),
+        other => Err(format!("HTTP {other}: {}", body.trim())),
+    }
+}
+
+/// The `proposal_id` out of an accepted governance proposal (#909). Pure.
+///
+/// # Errors
+///
+/// The node's status + body when the proposal was not accepted, or when an accepted body names no
+/// id (nothing to reassign with).
+pub fn classify_proposal(status: u16, body: &str) -> Result<String, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}: {}", body.trim()));
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("proposal_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| format!("HTTP {status} with no proposal_id: {}", body.trim()))
+}
+
+/// Classify a `POST /v1/domain/reassign` answer (#909). Pure.
+#[must_use]
+pub fn classify_reassign(status: u16, body: &str) -> Result<(), String> {
+    match status {
+        200..=202 | 409 => Ok(()),
+        other => Err(format!("HTTP {other}: {}", body.trim())),
+    }
+}
+
+/// The governance delegation pair (`validator_id`, `governance_domain`) anywhere in the node's own
+/// identity answer (#909). Pure.
+///
+/// The pair is node state (which validator is Jack's, and under which delegation domain it acts),
+/// so it is read rather than hardcoded. `None` means the node did not publish it — the repair then
+/// degrades with one warning instead of guessing a validator.
+#[must_use]
+pub fn governance_targets(body: &str) -> Option<(String, String)> {
+    fn dig(value: &Value, key: &str) -> Option<String> {
+        match value {
+            Value::Object(map) => map
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| map.values().find_map(|nested| dig(nested, key))),
+            Value::Array(items) => items.iter().find_map(|nested| dig(nested, key)),
+            _ => None,
+        }
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    Some((dig(&value, "validator_id")?, dig(&value, "governance_domain")?))
+}
+
+/// #909: make sure the companion agent OWNS `domain`, creating and reassigning it when it does not.
+///
+/// The defect this repairs: Jack's writes carry that domain, and SAGE refuses them
+/// `403 domain_claim_restricted` (`retryable:false`) when nobody owns it. A companion **profile**
+/// cannot claim an unowned domain (`ResolveAppV23OwningAncestor` finds no owner), and a grant is not
+/// enough either — a companion gets `foreign_write_restricted` on any domain it does not own. So the
+/// only supported fix is the governance one: register the domain as the **Root** key, propose a
+/// `domain_reassign`, apply it, then re-read the owned list as proof.
+///
+/// Idempotent: an already-owned domain makes NO request beyond the read. Every step is one attempt
+/// (a proposal is cooldown-bound, so a second immediately is pointless) and never fails the caller.
+#[must_use]
+pub fn ensure_agent_domain_owned(
+    endpoint: &str,
+    domain: &str,
+    companion_seed: &[u8],
+    root_seed: &[u8],
+) -> DomainOwnership {
+    let degrade = |stage: &'static str, reason: String| DomainOwnership::Degraded { stage, reason };
+    let Ok(companion) = SageSigner::from_seed(companion_seed) else {
+        return degrade("read", "the companion key is not a 32-byte Ed25519 seed".into());
+    };
+    let Ok(root) = SageSigner::from_seed(root_seed) else {
+        return degrade("read", "the node's operator key is not a 32-byte Ed25519 seed".into());
+    };
+    // 1. Owned already? Then this is a no-op and nothing beyond this read is written.
+    match signed_exchange(endpoint, &companion, "GET", OWNED_DOMAINS_PATH, &[]) {
+        Ok((status, body)) => match classify_owned_domains(status, &body, domain) {
+            OwnershipAnswer::Owned => return DomainOwnership::AlreadyOwned,
+            OwnershipAnswer::NotOwned => {}
+            OwnershipAnswer::Unreadable(reason) => return degrade("read", reason),
+        },
+        Err(reason) => return degrade("read", reason),
+    }
+    // 2. The delegation pair is node state; without it there is no proposal to address.
+    let (validator_id, governance_domain) =
+        match signed_exchange(endpoint, &companion, "GET", AGENT_ME_PATH, &[]) {
+            Ok((_, body)) => match governance_targets(&body) {
+                Some(pair) => pair,
+                None => {
+                    return degrade(
+                        "governance",
+                        format!(
+                            "{AGENT_ME_PATH} names no validator_id/governance_domain, so no \
+                             proposal can be addressed: {}",
+                            body.trim()
+                        ),
+                    )
+                }
+            },
+            Err(reason) => return degrade("governance", reason),
+        };
+    // 3. Register it as Root: the domain must exist (and be owned by Root) before it can be moved.
+    let register_body = format!(r#"{{"name":{}}}"#, quote_json(domain));
+    match signed_exchange(
+        endpoint,
+        &root,
+        "POST",
+        DOMAIN_REGISTER_PATH,
+        register_body.as_bytes(),
+    ) {
+        Ok((status, body)) => {
+            if let Err(reason) = classify_domain_register(status, &body) {
+                return degrade("register", reason);
+            }
+        }
+        Err(reason) => return degrade("register", reason),
+    }
+    // 4. Propose the reassign to the companion, against the CURRENT owner (the Root we just were).
+    let payload = reassign_payload(domain, companion.agent_id(), root.agent_id());
+    let propose_body = json!({
+        "validator_id": validator_id,
+        "governance_domain": governance_domain,
+        "operation": "domain_reassign",
+        "target_id": domain,
+        "reason": "make the Jack companion own its own memory domain (#909)",
+        "payload": payload,
+    })
+    .to_string();
+    let proposal_id = match signed_exchange(
+        endpoint,
+        &root,
+        "POST",
+        GOVERNANCE_PROPOSE_PATH,
+        propose_body.as_bytes(),
+    ) {
+        Ok((status, body)) => match classify_proposal(status, &body) {
+            Ok(id) => id,
+            Err(reason) => return degrade("propose", reason),
+        },
+        Err(reason) => return degrade("propose", reason),
+    };
+    // 5. Apply it.
+    let reassign_body = json!({
+        "domain": domain,
+        "new_owner_id": companion.agent_id(),
+        "proposal_id": proposal_id,
+        "expected_owner_id": root.agent_id(),
+    })
+    .to_string();
+    match signed_exchange(
+        endpoint,
+        &root,
+        "POST",
+        DOMAIN_REASSIGN_PATH,
+        reassign_body.as_bytes(),
+    ) {
+        Ok((status, body)) => {
+            if let Err(reason) = classify_reassign(status, &body) {
+                return degrade("reassign", reason);
+            }
+        }
+        Err(reason) => return degrade("reassign", reason),
+    }
+    // 6. The proof is the node's own re-read, never the fact that we posted.
+    match signed_exchange(endpoint, &companion, "GET", OWNED_DOMAINS_PATH, &[]) {
+        Ok((status, body)) => match classify_owned_domains(status, &body, domain) {
+            OwnershipAnswer::Owned => DomainOwnership::Repaired,
+            other => degrade(
+                "verify",
+                format!("still not owned after the reassign: {other:?}"),
+            ),
+        },
+        Err(reason) => degrade("verify", reason),
+    }
+}
+
 /// What the node said about enrolling this signing identity (#322).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enrollment {
