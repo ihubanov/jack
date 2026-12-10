@@ -360,6 +360,68 @@ pub fn plugin_dir_refused() -> ExitCode {
     ))
 }
 
+/// Drop repeated plugin roots in place, keeping the FIRST sighting of each and its position (#912).
+///
+/// A launch wrapper appends the standard roots (the user's personal and guard plugins, and the
+/// project's own), so an operator who also passes them explicitly — relaunching a session from a
+/// copied `/proc/<pid>/cmdline`, say — lists every directory twice. Nothing downstream collapses
+/// that: each duplicate fires the root's hooks a second time, registers its agents/skills/commands
+/// twice, and can start its `.mcp.json` servers twice.
+///
+/// Two normalisations make "the same directory" mean it. Each path is canonicalised (a realpath:
+/// symlinks resolved, `.`/`..` collapsed), and a trailing separator is treated as the same root —
+/// `Path` equality compares components, so it already is. Order is the ARGUMENT order, first
+/// sighting wins: nothing is sorted, and the surviving spelling is the canonicalised one so later
+/// stages compare a single form.
+///
+/// A path that will not canonicalise (the directory is gone, or unreadable) is kept AS GIVEN and is
+/// never a reason to fail the launch — the load path already treats an unreadable root as
+/// contributing nothing, so the cost of a missed dedupe there is a repeated read, not a refusal.
+///
+/// One debug line names each dropped duplicate and the sighting that kept it.
+///
+/// The line cannot be written here: the dedupe runs at the top of `run`, and the debug sink is
+/// only installed much further down (after the argument validations), so a `debug::log` now would
+/// find no sink and vanish. [`flush_dedupe_notes`] writes the buffered lines once the sink exists.
+pub fn dedupe_roots(roots: &mut Vec<std::path::PathBuf>) {
+    let mut kept: Vec<std::path::PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots.drain(..) {
+        let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if let Some(seen) = kept.iter().find(|seen| **seen == resolved) {
+            note(&format!(
+                "plugins: dropped duplicate --plugin-dir {} (already loaded as {})",
+                root.display(),
+                seen.display()
+            ));
+            continue;
+        }
+        kept.push(resolved);
+    }
+    *roots = kept;
+}
+
+/// The buffered `#912` duplicate lines, written by the first caller that has a debug sink.
+static DEDUPE_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Record one dropped-duplicate line for [`flush_dedupe_notes`].
+fn note(line: &str) {
+    if let Ok(mut notes) = DEDUPE_NOTES.lock() {
+        notes.push(line.to_string());
+    }
+}
+
+/// Write (and drop) every buffered duplicate line. A no-op when nothing was deduped, and safe to
+/// call when no sink is installed — `debug::log` swallows that itself, so the lines are cleared
+/// either way and cannot be written twice.
+pub fn flush_dedupe_notes() {
+    let Ok(mut notes) = DEDUPE_NOTES.lock() else {
+        return;
+    };
+    for line in notes.drain(..) {
+        jack_provider::debug::log(&line);
+    }
+}
+
 /// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
 ///
 /// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
