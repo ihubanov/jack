@@ -5032,15 +5032,29 @@ mod egress_tests {
     /// `domain_claim_restricted` body on a non-403 is not the claim either.
     #[test]
     fn an_ordinary_403_is_not_a_domain_claim_refusal() {
-        for body in [
-            json!({"reason_code": "missing_write_grant", "status": 403}),
-            json!({"detail": "This memory write is blocked by effective access policy.", "status": 403}),
-            json!({"reason_code": "principal_pending_review", "status": 403}),
+        // `missing_write_grant` is the one ordinary 403 the submit classifier DOES single out
+        // (#210): "you may not write this domain" is a different fact from the #909 claim
+        // refusal, and already has its own class and fallback. The other two are ordinary
+        // failures. What all three share — and what this test is actually about — is that none of
+        // them is the CLAIM, so none may reach `DomainClaimRestricted`.
+        for (body, expected) in [
+            (
+                json!({"reason_code": "missing_write_grant", "status": 403}),
+                SubmitClass::GrantMissing,
+            ),
+            (
+                json!({"detail": "This memory write is blocked by effective access policy.", "status": 403}),
+                SubmitClass::Fail,
+            ),
+            (
+                json!({"reason_code": "principal_pending_review", "status": 403}),
+                SubmitClass::Fail,
+            ),
         ] {
             assert!(!domain_claim_refused(403, &body), "{body}");
             assert_eq!(domain_claim_error("sage_remember", 403, &body, "d"), None);
-            // The submit classifier still owns these, unchanged.
-            assert_eq!(classify_submit(403, &body), SubmitClass::Fail);
+            // The submit classifier still owns these, unchanged by #909.
+            assert_eq!(classify_submit(403, &body), expected);
         }
         let claim = json!({"reason_code": "domain_claim_restricted"});
         assert_eq!(domain_claim_error("sage_remember", 500, &claim, "d"), None);
