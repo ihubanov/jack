@@ -217,10 +217,10 @@ crates/jack-cli/src/assets.rs	            "agents: 2 (plugin:kai 2)",	`plugin:ka
 crates/jack-cli/src/assets.rs	            "plugin:kai (2):",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
 crates/jack-cli/src/assets.rs	            "  kai-ops     runs the deploys",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
 crates/jack-cli/src/assets.rs	            "  kai-review  reviews a change",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/tests/tui_pty.rs	    // blobs into the scratch home — ~105 s on the Jetson, because /tmp is tmpfs and the hardlink	gate164 setUp comment — names the host it was timed on (`Jetson`)
 crates/jack-core/src/agent.rs	                        "kai",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
 crates/jack-core/src/agent.rs	                        "/tmp/kai.sock",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
 crates/jack-core/src/agent.rs	            after.contains("NEW — differs from the previous message from kai"),	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
 crates/jack-core/src/agent.rs	        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
-crates/jack-perm/src/no_local_build.rs	    /// this repository happens to use. An assertion naming `jetson-check.sh` would pin this	the build-ban doc/test that deliberately NAMES the exclusion host words it asserts on
-crates/jack-perm/src/no_local_build.rs	        for leaked in ["jetson", "Jetson", "/tmp/jack-fleet", "laptop", "NVMe"] {	the build-ban doc/test that deliberately NAMES the exclusion host words it asserts on
+crates/jack-core/src/agent.rs	                    // never appended to the `tool_result` above — the observed reference left the	#129-adjacent: names the reference the tool_result seam was measured on
+crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly what §8.2 measured on the reference.	hook context pin: names the reference the §8.2 measurement was taken on
+crates/jack-core/src/hooks.rs	    /// diverge from the reference.	hook context pin: names the reference the doc may diverge from
