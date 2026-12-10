@@ -1572,7 +1572,14 @@ fn main() -> ExitCode {
 }
 
 /// Carry out a parsed invocation.
-async fn run(cli: Cli) -> ExitCode {
+async fn run(mut cli: Cli) -> ExitCode {
+    // #912: collapse a `--plugin-dir` that repeats the same directory. This is the FIRST thing
+    // `run` does, before any arm reads the flag, because every surface below — the `agents`
+    // roster, the `--dump-*` arms, the session prep and the assembled `roots` alike — must agree
+    // on one root list; a per-consumer dedupe would let them disagree. First sighting wins and
+    // order is untouched. `roots` dedupes again against the installed pins below, so a flagged
+    // path an install also pins collapses too.
+    plugin_cmd::dedupe_roots(&mut cli.plugin_dir);
     if cli.version {
         // #687: name the BUILD, not just the version. Every main build used to print the same
         // `jack 0.2.0` as the `v0.2.0` tag, so nobody pinning Jack could tell which one they ran
@@ -1658,11 +1665,16 @@ async fn run(cli: Cli) -> ExitCode {
     // Without the second half an install is inert: `jack plugin install` would write a payload no
     // session ever loads. The payload `--dump-*` surfaces below read the same `roots`, so an
     // inspection cannot disagree with what a session actually sees.
+    // #912: the flag is already deduped against itself (the top of `run`); dedupe the ASSEMBLED
+    // list here so a path the lockfile also pins as an installed root collapses onto the flag's
+    // first sighting rather than loading twice. Installed roots are appended, so the flag's
+    // ordering and spelling survive.
     let roots: Vec<std::path::PathBuf> = {
         let mut roots = cli.plugin_dir.clone();
         roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
             &config_home(),
         )));
+        plugin_cmd::dedupe_roots(&mut roots);
         roots
     };
     // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The
@@ -2067,6 +2079,10 @@ async fn run(cli: Cli) -> ExitCode {
         // (retries and the terminal failure). Installed after the startup line so the file is
         // known writable; the startup line above is the first thing in it.
         jack_provider::debug::install(std::sync::Arc::new(debug::FileSink::new(path.clone())));
+        // #912: the dropped-duplicate lines were buffered at the top of `run`, before any sink
+        // existed. Now that one does, write them — one line per duplicate, naming it and the
+        // sighting that kept it.
+        plugin_cmd::flush_dedupe_notes();
         // #443: the Hunch judge writes its verdicts and failures to the SAME debug file. It is a
         // path, not a trait object, because the judge runs where the dynmem tier resolves its sink
         // (`JACK_DYN_MEM_DEBUG_FILE`) — so `--debug` arms the judge's diagnostics by publishing the
