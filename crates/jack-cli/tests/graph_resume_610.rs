@@ -426,6 +426,20 @@ fn a_killed_session_resumes_from_the_persisted_graph() {
         first.contains(ITEM_TWO),
         "the restored note is present but does not carry the killed session's list. request: {first}"
     );
+    // #120: the row must not come back reported as LIVE. `TodoWrite` wrote ITEM_TWO `in_progress`,
+    // so the journal says `running` — and the process that wrote that is the one just SIGKILLed.
+    // A `~` marker would tell the resumed model the subtask is being worked on right now, and the
+    // CAS would refuse it for the rest of a 90 s lease. The restore derives the stale state instead,
+    // so the row comes back `Open` and claimable.
+    let note_line = first
+        .lines()
+        .find(|line| line.contains(ITEM_TWO))
+        .expect("the note carries the second item");
+    assert!(
+        note_line.contains("- [ ]"),
+        "the killed process's `in_progress` row came back as a live subtask; it must be Open. \
+         line: {note_line}"
+    );
     // The note is a meta turn, so it must appear ONCE, not once per resume.
     let carrying = rows
         .iter()
