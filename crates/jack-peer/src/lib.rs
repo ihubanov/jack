@@ -84,10 +84,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let stream = inbox.accept().unwrap();
-                let on_message = move |f: Frame| {
-                    tx.send(f).unwrap();
-                    Frame::delivered()
-                };
+                let on_message = move |f: Frame| tx.send(f).unwrap();
                 PeerInbox::handle_stream(stream, &on_message).unwrap();
             });
             let reply =
