@@ -34,9 +34,14 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
+## FAILING
+
+- 1 row(s) carry a `why` the never-default section needs: JACK_VERIFY_DECLARED_UNMET
+- JACK_VERIFY_DECLARED_UNMET: evidence path `unattended` does not exist
+
 ## The switches
 
-217 switches.
+220 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -153,6 +158,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_POLL_BACKOFF` | #816 | off | The one switch that arms agent-side poll backoff for Bash (#816). | #816 | experimental |
 | `JACK_POLL_NUDGE` | #764 | off | The operator's switch: JACK_POLL_NUDGE. | none | experimental |
 | `JACK_PRESENCE_PENALTY` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
+| `JACK_PROFILE` | none | unset | The env var naming the active profile. | none | experimental |
 | `JACK_PROVIDER` | #206 | unset | The env name for the provider adapter (#206 MR2): JACK_PROVIDER, one of the adapter names (the Messages-wire adapter is the default when unset). | none | run-ending or operator-only (never default) |
 | `JACK_READ_BUDGET` | #373 | unset | The environment variable an operator sets to override [READ_ONLY_BUDGET] for a run. | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_AGENT` | #640 | off | The environment switch. | none | experimental |
@@ -173,6 +179,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_REASONING_TRAINING` | #788 | off | The switch that says this run is a genuine training run (#788), so exploration may steer it. | none | experimental |
 | `JACK_REPEAT_NUDGE` | #680 | off | The operator's switch: JACK_REPEAT_NUDGE. | none | experimental |
 | `JACK_REPEAT_SHRINK` | #817 | off | The env name for repeat shrink (#817): JACK_REPEAT_SHRINK. | none | experimental |
+| `JACK_RERANK` | #708 | unset | jack vitals — Jack's built-in self-check, layer 1 of #708. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_API_KEY` | #676 | unset | The env name for the remote reranker's API key (#676): JACK_RERANK_API_KEY. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_KIND` | #676 | unset | The env name for the remote reranker's dialect (#676): JACK_RERANK_KIND. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_MODEL` | #676 | unset | The env name for the remote reranker's model label (#676): JACK_RERANK_MODEL. | none | run-ending or operator-only (never default) |
@@ -242,6 +249,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TUI_TEST_PANIC_THREAD` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
+| `JACK_VERIFY_DECLARED_UNMET` | #303 | none | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | unattended runs continued past their own "still unmet" vs ended, on vs off | run-ending or operator-only (never default) |
 | `JACK_VERIFY_DONE_CHECK` | #646 | off | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_GATE` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_GOAL_KINDS` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
@@ -251,7 +259,6 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_VERIFY_DECLARED_UNMET` | #132 | on | The #132 declared-unmet continuation: an unattended run whose own reply says a requirement is still unmet is continued while wall-clock budget remains, instead of ending. `=0` is the operator opt-out. | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_WAITING_END` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_WAITING_HEADLESS` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
@@ -276,7 +283,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (73) — each needs ONE measurement
+### Experimental with no evidence yet (74) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -320,6 +327,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_OUTSIDE_READ` | outside reads allowed vs refusals, same corpus |
 | `JACK_PEER_WAKE` | wakes delivered vs peers polled, same session |
 | `JACK_POLL_NUDGE` | stalled polls recovered vs left stalled |
+| `JACK_PROFILE` | switches differing from the installed profile, reported by vitals |
 | `JACK_REASONING_AGENT` | reasoning quality score, agent on vs off |
 | `JACK_REASONING_EVAL` | writes emitted during a scored run with the switch on |
 | `JACK_REASONING_EXPLORE` | score variance across seeds, exploration on vs off |
@@ -352,7 +360,6 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | refusals with no evidence cited |
 | `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
-| `JACK_VERIFY_DECLARED_UNMET` | unattended runs continued past their own "still unmet" vs ended |
 | `JACK_VERIFY_WAITING_END` | refusal rounds spent on a turn that correctly ended waiting, on vs off |
 | `JACK_VERIFY_WAITING_HEADLESS` | turns ended on a question in a headless run that could have continued, on vs off |
 | `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
@@ -371,7 +378,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (134)
+### Deliberately never default-on (136)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -460,6 +467,7 @@ the operator supplies the value.
 | `JACK_REASONING_INERT_DECISION_CALL` | the control arm for the reasoning A/B |
 | `JACK_REASONING_REWRITE_EFFORT` | one arm of the rewrite-effort A/B |
 | `JACK_REASONING_STEER` | selects the steer wording; the measured default is applied |
+| `JACK_RERANK` | the reranker is configured off; a missing OpenMP runtime is then a warn, not a fail |
 | `JACK_RERANK_API_KEY` | value knob: unset means no override |
 | `JACK_RERANK_KIND` | value knob: unset means no override |
 | `JACK_RERANK_MODEL` | value knob: unset means no override |
@@ -508,6 +516,7 @@ the operator supplies the value.
 | `JACK_TUI_EPOCH` | a capture harness pins the instant |
 | `JACK_TUI_TEST_PANIC_INLINE` | a test harness knob |
 | `JACK_TUI_TEST_PANIC_THREAD` | a test harness knob |
+| `JACK_VERIFY_DECLARED_UNMET` | run-ending or operator-only (never default) |
 | `JACK_VERIFY_MAINTENANCE_PATHS` | operator declares their maintenance paths |
 | `JACK_VERIFY_MAX_REFUSALS` | operator sets the budget |
 | `JACK_VERIFY_PREGATE_TOOLS` | operator supplies a comma-separated tool list |

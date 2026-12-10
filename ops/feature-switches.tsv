@@ -1,221 +1,226 @@
-# switch	state	default	evidence	measurement	why
-# One row per switch. `state` and `why` are judgements; `default` is filled where the
-# code cannot say it. Empty `measurement` means one is still owed.
-JACK_AGENTS_INLINE_MAX	never	unset	none		a numeric cap
-JACK_API_KEY	never	unset	none		value knob: unset means no override
-JACK_AUTODISPATCH	never	unset	none		selects the dispatch mode
-JACK_AUTODISPATCH_GATE	experimental	off	none	count of dispatch calls per turn, arms split on the gate	
-JACK_AUTODISPATCH_WORKERS	never	unset	none		the worker cap
-JACK_BACKGROUND_WAIT_SECS	never	unset	none		a numeric wait
-JACK_BASE_URL	never	unset	none		value knob: unset means no override
-JACK_BASH_OBSERVE	experimental	off	#696		
-JACK_BASH_SCRIPT	never	unset	none		carries a command's own script text
-JACK_BASH_SHIM_PATH	never	unset	none		carries the shell shim dir into a child shell
-JACK_BASH_TMPDIR	never	unset	none		carries the scratch dir into a child shell
-JACK_BIN	never	unset	none		a harness knob: pins the binary the SAGE watchdog child runs
-JACK_BUILD_COMMIT	never	unset	none		baked at build time
-JACK_BUILD_DATE	never	unset	none		baked at build time
-JACK_BUILD_DIRTY	never	unset	none		baked at build time
-JACK_BUILD_VERSION	never	unset	none		baked at build time
-JACK_CHILD_MAX_MODEL_REQUESTS	never	unset	none		value knob: unset means no override
-JACK_CHILD_MAX_TOOL_CALLS	never	unset	none		value knob: unset means no override
-JACK_CHILD_MAX_WALL_SECS	never	unset	none		value knob: unset means no override
-JACK_CHILD_PROMOTE_HINT_SECS	never	unset	none		value knob: unset means no override
-JACK_CHILD_PROMOTE_SECS	never	unset	none		value knob: unset means no override
-JACK_CHILD_SEAM_CAPTURE	experimental	off	none	child lines captured per run vs the transcription's error count	
-JACK_CHROME	never	unset	none		the Chrome binary the operator pinned
-JACK_CLIPBOARD_IMAGE_FILE	never	unset	none		value knob: unset means no override
-JACK_CMT_P2P_ADDR	never	unset	none		a peer P2P address
-JACK_CMT_RPC_ADDR	never	unset	none		a peer RPC address
-JACK_COMPANION	experimental	off	none	tokens and wall clock per turn, companion on vs off	
-JACK_COMPANION_INTERRUPT	experimental	off	none	interrupts caught vs interrupts missed, same corpus	
-JACK_COMPANION_MEMORY	experimental	off	none	recall hit rate with the duty on vs off	
-JACK_COMPANION_STEER	experimental	off	none	steer corrections per turn, on vs off	
-JACK_CONFIG_DIR	never	unset	none		the config home
-JACK_CONTEXT_WINDOW	never	unset	none		the context window size
-JACK_CWD_JUDGE	proven	on	conformance/ab/cwd-judge/RESULTS.md	zero false moves over 8 arm-B runs, 4 discriminating, vs 3 controls	won its A/B (#604 stage 3): KEEP
-JACK_CWD_SNAPSHOT	proven	on	conformance/ab/cwd-judge/RESULTS.md	the stage-2 half every arm-B run needed to produce a measurement	carried by the stage-3 KEEP: arm B is unmeasurable without it
-JACK_DEFAULT_HAIKU_MODEL	never	unset	none		value knob: unset means no override
-JACK_DEFAULT_OPUS_MODEL	never	unset	none		value knob: unset means no override
-JACK_DEFAULT_SONNET_MODEL	never	unset	none		value knob: unset means no override
-JACK_DELIVERABLE_CHECK	experimental	off	none	deliverable misses per run, judged vs unjudged	
-JACK_DIRECTIVE_NAME_MAP	experimental	off	none	dropped directives per run, fallback on vs off	
-JACK_DYNMEM_SCOPE	experimental	unset	none	recall precision by scope, narrow vs wide	
-JACK_DYNMEM_STORE	experimental	jsonl	none	turn latency and recall precision on the operator's store, sqlite vs jsonl	the A/B that decides the default (#861); jsonl until it passes
-JACK_DYN_MEM_CUELESS_BOUND	experimental	off	none	cue-less hijacks caught vs false positives	
-JACK_DYN_MEM_DEBUG	experimental	unset	none	sink writes vs turn latency with the sink armed	
-JACK_DYN_MEM_DEBUG_FILE	never	unset	none		value knob: unset means no override
-JACK_DYN_MEM_QEXPAND	experimental	on	none	recall hit rate, query expansion on vs off	
-JACK_DYN_MEM_REPORTBACK	experimental	on	none	hits surfaced per decision, on vs off	
-JACK_DYN_MEM_SUFFICIENCY_GATE	experimental	off	conformance/ab/flag-gated/RESULTS.md	recall calls saved per turn at equal task success	
-JACK_DYN_MEM_THREAD	experimental	on	none	turn wall clock with the thread tier on vs off	
-JACK_DYN_MEM_THREAD_GROUPS	experimental	on	none	thread starts per turn, grouped vs flat	
-JACK_EAGER_TOOLS	experimental	unset	none	turns to first use of an eager tool, on vs off	
-JACK_EGRESS_OVERRIDE	experimental	off	none	refusals overridden vs failed once, same corpus	
-JACK_EMBED_API_KEY	never	unset	none		value knob: unset means no override
-JACK_EMBED_DOWN	experimental	off	none	recall quality with the embedder down vs reachable	
-JACK_EMBED_GGUF	never	unset	none		value knob: unset means no override
-JACK_EMBED_MAX_TOKENS	never	unset	none		value knob: unset means no override
-JACK_EMBED_MODEL	never	unset	none		value knob: unset means no override
-JACK_EMBED_URL	never	unset	none		value knob: unset means no override
-JACK_ENDPOINT	never	unset	none		the gateway endpoint
-JACK_EVIDENCE_TAG	experimental	off	none	tagged vs untagged findings judged correct, same run	
-JACK_FIRST_SET_PROBE	never	unset	none		a test probe name, not a product knob
-JACK_FORWARD_INTENT_CONTINUE	experimental	off	none	turns lost to a missed intent, on vs off	
-JACK_FUNCTION_RESULT_CLEARING	never	unset	none		a numeric keep count
-JACK_GATE_LOCAL_JUDGE	experimental	on	#831	rejects and held rows per swept batch, judge on vs off	the operator switch that stops the local judge deciding a write at all; only an explicit `off` changes anything and an unreadable value stays ON
-JACK_GRAPH	experimental	on	none	subtasks per turn and total wall clock, pilot vs serial	
-JACK_GRAPH_MAX_WORKERS	never	0	none		the worker cap
-JACK_GRAPH_PLANNER	experimental	off	none	planner inferences spent against subtask throughput	
-JACK_GRAPH_WORKERS	experimental	off	none	wall clock at pool size 1 vs 2, same task set	
-JACK_HERDR_SHARED_VIEW	experimental	on	none	page actions that need one browser (a login, a click-through) finished beside the user vs in a headless browser of the agent's own	
-JACK_JUDGE_API_KEY	never	unset	none		value knob: unset means no override
-JACK_JUDGE_CAPTURE	never	unset	none		value knob: unset means no override
-JACK_JUDGE_CHILD	never	unset	none		value knob: unset means no override
-JACK_JUDGE_COLD_TIMEOUT_MS	never	unset	none		value knob: unset means no override
-JACK_JUDGE_DEADLINE_MS	never	unset	none		a numeric deadline
-JACK_JUDGE_MANAGED_CONFIG	never	unset	none		value knob: unset means no override
-JACK_JUDGE_MANIFEST	never	unset	none		value knob: unset means no override
-JACK_JUDGE_MODE	never	library	none		selects how the judge is reached
-JACK_JUDGE_MODEL	never	unset	none		value knob: unset means no override
-JACK_JUDGE_PROVIDER_AUTO	experimental	off	none	judge availability with auto selection vs pinned	
-JACK_JUDGE_URL	never	unset	none		value knob: unset means no override
-JACK_KEEP_SCRATCH	never	unset	#900		a debugging arm: keeping every scratch dir would refill the temp dir
-JACK_KNOWLEDGE_CUTOFF	never	unset	none		a knowledge-cutoff value
-JACK_LANGUAGE	never	unset	none		the response language
-JACK_LANGUAGE_DRIFT_REDO	experimental	off	none	drifted turns corrected vs left, same corpus	
-JACK_LESSONS_DIR	never	unset	none		value knob: unset means no override
-JACK_LLAMA_SERVER_BIN	never	unset	none		the llama-server binary
-JACK_LOCAL_BUILD	never	unset	none		value knob: unset means no override
-JACK_LOCAL_BUILD_ALLOW	never	unset	none		operator supplies matching substrings
-JACK_MALFORMED_TOOL_CALL_ROUNDS	experimental	off	none	malformed calls recovered by retry vs the run ending	
-JACK_MAX_OUTPUT_TOKENS	never	unset	none		value knob: unset means no override
-JACK_MEMORY	experimental	unset	none	recall usefulness, managed vs remote, at equal tokens	
-JACK_MEMORY_CEILING_MIB	never	unset	none		value knob: unset means no override
-JACK_MEMORY_HOTSET	experimental	off	none	first-recall latency, hot set vs cold	
-JACK_MEMORY_PREFETCH	experimental	off	none	recall latency per turn, prefetch on vs off	
-JACK_MIN_P	never	unset	none		a sampling override
-JACK_MISSING_TOOL_HINT	experimental	off	none	turns to use the right tool after a miss	
-JACK_MODEL	never	unset	none		value knob: unset means no override
-JACK_MODEL_TIMEOUT_SECS	never	600	none		a numeric deadline
-JACK_MONITOR_STALL_SECS	never	unset	none		value knob: unset means no override
-JACK_NODE_ADDR	never	unset	none		a listen address
-JACK_NO_LOCAL_BUILD	experimental	off	none	local builds caught vs let through, same corpus	
-JACK_NO_LOCAL_BUILDS	experimental	off	none	alias of JACK_NO_LOCAL_BUILD (the plural spelling the issue uses); second in the chain so the original still wins	
-JACK_OUTPUT_STYLE	never	unset	none		the output style name
-JACK_OUTSIDE_READ	experimental	off	none	outside reads allowed vs refusals, same corpus	
-JACK_PAYLOAD_BUDGET_BYTES	never	unset	none		a numeric byte budget
-JACK_PEER_SOCKET_DIRS	never	unset	none		value knob: unset means no override
-JACK_PEER_WAKE	experimental	on	none	wakes delivered vs peers polled, same session	
-JACK_PERMISSION_MODE	never	unset	none		the launch's own permission mode, echoed to peers
-JACK_PERM_ASK	never	unset	none		operator supplies the ask list
-JACK_PERM_DENY	never	unset	none		operator supplies the deny list
-JACK_PLUGIN_ROOT	never	unset	none		names where a plugin lives
-JACK_POLL_BACKOFF	experimental	off	#816		
-JACK_POLL_NUDGE	experimental	off	none	stalled polls recovered vs left stalled	
-JACK_WAIT_CONVERT	experimental	off	none	converted waits resolved vs turns ended	
-JACK_PRESENCE_PENALTY	never	unset	none		a sampling override
-JACK_PROVIDER	never	unset	none		value knob: unset means no override
-JACK_READ_BUDGET	never	unset	none		value knob: unset means no override
-JACK_REASONING_AGENT	experimental	off	none	reasoning quality score, agent on vs off	
-JACK_REASONING_AGENT_FIXED_RULE	ab-arm	off	none		the fixed-rule arm of the same A/B
-JACK_REASONING_AGENT_PARTS	ab-arm	off	none		one arm of the agent-parts A/B
-JACK_REASONING_ARM	never	unset	none		value knob: unset means no override
-JACK_REASONING_DECISION_MS	never	unset	none		a numeric ceiling
-JACK_REASONING_DIRECTIVE_MS	never	unset	none		a numeric ceiling
-JACK_REASONING_EFFORT	never	unset	none		selects a reasoning effort
-JACK_REASONING_EVAL	experimental	off	none	writes emitted during a scored run with the switch on	
-JACK_REASONING_EXPLORE	experimental	off	none	score variance across seeds, exploration on vs off	
-JACK_REASONING_INERT_DECISION_CALL	ab-arm	off	none		the control arm for the reasoning A/B
-JACK_REASONING_REWRITE_COUNT_FILL	experimental	off	none	rewrite picks correct with the fill on vs off	
-JACK_REASONING_REWRITE_EFFORT	ab-arm	off	none		one arm of the rewrite-effort A/B
-JACK_REASONING_REWRITE_OUTCOME_GROUNDED	experimental	off	none	grounded vs ungrounded rewrite win rate	
-JACK_REASONING_SITUATION_MATCH	experimental	off	none	AVOID removals correct with the rule on vs off	
-JACK_REASONING_STEER	never	unset	none		selects the steer wording; the measured default is applied
-JACK_REASONING_TRAINING	experimental	off	none	score delta on a held-out corpus, steering on vs off	
-JACK_REPEAT_NUDGE	experimental	off	none	repeated calls caught vs allowed, same corpus	
-JACK_REPEAT_SHRINK	experimental	off	none	bytes per repeated result, shrink on vs off	
-JACK_RERANK_API_KEY	never	unset	none		value knob: unset means no override
-JACK_RERANK_KIND	never	unset	none		value knob: unset means no override
-JACK_RERANK_MODEL	never	unset	none		value knob: unset means no override
-JACK_RERANK_URL	never	unset	none		value knob: unset means no override
-JACK_RETRY_WAIT_CAP_MS	never	unset	none		a numeric retry cap
-JACK_ROUTE_ENFORCE	experimental	off	none	wrong-route turns refused vs passed	
-JACK_SAGE_BIN	never	unset	none		the SAGE binary to launch
-JACK_SAGE_DOMAIN	never	unset	none		the domain the node serves
-JACK_SAGE_EMBEDDING_PROVIDER	never	unset	none		which embedder to use
-JACK_SAGE_EVIDENCE	experimental	off	none	recall precision with the evidence arm on vs off	
-JACK_SAGE_FEDERATION	never	local	none		selects the federation scope
-JACK_SAGE_GATE_ACTIVE	experimental	off	none	extra recall round-trips per turn when no gate runs	
-JACK_SAGE_MEMORY_GATE	experimental	on	none	unscoped judge calls per turn, gate on vs off	
-JACK_SAGE_MEMORY_TIER	experimental	on	#697		
-JACK_SAGE_NODE_MEMORY_MAX	never	8G	none		a memory ceiling with a code default
-JACK_SAGE_NODE_NO_SCOPE	never	unset	none		opts out of the scope; the pre-#603 behaviour
-JACK_SAGE_NODE_OOM_POLICY	never	continue	none		an OOM policy string
-JACK_SAGE_OUTCOME_CREDIT	never	attempt	none		selects the credit granularity
-JACK_SAGE_OUTCOME_RANKING	experimental	off	none	ranking quality judged blind, ranking on vs off	
-JACK_SAGE_RECALL_DEDUPE	experimental	off	conformance/ab/recall-690/RESULTS.md	duplicate memories surfaced per recall	
-JACK_SAGE_REPLACES	proven	on	conformance/ab/replaces/RESULTS.md	current_recall 0.136 -> 0.545 (22 rows), p=0.01172 all / 0.02148 adjudicated	won its A/B (#456): KEEP ON, no stale leakage in any scored row
-JACK_SAGE_ROLE	never	unset	none		the node's role
-JACK_SAGE_URL	never	unset	none		value knob: unset means no override
-JACK_SAGE_VERIFY_WRITE	never	unset	none		overrides the agent-key path
-JACK_SAGE_WRITE_AUDIT	never	unset	none		a path for the audit JSONL
-JACK_SAMPLING_BUDGET	never	unset	none		a numeric cap
-JACK_SAMPLING_VISION	never	unset	none		an operator override of the vision probe
-JACK_SANDBOX	experimental	off	none	unconfined writes reaching the tree under confinement	
-JACK_SBX_THREAD_CHILD	never	unset	none		set when re-executed as a sandbox thread child
-JACK_SCRATCHPAD_DIR	never	unset	none		a per-session directory
-JACK_SCRATCH_TMPDIR	experimental	on	none	stray temp files left in the repo with enforcement on vs off	
-JACK_SELF_CORRECTIONS	experimental	off	none	corrections that persisted vs repeated next session	
-JACK_SELF_HEAL	experimental	off	none	failures recovered without a model turn	
-JACK_SESSION_SETUP_OVERLAP	experimental	off	none	time to first request, overlapped vs serial	
-JACK_SHIPPED	experimental	off	none	map rows describing shipped behaviour, spot-checked	
-JACK_SKILLS_INLINE_MAX	never	unset	none		value knob: unset means no override
-JACK_SKILLS_INLINE_MAX_TOKENS	never	unset	none		value knob: unset means no override
-JACK_SPINNER	never	unset	none		selects a spinner
-JACK_SQUIRE_ENDPOINT	never	unset	none		the Squire endpoint host
-JACK_SQUIRE_VERSION	never	latest	none		the tag the launch resolves; the operator supplies it
-JACK_SSH_ALLOW_HOSTS	never	unset	none		operator supplies allowed hosts
-JACK_STAGNATION	experimental	off	none	turns that looped undetected, arms split on the switch	
-JACK_STALL_SECS	never	300	none		a numeric limit
-JACK_STALL_TERMINATE	never	unset	none		ends a run by design; unset stays off until it is A/B'd
-JACK_SYSTEM_PLACEMENT	experimental	system	none		wins on a backend that sends a different body per request
-JACK_TAKEOVER_AGENTIC	experimental	off	none	takeovers completed vs abandoned	
-JACK_TEAM_XPROC_COUNT	never	unset	none		carried into a spawned xproc child
-JACK_TEAM_XPROC_ROOT	never	unset	none		carried into a spawned xproc child
-JACK_TEAM_XPROC_TAG	never	unset	none		carried into a spawned xproc child
-JACK_TEMPERATURE	never	unset	none		a sampling override
-JACK_THEME	never	unset	none		selects a theme
-JACK_THINKING	never	unset	none		selects a thinking mode
-JACK_THINK_BUDGET_EFFORT	never	unset	none		value knob: unset means no override
-JACK_THINK_POLICY	never	unset	none		value knob: unset means no override
-JACK_TLS_ADDR	never	unset	none		a listen address
-JACK_TOKEN_LEDGER	never	unset	none		a directory under the config home
-JACK_TOOL_DESC_CAP	experimental	off	none	prompt bytes saved against tool-selection errors	
-JACK_TOP_K	never	unset	none		a sampling override
-JACK_TOP_P	never	unset	none		a sampling override
-JACK_TRANSCRIPT_DENSE	experimental	off	none	recall hit rate, dense vs sparse transcript	
-JACK_TTFB_SECS	never	600	none		a numeric limit
-JACK_TUI_CLOCK	never	unset	none		a capture harness pins the clock value
-JACK_TUI_CLOCK_ZONE	never	local	none		selects local or utc rendering
-JACK_TUI_ELAPSED_MS	never	unset	none		a capture harness pins the elapsed time
-JACK_TUI_EPOCH	never	unset	none		a capture harness pins the instant
-JACK_TUI_TEST_PANIC_INLINE	never	unset	none		a test harness knob
-JACK_TUI_TEST_PANIC_THREAD	never	unset	none		a test harness knob
-JACK_VERIFY_CI_WAITING	proven	on	none	true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn	
-JACK_VERIFY_CONFIRM	experimental	on	none	wrong verifications caught by the confirm pass	
-JACK_VERIFY_DONE_CHECK	experimental	off	none	premature 'done' turns caught	
-JACK_VERIFY_GATE	experimental	on	none	unverified turn ends reaching the operator	
-JACK_VERIFY_GOAL_KINDS	experimental	off	none	goal types judged correct per kind	
-JACK_VERIFY_MAINTENANCE_PATHS	never	unset	none		operator declares their maintenance paths
-JACK_VERIFY_MAX_REFUSALS	never	3	none		operator sets the budget
-JACK_VERIFY_PREGATE_TOOLS	never	unset	none		operator supplies a comma-separated tool list
-JACK_VERIFY_REFUSAL_EVIDENCE	experimental	off	none	refusals with no evidence cited	
+# switch	state	recommended	default	evidence	measurement	why
+# One row per switch. `state`, `recommended` and `why` are judgements; `recommended`
+# is the value the `full` profile ships (empty = the profile sets nothing), and rows
+# tagged `recommended` are the source profiles/full.env is generated from (#88).
+# `default` is filled where the code cannot say it. Empty `measurement` means one is still
+# owed.
+JACK_AGENTS_INLINE_MAX	never		unset	none		a numeric cap
+JACK_API_KEY	never		unset	none		value knob: unset means no override
+JACK_AUTODISPATCH	never		unset	none		selects the dispatch mode
+JACK_AUTODISPATCH_GATE	experimental		off	none	count of dispatch calls per turn, arms split on the gate	
+JACK_AUTODISPATCH_WORKERS	never		unset	none		the worker cap
+JACK_BACKGROUND_WAIT_SECS	never		unset	none		a numeric wait
+JACK_BASE_URL	never		unset	none		value knob: unset means no override
+JACK_BASH_OBSERVE	experimental	1	off	#696		
+JACK_BASH_SCRIPT	never		unset	none		carries a command's own script text
+JACK_BASH_SHIM_PATH	never		unset	none		carries the shell shim dir into a child shell
+JACK_BASH_TMPDIR	never		unset	none		carries the scratch dir into a child shell
+JACK_BIN	never		unset	none		a harness knob: pins the binary the SAGE watchdog child runs
+JACK_BUILD_COMMIT	never		unset	none		baked at build time
+JACK_BUILD_DATE	never		unset	none		baked at build time
+JACK_BUILD_DIRTY	never		unset	none		baked at build time
+JACK_BUILD_VERSION	never		unset	none		baked at build time
+JACK_CHILD_MAX_MODEL_REQUESTS	never		unset	none		value knob: unset means no override
+JACK_CHILD_MAX_TOOL_CALLS	never		unset	none		value knob: unset means no override
+JACK_CHILD_MAX_WALL_SECS	never		unset	none		value knob: unset means no override
+JACK_CHILD_PROMOTE_HINT_SECS	never		unset	none		value knob: unset means no override
+JACK_CHILD_PROMOTE_SECS	never		unset	none		value knob: unset means no override
+JACK_CHILD_SEAM_CAPTURE	experimental		off	none	child lines captured per run vs the transcription's error count	
+JACK_CHROME	never		unset	none		the Chrome binary the operator pinned
+JACK_CLIPBOARD_IMAGE_FILE	never		unset	none		value knob: unset means no override
+JACK_CMT_P2P_ADDR	never		unset	none		a peer P2P address
+JACK_CMT_RPC_ADDR	never		unset	none		a peer RPC address
+JACK_COMPANION	experimental	1	off	none	tokens and wall clock per turn, companion on vs off	
+JACK_COMPANION_INTERRUPT	experimental	1	off	none	interrupts caught vs interrupts missed, same corpus	
+JACK_COMPANION_MEMORY	experimental	1	off	none	recall hit rate with the duty on vs off	
+JACK_COMPANION_STEER	experimental	1	off	none	steer corrections per turn, on vs off	
+JACK_CONFIG_DIR	never		unset	none		the config home
+JACK_CONTEXT_WINDOW	never		unset	none		the context window size
+JACK_CWD_JUDGE	proven	1	on	conformance/ab/cwd-judge/RESULTS.md	zero false moves over 8 arm-B runs, 4 discriminating, vs 3 controls	won its A/B (#604 stage 3): KEEP
+JACK_CWD_SNAPSHOT	proven	1	on	conformance/ab/cwd-judge/RESULTS.md	the stage-2 half every arm-B run needed to produce a measurement	carried by the stage-3 KEEP: arm B is unmeasurable without it
+JACK_DEFAULT_HAIKU_MODEL	never		unset	none		value knob: unset means no override
+JACK_DEFAULT_OPUS_MODEL	never		unset	none		value knob: unset means no override
+JACK_DEFAULT_SONNET_MODEL	never		unset	none		value knob: unset means no override
+JACK_DELIVERABLE_CHECK	experimental	1	off	none	deliverable misses per run, judged vs unjudged	
+JACK_DIRECTIVE_NAME_MAP	experimental	1	off	none	dropped directives per run, fallback on vs off	
+JACK_DYNMEM_SCOPE	experimental		unset	none	recall precision by scope, narrow vs wide	
+JACK_DYNMEM_STORE	experimental		jsonl	none	turn latency and recall precision on the operator's store, sqlite vs jsonl	the A/B that decides the default (#861); jsonl until it passes
+JACK_DYN_MEM_CUELESS_BOUND	experimental	1	off	none	cue-less hijacks caught vs false positives	
+JACK_DYN_MEM_DEBUG	experimental		unset	none	sink writes vs turn latency with the sink armed	
+JACK_DYN_MEM_DEBUG_FILE	never		unset	none		value knob: unset means no override
+JACK_DYN_MEM_QEXPAND	experimental		on	none	recall hit rate, query expansion on vs off	
+JACK_DYN_MEM_REPORTBACK	experimental		on	none	hits surfaced per decision, on vs off	
+JACK_DYN_MEM_SUFFICIENCY_GATE	experimental		off	conformance/ab/flag-gated/RESULTS.md	recall calls saved per turn at equal task success	
+JACK_DYN_MEM_THREAD	experimental		on	none	turn wall clock with the thread tier on vs off	
+JACK_DYN_MEM_THREAD_GROUPS	experimental		on	none	thread starts per turn, grouped vs flat	
+JACK_EAGER_TOOLS	experimental		unset	none	turns to first use of an eager tool, on vs off	
+JACK_EGRESS_OVERRIDE	experimental		off	none	refusals overridden vs failed once, same corpus	
+JACK_EMBED_API_KEY	never		unset	none		value knob: unset means no override
+JACK_EMBED_DOWN	experimental		off	none	recall quality with the embedder down vs reachable	
+JACK_EMBED_GGUF	never		unset	none		value knob: unset means no override
+JACK_EMBED_MAX_TOKENS	never		unset	none		value knob: unset means no override
+JACK_EMBED_MODEL	never		unset	none		value knob: unset means no override
+JACK_EMBED_URL	never	https://<embeddings-endpoint>/v1/embeddings	unset	none		value knob: unset means no override
+JACK_ENDPOINT	never		unset	none		the gateway endpoint
+JACK_EVIDENCE_TAG	experimental	1	off	none	tagged vs untagged findings judged correct, same run	
+JACK_FIRST_SET_PROBE	never		unset	none		a test probe name, not a product knob
+JACK_FORWARD_INTENT_CONTINUE	experimental		off	none	turns lost to a missed intent, on vs off	
+JACK_FUNCTION_RESULT_CLEARING	never		unset	none		a numeric keep count
+JACK_GATE_LOCAL_JUDGE	experimental	off	on	#831	rejects and held rows per swept batch, judge on vs off	the operator switch that stops the local judge deciding a write at all; only an explicit `off` changes anything and an unreadable value stays ON
+JACK_GRAPH	experimental		on	none	subtasks per turn and total wall clock, pilot vs serial	
+JACK_GRAPH_MAX_WORKERS	never		0	none		the worker cap
+JACK_GRAPH_PLANNER	experimental		off	none	planner inferences spent against subtask throughput	
+JACK_GRAPH_WORKERS	experimental		off	none	wall clock at pool size 1 vs 2, same task set	
+JACK_HERDR_SHARED_VIEW	experimental		on	none	page actions that need one browser (a login, a click-through) finished beside the user vs in a headless browser of the agent's own	
+JACK_JUDGE_API_KEY	never		unset	none		value knob: unset means no override
+JACK_JUDGE_CAPTURE	never		unset	none		value knob: unset means no override
+JACK_JUDGE_CHILD	never		unset	none		value knob: unset means no override
+JACK_JUDGE_COLD_TIMEOUT_MS	never		unset	none		value knob: unset means no override
+JACK_JUDGE_DEADLINE_MS	never		unset	none		a numeric deadline
+JACK_JUDGE_MANAGED_CONFIG	never		unset	none		value knob: unset means no override
+JACK_JUDGE_MANIFEST	never		unset	none		value knob: unset means no override
+JACK_JUDGE_MODE	never		library	none		selects how the judge is reached
+JACK_JUDGE_MODEL	never		unset	none		value knob: unset means no override
+JACK_JUDGE_PROVIDER_AUTO	experimental		off	none	judge availability with auto selection vs pinned	
+JACK_JUDGE_URL	never		unset	none		value knob: unset means no override
+JACK_KEEP_SCRATCH	never		unset	#900		a debugging arm: keeping every scratch dir would refill the temp dir
+JACK_KNOWLEDGE_CUTOFF	never		unset	none		a knowledge-cutoff value
+JACK_LANGUAGE	never		unset	none		the response language
+JACK_LANGUAGE_DRIFT_REDO	experimental	1	off	none	drifted turns corrected vs left, same corpus	
+JACK_LESSONS_DIR	never		unset	none		value knob: unset means no override
+JACK_LLAMA_SERVER_BIN	never		unset	none		the llama-server binary
+JACK_LOCAL_BUILD	never		unset	none		value knob: unset means no override
+JACK_LOCAL_BUILD_ALLOW	never		unset	none		operator supplies matching substrings
+JACK_MALFORMED_TOOL_CALL_ROUNDS	experimental		off	none	malformed calls recovered by retry vs the run ending	
+JACK_MAX_OUTPUT_TOKENS	never	28672	unset	none		value knob: unset means no override
+JACK_MEMORY	experimental		unset	none	recall usefulness, managed vs remote, at equal tokens	
+JACK_MEMORY_CEILING_MIB	never		unset	none		value knob: unset means no override
+JACK_MEMORY_HOTSET	experimental	1	off	none	first-recall latency, hot set vs cold	
+JACK_MEMORY_PREFETCH	experimental	1	off	none	recall latency per turn, prefetch on vs off	
+JACK_MIN_P	never		unset	none		a sampling override
+JACK_MISSING_TOOL_HINT	experimental	1	off	none	turns to use the right tool after a miss	
+JACK_MODEL	never		unset	none		value knob: unset means no override
+JACK_MODEL_TIMEOUT_SECS	never		600	none		a numeric deadline
+JACK_MONITOR_STALL_SECS	never		unset	none		value knob: unset means no override
+JACK_NODE_ADDR	never		unset	none		a listen address
+JACK_NO_LOCAL_BUILD	experimental		off	none	local builds caught vs let through, same corpus	
+JACK_NO_LOCAL_BUILDS	experimental		off	none	alias of JACK_NO_LOCAL_BUILD (the plural spelling the issue uses); second in the chain so the original still wins	
+JACK_OUTPUT_STYLE	never		unset	none		the output style name
+JACK_OUTSIDE_READ	experimental		off	none	outside reads allowed vs refusals, same corpus	
+JACK_PAYLOAD_BUDGET_BYTES	never		unset	none		a numeric byte budget
+JACK_PEER_SOCKET_DIRS	never		unset	none		value knob: unset means no override
+JACK_PEER_WAKE	experimental		on	none	wakes delivered vs peers polled, same session	
+JACK_PERMISSION_MODE	never		unset	none		the launch's own permission mode, echoed to peers
+JACK_PERM_ASK	never		unset	none		operator supplies the ask list
+JACK_PERM_DENY	never		unset	none		operator supplies the deny list
+JACK_PLUGIN_ROOT	never		unset	none		names where a plugin lives
+JACK_POLL_BACKOFF	experimental	1	off	#816		
+JACK_POLL_NUDGE	experimental	1	off	none	stalled polls recovered vs left stalled	
+JACK_WAIT_CONVERT	experimental		off	none	converted waits resolved vs turns ended	
+JACK_PRESENCE_PENALTY	never		unset	none		a sampling override
+JACK_PROVIDER	never		unset	none		value knob: unset means no override
+JACK_PROFILE	experimental		unset	none	switches differing from the installed profile, reported by vitals	names which bundled settings profile is installed; empty means none
+JACK_READ_BUDGET	never		unset	none		value knob: unset means no override
+JACK_RERANK	never		unset	none		the reranker is configured off; a missing OpenMP runtime is then a warn, not a fail
+JACK_REASONING_AGENT	experimental		off	none	reasoning quality score, agent on vs off	
+JACK_REASONING_AGENT_FIXED_RULE	ab-arm		off	none		the fixed-rule arm of the same A/B
+JACK_REASONING_AGENT_PARTS	ab-arm		off	none		one arm of the agent-parts A/B
+JACK_REASONING_ARM	never		unset	none		value knob: unset means no override
+JACK_REASONING_DECISION_MS	never		unset	none		a numeric ceiling
+JACK_REASONING_DIRECTIVE_MS	never		unset	none		a numeric ceiling
+JACK_REASONING_EFFORT	never		unset	none		selects a reasoning effort
+JACK_REASONING_EVAL	experimental		off	none	writes emitted during a scored run with the switch on	
+JACK_REASONING_EXPLORE	experimental		off	none	score variance across seeds, exploration on vs off	
+JACK_REASONING_INERT_DECISION_CALL	ab-arm		off	none		the control arm for the reasoning A/B
+JACK_REASONING_REWRITE_COUNT_FILL	experimental		off	none	rewrite picks correct with the fill on vs off	
+JACK_REASONING_REWRITE_EFFORT	ab-arm		off	none		one arm of the rewrite-effort A/B
+JACK_REASONING_REWRITE_OUTCOME_GROUNDED	experimental		off	none	grounded vs ungrounded rewrite win rate	
+JACK_REASONING_SITUATION_MATCH	experimental		off	none	AVOID removals correct with the rule on vs off	
+JACK_REASONING_STEER	never		unset	none		selects the steer wording; the measured default is applied
+JACK_REASONING_TRAINING	experimental		off	none	score delta on a held-out corpus, steering on vs off	
+JACK_REPEAT_NUDGE	experimental	1	off	none	repeated calls caught vs allowed, same corpus	
+JACK_REPEAT_SHRINK	experimental	1	off	none	bytes per repeated result, shrink on vs off	
+JACK_RERANK_API_KEY	never		unset	none		value knob: unset means no override
+JACK_RERANK_KIND	never	tei	unset	none		value knob: unset means no override
+JACK_RERANK_MODEL	never		unset	none		value knob: unset means no override
+JACK_RERANK_URL	never		unset	none		value knob: unset means no override
+JACK_RETRY_WAIT_CAP_MS	never		unset	none		a numeric retry cap
+JACK_ROUTE_ENFORCE	experimental	1	off	none	wrong-route turns refused vs passed	
+JACK_SAGE_BIN	never		unset	none		the SAGE binary to launch
+JACK_SAGE_DOMAIN	never		unset	none		the domain the node serves
+JACK_SAGE_EMBEDDING_PROVIDER	never		unset	none		which embedder to use
+JACK_SAGE_EVIDENCE	experimental	1	off	none	recall precision with the evidence arm on vs off	
+JACK_SAGE_FEDERATION	never		local	none		selects the federation scope
+JACK_SAGE_GATE_ACTIVE	experimental		off	none	extra recall round-trips per turn when no gate runs	
+JACK_SAGE_MEMORY_GATE	experimental		on	none	unscoped judge calls per turn, gate on vs off	
+JACK_SAGE_MEMORY_TIER	experimental		on	#697		
+JACK_SAGE_NODE_MEMORY_MAX	never		8G	none		a memory ceiling with a code default
+JACK_SAGE_NODE_NO_SCOPE	never		unset	none		opts out of the scope; the pre-#603 behaviour
+JACK_SAGE_NODE_OOM_POLICY	never		continue	none		an OOM policy string
+JACK_SAGE_OUTCOME_CREDIT	never		attempt	none		selects the credit granularity
+JACK_SAGE_OUTCOME_RANKING	experimental	1	off	none	ranking quality judged blind, ranking on vs off	
+JACK_SAGE_RECALL_DEDUPE	experimental	1	off	conformance/ab/recall-690/RESULTS.md	duplicate memories surfaced per recall	
+JACK_SAGE_REPLACES	proven	1	on	conformance/ab/replaces/RESULTS.md	current_recall 0.136 -> 0.545 (22 rows), p=0.01172 all / 0.02148 adjudicated	won its A/B (#456): KEEP ON, no stale leakage in any scored row
+JACK_SAGE_ROLE	never		unset	none		the node's role
+JACK_SAGE_URL	never		unset	none		value knob: unset means no override
+JACK_SAGE_VERIFY_WRITE	never		unset	none		overrides the agent-key path
+JACK_SAGE_WRITE_AUDIT	never		unset	none		a path for the audit JSONL
+JACK_SAMPLING_BUDGET	never		unset	none		a numeric cap
+JACK_SAMPLING_VISION	never		unset	none		an operator override of the vision probe
+JACK_SANDBOX	experimental		off	none	unconfined writes reaching the tree under confinement	
+JACK_SBX_THREAD_CHILD	never		unset	none		set when re-executed as a sandbox thread child
+JACK_SCRATCHPAD_DIR	never		unset	none		a per-session directory
+JACK_SCRATCH_TMPDIR	experimental		on	none	stray temp files left in the repo with enforcement on vs off	
+JACK_SELF_CORRECTIONS	experimental	1	off	none	corrections that persisted vs repeated next session	
+JACK_SELF_HEAL	experimental	1	off	none	failures recovered without a model turn	
+JACK_SESSION_SETUP_OVERLAP	experimental	1	off	none	time to first request, overlapped vs serial	
+JACK_SHIPPED	experimental		off	none	map rows describing shipped behaviour, spot-checked	
+JACK_SKILLS_INLINE_MAX	never		unset	none		value knob: unset means no override
+JACK_SKILLS_INLINE_MAX_TOKENS	never		unset	none		value knob: unset means no override
+JACK_SPINNER	never		unset	none		selects a spinner
+JACK_SQUIRE_ENDPOINT	never		unset	none		the Squire endpoint host
+JACK_SQUIRE_VERSION	never		latest	none		the tag the launch resolves; the operator supplies it
+JACK_SSH_ALLOW_HOSTS	never		unset	none		operator supplies allowed hosts
+JACK_STAGNATION	experimental	1	off	none	turns that looped undetected, arms split on the switch	
+JACK_STALL_SECS	never		300	none		a numeric limit
+JACK_STALL_TERMINATE	never		unset	none		ends a run by design; unset stays off until it is A/B'd
+JACK_SYSTEM_PLACEMENT	experimental		system	none		wins on a backend that sends a different body per request
+JACK_TAKEOVER_AGENTIC	experimental	1	off	none	takeovers completed vs abandoned	
+JACK_TEAM_XPROC_COUNT	never		unset	none		carried into a spawned xproc child
+JACK_TEAM_XPROC_ROOT	never		unset	none		carried into a spawned xproc child
+JACK_TEAM_XPROC_TAG	never		unset	none		carried into a spawned xproc child
+JACK_TEMPERATURE	never		unset	none		a sampling override
+JACK_THEME	never		unset	none		selects a theme
+JACK_THINKING	never		unset	none		selects a thinking mode
+JACK_THINK_BUDGET_EFFORT	never		unset	none		value knob: unset means no override
+JACK_THINK_POLICY	never	budget	unset	none		value knob: unset means no override
+JACK_TLS_ADDR	never		unset	none		a listen address
+JACK_TOKEN_LEDGER	never		unset	none		a directory under the config home
+JACK_TOOL_DESC_CAP	experimental	800	off	none	prompt bytes saved against tool-selection errors	
+JACK_TOP_K	never		unset	none		a sampling override
+JACK_TOP_P	never		unset	none		a sampling override
+JACK_TRANSCRIPT_DENSE	experimental	1	off	none	recall hit rate, dense vs sparse transcript	
+JACK_TTFB_SECS	never		600	none		a numeric limit
+JACK_TUI_CLOCK	never		unset	none		a capture harness pins the clock value
+JACK_TUI_CLOCK_ZONE	never		local	none		selects local or utc rendering
+JACK_TUI_ELAPSED_MS	never		unset	none		a capture harness pins the elapsed time
+JACK_TUI_EPOCH	never		unset	none		a capture harness pins the instant
+JACK_TUI_TEST_PANIC_INLINE	never		unset	none		a test harness knob
+JACK_TUI_TEST_PANIC_THREAD	never		unset	none		a test harness knob
+JACK_VERIFY_CI_WAITING	proven		on	none	true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn	
+JACK_VERIFY_CONFIRM	experimental		on	none	wrong verifications caught by the confirm pass	
+JACK_VERIFY_DONE_CHECK	experimental	1	off	none	premature 'done' turns caught	
+JACK_VERIFY_GATE	experimental		on	none	unverified turn ends reaching the operator	
+JACK_VERIFY_GOAL_KINDS	experimental	1	off	none	goal types judged correct per kind	
+JACK_VERIFY_MAINTENANCE_PATHS	never		unset	none		operator declares their maintenance paths
+JACK_VERIFY_MAX_REFUSALS	never	5	3	none		operator sets the budget
+JACK_VERIFY_PREGATE_TOOLS	never		unset	none		operator supplies a comma-separated tool list
+JACK_VERIFY_REFUSAL_EVIDENCE	experimental	1	off	none	refusals with no evidence cited	
+JACK_VERIFY_SKIP_VERIFIED	experimental	1	off	none	turns saved against checks skipped that mattered	
+JACK_VERIFY_STOP_GATE_RELAY	experimental	1	off	none	stop-gate signals delivered vs lost	
+JACK_VERIFY_WAITING_END	experimental		on	none	refusal rounds spent on a turn that correctly ended waiting, on vs off	
+JACK_VERIFY_WAITING_HEADLESS	experimental		on	none	turns ended on a question in a headless run that could have continued, on vs off	
+JACK_WATCH_MAX	never		unset	none		the watcher cap
+JACK_WEBSEARCH_HUNCH_PICK	experimental	1	off	none	search picks judged correct, picker on vs off	
+JACK_WORKTREE_ROOT	never		unset	none		operator chooses where the managed worktrees live
 JACK_VERIFY_DECLARED_UNMET	never	on	none	unattended runs continued past their own "still unmet" vs ended, on vs off	ends a run: the declared-unmet continuation (#132)
-JACK_VERIFY_SKIP_VERIFIED	experimental	off	none	turns saved against checks skipped that mattered	
-JACK_VERIFY_STOP_GATE_RELAY	experimental	off	none	stop-gate signals delivered vs lost	
-JACK_VERIFY_WAITING_END	experimental	on	none	refusal rounds spent on a turn that correctly ended waiting, on vs off	
-JACK_VERIFY_WAITING_HEADLESS	experimental	on	none	turns ended on a question in a headless run that could have continued, on vs off	
-JACK_WATCH_MAX	never	unset	none		the watcher cap
-JACK_WEBSEARCH_HUNCH_PICK	experimental	off	none	search picks judged correct, picker on vs off	
-JACK_WORKTREE_ROOT	never	unset	none		operator chooses where the managed worktrees live

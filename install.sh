@@ -69,6 +69,8 @@ BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
 TMP=""
 BINARY=""
 PRINT_SLUG=0
+# #88: the settings profile to install after the binary. Empty = none.
+PROFILE=""
 NETWORK_INSTALL=0
 # #510: a LOCAL source — `--from <path>` or running the installer from inside an unpacked
 # tarball — may carry the pinned model tiers. OFFLINE_SOURCE is its root; OFFLINE_TIERS makes
@@ -135,6 +137,7 @@ Usage: install.sh [options]
   --from PATH|URL  install from a local artifact/tarball or a URL
   --base-url URL   generic-package base URL (or set JACK_BASE_URL)
   --print-slug     print the artifact slug this host maps to, then exit (no install)
+  --profile NAME   also install a bundled settings profile (full) into your env file
   -h, --help       show this help
 
 Inside an unpacked release tarball the sibling $PROG binary is used with no network. The
@@ -484,41 +487,6 @@ cuda_runtime_resolvable() {
     command -v ldconfig >/dev/null 2>&1 || return 1
     ldconfig -p 2>/dev/null | grep -q 'libcudart\.so\.12' || return 1
     ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
-}
-
-# libgomp_resolvable — can the dynamic loader find the OpenMP runtime the reranker links? — #859
-# The pinned llama.cpp prebuilt links `libgomp.so.1` (GCC's OpenMP runtime); a minimal image does
-# not ship it, and the only symptom is the engine dying at launch with "libgomp.so.1: cannot open
-# shared object file" in rerankd.log — a log nobody opens. `ldconfig -p` is a cache lookup, which
-# is why it is only a WARNING here: the tier is optional, so a miss must never abort an install.
-libgomp_resolvable() {
-    command -v ldconfig >/dev/null 2>&1 || return 1
-    ldconfig -p 2>/dev/null | grep -q 'libgomp\.so'
-}
-
-# libgomp_package_line — the install command for THIS host's package manager, else the generic
-# name. Detected from a manager actually on PATH so the printed line is copy-pasteable.
-libgomp_package_line() {
-    if command -v apt >/dev/null 2>&1; then
-        printf '%s' 'sudo apt install libgomp1'
-    elif command -v dnf >/dev/null 2>&1; then
-        printf '%s' 'sudo dnf install libgomp'
-    elif command -v pacman >/dev/null 2>&1; then
-        printf '%s' 'sudo pacman -S libgomp'
-    else
-        printf '%s' "install your distro's OpenMP runtime (package libgomp1 / libgomp)"
-    fi
-}
-
-# libgomp_note — warn up front when the local reranker would fail to start. Called only when the
-# reranker is actually being installed, and only where the runtime is a separate package (Linux;
-# macOS carries its own OpenMP path). Never fatal.
-libgomp_note() {
-    [ "$(uname -s)" = "Linux" ] || return 0
-    libgomp_resolvable && return 0
-    say "$PROG install: WARNING: the OpenMP runtime (libgomp.so.1) is missing."
-    say "$PROG install: the local reranker links it and will fail to start without it."
-    say "$PROG install: install it with: $(libgomp_package_line)"
 }
 
 # rerank_cuda_wanted — is the pinned CUDA reranker engine enabled? JACK_RERANK_CUDA=skip (also
@@ -1175,6 +1143,8 @@ while [ $# -gt 0 ]; do
         --from=*)    FROM=${1#*=}; shift ;;
         --base-url)  [ $# -ge 2 ] || die "--base-url needs a URL"; BASE_URL=$2; shift 2 ;;
         --base-url=*) BASE_URL=${1#*=}; shift ;;
+        --profile)   [ $# -ge 2 ] || die "--profile needs a name (full)"; PROFILE=$2; shift 2 ;;
+        --profile=*) PROFILE=${1#*=}; shift ;;
         --print-slug) PRINT_SLUG=1; shift ;;
         -h|--help)   usage 0 ;;
         *)           die "unknown argument '$1' (try --help)" ;;
@@ -1449,9 +1419,6 @@ if [ "$LOCAL_SOURCE" = 1 ] && [ "$NETWORK_INSTALL" = 0 ]; then
 fi
 _do_rerank=0
 if rerank_wanted; then _do_rerank=1; fi
-# #859: say it up front, while the operator is still at the prompt, rather than leaving it to a
-# rerankd.log line after the engine has already failed to start.
-if [ "$_do_rerank" = 1 ]; then libgomp_note; fi
 
 if [ "$_do_local" = 0 ]; then
     say "$PROG install: skipping the local embedder — SAGE uses the remote embedder if configured, else keyword recall."
@@ -1673,6 +1640,19 @@ case ":$PATH:" in
     *":$DESTDIR:"*) ;;
     *) say "$PROG install: add $DESTDIR to your PATH, e.g. export PATH=\"$DESTDIR:\$PATH\"" ;;
 esac
+
+# #88: the profile is installed by the BINARY, not by echoing a file here — the profile is
+# generated into the bundle and the binary already knows where `features.env` lives and refuses a
+# name the bundle does not carry, so a second copy of that rule in shell would be a third list to
+# drift. A failure is reported and named but does NOT undo a working install: an unprofiled jack
+# runs on its own defaults.
+if [ -n "$PROFILE" ]; then
+    if "$DESTDIR/$PROG" config profile "$PROFILE" >/dev/null; then
+        say "$PROG install: installed the '$PROFILE' settings profile into your env file"
+    else
+        say "$PROG install: could not install the '$PROFILE' profile - retry: $DESTDIR/$PROG config profile $PROFILE"
+    fi
+fi
 
 # #518: a fresh HOME starts with an EMPTY trust list, so the first jack turn in any directory
 # REFUSES until that directory is trusted. Without this note the person who just installed reads
