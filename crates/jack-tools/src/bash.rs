@@ -2976,6 +2976,7 @@ fn sweep_hits_own_ancestry(command: &str) -> Vec<u32> {
 }
 
 /// #127: the sentence a call carries when part of its match set is our own ancestry.
+#[cfg(target_os = "linux")]
 fn ancestry_note(command: &str, excluded: &[u32]) -> String {
     format!(
         "(#127) excluded {} of your own ancestor process(es) ({}) from `{}` — without this the \
@@ -2995,6 +2996,7 @@ fn ancestry_note(command: &str, excluded: &[u32]) -> String {
 /// `pkill` has no "except these pids", so the sweep is re-expressed as the issue suggests —
 /// `pgrep -f <pattern> | grep -vx <pids> | xargs -r kill` — which sends SIGTERM exactly as the
 /// bare `pkill` did. Any signal flag the original carried is preserved.
+#[cfg(target_os = "linux")]
 fn exclude_ancestors(command: &str, excluded: &[u32]) -> String {
     if excluded.is_empty() {
         return command.to_string();
@@ -3847,6 +3849,7 @@ mod tests {
     ///
     /// `pkill -9 -f x` became a SIGTERM sweep in the first draft, which silently weakened it, and a
     /// non-sweep command must come back byte-identical or every call pays for the feature.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_ancestry_rewrite_keeps_the_signal_and_touches_nothing_else() {
         assert_eq!(
