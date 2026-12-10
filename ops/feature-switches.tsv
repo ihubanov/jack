@@ -80,6 +80,7 @@ JACK_JUDGE_MODE	never	library	none		selects how the judge is reached
 JACK_JUDGE_MODEL	never	unset	none		value knob: unset means no override
 JACK_JUDGE_PROVIDER_AUTO	experimental	off	none	judge availability with auto selection vs pinned	
 JACK_JUDGE_URL	never	unset	none		value knob: unset means no override
+JACK_KEEP_SCRATCH	never	unset	#900		a debugging arm: keeping every scratch dir would refill the temp dir
 JACK_KNOWLEDGE_CUTOFF	never	unset	none		a knowledge-cutoff value
 JACK_LANGUAGE	never	unset	none		the response language
 JACK_LANGUAGE_DRIFT_REDO	experimental	off	none	drifted turns corrected vs left, same corpus	

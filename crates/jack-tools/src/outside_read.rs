@@ -317,7 +317,6 @@ pub fn created_paths_named_by(command: &str, cwd: &Path) -> Vec<std::path::PathB
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn ctx(root: &Path) -> ToolContext {
         ToolContext {
@@ -334,18 +333,10 @@ mod tests {
         }
     }
 
-    /// A fresh scratch directory, unique per run so two tests in one binary cannot collide.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-680-outside-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+    /// A fresh scratch directory, unique per run so two tests in one binary cannot collide, and
+    /// removed on drop so a passing (or panicking) test leaves nothing in the temp dir (#900).
+    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::scratch(&format!("jack-680-outside-{tag}"))
     }
 
     #[test]
@@ -447,8 +438,9 @@ mod tests {
         let root = scratch("root4");
         let dir = scratch("frames");
         let created = ledger::new_created();
+        let dir_path = dir.path().to_path_buf();
         assert_eq!(
-            ledger::record_created(&created, std::slice::from_ref(&dir)),
+            ledger::record_created(&created, std::slice::from_ref(&dir_path)),
             1
         );
 

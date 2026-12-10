@@ -711,25 +711,19 @@ mod tests {
         }
     }
 
-    fn temp_file(name: &str, contents: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("jack-read-{}-{name}", std::process::id()));
+    use crate::scratch::{ScratchDir, ScratchFile};
+
+    /// A scratch file this test owns, removed when the guard drops (#900).
+    fn temp_file(name: &str, contents: &str) -> ScratchFile {
+        let path = ScratchFile::new(&format!("jack-read-{name}"));
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
         path
     }
 
-    /// A unique directory, so two tests in one binary cannot collide.
-    fn outside_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-889-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A unique scratch directory, so two tests in one binary cannot collide, removed on drop.
+    fn outside_dir(tag: &str) -> ScratchDir {
+        ScratchDir::scratch(&format!("jack-889-{tag}"))
     }
 
     fn ctx_with(root: &Path, scratch: Option<&Path>) -> ToolContext {
@@ -997,10 +991,12 @@ mod tests {
     /// could otherwise ever touch, which is one of the reported routes into the refusal.
     #[tokio::test]
     async fn a_scratch_read_is_recorded_although_out_of_scope() {
-        let workspace = std::env::temp_dir().join(format!("jack-780-ws-{}", std::process::id()));
-        let scratch = std::env::temp_dir().join(format!("jack-780-scratch-{}", std::process::id()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(&scratch).unwrap();
+        let (ws_guard, scratch_guard) = (
+            ScratchDir::scratch("jack-780-ws"),
+            ScratchDir::scratch("jack-780-scratch"),
+        );
+        let workspace = ws_guard.path().to_path_buf();
+        let scratch = scratch_guard.path().to_path_buf();
         let file = scratch.join("note.md");
         std::fs::write(&file, "present\n").unwrap();
 
@@ -1418,8 +1414,7 @@ mod tests {
     ///   a CRLF file read differently on this path than on the inline one.
     #[test]
     fn the_streamed_path_is_indistinguishable_from_the_in_memory_path() {
-        let dir = std::env::temp_dir().join(format!("jack-read-parity-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::scratch("jack-read-parity");
 
         let cases: &[(&str, &str)] = &[
             ("trailing_newline", "a\nb\n"),

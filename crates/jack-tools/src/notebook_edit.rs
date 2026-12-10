@@ -526,7 +526,6 @@ fn not_found(wanted: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn ctx() -> ToolContext {
         ToolContext {
@@ -543,11 +542,8 @@ mod tests {
         }
     }
 
-    fn nb(name: &str, body: &str) -> PathBuf {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("jack-nbedit-{}-{n}-{name}", std::process::id()));
+    fn nb(name: &str, body: &str) -> crate::scratch::ScratchFile {
+        let path = crate::scratch::ScratchFile::new(&format!("jack-nbedit-{name}"));
         std::fs::write(&path, body).expect("write fixture");
         path
     }

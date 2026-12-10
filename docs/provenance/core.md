@@ -1969,6 +1969,41 @@ not captured from a live reference CLI — an earlier session recorded the frame
 
 | 2026-10-05 | jack-cli interactive launch (#81): the no-`-p` path constructs jack-tui's ratatui `TuiUi::crossterm()` (behind the off-by-default `tui` feature, which implies `live-transport`) and drives the agent loop through it — a terminal key reader feeds the composer (`Enter` submits, the one observed composer binding), each submitted prompt runs one agent turn, and the turn's text/tool lifecycle is pushed to the renderer as `UiEvent`s; `--permission-mode <mode>` is accepted per cli-surface §3 | Launch wiring is Jack's own design (plan §5: `jack-cli` owns the entrypoint); the interactive behaviors it targets come only from `docs/spec/tui/interactive.md` (§1 starts a session, §4 composer, §6 `Enter` submits). Streaming animation, permission dialogs, the model picker and the non-`Enter` keybindings are #75–#77 and are **not** reproduced here; no reference source read | `docs/spec/core/cli-surface.md` §1/§3, `docs/spec/tui/interactive.md` §4/§6 | — (no fixture owed; the #78 side-by-side gate is the acceptance) |
 
+# Provenance — core — #829 exit reason
+
+Append-only. Part of the **core** area index (`docs/provenance/core.md`); see that file for the
+area's scope and `docs/provenance.md` for the split index.
+
+## Why this exists
+
+Seven lanes ended together mid-request and the debug log carried a bare `jack-teardown:` line and
+nothing else. The teardown half of the log was already complete — per-step costs and stage brackets
+— and it still could not answer what ended them. Every other diagnostic says what Jack was doing;
+none said what stopped it. The observations below are the ones that established where a cause is
+knowable and how each one is reachable.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | No exit CAUSE is recorded anywhere: the only exit diagnostic is stage timing | live run ending with `jack-teardown:` alone; `git grep -rn "last.exit\|lastExit"` matches nothing about process exit (only an unrelated `MonitorExit` field) | — | — |
+| 2026-12-10 | The terminating-signal handler records the signal NUMBER only, via the one-argument `libc::signal` form, so the signaller's pid is never available | `sage_node.rs` `record_fatal_signal(sig)` = one `FATAL_SIGNAL.store`; `arm_termination_handlers` calls `libc::signal(sig, record_fatal_signal as …)` | — | — |
+| 2026-12-10 | `sigaction`/`SA_SIGINFO` is available but unused in the tree, so delivering `siginfo` is an install change, not a new dependency (`libc` is already a `cfg(unix)` dependency of `jack-core` and `jack-cli`) | `git grep -c sigaction -- crates/` returns nothing; `jack-core/Cargo.toml` target-scoped `libc = "0.2"` | — | — |
+| 2026-12-10 | Per-session state lives at `<config home>/projects/<slug>/` and `<config home>/sessions/<pid>.json`; the session id is minted by `session::new_session_id()` and the slug by `session::project_slug()` | `dump.rs` transcript-path rule; `peer.rs` `RegistryEntry` write; `session.rs` `new_session_id` | `docs/spec/session-store.md` §1 | — |
+| 2026-12-10 | The `<sessions>/<pid>.json` discovery entry is DELETED on exit by `SessionPeer::cleanup`, so it cannot itself carry a surviving record | `peer.rs` `cleanup` = `remove_file` on socket + `registry_path` | — | — |
+| 2026-12-10 | "No more input" reaches the loop as `InputEvent::Quit` from two producers: the live reader's empty queue (EOF) and the headless runner's exhausted list (`-p` completion); they are distinguishable by whether a terminal is attached | `tui.rs` `next_input` `unwrap_or(InputEvent::Quit)`; `headless.rs` `next_input` empty-queue arm | — | — |
+| 2026-12-10 | A scope/OOM kill leaves no signal in the victim (the cgroup kills after `SIGKILL`), and the count is readable at `<cgroup path>/memory.events` as `oom_kill` | `cat /sys/fs/cgroup<self scope>/memory.events` → `oom 0` / `oom_kill 0`; `/proc/self/cgroup` `0::/user.slice/…` | — | — |
+| 2026-12-10 | An explicit `/exit`, the panic hook and stdin EOF are all reachable in `interactive.rs` and each ends a session for a different reason, so three causes are recordable there | `interactive.rs` `"quit" \| "exit"` arm; `set_hook` closure; the terminal check preceding the TUI | — | — |
+| 2026-12-10 | `clippy -D warnings` enforces `missing_docs` on an enum variant's FIELDS, and `self as u8` is a non-primitive cast on any variant-carrying enum — so the atomic cell needs an explicit `const fn disc()`, and every payload field needs its own doc | `cargo clippy --workspace --all-targets -D warnings` on the branch gave `E0605` x11 (`Cause as u8`) and then `missing_docs` x3 at `exit_reason.rs:49,56` | — | — |
+
+## What was built from it
+
+`jack_core::exit_reason` records the FIRST cause only (compare-and-set on a discriminant), stores
+nothing but atomics in the signal path, emits `jack-exit: cause=…` through `exit_stage`'s own
+enabled-gate, and writes a per-session industry-side record the next start reports once. The
+`SA_SIGINFO` handler keeps the plain entry beside it because the TUI's `restore_on_signal` and the
+`signal_hook_registry` chain still call the one-argument form.
+
+| 2026-12-10 | **A monitor armed by a background sub-agent wakes the idle lead, and the hop that makes it possible is the child's own `Monitor` registration.** #491 wired the *session's* sink into `ChildFactory` so a child could arm a watch at all, but nothing witnessed the path END TO END: if `ChildFactory::build` fails to register the sink against `Monitor`, the child keeps `default_set`'s UNWIRED tool, every call is refused, and a watch that looks accepted can never wake anybody — which is exactly the #830 report (the child's monitor finished after the lead's turn ended and the lead then sat idle until typed at). The two seams that make a wake possible are asserted instead of the transcript: the window reached the lead's `NotificationChannel`, and the lead's waker fired. Ordering is the sink's own and already pinned by #552: `deliver` deposits FIRST and wakes SECOND (`crates/jack-cli/src/monitor_relay.rs:676-696`), "or the relay turn it starts would find nothing to narrate". The wake itself is the driver's: the interactive idle `select!` spends it as `_ = report_wake.notified() => continue` (`crates/jack-cli/src/interactive.rs:4044`), after which the empty-composer branch turns the drained report into an autonomous relay turn (`interactive.rs:3985-4020`). The child's sink is the caller's, registered at `crates/jack-cli/src/subagents.rs:677-679` (before the allowlist removal, so a read-only type loses it rather than regaining an unclassified shell). The window and the ending necessarily land AFTER the child's turn returns: the script is a real shell and the sampler emits only on its `SAMPLE_INTERVAL` (`crates/jack-tools/src/monitor.rs:62`, 5 s), so the test waits out the interval rather than racing it — the same post-turn shape the issue describes. | Observed as a unit test at the child seam, not a wire capture: `crates/jack-cli/src/subagents.rs::a_monitor_armed_by_a_background_child_wakes_the_idle_lead` builds the child through the real `ChildFactory` with a `MonitorRelay::new_counting` sink over the temp dir, drives a `Monitor` call from a scripted `StubProvider`, and asserts the report arrived on the channel plus that the waker fired (a child handed the unwired tool reds the first assertion instead of passing vacuously). The relay→waker hop alone, with no child, is already covered by `crates/jack-cli/src/monitor_relay.rs::a_window_reaches_the_channel_and_fires_the_drivers_wake`; this fragment is owed only for the child hop it does not reach. | `docs/spec/core/subagents.md` §6 | — (the arm is a unit test over a scripted provider, not a frozen wire fixture) |
+
 # Provenance — core — a degenerate retry changes its input instead of re-asking (#834)
 
 **Provenance class: `own design` (no reference source).** Every claim here is about Jack's own fold,
@@ -2092,6 +2127,64 @@ reports.
 | 2026-12-10 | **The two keys are independent in the off direction.** The switch row asserts that `JACK_VERIFY_WAITING_END=0` leaves `waiting_headless` armed and `JACK_VERIFY_WAITING_HEADLESS=0` leaves `waiting_end` armed, so dropping one never silently drops the other even though the arms are chained at runtime | The four assertions in `the_headless_waiting_continuation_is_on_in_an_install_and_off_in_a_library_default`; the parse reading two distinct keys at `crates/jack-core/src/verify.rs:419` and `:426` | `docs/AGENTIC_HARNESS_SPEC.md` §10.2 | same test |
 | 2026-12-10 | **Two harness faults the first Jetson run exposed, neither in the arm.** (1) Row 5 counted `meta_feedback` wholesale and got 3 where 1 was expected: a one-command script leaves the #600 execution-evidence pre-check armed ("only 1 real command has executed in this whole run"), and its two steering turns land in the same list. Fixed by having the assumption acted on as a SECOND real command, and by scoping the assertion to the `[no-operator]` text — the row is about the question, not #600. (2) Row 6 compared a process-wide sink count taken before the run against a count after, but the sink is a `OnceLock` shared by every row in the binary and the rows run concurrently, so the other row's line appeared. Fixed by asserting on row 6's own transcript instead | `a_headless_run_continues_past_a_question_instead_of_ending`, `an_interactive_run_still_yields_on_the_same_question`; `line_sink` is a `OnceLock` at `crates/jack-core/tests/done_check_906.rs:678` | `crates/jack-core/tests/done_check_906.rs` | Jetson run of `done_check_906`: 6 passed, 0 failed |
 | 2026-12-10 | **`from_get` starts from `install_default`, so an off key only drops its own field.** The first version asserted that `JACK_VERIFY_WAITING_HEADLESS=0` also left `waiting_end` off, and reded; it is the opposite — turning the headless key off leaves the interactive one armed, exactly the independence the switch exists for. `crates/jack-core/src/verify.rs:382` reads `let mut settings = Self::install_default();` | The corrected assertion in `the_headless_waiting_continuation_is_on_in_an_install_and_off_in_a_library_default`; the `install_default()` seed at `crates/jack-core/src/verify.rs:382` | `crates/jack-core/src/verify.rs` | Jetson lib run: 8 passed, 0 failed |
+
+# Provenance — core — #919 a spent verify allowance is an evidence gap, not a failed run
+
+**The observation.** When the verify allowance ran out, three separate surfaces filed the run as an
+ERROR, and one of them disagrees with the exit code — so the same run was a failure on the wire and
+a success to the shell, and every consumer had to pick which to believe:
+
+| surface | pre-fix value | where on `origin/main` |
+|---|---|---|
+| `stop_reason` on the terminal `result` line | `"error"` | `crates/jack-cli/src/turn.rs:5417` — `BudgetExhausted` shared one arm with `MaxTurns`/`Degenerate`/`Waiting` → `StopReason::Error` at `:5430` |
+| `subtype` | `"error"` | `crates/jack-core/src/agent.rs:2128`-area: `BudgetExhausted` is not `EndTurn`, so `verdict` falls to `NotEndTurn` and `subtype()` maps it to `"error"` |
+| process exit code | `0` | `agent.rs` `TurnVerdict::exit_code`: `Success \| NotEndTurn => 0` |
+
+The error word is load-bearing, not cosmetic: `ResultEvent::with_subtype` derives
+`is_error = subtype != "success"` (`crates/jack-tui/src/stream_json.rs:1304`), so a `"error"` subtype
+marks the whole run failed to anything reading the stream — including a benchmark harness, which
+retries it. That is the operator's complaint inverted: *a budget never stops the job* — done, and
+done right is the goal, so running out of the ability to prove the rest is a stated gap in the
+evidence, not a defect in the run.
+
+**What the ending actually means.** `BudgetExhausted` is reached only after the gate refused every
+time it was allowed to and the model answered the last steer with nothing (the site at
+`agent.rs:6725`, budget `"refusal budget"`), or a verification child spent its tool budget
+(`:8025` and `:8079`, budget `"verification tool budget"`). The run did its work; the goal is what
+could not be closed. `unproven` already carries the sentence naming what the run stopped being able
+to prove (`stop.rs:128`), so the cause is never silent.
+
+**The change.** `StopReason::BudgetExhausted` is its own variant
+(`crates/jack-tui/src/lib.rs`), its own wire word `"budget_exhausted"`
+(`stream_json.rs` `stop_reason_str`), and its own status-row sentence
+`"stopped: evidence gap"` (`lib.rs:215` `footer`) rather than the generic `failed`. `terminal_subtype`
+(`turn.rs:6584`) maps the pair (`BudgetExhausted`, not-success) to `"evidence_gap"`. Every other
+ending keeps the verdict's own subtype — the arm is scoped to the one outcome. The mapping was
+lifted out of `emit_result` into `stop_reason_of` so the test drives it without building a
+`Prepared`.
+
+**Deliberately unchanged.** The verdict stays `NotEndTurn` and the exit code stays `0` — the run did
+not fail, and pre-existing callers are not re-broken by a new non-zero code. A turn that spent its
+allowance AND produced no answer at all is still an error by the ordinary empty-turn rule (#193,
+§4.4 #543): `evidence_gap` names the gap but does not paper over an empty reply.
+
+**Not reproduced.** The reference binary is not exercised here; every row above is a read of
+`origin/main` plus the compiled tests in `turn.rs` `engine_tests` (`a_spent_verify_budget_is_not_
+filed_as_an_error`, `a_spent_verify_budget_reports_evidence_gap`,
+`other_endings_keep_the_verdict_subtype`). Unmeasured: how a real harness reacts to
+`evidence_gap` — no harness was run against this branch.
+
+**The gate test this change breaks, and why the test was the obsolete half.** Dropping the branch
+from batch 12 reddened `a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_
+the_gate` (`crates/jack-cli/tests/gate_attempts_646.rs`) at its "the two arms must block at the same
+point" assertion, measured as `exporting=evidence_gap` vs `control=error`. That assertion read
+`subtype` across the pair to mean "same point", and `subtype` was a fair proxy only while every
+refusal mapped to the one word `error` — which is exactly what this change removes. The pair does
+still block at the same point, and the remaining `num_turns` equality is what keeps measuring it;
+what changed is that `subtype` now carries the same rung information `outcome` already carried
+(#649). The test was therefore updated rather than the contract: `num_turns` equality stays, and the
+subtypes are pinned PER ARM (`evidence_gap` for the spent refusal budget, `error` for the
+unreachable judge), so a future collapse of the two rungs back onto one word reds again.
 
 | 2026-10-05 | Egress guard is **client-level** (#95): the reference refuses a **denylist** (`anthropic.com`/`statsig`/`sentry`) at the HTTP client, **below any tool** — pointing the PROVIDER base URL at `anthropic.com` is refused the same way WebFetch is. Long form: `[local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.` (tags `axios:GET`, `inference:anthropic-sdk-client`); startup preconnect short form `[local-only] Blocked egress <url> (apiPreconnect:HEAD)`. An ALLOWED host (`example.com`) is **not** blocked (connected, 405) — refuse-named + fetch-otherwise | ran the reference with its provider base URL pointed at a denylisted vs allowed host and read the refusals; no reference source read | `docs/spec/sandbox/egress-guard.md` §1–§3 | `egress/guard.json`, `egress/provider-denylisted.log`, `egress/provider-allowed.log` |
 | 2026-10-05 | jack-sandbox implements the client-level **egress guard** (#95): `egress::check` / `check_with_override` refuse the denylist (`anthropic.com` / `statsig.com` / `sentry.io`; exact host or dot-anchored subdomain) and build the **byte-exact** observed messages — long form `[local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.` (tags `axios:GET`, `inference:anthropic-sdk-client`) and the short preconnect form `[local-only] Blocked egress <url> (<tag>)` (`apiPreconnect:HEAD`); `example.com` is allowed. A pure decision + message builder — it opens no sockets, so which caller tags which call stays with the caller. **Held**: exact match rule, full denylist, call sites beyond the three, the override's effect | Design realization of the observed contract (§1–§3), graded by in-crate tests asserting the captured strings (`egress::tests::*`); no reference source read | `docs/spec/sandbox/egress-guard.md` §1–§3 | `egress/guard.json`, `egress/provider-denylisted.log`, `egress/provider-allowed.log` |

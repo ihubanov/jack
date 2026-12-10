@@ -9,8 +9,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use jack_sage::{
-    signed_message, Enrollment, HookedSage, HttpSageConfig, HttpSageTransport, RecallOutcome,
-    RecallRequest, SageError, SageTransport,
+    signed_message, DomainOwnership, Enrollment, HookedSage, HttpSageConfig, HttpSageTransport,
+    OwnershipAnswer, RecallOutcome, RecallRequest, SageError, SageTransport,
 };
 
 /// A scripted HTTP response keyed by a path substring.
@@ -963,4 +963,314 @@ fn register_agent_keeps_a_non_root_403_as_its_own_rejection() {
         }
         other => panic!("a non-root 403 must not be classified as {other:?}"),
     }
+}
+
+// ---- #909: the companion must OWN its own memory domain -------------------------------------
+
+/// The two seeds the repair signs with. Distinct values so the two agent ids differ and the
+/// propose/reassign bodies can be told apart.
+const COMPANION_SEED: [u8; 32] = [3u8; 32];
+const ROOT_SEED: [u8; 32] = [9u8; 32];
+
+fn id_of(seed: &[u8]) -> String {
+    jack_sage::SageSigner::from_seed(seed)
+        .unwrap()
+        .agent_id()
+        .to_string()
+}
+
+/// A stub that answers a scripted sequence and records every request line it saw, so a test can
+/// assert how MANY requests were made (an owned domain must produce exactly one) as well as what
+/// they carried. The path each route names must match, or the test fails.
+struct OwnershipStub {
+    endpoint: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn spawn_ownership_stub(routes: Vec<Route>) -> OwnershipStub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for route in routes {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let buf = read_request(&mut stream);
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let request_line = head.lines().next().unwrap_or_default().to_string();
+            assert!(
+                request_line.contains(route.path),
+                "stub expected `{}`, saw `{request_line}`",
+                route.path
+            );
+            sink.lock().unwrap().push(head);
+            let body = route.body.as_bytes().to_vec();
+            let response = format!(
+                "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                route.status,
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    OwnershipStub {
+        endpoint: format!("http://127.0.0.1:{}", addr.port()),
+        seen,
+    }
+}
+
+impl OwnershipStub {
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// Standard base64 decode (test side of [`jack_sage::reassign_payload`]).
+fn b64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits = 0u32;
+    let mut width = 0u32;
+    let mut out = Vec::new();
+    for byte in text.bytes() {
+        let Some(index) = ALPHABET.iter().position(|a| *a == byte) else {
+            continue; // padding and whitespace
+        };
+        bits = (bits << 6) | index as u32;
+        width += 6;
+        if width >= 8 {
+            width -= 8;
+            out.push((bits >> width) as u8);
+        }
+    }
+    out
+}
+
+/// The JSON body a stub recorded for the request at `index`, as a value.
+fn body_of(requests: &[String], index: usize) -> serde_json::Value {
+    let raw = &requests[index];
+    let split = find(raw.as_bytes(), b"\r\n\r\n").expect("a request has a header terminator") + 4;
+    serde_json::from_slice(&raw.as_bytes()[split..]).expect("the request body is JSON")
+}
+
+/// #909, the idempotent half: an OWNED domain costs exactly ONE request (the read) and writes
+/// nothing. Without this rule every session on a healthy node would run the governance dance and
+/// collide with the proposal cooldown.
+#[test]
+fn an_already_owned_domain_makes_no_write_at_all() {
+    let stub = spawn_ownership_stub(vec![Route {
+        path: "/v1/agent/me/domains/owned",
+        status: 200,
+        body: r#"{"domains":["jack.agents","other"],"scope":"authoritative_current_owner"}"#,
+    }]);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
+    assert_eq!(outcome, DomainOwnership::AlreadyOwned);
+    let requests = stub.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "an owned domain must not be re-repaired, got {requests:?}"
+    );
+    assert!(
+        requests[0].starts_with("GET "),
+        "the one request is the read"
+    );
+}
+
+/// #909, the defect itself: an UNOWNED domain is registered as Root, proposed, reassigned, and only
+/// the node's own re-read makes it `Repaired` — the fact that we posted is not the proof.
+#[test]
+fn an_unowned_domain_is_register_propose_reassign_then_verified() {
+    let (companion, root) = (id_of(&COMPANION_SEED), id_of(&ROOT_SEED));
+    let stub = spawn_ownership_stub(vec![
+        // 1. the ownership read says nobody owns it
+        Route {
+            path: "/v1/agent/me/domains/owned",
+            status: 200,
+            body: r#"{"domains":[],"scope":"authoritative_current_owner"}"#,
+        },
+        // 2. the node publishes the governance delegation pair
+        Route {
+            path: "/v1/agent/me",
+            status: 200,
+            body: r#"{"home_domain":"jack.agents","profile":"companion","validator_id":"val-1","governance_domain":"gov.chain"}"#,
+        },
+        // 3. the domain is created (owned by Root)
+        Route {
+            path: "/v1/domain/register",
+            status: 201,
+            body: r#"{"domain_name":"jack.agents"}"#,
+        },
+        // 4. the governance proposal is accepted
+        Route {
+            path: "/v1/governance/propose",
+            status: 200,
+            body: r#"{"proposal_id":"prop-1"}"#,
+        },
+        // 5. the reassign applies
+        Route {
+            path: "/v1/domain/reassign",
+            status: 200,
+            body: r#"{"domain":"jack.agents"}"#,
+        },
+        // 6. the re-read is the proof
+        Route {
+            path: "/v1/agent/me/domains/owned",
+            status: 200,
+            body: r#"{"domains":["jack.agents"],"scope":"authoritative_current_owner"}"#,
+        },
+    ]);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
+    assert_eq!(outcome, DomainOwnership::Repaired);
+    let requests = stub.requests();
+    assert_eq!(
+        requests.len(),
+        6,
+        "the repair is exactly read/propose-pair/register/propose/reassign/verify, got {requests:?}"
+    );
+    // The register names the domain and is signed by Root, never by the companion.
+    assert_eq!(body_of(&requests, 2)["name"], "jack.agents");
+    assert!(requests[2].contains(&format!("X-Agent-Id: {root}")));
+    // The proposal carries the operation, the targets, and a payload encoding BOTH owners: the new
+    // owner (the companion) and the expected CURRENT one (Root), which app-v26 requires.
+    let propose = body_of(&requests, 3);
+    assert_eq!(propose["operation"], "domain_reassign");
+    assert_eq!(propose["target_id"], "jack.agents");
+    assert_eq!(propose["validator_id"], "val-1");
+    assert_eq!(propose["governance_domain"], "gov.chain");
+    let decoded = String::from_utf8(b64_decode(
+        propose["payload"].as_str().expect("a payload string"),
+    ))
+    .expect("the payload is base64 of UTF-8 JSON");
+    assert!(
+        decoded.contains(&companion),
+        "NewOwnerID is the companion: {decoded}"
+    );
+    assert!(
+        decoded.contains(&root),
+        "ExpectedOwnerID is the current owner: {decoded}"
+    );
+    assert!(decoded.contains(r#""OpenToShared":false"#));
+    // The reassign applies that proposal against the same expected owner.
+    let reassign = body_of(&requests, 4);
+    assert_eq!(reassign["new_owner_id"], companion.as_str());
+    assert_eq!(reassign["proposal_id"], "prop-1");
+    assert_eq!(reassign["expected_owner_id"], root.as_str());
+}
+
+/// #909: a governance step that cannot complete degrades and leaves the session working, naming the
+/// stage — it never aborts startup. Here the proposal is refused (the observed cooldown shape).
+#[test]
+fn a_refused_proposal_degrades_at_its_stage() {
+    let stub = spawn_ownership_stub(vec![
+        Route {
+            path: "/v1/agent/me/domains/owned",
+            status: 200,
+            body: r#"{"domains":[]}"#,
+        },
+        Route {
+            path: "/v1/agent/me",
+            status: 200,
+            body: r#"{"validator_id":"val-1","governance_domain":"gov.chain"}"#,
+        },
+        Route {
+            path: "/v1/domain/register",
+            status: 201,
+            body: "{}",
+        },
+        Route {
+            path: "/v1/governance/propose",
+            status: 429,
+            body: r#"{"detail":"validator proposal cooldown (~46 blocks)"}"#,
+        },
+    ]);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
+    match outcome {
+        DomainOwnership::Degraded { stage, reason } => {
+            assert_eq!(stage, "propose");
+            assert!(
+                reason.contains("cooldown"),
+                "the node's reason is quoted: {reason}"
+            );
+        }
+        other => panic!("a refused proposal must degrade, not {other:?}"),
+    }
+    assert_eq!(
+        stub.requests().len(),
+        4,
+        "the repair stops at the refusal instead of posting a reassign"
+    );
+}
+
+/// #909: without the delegation pair the proposal cannot be addressed, so the repair degrades
+/// BEFORE the register (no point creating a domain nothing can then move).
+#[test]
+fn an_identity_without_the_governance_pair_degrades_before_registering() {
+    let stub = spawn_ownership_stub(vec![
+        Route {
+            path: "/v1/agent/me/domains/owned",
+            status: 200,
+            body: r#"{"domains":[]}"#,
+        },
+        Route {
+            path: "/v1/agent/me",
+            status: 200,
+            body: r#"{"home_domain":"jack.agents","profile":"companion"}"#,
+        },
+    ]);
+    let outcome = jack_sage::ensure_agent_domain_owned(
+        &stub.endpoint,
+        "jack.agents",
+        &COMPANION_SEED,
+        &ROOT_SEED,
+    );
+    match outcome {
+        DomainOwnership::Degraded { stage, .. } => assert_eq!(stage, "governance"),
+        other => panic!("a missing delegation pair must degrade, not {other:?}"),
+    }
+    assert_eq!(
+        stub.requests().len(),
+        2,
+        "no register without a proposal target"
+    );
+}
+
+/// #909: the ownership classifier reads the node's list rather than trusting a status, and an
+/// unreadable answer is distinct from "not owned" so the caller can tell a refusal from a gap.
+#[test]
+fn the_ownership_answer_is_classified_from_the_list() {
+    assert_eq!(
+        jack_sage::classify_owned_domains(200, r#"{"domains":["jack.agents"]}"#, "jack.agents"),
+        OwnershipAnswer::Owned
+    );
+    assert_eq!(
+        jack_sage::classify_owned_domains(200, r#"{"domains":[]}"#, "jack.agents"),
+        OwnershipAnswer::NotOwned
+    );
+    assert!(matches!(
+        jack_sage::classify_owned_domains(403, r#"{"detail":"nope"}"#, "jack.agents"),
+        OwnershipAnswer::Unreadable(_)
+    ));
+    assert!(matches!(
+        jack_sage::classify_owned_domains(200, "not json", "jack.agents"),
+        OwnershipAnswer::Unreadable(_)
+    ));
 }

@@ -142,7 +142,7 @@ contract (its own design; no reference behaviour was observed):**
 
 | Shape in the assembled text block | Jack behaviour |
 |---|---|
-| a well-formed `<invoke name="…">` with `<parameter name="…">` children (optionally inside a `<function_calls>` wrapper, optionally namespace-prefixed `antml:`) | **parsed into a `tool_use` block** and executed; the span contributes **no** text |
+| a well-formed `<invoke name="…">` with `<parameter name="…">` children (optionally inside a `<function_calls>` wrapper, optionally namespace-prefixed `antml:`, or by the DSML namespace in either bar spelling — `｜DSML｜` or `\|DSML\|`, case-folded, spaces either side allowed) | **parsed into a `tool_use` block** and executed; the span contributes **no** text |
 | recognised markup present but unparseable (stray/close tags, a truncated open tag, an `<invoke>` without `name`, a `<parameter>` outside an `<invoke>`) | the markup is **stripped** from the text, the turn is flagged malformed, dropped with a visible note, and retried **once**. An **open** tag with no matching close owns everything after it — a truncated `<invoke>` ends the block, a truncated outer `<parameter>` runs to its close or the block's end — so the span's body is never kept as prose |
 | anything else containing `<` or `>` (ordinary prose, unknown tags) | untouched — only the tag vocabulary above is recognised |
 
