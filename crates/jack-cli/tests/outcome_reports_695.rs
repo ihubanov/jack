@@ -218,7 +218,7 @@ fn proc_starttime(pid: u32) -> u64 {
 /// pid, start time and name. The node is then genuinely a different process from the harness, and
 /// the teardown signals it instead. The `Child` is returned for the caller to stop.
 fn write_sentinel(home: &Path, addr: &str) -> Child {
-    let mut stand_in = Command::new("sleep")
+    let stand_in = Command::new("sleep")
         .arg("300")
         .spawn()
         .expect("spawn a stand-in node process");
