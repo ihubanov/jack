@@ -101,6 +101,16 @@ pub(crate) fn refusal_limit() -> usize {
 /// checked rather than trailing off or declaring "all clear".
 pub(crate) const VERIFICATION_BUDGET: usize = READ_ONLY_BUDGET;
 
+/// #118: how many times a spent verification budget is RENEWED before the run is settled.
+///
+/// The operator rule is that a budget never stops the job, and on TB4 it did: the verifier spent
+/// 40 calls, was refused, and the run ended "unverified" with the real failure still unchecked —
+/// the budget cut verification off exactly where it was converging. A first exhaustion now renews
+/// a fresh window instead of ending, because the calls it already made are progress to build on,
+/// not a verdict. The renewals are finite so a verifier that never converges still terminates;
+/// the report request remains the last resort after them.
+pub(crate) const MAX_VERIFICATION_RENEWALS: usize = 2;
+
 /// Every tool call the transcript records, whatever the tool. The verification budget's unit:
 /// unlike a read, a check counts too.
 pub(crate) fn tool_uses(messages: &[Message]) -> usize {
@@ -128,6 +138,29 @@ pub(crate) fn verification_exhausted_text(uses: usize, tool: &str) -> String {
          anything it did not check is UNVERIFIED, never a pass.\n\
          </verification-budget>"
     )
+}
+
+/// #118: the notice a renewed verification run carries into its fresh budget window.
+///
+/// It hands back the tool allowance and says the work already done is the starting point, so the
+/// next calls continue the check rather than restarting or summarising. Naming the window keeps
+/// the run from reading as an unbounded grant.
+pub(crate) fn verification_renewal_text(window: usize, prior_uses: usize) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!(
+                "<verification-budget>\n\
+                 Budget window {window} of {}: the {prior_uses} tool calls you have made are the \
+                 starting point, not a verdict. Carry on from them and finish the checks that are \
+                 still outstanding — the work is not done while anything is still UNVERIFIED, and \
+                 an unfinished run cannot be reported as a pass.\n\
+                 </verification-budget>",
+                MAX_VERIFICATION_RENEWALS + 1
+            ),
+        }],
+        is_meta: true,
+    }
 }
 
 /// The harness's own request for the verification report, made once when the budget is spent. It
