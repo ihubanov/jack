@@ -1939,14 +1939,10 @@ impl<B: Backend> TuiUi<B> {
     /// resolves against — so a plugin command the menu offers is always one the session can
     /// dispatch, and the offered and dispatchable sets are equal by construction (#512).
     pub fn set_plugin_commands(&self, commands: Vec<String>) {
-        // Refreshes (#922): the runner registers these AFTER the first frame is painted (#839),
-        // while the key reader is already live — so a `/` typed into that startup window was
-        // matched against an EMPTY set and offered nothing until the next keystroke, which is what
-        // made gate91 fail on a plain checkout while a paced CI run passed. With an empty composer
-        // the refresh is cheap: the `@`/path source is skipped until the text is path-like, and
-        // with no text the dropdown stays closed.
+        // Deliberately does NOT refresh: at startup the composer is empty, and refreshing would
+        // run the `@`/path source over "" for no gain. The next keystroke refreshes and the merged
+        // matcher picks these up, so the menu is correct from the first typed `/`.
         *self.slash_plugin_commands.lock().unwrap() = commands;
-        self.refresh_slash_menu();
     }
 
     /// Move the completion selection by `delta`, clamped (#213, T-53). No-op when closed.
