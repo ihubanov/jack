@@ -7853,12 +7853,13 @@ impl<B: Backend> TuiUi<B> {
                     }
                     col = col.saturating_add(width);
                 }
-                hit.filter(|_| bar_rows[0].width > 0).map(|(col, width)| Rect {
-                    x: bar_rows[0].x + col,
-                    y: bar_rows[0].y,
-                    width,
-                    height: 1,
-                })
+                hit.filter(|_| bar_rows[0].width > 0)
+                    .map(|(col, width)| Rect {
+                        x: bar_rows[0].x + col,
+                        y: bar_rows[0].y,
+                        width,
+                        height: 1,
+                    })
             };
             // #738: the `irc` bar is a colour block, so the band is painted as the paragraph's
             // own background rather than per span — an unfilled tail stays blue instead of

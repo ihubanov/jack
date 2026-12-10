@@ -210,6 +210,14 @@ mod tests {
         let pending = channel.drain();
         assert!(pending[0].is_error);
         assert!(pending[0].render().contains("failed"));
+        let entry = tasks
+            .snapshot()
+            .into_iter()
+            .find(|e| e.id == "shell-1")
+            .expect("entry still present");
+        assert_eq!(entry.status, TaskStatus::Failed);
+    }
+
     /// #913: a shell's log growing is its only sign of life — it makes no model call and no tool
     /// call — so the poller reports it. `progressed` must un-stall a row the predicate already
     /// flagged AND leave the rendered activity alone: a shell has no tool name, so `note_activity`
