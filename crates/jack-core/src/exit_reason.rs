@@ -63,6 +63,24 @@ pub enum Cause {
 }
 
 impl Cause {
+    /// The discriminant, for the atomic cell. `Cause` carries data, so `self as u8` does not work
+    /// — and the data lives in its OWN atomics beside this one, since a payload cannot sit in an
+    /// atomic. This is the identity the compare-and-set turns on. Spelled out rather than
+    /// `#[repr(u8)]` + a cast so reordering the variants cannot change what a record means.
+    #[must_use]
+    pub const fn disc(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Signal { .. } => 1,
+            Self::ParentDeath => 2,
+            Self::StdinEof => 3,
+            Self::ScopeKill { .. } => 4,
+            Self::Panic => 5,
+            Self::ExplicitExit => 6,
+            Self::PrintCompletion => 7,
+        }
+    }
+
     /// The stable token used in the log line and in the record file. Never localised, never
     /// derived from `Debug`, so a reader can match on it and a rename cannot silently change what
     /// the file means.
@@ -143,7 +161,7 @@ pub fn signal_name(sig: i32) -> String {
 /// Three atomics rather than one locked struct so the signal handler stays allocation- and
 /// lock-free. They are written in the order cause-token LAST would suggest (`sender`, `sig`, then
 /// `kind`), so a reader that sees a non-zero `kind` already sees the values it describes.
-static KIND: AtomicU8 = AtomicU8::new(Cause::Unknown as u8);
+static KIND: AtomicU8 = AtomicU8::new(Cause::Unknown.disc());
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static SENDER: AtomicI32 = AtomicI32::new(0);
 /// The `oom_kill` rise that established a [`Cause::ScopeKill`], carried beside it for the same
@@ -175,8 +193,8 @@ pub fn record(cause: Cause) {
     }
     // `Unknown` must not clobber a recorded cause, and neither must a second real cause.
     let _ = KIND.compare_exchange(
-        Cause::Unknown as u8,
-        cause as u8,
+        Cause::Unknown.disc(),
+        cause.disc(),
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
@@ -190,7 +208,8 @@ pub fn recorded() -> Cause {
             == Cause::Signal {
                 sig: 0,
                 sender: None,
-            } as u8 =>
+            }
+            .disc() =>
         {
             Cause::Signal {
                 sig: SIGNAL.load(Ordering::SeqCst),
@@ -200,21 +219,21 @@ pub fn recorded() -> Cause {
                 },
             }
         }
-        k if k == Cause::ParentDeath as u8 => Cause::ParentDeath,
-        k if k == Cause::StdinEof as u8 => Cause::StdinEof,
-        k if k == Cause::ScopeKill { oom: 0 } as u8 => Cause::ScopeKill {
+        k if k == Cause::ParentDeath.disc() => Cause::ParentDeath,
+        k if k == Cause::StdinEof.disc() => Cause::StdinEof,
+        k if k == Cause::ScopeKill { oom: 0 }.disc() => Cause::ScopeKill {
             oom: OOM.load(Ordering::SeqCst),
         },
-        k if k == Cause::Panic as u8 => Cause::Panic,
-        k if k == Cause::ExplicitExit as u8 => Cause::ExplicitExit,
-        k if k == Cause::PrintCompletion as u8 => Cause::PrintCompletion,
+        k if k == Cause::Panic.disc() => Cause::Panic,
+        k if k == Cause::ExplicitExit.disc() => Cause::ExplicitExit,
+        k if k == Cause::PrintCompletion.disc() => Cause::PrintCompletion,
         _ => Cause::Unknown,
     }
 }
 
 /// Clear the recorded cause, for a test that shares the process-wide cell.
 pub fn clear() {
-    KIND.store(Cause::Unknown as u8, Ordering::SeqCst);
+    KIND.store(Cause::Unknown.disc(), Ordering::SeqCst);
     SIGNAL.store(0, Ordering::SeqCst);
     SENDER.store(0, Ordering::SeqCst);
     OOM.store(0, Ordering::SeqCst);
