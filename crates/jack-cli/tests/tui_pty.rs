@@ -12469,7 +12469,7 @@ fn gate94_a_named_lane_asks_in_plain_text_and_never_blocks_on_the_dialog() {
 /// assertions below are the ones that defect fails: the field must still be open after the pick,
 /// the typed characters must be visible in the frame, and the tool_result must carry them.
 #[test]
-fn gate210_type_something_opens_an_inline_field_and_answers_with_it() {
+fn gate213_type_something_opens_an_inline_field_and_answers_with_it() {
     let _serial = pty_lock();
     let home = temp_home();
     let ask = serde_json::json!({
@@ -12567,7 +12567,7 @@ fn gate210_type_something_opens_an_inline_field_and_answers_with_it() {
 /// "discuss". The turn ending is proven by the follow-up request carrying that result without a
 /// further model turn being waited for.
 #[test]
-fn gate211_chat_about_this_reports_a_discussion_and_ends_the_turn() {
+fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
     let _serial = pty_lock();
     let home = temp_home();
     let ask = serde_json::json!({
