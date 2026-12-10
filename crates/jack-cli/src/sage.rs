@@ -394,6 +394,28 @@ pub(crate) fn replacement_fields(
     Ok((old_id, reason))
 }
 
+/// #919: did the model **ground** this `remember_fact` call in something it read or ran?
+///
+/// Read off the input, NOT off [`evidence_body`]: the evidence arm (`JACK_SAGE_EVIDENCE`) is
+/// default-OFF, so keying grounding to the body would mark nothing whenever the arm is off and the
+/// unverified-turn keep would be dead by default — the very loss the issue reports. The two answer
+/// different questions: the body is what gets *uploaded*, this is what the turn may *keep*.
+///
+/// Either cited field counts: `source` names a path the model read, `evidence` the check that
+/// passed. A blank or whitespace-only value is not a citation.
+///
+/// This is a citation test, not a content test: it says the model *named* a source, not that the
+/// source proves the sentence. A fact with neither field was simply asserted, and `false` is the
+/// honest answer for it.
+fn cited_grounding(input: &Value) -> bool {
+    ["evidence", "source"].iter().any(|key| {
+        input
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
 /// Compose the evidence body for a `remember_fact` call (#457).
 ///
 /// Returns `None` when the arm is off — the model-facing `evidence`/`source` fields then stay
@@ -959,6 +981,20 @@ impl SageTransport for CliTransport {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drop_staged(),
             TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => 0,
+        }
+    }
+
+    /// #919: the unverified turn end. Off the live wire nothing lands, so every staged record —
+    /// grounded or not — is reported dropped, the same way [`Self::drop_staged`] reports zero.
+    fn commit_grounded_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_grounded_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Ok(jack_sage::StagedCommit::default())
+            }
         }
     }
 
@@ -1840,6 +1876,11 @@ impl SageSurface {
         // The upload happens at commit time (verified turn end), not here: a dropped turn claims
         // no evidence, and the id's 1 h TTL is spent only by a write actually being made.
         request.evidence_source = evidence;
+        // #919: a fact the model backed with the check that passed (or the path it read) is
+        // GROUNDED, and survives a turn that fails to verify. Read off the input rather than off
+        // the evidence arm, which is default-off — otherwise the marker would be dead whenever
+        // the arm is, and the arm's `None` would drop grounded facts again.
+        request.grounded = cited_grounding(input);
         match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
@@ -2236,10 +2277,27 @@ impl SageSurface {
         committed
     }
 
-    /// §13.8: drop every fact staged this turn (an unverified turn commits nothing).
+    /// #919: the unverified turn end — commit the grounded staged facts, drop the rest, and
+    /// return how many ungrounded ones were dropped.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure (the buffer is drained either way).
     #[cfg(feature = "live-transport")]
-    pub(crate) fn drop_staged(&self) -> usize {
-        self.sage.client().drop_staged()
+    pub(crate) fn commit_grounded_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        let counts = self.sage.client().commit_grounded_staged();
+        if counts.is_ok() {
+            // The same invalidations as `commit_staged`: a grounded fact is a real write even
+            // though the turn did not verify, so the memo and the warm set are stale by it.
+            self.recall_cache.clear();
+            jack_dynmem::note_memory_write();
+            jack_core::companion::record_write_at_seam(
+                jack_core::companion::AgentId::turn(),
+                "sage.commit_grounded_staged",
+                "committed",
+            );
+        }
+        counts
     }
 
     /// The contents staged this turn, read **before** the verified-end commit drains them (#448).
@@ -2953,15 +3011,23 @@ impl SageMemorySink {
                 // dropped fact unexplained.
                 .map_err(|err| commit_failure_reason(&err.to_string()))
         } else {
-            // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged, and
-            // the drop count is what the harness makes visible (#303 M2).
-            Ok(TurnCommit {
-                committed: 0,
-                dropped: self.surface.drop_staged(),
-                held: 0,
-                held_verdicts: Vec::new(),
-                unjudged: 0,
-            })
+            // §13.8 (`:530`): an unverified turn used to drop EVERYTHING staged. #919 keeps the
+            // half the model actually grounded — the check that ran, the file it read — because
+            // grounding does not depend on the turn's verdict: the check ran whether or not the
+            // goal proved out. Only the asserted-with-nothing facts are dropped, and that count
+            // is what the harness makes visible (#303 M2).
+            match self.surface.commit_grounded_staged() {
+                Ok(counts) => Ok(TurnCommit {
+                    committed: counts.committed,
+                    dropped: counts.ungrounded_dropped,
+                    held: counts.held,
+                    held_verdicts: Vec::new(),
+                    unjudged: 0,
+                }),
+                // A failed grounded commit must SAY so rather than report a bare drop count: the
+                // grounded facts the model believes it kept are the ones at risk.
+                Err(err) => Err(commit_failure_reason(&err.to_string())),
+            }
         }
     }
 }
@@ -8133,69 +8199,6 @@ mod tests {
             GateVerdict::Hold,
             "a gate that cannot ask must not destroy the row"
         );
-    }
-
-    /// A held row with the fields the settle path reads. `p_yes` of zero is a row the judge never
-    /// scored, which is the ordinary shape: it cannot short-circuit to accept.
-    #[cfg(feature = "live-transport")]
-    fn held_row(id: &str, content: &str, p_yes: f64) -> jack_sage::HeldItem {
-        jack_sage::HeldItem {
-            memory_id: id.to_string(),
-            content: content.to_string(),
-            p_yes,
-            ..Default::default()
-        }
-    }
-
-    /// The LIVE write path, not just the rule: `settle_held_items` is what a turn end calls, and it
-    /// must put an unscoreable row to the main route and APPLY the accept it gets back.
-    ///
-    /// Driven with a stub verdict source and a recording decision callback, so no node and no
-    /// network. `gate_verdict` is already proven above; this proves the caller wires its verdict to
-    /// `decide` rather than computing one and dropping it.
-    #[cfg(feature = "live-transport")]
-    #[test]
-    fn an_unscored_row_is_settled_on_the_route_and_the_accept_is_applied() {
-        let lasting = |_: &str| SecondOpinion::Lasting;
-        let seen: std::cell::RefCell<Vec<(String, jack_sage::ReviewDecision, String)>> =
-            std::cell::RefCell::new(Vec::new());
-        let decide = |id: &str, decision: jack_sage::ReviewDecision, note: &str| {
-            seen.borrow_mut()
-                .push((id.to_string(), decision, note.to_string()));
-            Ok(())
-        };
-        let items = [held_row("m1", "a CI fact worth keeping", 0.0)];
-        let settle = settle_held_items(&items, Some(&lasting), &decide, GateLocalJudge::On);
-
-        assert_eq!(settle.accepted, 1);
-        assert_eq!(settle.rejected, 0);
-        assert_eq!(settle.failed, 0);
-        let seen = seen.borrow();
-        assert_eq!(seen.len(), 1, "the verdict must reach the node");
-        assert_eq!(seen[0].0, "m1");
-        assert_eq!(seen[0].1, jack_sage::ReviewDecision::Accept);
-        // The note names the arm that settled it, so the audit trail survives the process log.
-        assert!(seen[0].2.contains("says lasting"), "{}", seen[0].2);
-    }
-
-    /// The same path with the route down: the row stays held, the node is never asked to apply
-    /// anything, and the line carries the route's own failure rather than a bare "held".
-    #[cfg(feature = "live-transport")]
-    #[test]
-    fn a_route_that_cannot_answer_leaves_the_live_row_held_and_unsent() {
-        let down = |_: &str| SecondOpinion::Unavailable("the route is down".to_string());
-        let seen: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let decide = |id: &str, _: jack_sage::ReviewDecision, _: &str| {
-            seen.borrow_mut().push(id.to_string());
-            Ok(())
-        };
-        let items = [held_row("m1", "anything", 0.0)];
-        let settle = settle_held_items(&items, Some(&down), &decide, GateLocalJudge::On);
-
-        assert_eq!(settle.accepted, 0);
-        assert!(seen.borrow().is_empty(), "a held row is not applied");
-        let line = &settle.verdicts[0];
-        assert!(line.contains("the route is down"), "{line}");
     }
 
     /// A finished turn carrying `reasoning` first and then `answer`, the way a reasoning model

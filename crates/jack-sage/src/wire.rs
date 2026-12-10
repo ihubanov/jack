@@ -3311,6 +3311,8 @@ impl HttpSageTransport {
                 replacement_reason: None,
                 evidence_id: None,
                 evidence_source: None,
+                // Distilled lessons are read off the turn's own record, so they count as grounded.
+                grounded: true,
             };
             match self.pre_validate(&remember, memory_type)? {
                 PreVerdict::Accepted => {}
@@ -4010,6 +4012,45 @@ impl SageTransport for HttpSageTransport {
 
     fn drop_staged(&self) -> usize {
         self.take_staged().len()
+    }
+
+    /// #919: commit the GROUNDED half of the buffer and drop the rest.
+    ///
+    /// Split out of [`Self::commit_staged`] rather than a variant of it: `commit_staged` is the
+    /// verified turn end and must keep submitting everything, so a grounded fact is never the
+    /// reason an ungrounded one is withheld on a turn that DID verify.
+    fn commit_grounded_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
+        let pending = self.take_staged();
+        let (grounded, ungrounded): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|r| r.grounded);
+        let mut counts = crate::client::StagedCommit {
+            ungrounded_dropped: ungrounded.len(),
+            ..crate::client::StagedCommit::default()
+        };
+        let mut first_error: Option<SageError> = None;
+        for request in &grounded {
+            match self.commit_now(request) {
+                Ok(readback) => match readback.confirmation() {
+                    crate::write_audit::Confirmation::Held => counts.held += 1,
+                    _ => counts.committed += 1,
+                },
+                Err(err) => {
+                    let unreachable = err.is_transport() || err.is_embedding_unavailable();
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    // Same rule as the verified path: a node that is not there fails every
+                    // remaining record the same way, so do not pay the submit deadline per record.
+                    if unreachable {
+                        break;
+                    }
+                }
+            }
+        }
+        match first_error {
+            None => Ok(counts),
+            Some(err) => Err(err),
+        }
     }
 }
 
@@ -5709,6 +5750,94 @@ mod egress_tests {
         assert_eq!(counts.landed(), 0, "nothing is left to commit: {counts:?}");
     }
 
+    /// #919: an unverified turn keeps what the model GROUNDED and drops only the rest.
+    ///
+    /// The measured loss: eight grounded findings died with one failed verify. Grounding does not
+    /// depend on the turn's verdict — the check ran either way — so the grounded half is submitted
+    /// and the asserted-with-nothing half is what gets dropped.
+    #[test]
+    fn an_unverified_turn_commits_the_grounded_records_only() {
+        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
+        let t = transport(&endpoint);
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("grounded")
+            },
+        );
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("also grounded")
+            },
+        );
+        stage(&t, RememberRequest::new("merely asserted"));
+
+        let counts = t.commit_grounded_staged().unwrap();
+
+        assert_eq!(
+            counts.committed, 2,
+            "both grounded records landed: {counts:?}"
+        );
+        assert_eq!(
+            counts.ungrounded_dropped, 1,
+            "only the ungrounded one is dropped: {counts:?}"
+        );
+        let submits: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| request_path(r) == SUBMIT_PATH)
+            .cloned()
+            .collect();
+        assert_eq!(submits.len(), 2, "one submit per GROUNDED record");
+        assert!(
+            t.staged.lock().unwrap().is_empty(),
+            "the buffer is drained: a dropped record is never resubmitted later"
+        );
+    }
+
+    /// #919: a turn with nothing grounded sends nothing and reports the whole buffer dropped —
+    /// the pre-#919 behaviour, still reachable when the model cited nothing.
+    #[test]
+    fn an_unverified_turn_with_no_grounding_drops_everything() {
+        let t = transport("http://127.0.0.1:1");
+        stage(&t, RememberRequest::new("asserted"));
+        let counts = t.commit_grounded_staged().unwrap();
+        assert_eq!(counts.committed, 0, "nothing was grounded: {counts:?}");
+        assert_eq!(counts.ungrounded_dropped, 1);
+    }
+
+    /// #919: a grounded record is marked client-side only — it must not appear in the submit body,
+    /// or the node would see a field it never agreed to.
+    #[test]
+    fn grounded_never_reaches_the_submit_body() {
+        let (endpoint, seen) = serve_write_node(&accepted_submit(), Some(OBSERVED_STATUS_FILTER));
+        let t = transport(&endpoint);
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("grounded")
+            },
+        );
+        t.commit_grounded_staged().unwrap();
+        let submits: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| request_path(r) == SUBMIT_PATH)
+            .cloned()
+            .collect();
+        assert_eq!(
+            request_body(submits[0].as_str()).get("grounded"),
+            None,
+            "the marker is client-side, like `evidence_source`"
+        );
+    }
+
     // ---- #238: the signing-key fence on the write path -----------------------------------------
 
     /// [`serve_write_node`] with one content the node **refuses** (a 500, the `Fail` class): every
@@ -5926,6 +6055,20 @@ mod egress_tests {
     /// A vector for [`EMBED_PATH`] on the node-embed lane.
     fn embed_answer() -> String {
         http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
+    }
+
+    /// A 2xx submit answer carrying a fresh id — what a node says to a write it took.
+    fn accepted_submit() -> String {
+        http_response("200 OK", r#"{"memory_id":"m1"}"#)
+    }
+
+    /// #919: push a record straight onto the staging buffer, so a test can set a field the
+    /// `sage_remember` JSON input does not carry (`grounded`).
+    fn stage(t: &HttpSageTransport, request: RememberRequest) {
+        t.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
     }
 
     /// A query answer whose single result is `id` with status `committed`.
