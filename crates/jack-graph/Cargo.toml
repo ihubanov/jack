@@ -23,3 +23,8 @@ description = "The persisted task graph: append-only journal, fold, spawn invari
 # no async runtime, no HTTP, no serde derive (the records are built and read by hand so a
 # torn or unknown record can be reported precisely rather than failing a derive).
 serde_json.workspace = true
+# `kill(pid, 0)` — the existence probe the sweep uses to reclaim a lease whose holder was killed
+# (#120), on the same pattern `jack-cli::sage_node` already applies. Nothing is delivered.
+# Unix-only below: without it every lease is taken at its word and expiry alone reclaims.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
