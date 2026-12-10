@@ -228,6 +228,8 @@ fn settings() -> VerificationSettings {
         skip_verified: false,
         maintenance_paths: Vec::new(),
         ci_waiting: false,
+        // #906: off, so these rows keep measuring #814 alone and not the waiting end.
+        waiting_end: false,
     }
 }
 

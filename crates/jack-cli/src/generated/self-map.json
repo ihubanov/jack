@@ -1060,6 +1060,10 @@
           "path": "crates/jack-core/src/verify.rs"
         },
         {
+          "name": "JACK_VERIFY_WAITING_END",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_WAIT_CONVERT",
           "path": "crates/jack-core/src/poll_nudge.rs"
         },
