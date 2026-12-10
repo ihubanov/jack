@@ -22243,9 +22243,27 @@ fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
 
     // Quit and let the child really go: the drop guard runs with the harness's own frames, and the
     // census must not race a still-draining child that could recreate a name.
+    //
+    // The wait is on the suite's own EXIT OBSERVABLES, not on `common::pid_alive`. That helper only
+    // asks whether `/proc/<pid>` exists, and nobody `waitpid`s this harness's forked child: when it
+    // exits it stays a ZOMBIE table entry for the rest of the process, so `pid_alive` answers
+    // `true` forever and a `quit()` that worked perfectly still ran the 30 s out (job 369380: "the
+    // session did not exit, so its teardown was never observed"). Two suite observables are used
+    // instead: the child handing the alternate screen back (`ESC[?1049l`, what gate2 and gate3
+    // await on exit), then `process_is_gone`, which reads the state and counts `Z`/`X` as gone.
     sess.quit();
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the session never gave the alternate screen back on quit, so its teardown was never \
+         observed; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
     assert!(
-        wait_true(30, || !common::pid_alive(u64::from(sess.pid as u32))),
+        wait_process_gone(sess.pid, 30),
         "the session did not exit, so its teardown was never observed"
     );
     drop(sess);
