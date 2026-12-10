@@ -3496,8 +3496,19 @@ pub struct Agent {
     /// #390: the verification child's tool budget latches. `verification_exhausted` is set the
     /// moment a call is refused because the budget is spent; `verification_report_asked` marks the
     /// single report request the loop makes before it terminates the run `BudgetExhausted`.
+    ///
+    /// #118: a spend no longer ends verification on its own. `verification_window_left` is what
+    /// the CURRENT window has left to spend — a call is refused at zero, and a renewal refills it,
+    /// up to [`crate::read_budget::MAX_VERIFICATION_RENEWALS`] times; only a spend with no renewal
+    /// left asks for the report and settles the run `BudgetExhausted`.
+    ///
+    /// A countdown rather than arithmetic on the transcript: a refused call keeps its `ToolUse`
+    /// block, and a renewal lands after it, so "uses minus window start" measures rounds rather
+    /// than allowances and drifts off a budget by one per renewal.
     verification_exhausted: AtomicBool,
     verification_report_asked: AtomicBool,
+    verification_window_left: AtomicUsize,
+    verification_renewed: AtomicUsize,
     /// #393: true until this agent's first `run`. The teams-ended note is a statement about a
     /// **process boundary** (#253), and only the first run in a process can observe one — every
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
@@ -3829,6 +3840,8 @@ impl Agent {
             read_budget_report_asked: AtomicBool::new(false),
             verification_exhausted: AtomicBool::new(false),
             verification_report_asked: AtomicBool::new(false),
+            verification_window_left: AtomicUsize::new(crate::read_budget::VERIFICATION_BUDGET),
+            verification_renewed: AtomicUsize::new(0),
             first_run: AtomicBool::new(true),
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
@@ -5751,6 +5764,11 @@ impl Agent {
         // question — so the two bounded arms cannot add up to a spin. The run's, not the user
         // turn's: a headless run has no later prompt in which a fresh budget could start.
         let mut waiting_continues: u32 = 0;
+        // **#132**: how many times this unattended run has refused a stop because the reply itself
+        // said a requirement was still unmet. The RUN's, and deliberately NOT bounded by a fixed
+        // count alone: the arm re-arms itself on every round while wall-clock budget remains, and
+        // this counter exists so the trace says which refusal it was.
+        let mut declared_unmet_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -8090,6 +8108,40 @@ impl Agent {
                 // goal text here (a verification child judges someone else's work), so `unproven`
                 // stays `None` and the sentence degrades honestly.
                 if self.verification_exhausted.load(Ordering::Relaxed) {
+                    // #118: the budget is a window, not a verdict. While a renewal is left, hand
+                    // the allowance back and let the run carry on from the calls it already made —
+                    // on TB4 the 40 calls had brought the verifier to the exact check that would
+                    // have caught the failure, and ending there failed the task unverified.
+                    let renewed = self.verification_renewed.load(Ordering::Relaxed);
+                    if renewed < crate::read_budget::MAX_VERIFICATION_RENEWALS {
+                        self.verification_renewed.fetch_add(1, Ordering::Relaxed);
+                        self.verification_exhausted.store(false, Ordering::Relaxed);
+                        // Re-seed the window start at the calls made so far: the refused call is
+                        // already in the transcript, so it stays charged to the window it spent and
+                        // the next window begins exactly here.
+                        self.verification_window_left
+                            .store(crate::read_budget::VERIFICATION_BUDGET, Ordering::Relaxed);
+                        let prior = crate::read_budget::tool_uses(&messages);
+                        messages.push(crate::read_budget::verification_renewal_text(
+                            renewed + 2,
+                            prior,
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "verification budget renewed (window {}/{}) — {} calls so far, \
+                                 carrying on",
+                                renewed + 2,
+                                crate::read_budget::MAX_VERIFICATION_RENEWALS + 1,
+                                prior
+                            ));
+                        }
+                        jack_provider::debug::log(&format!(
+                            "jack-verification-budget: renewed agent={} window={} uses={prior}",
+                            self.config.agent_id.as_deref().unwrap_or_default(),
+                            renewed + 1,
+                        ));
+                        continue;
+                    }
                     if self.verification_report_asked.swap(true, Ordering::Relaxed) {
                         return Ok(RunResult {
                             messages,
@@ -8483,6 +8535,57 @@ impl Agent {
                 // failure, is in the same position — the correction turn would re-run a login that
                 // is blocked on the operator, or retry a tool that has already errored. Deferred for
                 // the identical reason.
+                // **#132: a reply that says the task is still not met does not end an unattended
+                // run that still has time.** Placed AHEAD of the refusal-budget arm below and
+                // deliberately not drawing on it: our own budgets must never end a job early, so a
+                // fixed `max_refusals` of 3 cannot be what stops this. What stops it is the task's
+                // own wall clock — `budget_remains` reads the `-p` caller's `--timeout`, and the
+                // run's ordinary budget check ends it once that is gone. Interactive runs never
+                // reach here: a reader is attached and the remainder is already theirs to answer.
+                if decision.axis == crate::verify::AXIS_DECLARED_UNMET
+                    && self.config.verify.declared_unmet
+                    && self.config.dispatch.headless
+                    && self
+                        .plan_gate
+                        .lock_ok()
+                        .budget_remains(std::time::Instant::now())
+                {
+                    declared_unmet_continues += 1;
+                    // #659/#661: counted like every other refusal the model is TOLD about, so the
+                    // run's tally and the terminal frame report it instead of the arm staying
+                    // invisible in the trace.
+                    self.stop_gate.lock_ok().count_refusal();
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} declared-unmet={} of=wall-clock budget=time \
+                         action=continue reason={}",
+                        decision.axis, declared_unmet_continues, decision.reason
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the reply says a requirement is still unmet and this run is headless \
+                             with time left — continuing instead of ending (declared-unmet {})",
+                            declared_unmet_continues
+                        ));
+                    }
+                    // The reason first: it is the model's own finding, restated for it. The
+                    // narration says what to do differently about it.
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\n{}",
+                                decision.reason,
+                                crate::narration::DECLARED_UNMET_CONTINUE
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as every sibling arm: a streamed retry can drop the very tool
+                    // call the continuation is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
                     jack_provider::debug::log(&format!(
                         "stop-gate-refusal: axis={} refusal={} of={budget} \
@@ -11939,6 +12042,9 @@ impl Agent {
     /// [`crate::read_budget::VERIFICATION_BUDGET`] calls have been made, the next call is refused
     /// unexecuted and the loop turns the run into a `BudgetExhausted` report: it cannot exceed the
     /// budget, and it cannot end as `EndTurn`.
+    ///
+    /// #118: reached again in a RENEWED window the refusal still holds — the bound moves on, but
+    /// only the loop's renewal branch lifts it, so an over-budget call can never slip through.
     fn verification_refusal(
         &self,
         name: &str,
@@ -11965,7 +12071,12 @@ impl Agent {
             _ => messages,
         };
         let uses = crate::read_budget::tool_uses(prior);
-        if uses < crate::read_budget::VERIFICATION_BUDGET {
+        // #118: spend one allowance from the CURRENT window. A renewal refills it, so a renewed
+        // run gets its full fresh budget and is not refused on its next call.
+        let left = self.verification_window_left.load(Ordering::Relaxed);
+        if left > 0 {
+            self.verification_window_left
+                .store(left - 1, Ordering::Relaxed);
             return None;
         }
         self.verification_exhausted.store(true, Ordering::Relaxed);
@@ -14551,9 +14662,29 @@ impl Agent {
         };
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
+        //
+        // **#132**: axis (D) is asked only where a continuation is worth having — an UNATTENDED run
+        // with wall-clock budget left. An interactive run already hands the remainder to a reader,
+        // so continuing past the model's own admission is a different decision there; and a run with
+        // no budget left has nothing to continue INTO. `run_budget` is the `-p` caller's `--timeout`,
+        // and `budget_remains` reads "no declared ceiling" as remaining, so an unattended run that
+        // set none keeps the arm rather than silently losing it.
+        let declared_unmet_armed = settings.declared_unmet
+            && self.config.dispatch.headless
+            && self
+                .plan_gate
+                .lock_ok()
+                .budget_remains(std::time::Instant::now());
         let proposed = std::thread::scope(|scope| {
             match scope
-                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, refusals == 0))
+                .spawn(|| {
+                    crate::verify::evaluate(
+                        judge.as_ref(),
+                        &context,
+                        refusals == 0,
+                        declared_unmet_armed,
+                    )
+                })
                 .join()
             {
                 Ok(evaluation) => evaluation,
@@ -22292,9 +22423,18 @@ mod tests {
         );
     }
 
-    /// #390: a verification child whose calls are CHECKS (not reads) is hard-stopped at the tool
-    /// budget. Exactly `VERIFICATION_BUDGET` calls execute, the rest are refused unexecuted, and
-    /// the run ends `BudgetExhausted` — not `EndTurn`, which the lead would read as "all clear".
+    /// #390: a verification child whose calls are CHECKS (not reads) is bounded by the tool
+    /// budget. The bound holds within a window — past `VERIFICATION_BUDGET` the call is refused
+    /// unexecuted — and the run still settles `BudgetExhausted` rather than `EndTurn`, which the
+    /// lead would read as "all clear".
+    ///
+    /// #118: the budget is no longer the END of verification. It is renewed while the run is still
+    /// working, so exactly `VERIFICATION_BUDGET` calls execute per window and the run continues
+    /// through every window before it settles. On TB4 the run stopped at 40 with the failing check
+    /// still unrun; this test now pins the continuation, not just the refusal.
+    // The env lock is a test-only window held deliberately across the await: the variables it
+    // guards must stay ours for the whole run, not just the setup.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verification_child_that_hits_the_tool_budget_ends_budget_exhausted() {
         struct CheckForever;
@@ -22327,6 +22467,17 @@ mod tests {
             }
         }
 
+        // #118: the bound under test is the tool budget. Three windows plus their refusals is more
+        // model requests than the shipped 120 allows, so the request cap would trip first and mask
+        // it — and a per-node budget can only TIGHTEN a cap, never lift it, so the process
+        // environment is the only lever a test has.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(
+            crate::child_bound::MAX_MODEL_REQUESTS_ENV,
+            (crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 2))
+                .to_string(),
+        );
         let executed = Arc::new(AtomicUsize::new(0));
         let agent = Agent::new(
             Box::new(CheckForever),
@@ -22347,15 +22498,22 @@ mod tests {
             .run(vec![budget_ask()])
             .await
             .expect("the bounded verification run completes");
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
 
+        // Every window executes its own budget, and every renewal costs exactly one call. The call
+        // at each boundary is the one refused to trigger the renewal, so it never executes.
         assert_eq!(
             executed.load(Ordering::SeqCst),
-            crate::read_budget::VERIFICATION_BUDGET,
-            "checks past the budget must be refused, never executed"
+            crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 1),
+            "each window must execute its own budget of checks and no more"
         );
         assert!(
             matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
-            "a spent verification budget is not a clean end",
+            "a spent verification budget is not a clean end: {:?}",
+            result.outcome,
         );
         let refused = result
             .messages
@@ -22376,6 +22534,110 @@ mod tests {
         let text = request_text(&result.messages);
         assert!(text.contains("what you did NOT check"), "{text}");
         assert!(text.contains("UNVERIFIED"), "{text}");
+    }
+
+    /// #118, the live TB4 shape: verification that CONVERGES just past the budget must complete.
+    ///
+    /// On TB4 the verifier had reached the check that would have caught the failure at 40 calls
+    /// and was refused, so the run ended unverified with the task's real defect still unchecked.
+    /// This stub does what a converging verifier does — keeps checking past the window and then
+    /// passers — so on the old tree the run ends `BudgetExhausted` at exactly 40 while here it ends
+    /// on its own report. That is the "continue instead of ending" the issue asks for.
+    // Same deliberate hold as the test above: the env window must span the await.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_verifier_that_converges_past_the_budget_completes_instead_of_ending() {
+        const CHECKS: usize = crate::read_budget::VERIFICATION_BUDGET + 10;
+
+        struct ConvergesLate;
+
+        impl Provider for ConvergesLate {
+            fn name(&self) -> &str {
+                "converges-late"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let checks = crate::read_budget::tool_uses(&request.messages);
+                let frames = if checks >= CHECKS {
+                    vec![
+                        Event::TextDelta {
+                            text: format!("VERDICT: PASS — {checks} checks ran"),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("late-{checks}"),
+                            name: Some("Bash".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // #118: the bound under test is the tool budget. Three windows plus their refusals is more
+        // model requests than the shipped 120 allows, so the request cap would trip first and mask
+        // it — and a per-node budget can only TIGHTEN a cap, never lift it, so the process
+        // environment is the only lever a test has.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(
+            crate::child_bound::MAX_MODEL_REQUESTS_ENV,
+            (crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 2))
+                .to_string(),
+        );
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(ConvergesLate),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-verifier-late".into()),
+                agent_type: Some("verification".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the verification run completes");
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
+
+        // The boundary call is the one refused to trigger the renewal; every check after it runs.
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            CHECKS - 1,
+            "checks past the first window must still execute, not be refused"
+        );
+        assert!(
+            !matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "a verifier that finished inside its renewals must not be reported exhausted"
+        );
+        let text = request_text(&result.messages);
+        assert!(
+            text.contains("starting point, not a verdict"),
+            "the renewal must hand the allowance back in words: {text}"
+        );
     }
 
     /// #390, the other direction: within budget, verification runs normally and ends on its own
@@ -29167,6 +29429,7 @@ mod tests {
                     waiting_end: false,
                     // #918: off, likewise — and these rows are not headless anyway.
                     waiting_headless: false,
+                    declared_unmet: false,
                 },
                 ..Default::default()
             },

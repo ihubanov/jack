@@ -189,6 +189,7 @@ fn gate(confirm: bool) -> VerificationSettings {
         // #906: off, so these rows keep measuring the #303 stop gate alone.
         waiting_end: false,
         waiting_headless: false,
+        declared_unmet: false,
     }
 }
 
@@ -383,6 +384,7 @@ async fn a_refusal_names_its_remaining_budget() {
     let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
     let settings = VerificationSettings {
         max_refusals: 2,
+        declared_unmet: false,
         ..gate(true)
     };
     let recorder = Recorder::default();
@@ -1688,6 +1690,7 @@ async fn an_evidence_free_block_does_not_refuse_when_the_switch_is_on() {
     let recorder = Recorder::default();
     let settings = VerificationSettings {
         refusal_evidence: true,
+        declared_unmet: false,
         ..gate(true)
     };
     let result = agent(provider, judge, settings)
@@ -1751,6 +1754,7 @@ async fn a_block_that_cites_a_check_still_refuses_with_the_switch_on() {
     let settings = VerificationSettings {
         done_check: true,
         refusal_evidence: true,
+        declared_unmet: false,
         ..gate(true)
     };
     let executor = Agent::new(Box::new(provider), config(settings))
