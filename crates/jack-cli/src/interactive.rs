@@ -2762,7 +2762,7 @@ pub async fn run_interactive(
     // `context_for`, not `context`: this session already holds both, and re-reading the process env
     // would let it discover from a different layer set than the one it was launched with.
     let mcp_ctx = crate::dump::context_for(&config_home, &cwd).expect("cwd and config home known");
-    let discovered = match crate::dump::discover_session_servers(
+    let discovered_servers = match crate::dump::discover_session_servers(
         &mcp_ctx,
         mcp_config,
         strict_mcp_config,
@@ -2771,13 +2771,15 @@ pub async fn run_interactive(
         Ok(servers) => servers,
         Err(code) => return code,
     };
-    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = if discovered.is_empty() {
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = if discovered_servers.is_empty() {
         (Vec::new(), Vec::new(), Vec::new())
     } else {
         // One string, connected once: the bridge keys servers off this map, so per-server
         // `env`/`type`/`url` survive (the flattened listing shape drops them).
         let cfg = serde_json::json!({
-            "mcpServers": discovered.into_iter().collect::<serde_json::Map<String, serde_json::Value>>(),
+            "mcpServers": discovered_servers
+                .into_iter()
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
         })
         .to_string();
         // #694: read the eager declarations off the string about to be connected.

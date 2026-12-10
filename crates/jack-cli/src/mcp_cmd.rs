@@ -496,7 +496,6 @@ mod tests {
     }
 
     use crate::dump::discover_server_configs;
-    use jack_config::SettingsLayers;
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 

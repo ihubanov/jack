@@ -3837,13 +3837,13 @@ async fn prepare(
     // above, and re-reading the process env would let it discover from a different layer set than
     // the one it was launched with.
     let ctx = crate::dump::context_for(&config_home, &cwd).expect("cwd and config home are known");
-    let discovered =
+    let discovered_servers =
         crate::dump::discover_session_servers(&ctx, mcp_config, strict_mcp_config, plugin_dirs)?;
-    if !discovered.is_empty() {
+    if !discovered_servers.is_empty() {
         // One config string, connected once: the bridge keys servers off this map, so per-server
         // `env`/`type`/`url` survive (they are exactly what `discover_servers`' flat shape drops).
         let discovered_cfg = serde_json::json!({
-            "mcpServers": discovered.into_iter().collect::<serde_json::Map<String, Value>>(),
+            "mcpServers": discovered_servers.into_iter().collect::<serde_json::Map<String, Value>>(),
         })
         .to_string();
         // #694: read the eager declarations off the string that is about to be connected.
