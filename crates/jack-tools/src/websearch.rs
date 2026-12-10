@@ -484,6 +484,59 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+/// The `q=` value of an already-decoded query string, if it carries one.
+///
+/// Both sides of the stale-page comparison are engine search URLs, so the parameter is read
+/// structurally rather than by a substring test: `&q=rust` must not match a query called `rusty`.
+#[cfg(any(feature = "webfetch", test))]
+fn query_param(text: &str) -> Option<String> {
+    text.split(['?', '&', '#'])
+        .skip(1)
+        .find_map(|pair| pair.strip_prefix("q="))
+        .map(|value| value.replace('+', " "))
+}
+
+/// The identity of a page for the stale-page guard: host plus the `q=` the query asked for.
+///
+/// Engines rewrite the URL around the query — Google bounces through a consent host, adds `udm=14`,
+/// and re-encodes hoping to look like a typed one — so comparing the whole thing mismatches on a
+/// correct load. **Host and the query are the parts the query itself decides**, and the ones that
+/// change when the page is stale: a previous query's page keeps the old host with the OLD `q=`,
+/// which is exactly the wrong-page symptom. `None` means the URL names no `q=` at all, which for a
+/// search URL is itself a mismatch.
+#[cfg(any(feature = "webfetch", test))]
+fn page_identity(url: &str) -> Option<(String, String)> {
+    let host = crate::webfetch::host_of(url)?;
+    let query = query_param(url)?;
+    let query = percent_decode(&query);
+    (!query.trim().is_empty()).then_some((host, query.trim().to_string()))
+}
+
+/// Whether the page now in front is the one `wanted` asked for.
+///
+/// Compares [`page_identity`]'s host and `q=` only; the scheme, the trailing parameters
+/// (`udm=14`) and the path are ignored, because an engine legitimately rewrites all three while
+/// still answering the right question. Percent-decoded on both sides, because the page's own
+/// `location.href` and the URL Jack built encode differently and that is not a mismatch.
+///
+/// **A page with no `q=` of its own is accepted when it is still on the engine's host.** Google
+/// answers a captcha with `/sorry/index?continue=…`, which names no `q=`; refusing it would report
+/// an ordinary captcha as "the page would not arrive" and skip §4's solver, inverting the ordering
+/// the record exists to prove. The page's own host is the evidence still left, and reading the
+/// page's text is what `classify_page` does next. A cross-host bounce (the consent wall) and a
+/// blank page carry no such evidence and stay a mismatch.
+#[cfg(any(feature = "webfetch", test))]
+#[must_use]
+fn is_the_requested_page(wanted: &str, actual: &str) -> bool {
+    let Some(wanted) = page_identity(wanted) else {
+        return false;
+    };
+    match page_identity(actual) {
+        Some(actual) => wanted == actual,
+        None => crate::webfetch::host_of(actual) == Some(wanted.0),
+    }
+}
+
 /// Whether `url`'s host is `domain` or a subdomain of it (`example.com` covers `docs.example.com`).
 fn host_matches(url: &str, domain: &str) -> bool {
     let domain = normalise_domain(domain);
@@ -1884,6 +1937,23 @@ fn session_failure(detail: String) -> Answer {
     Answer::Unreachable { detail }
 }
 
+/// Where the escalating landing guard ended (#907).
+///
+/// Kept apart from a plain `Result` because the two ways it can fail mean different things to the
+/// model — see [`SquireHost::land_on`].
+#[cfg(feature = "webfetch")]
+#[derive(Debug)]
+enum Landing {
+    /// The requested page is in front: its probe, and the session it is in (possibly replaced).
+    Landed { probe: String, session: String },
+    /// The browser could not be reached at all, so §7's "search is down" text applies.
+    Transport(String),
+    /// The page was refused as an engine-level block (a DataDome wall on a replacement session).
+    Blocked(Answer),
+    /// The browser was reached but would not show the requested page.
+    Mismatch(String),
+}
+
 #[cfg(feature = "webfetch")]
 impl SquireHost {
     /// Ask the page which headless tells it can see, once per session (#555).
@@ -2235,6 +2305,96 @@ impl SquireHost {
         .map(|_| ())
     }
 
+    /// The address the page is actually on, read from the page itself.
+    ///
+    /// `location.href`, not the navigate reply — see [`SquireHost::navigate`] for why the reply is
+    /// no evidence at all. Empty when the probe cannot be read as an object with a `url`.
+    async fn current_page(
+        &self,
+        client: &reqwest::Client,
+        session: &str,
+    ) -> Result<(String, String), String> {
+        let text = self
+            .evaluate(client, session, Self::probe_expression())
+            .await?;
+        let value: Value = serde_json::from_str(text.trim())
+            .map_err(|e| format!("the page probe was not JSON ({e}): {}", first_line(&text)))?;
+        let url = value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok((url, text))
+    }
+
+    /// Put `url` in front of the reader on `session`, and **prove it got there** (#907).
+    ///
+    /// A navigate whose reply is discarded is not evidence: measured live, one did nothing and the
+    /// previous search's OWASP page stayed in front, so `classify_page`/`parse_hits` read the wrong
+    /// query's results — perfectly formed hits, for the wrong question. The check is therefore the
+    /// page's own `location.href` against the URL asked for, and it escalates rather than trusting:
+    ///
+    /// 1. navigate, then compare — the ordinary case passes on the first probe;
+    /// 2. one re-navigate, then compare again (a dropped or raced navigation often lands the second
+    ///    time);
+    /// 3. drop the stored session and create a fresh one **at `url`**, then compare again. A
+    ///    session whose page will not follow is replaced rather than read.
+    ///
+    /// The two failures are kept apart because they read differently to the model: a browser that
+    /// is not there is [`Landing::Transport`] (§7's "search is down"), while a browser that is
+    /// there and showing the wrong page is [`Landing::Mismatch`] (the page did not arrive, §6.1) —
+    /// and only the second one is Jack's own bug worth naming loudly.
+    async fn land_on(&self, client: &reqwest::Client, session: &str, url: &str) -> Landing {
+        let mut session = session.to_string();
+        let mut last = String::new();
+        for attempt in 0..3 {
+            if attempt < 2 {
+                if let Err(detail) = self.navigate(client, &session, url).await {
+                    return Landing::Transport(detail);
+                }
+            } else {
+                // Third: the page will not follow on this session, so replace the session — the
+                // successor was created *at* the URL, with the DataDome check that implies. The
+                // stored id is dropped first so a later `solve` cannot act on the dead one.
+                *self.session.lock().expect("session lock") = None;
+                match self.new_session(client, Some(url)).await {
+                    // A replacement session's own failure is classified the same way the first
+                    // one would be: a DataDome block is an engine block, not a broken browser.
+                    Err(detail) => {
+                        return match session_failure(detail) {
+                            Answer::Unreachable { detail } => Landing::Transport(detail),
+                            other => Landing::Blocked(other),
+                        }
+                    }
+                    Ok(fresh) => {
+                        session = fresh;
+                        *self.session.lock().expect("session lock") = Some(session.clone());
+                    }
+                }
+            }
+            let (seen, probe) = match self.current_page(client, &session).await {
+                Ok(page) => page,
+                Err(detail) => return Landing::Transport(detail),
+            };
+            if is_the_requested_page(url, &seen) {
+                // The probe already carries what classification needs, so it is returned rather
+                // than asking the page the same question a second time.
+                return Landing::Landed { probe, session };
+            }
+            last = seen;
+        }
+        Landing::Mismatch(format!(
+            "the browser would not show the requested page — asked for {url}, the page stayed on \
+             {} even after a re-navigate and a fresh session, so its hits would be another \
+             query's. Refusing to read them.",
+            if last.is_empty() {
+                "an address it would not report".to_string()
+            } else {
+                last
+            }
+        ))
+    }
+
     /// Evaluate `expression` in `session` and return its textual result.
     ///
     /// Two measured facts about Squire's reply shape, both required for this to work at all:
@@ -2288,12 +2448,37 @@ impl BrowserHost for SquireHost {
             Err(detail) => return session_failure(detail),
         };
         // A freshly created session was opened *at* `url`, so navigating again would reload the
-        // same page for nothing. A reused session still has to be sent there.
-        if !opened_on_url {
-            if let Err(detail) = self.navigate(&client, &session, &url).await {
-                return Answer::Unreachable { detail };
+        // same page for nothing — but "opened at" is Squire's claim, not evidence, so the page is
+        // still probed and compared. A reused session has to be sent to `url` — and a navigate
+        // whose reply is discarded is no evidence either (#907: see `navigate`), so nothing below
+        // may read the page until it is PROVEN to be the requested one.
+        let landing = if opened_on_url {
+            match self.current_page(&client, &session).await {
+                Ok((seen, probe)) if is_the_requested_page(&url, &seen) => Landing::Landed {
+                    probe,
+                    session: session.clone(),
+                },
+                // The session did not land on the query (a previous session's page despite the
+                // fresh id, or a redirect off it): fall through to the escalating guard.
+                _ => self.land_on(&client, &session, &url).await,
             }
-        }
+        } else {
+            self.land_on(&client, &session, &url).await
+        };
+        let (probe, session) = match landing {
+            Landing::Landed { probe, session } => (probe, session),
+            Landing::Transport(detail) => return Answer::Unreachable { detail },
+            Landing::Blocked(answer) => return answer,
+            // A browser that is there and showing the wrong page is a page that did not arrive,
+            // so the status is the mismatch itself and §6.1's text renders it without inventing
+            // an HTTP status.
+            Landing::Mismatch(detail) => {
+                return Answer::PageFailed {
+                    status: detail,
+                    url,
+                }
+            }
+        };
         // #555: ask the page whether it can see this is a robot, BEFORE spending an engine on it.
         // A headless-looking browser is refused rather than sent: the site would block it, and
         // `--headless` is precisely what the operator ruled out. The check runs on the first page
@@ -2302,18 +2487,6 @@ impl BrowserHost for SquireHost {
         if let Some(detail) = self.check_headless(&client, &session).await {
             return Answer::Headless { detail };
         }
-        let probe = match self
-            .evaluate(&client, &session, Self::probe_expression())
-            .await
-        {
-            Ok(probe) => probe,
-            Err(status) => {
-                return Answer::PageFailed {
-                    status,
-                    url: url.clone(),
-                }
-            }
-        };
         if let Some(block) = classify_page(&probe, &probe) {
             return Answer::Blocked(block);
         }
@@ -4536,5 +4709,372 @@ mod tests {
             expression.contains("navigator.webdriver"),
             "webdriver is read from navigator: {expression}"
         );
+    }
+
+    // --- #907 follow-up: the page must be PROVEN to be the one the query asked for ------------
+    //
+    // Measured live: a query reached Squire intact and the previous search's OWASP page stayed in
+    // front, so the model got a well-formed result list for the wrong question. `navigate`'s reply
+    // is untrusted (#559 note 28972 item 2), so a navigate that does nothing is invisible unless
+    // the page is asked where it actually is. These tests run a fake MCP server and no browser.
+
+    /// What a fake Squire does with a `playwright_navigate`.
+    #[cfg(feature = "webfetch")]
+    #[derive(Clone, Copy)]
+    enum NavPolicy {
+        /// Every navigate moves the page — the ordinary, working server.
+        Obey,
+        /// The first `n` navigates move the page, later ones are accepted and do nothing — the
+        /// measured stale-page bug. A fresh `create_session(url)` still opens at its URL.
+        IgnoreAfter(usize),
+        /// No navigate ever moves the page, not even a fresh session — nothing can be landed on.
+        NeverMove,
+    }
+
+    /// A fake Squire transport that ECHOES what it is sent and keeps a current page.
+    ///
+    /// The page is the whole point: `playwright_evaluate` answers the probe with the page it is
+    /// really on and the extraction with hits named after that page, so a host that reads the
+    /// wrong page returns the wrong hits in a form that looks perfectly valid.
+    #[cfg(feature = "webfetch")]
+    fn fake_browser_server(
+        policy: NavPolicy,
+    ) -> (
+        String,
+        std::sync::Arc<Mutex<Vec<Value>>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let calls = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = std::sync::Arc::clone(&calls);
+        let navigates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&navigates);
+        std::thread::spawn(move || {
+            let page = Mutex::new(String::new());
+            let mut created = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut len = 0usize;
+                let mut session = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end();
+                    let (name, value) = match line.split_once(':') {
+                        Some((name, value)) => (name.to_ascii_lowercase(), value.trim()),
+                        None => (String::new(), ""),
+                    };
+                    if name == "mcp-session-id" {
+                        session = Some(value.to_string());
+                    }
+                    if name == "content-length" {
+                        len = value.parse().unwrap_or(0);
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                use std::io::Read;
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&body).to_string();
+                let frame: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let tool = frame
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let reply = if body.contains("\"initialize\"") {
+                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nMcp-Session-Id: sess-1\r\ncontent-type: \
+                         application/json\r\ncontent-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else if body.contains("notifications/initialized") {
+                    "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
+                } else if session.as_deref() != Some("sess-1") {
+                    let payload = json!({"jsonrpc":"2.0","id":1,
+                        "error":{"code":-32000,"message":"Bad Request: No valid session ID provided"}})
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else {
+                    // Keep what was ASKED, so the test can decode the query back off the wire.
+                    seen.lock()
+                        .unwrap()
+                        .push(json!({"tool": tool, "arguments": frame.get("params")
+                            .and_then(|p| p.get("arguments")).cloned() }));
+                    let args = frame
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let text = match tool.as_str() {
+                        "create_session" => {
+                            created += 1;
+                            let requested = args
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let mut page = page.lock().unwrap();
+                            match policy {
+                                NavPolicy::NeverMove => {}
+                                _ if requested.is_empty() => {}
+                                _ => *page = requested,
+                            }
+                            // A real browser, never Chrome for Testing, or the host refuses it.
+                            format!(
+                                "WEB session created successfully with ID: sess-re{created}\n\
+                                 Browser: chromium — Google Chrome stable (channel chrome)"
+                            )
+                        }
+                        "playwright_navigate" => {
+                            let requested = args
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let previous = counter.load(std::sync::atomic::Ordering::SeqCst);
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let obey = match policy {
+                                NavPolicy::Obey => true,
+                                NavPolicy::IgnoreAfter(n) => previous < n,
+                                NavPolicy::NeverMove => false,
+                            };
+                            if obey {
+                                *page.lock().unwrap() = requested;
+                            }
+                            "Navigated successfully".to_string()
+                        }
+                        "playwright_evaluate" => {
+                            let script = args
+                                .get("script")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let here = page.lock().unwrap().clone();
+                            let query = here
+                                .split("q=")
+                                .nth(1)
+                                .map(|rest| rest.split('&').next().unwrap_or("").to_string())
+                                .unwrap_or_default();
+                            if script.contains("location.href") {
+                                format!(
+                                    "Script executed successfully. Result: {}",
+                                    json!({"url": here, "title": format!("{query} — Search"),
+                                           "text": format!("results for {query}")})
+                                )
+                            } else if script.contains("a h3") {
+                                format!(
+                                    "Script executed successfully. Result: {}",
+                                    json!([{"title": format!("{query} page"),
+                                            "href": format!("https://{query}.example/hit"),
+                                            "dataHref": "", "cite": ""}])
+                                )
+                            } else {
+                                // The headless check: a clean headed Chrome behind Xvfb.
+                                let ua = "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0";
+                                format!(
+                                    "Script executed successfully. Result: {}",
+                                    json!({"webdriver": false, "userAgent": ua, "plugins": 5,
+                                           "languages": 2, "outerWidth": 1920,
+                                           "outerHeight": 1080})
+                                )
+                            }
+                        }
+                        other => format!("unknown tool {other}"),
+                    };
+                    let payload = json!({"jsonrpc":"2.0","id":1,"result":{"content":[
+                        {"type":"text","text":text}]}})
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                         {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                stream.write_all(reply.as_bytes()).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/sse"), calls, navigates)
+    }
+
+    /// The `q=` each page-opening call actually carried, decoded back to text.
+    ///
+    /// Both tools count: the FIRST search lands on the session it just created — `create_session`
+    /// is passed the url and no navigate follows — while a later search has to navigate. Reading
+    /// only navigates would therefore lose the first query entirely.
+    #[cfg(feature = "webfetch")]
+    fn sent_queries(calls: &Mutex<Vec<Value>>) -> Vec<String> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| {
+                call["tool"] == "playwright_navigate" || call["tool"] == "create_session"
+            })
+            .filter_map(|call| call["arguments"]["url"].as_str())
+            .filter_map(|url| url.split("q=").nth(1))
+            .map(|query| percent_decode(query.split('&').next().unwrap_or_default()))
+            .collect()
+    }
+
+    /// The model-facing text of a completed search.
+    #[cfg(feature = "webfetch")]
+    fn results_text(outcome: &Outcome) -> String {
+        match outcome {
+            Outcome::Ok { content, .. } => content.clone(),
+            other => panic!("expected results, got {other:?}"),
+        }
+    }
+
+    // (1) The wire half: two queries in one session must arrive AS SENT and answer differently.
+    // The stale-page bug did not mangle the query, so this pins that it was never the encoding —
+    // and would catch a mapping regression on the way back in.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn two_queries_in_one_session_reach_the_server_verbatim_and_differ() {
+        // Characters that survive only through correct percent-encoding: space, `+`, `&`, `#`.
+        let first = "Rust 2024 edition release date";
+        let second = "cgroup v2 memory.max & io";
+        let (endpoint, calls, _) = fake_browser_server(NavPolicy::Obey);
+        let tool = WebSearch::with_host(
+            &DescriptionEnv::captured(),
+            Arc::new(SquireHost::with_endpoint(&endpoint)),
+        );
+        let one = results_text(&tool.call(json!({ "query": first }), &ctx()).await);
+        let two = results_text(&tool.call(json!({ "query": second }), &ctx()).await);
+
+        assert_eq!(
+            sent_queries(&calls),
+            vec![first.to_string(), second.to_string()],
+            "both queries must reach the server exactly as the model wrote them"
+        );
+        assert!(
+            one.contains("Rust%202024")
+                || one.contains("Rust 2024")
+                || one.contains("www.google.com"),
+            "{one}"
+        );
+        assert!(one.contains("https://Rust"), "first page's hit: {one}");
+        assert!(two.contains("https://cgroup"), "second page's hit: {two}");
+        assert_ne!(one, two, "two different queries cannot give one result set");
+    }
+
+    // (2) The guard. The server accepts the first navigate and then does nothing, so without the
+    // guard the second search reads the FIRST page — the measured symptom exactly. The host must
+    // notice, re-navigate, and finally replace the session rather than return the wrong hits.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_navigate_that_does_nothing_still_reads_the_requested_page() {
+        let first = "owasp top ten";
+        let second = "rust 2024 edition";
+        // The first search lands on its fresh session and never navigates, so the
+        // second search's navigate is the FIRST one — ignore from there, or nothing is ignored.
+        let (endpoint, calls, navigates) = fake_browser_server(NavPolicy::IgnoreAfter(0));
+        let tool = WebSearch::with_host(
+            &DescriptionEnv::captured(),
+            Arc::new(SquireHost::with_endpoint(&endpoint)),
+        );
+        results_text(&tool.call(json!({ "query": first }), &ctx()).await);
+        let out = tool.call(json!({ "query": second }), &ctx()).await;
+        let two = results_text(&out);
+        assert!(
+            two.contains("rust"),
+            "the second query's hits, not the first page's: {two}"
+        );
+        assert!(
+            !two.contains("owasp"),
+            "the first page's OWASP hits must not be returned for a Rust query: {two}"
+        );
+        assert!(
+            navigates.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "it escalated: the accepted-but-ignored navigate was retried"
+        );
+        // The session was recreated rather than read as-is: a second create_session went out.
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["tool"] == "create_session")
+                .count(),
+            2,
+            "the third attempt replaces the session instead of trusting the page"
+        );
+    }
+
+    // (3) When nothing can be landed on, the wrong page is refused rather than read, and the
+    // failure text names both addresses — a mismatch is not an empty result list.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_page_that_never_follows_is_refused_by_name() {
+        let (endpoint, _, _) = fake_browser_server(NavPolicy::NeverMove);
+        let tool = WebSearch::with_host(
+            &DescriptionEnv::captured(),
+            Arc::new(SquireHost::with_endpoint(&endpoint)),
+        );
+        match tool.call(json!({ "query": "rust 2024" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("would not show the requested page"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("q=rust%202024") || message.contains("rust%202024"),
+                    "names what was asked for: {message}"
+                );
+                assert!(!message.contains("No results"), "{message}");
+            }
+            other => panic!("a stale page must be refused, not read: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_is_identified_by_its_host_and_query_not_its_rewritten_parameters() {
+        // Same host and query, different path, scheme and extra parameters: the same page.
+        assert!(is_the_requested_page(
+            "https://www.google.com/search?q=rust+2024&udm=14",
+            "https://www.google.com/search?hl=en&q=rust%202024&udm=14"
+        ));
+        // A stale page: the previous query's URL, on the same host.
+        assert!(!is_the_requested_page(
+            "https://www.google.com/search?q=rust&udm=14",
+            "https://www.google.com/search?q=owasp%20top%20ten&udm=14"
+        ));
+        // A query that merely starts the same is not the same query.
+        assert!(!is_the_requested_page(
+            "https://www.google.com/search?q=rust",
+            "https://www.google.com/search?q=rustic"
+        ));
+        // A captcha wall names no `q=` of its own but is still Google, so the solver can act on
+        // it — refusing it here would report a captcha as a page that never arrived.
+        assert!(is_the_requested_page(
+            "https://www.google.com/search?q=rust",
+            "https://www.google.com/sorry/index"
+        ));
+        // A redirect to another host (a consent wall) is not the requested page.
+        assert!(!is_the_requested_page(
+            "https://www.google.com/search?q=rust",
+            "https://consent.google.com/m?q=rust"
+        ));
+        // A page carrying no `q=` at all cannot be vouched for.
+        assert!(!is_the_requested_page(
+            "https://www.google.com/search?q=rust",
+            "about:blank"
+        ));
     }
 }
