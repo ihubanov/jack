@@ -513,6 +513,11 @@ fn node_url(dir: &Path) -> Option<String> {
 /// Spawn a jack that JOINS the running node through `JACK_SAGE_URL` — the explicit-URL branch of
 /// `SageSurface::from_env`, which attaches WITHOUT ever calling `ensure` — and wait until the
 /// sentinel records THIS child's own claim (#920). Returns the child.
+// Same shape as [`spawn_attached`] above, and the same reason for the lint arm: the spawned `Child`
+// is either returned to the caller (which signals it, then waits) or reaped on the deadline path
+// below, so no path drops it unwaited — clippy's lint cannot see the handoff across the function
+// boundary.
+#[allow(clippy::zombie_processes)]
 fn spawn_joined(dir: &Path, node: &Path, url: &str) -> Child {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
