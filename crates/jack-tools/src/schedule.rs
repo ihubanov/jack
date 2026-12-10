@@ -912,7 +912,8 @@ mod tests {
     async fn schedule_arms_the_row_for_the_owning_session() {
         let home = scratch("owner");
         let tool =
-            ScheduleTool::with_config_home(&home).with_owner("x-downloads", "/work/downloads");
+            ScheduleTool::with_config_home(&*home)
+                .with_owner("x-downloads", "/work/downloads");
         let added = tool
             .call(
                 json!({"action":"add","prompt":"p","everyMinutes":5}),
