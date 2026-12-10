@@ -2163,7 +2163,14 @@ async fn run(mut cli: Cli) -> ExitCode {
         return dump::dump_session(cli.json);
     }
     if cli.dump_tools {
-        return dump::dump_tools(cli.json, &cli.disallowed_tools);
+        return dump::dump_tools(
+            cli.json,
+            &cli.disallowed_tools,
+            cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
+            &cli.plugin_dir,
+        )
+        .await;
     }
     if cli.dump_self_map {
         return selfmap::dump_self_map();
@@ -2456,6 +2463,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 turn::Launch {
                     model: model.as_deref(),
                     mcp_config: mcp_config.as_deref(),
+                    strict_mcp_config: cli.strict_mcp_config,
                     messaging_socket_path: cli.messaging_socket_path.as_deref(),
                     system: sys.as_deref(),
                     system_append: sys_append.as_deref(),
@@ -2514,6 +2522,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             return interactive::run_interactive(
                 model.as_deref(),
                 mcp_config.as_deref(),
+                cli.strict_mcp_config,
                 permission_mode.as_deref(),
                 &plan,
                 cli.name.as_deref(),
@@ -2628,6 +2637,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             turn::Launch {
                 model: model.as_deref(),
                 mcp_config: mcp_config.as_deref(),
+                strict_mcp_config: cli.strict_mcp_config,
                 messaging_socket_path: cli.messaging_socket_path.as_deref(),
                 system: sys.as_deref(),
                 system_append: sys_append.as_deref(),

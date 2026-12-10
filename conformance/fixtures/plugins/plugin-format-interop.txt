@@ -228,9 +228,12 @@ Jack — only an explicit `update` moves a pin (spec §6, §11 delta 3).
 ```
 
 The `mcpServers` shape is the one `jack-mcp` **already** deserializes
-(`crates/jack-mcp/src/lib.rs:78`) — a plugin server needs a discovery point, not a new transport. This
-file is **not read at all** by the `--plugin-dir` path today (nothing in `plugin_cmd.rs` or
-`jack-core` reads `.mcp.json`), which is the largest functional gap (spec §3 rung 4).
+(`crates/jack-mcp/src/lib.rs:78`) — a plugin server needs a discovery point, not a new transport. A
+SUPERSEDED reading follows: this file was said to be **not read at all** by the `--plugin-dir` path
+(nothing in `plugin_cmd.rs` or `jack-core` read `.mcp.json`). It is read, and has been since
+#159/#160 (bridged as `plugin_<plugin>_<server>` in `turn.rs`) and #917 (the same servers, discovered
+by `plugin_cmd::plugin_mcp_servers` and surfaced by `--dump-mcp`); the shape below is what those
+consume (spec §3 rung 4).
 
 ### F4 — `<M>/hooks/hooks.json`
 

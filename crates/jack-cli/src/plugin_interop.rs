@@ -17,8 +17,6 @@
 
 use std::path::Path;
 
-#[cfg(feature = "live-transport")]
-use crate::plugin_ident::MCP_FILE;
 use crate::plugin_ident::{CATALOG_FILE, MANIFEST_DIR, PLUGIN_FILE};
 
 /// One entry of an interop marketplace catalog (`plugins[]`).
@@ -246,33 +244,6 @@ pub fn read_manifest(root: &Path) -> Result<InteropManifest, String> {
     let body = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     parse_manifest(&body)
-}
-
-/// The `mcpServers` object a plugin root declares in `<root>/.mcp.json` (spec §4.4).
-///
-/// Absence is **not** an error: a plugin need not ship an MCP server, and most do not (§4.4).
-/// The document is returned as data and nothing is spawned or approved here — reading a root stays
-/// side-effect free, so a listing can report what a plugin carries without starting anything.
-///
-/// The caller bridges these under a plugin-qualified name, `mcp__plugin_<plugin>_<server>__<tool>`
-/// (§4.4), not Jack's own `mcp__<server>__<tool>`: a plugin's agents declare the qualified
-/// spelling, so the unqualified one would leave every `tools:` entry unresolvable.
-///
-/// Gated with its only caller (`turn.rs`, behind `live-transport`): MCP bridging is not compiled
-/// into a default build, where `jack-mcp` is absent, so an ungated reader would be dead code.
-#[cfg(feature = "live-transport")]
-pub fn read_mcp_config(root: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let path = root.join(MCP_FILE);
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return Ok(serde_json::Map::new());
-    };
-    let value: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
-    Ok(value
-        .get("mcpServers")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default())
 }
 
 /// `sha256:<hex>` over `bytes` — the digest a lockfile records (spec §2.1).

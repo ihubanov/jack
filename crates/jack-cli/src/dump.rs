@@ -80,12 +80,14 @@ pub(crate) fn context() -> Option<Context> {
 
 /// Resolve the four settings-layer paths for an **already known** `config_home` and `cwd`.
 ///
-/// [`context`] reads the process's own cwd and `HOME`; the in-session listings menu (#847) already
-/// holds both, and re-reading them would let the menu disagree with the session it describes when
-/// either changed after launch.
-// `tui`-gated: the only caller is the #847 listings menu; `context()` is what the CLI surfaces use.
-#[cfg(feature = "tui")]
+/// [`context`] reads the process's own cwd and `HOME`; a caller that already holds both must not
+/// re-read them, because a process environment that changed after launch would then let the caller
+/// disagree with itself. Two callers do: the in-session listings menu (#847), and the session
+/// start (#917) — `prepare` has resolved the cwd and the store's config home, and re-reading the
+/// process env there would let a session discover servers from a different layer set than the one
+/// it was launched with.
 #[must_use]
+#[cfg(feature = "live-transport")]
 pub(crate) fn context_for(config_home: &Path, cwd: &Path) -> Option<Context> {
     Some(Context {
         cwd: cwd.to_path_buf(),
@@ -221,6 +223,68 @@ pub(crate) fn discover_servers(
     strict: bool,
     plugin_dirs: &[PathBuf],
 ) -> Result<Vec<DiscoveredServer>, ExitCode> {
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+        .into_iter()
+        .map(|(name, source, config)| project_server(name, source, &config))
+        .collect())
+}
+
+/// Discover the **raw** `mcpServers` entries from the same sources, resolved exactly as
+/// [`discover_servers`] resolves them, and sorted by name (#917).
+///
+/// [`discover_servers`] flattens each entry to `{name, command, args}` for the dump/listing
+/// surfaces and so drops `env`, `type`, `url`, `headers`. Those dropped fields are exactly what a
+/// CONNECTION needs, so a session that connected the flattened form would lose them. This is the
+/// entry-shaped sibling both callers now share: `discover_servers` is a pure projection of it, so
+/// the list a surface reports and the set a session connects can never drift apart.
+///
+/// Precedence, strictness, plugin qualification and the first-wins rule are all the ones
+/// [`discover_servers`] documents — they live here, and the doc there stays the reference.
+#[cfg(feature = "live-transport")]
+pub(crate) fn discover_server_configs(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> Result<Vec<(String, Value)>, ExitCode> {
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+        .into_iter()
+        .map(|(name, _source, config)| (name, config))
+        .collect())
+}
+
+/// The servers a **session connects**: [`discover_server_configs`] without the built-in `squire`.
+///
+/// `squire` is the built-in roster's name (#315) and the turn owns it: `builtin_mcp::setting`
+/// alone decides whether it is lazily advertised, connected from its settings entry, or silenced by
+/// `disabledMcpServers`. Connecting a discovered `squire` as well would double it under an override
+/// and resurrect it when disabled — so both the launch and `--dump-tools` use this shape, and the
+/// listing surfaces keep reporting the discovered set whole.
+#[cfg(feature = "live-transport")]
+pub(crate) fn discover_session_servers(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> Result<Vec<(String, Value)>, ExitCode> {
+    // The literal, not `builtin_mcp::SQUIRE`: this module also builds WITHOUT the transport, and
+    // that constant lives behind it.
+    Ok(
+        discover_server_configs(ctx, mcp_config, strict, plugin_dirs)?
+            .into_iter()
+            .filter(|(name, _)| name != "squire")
+            .collect(),
+    )
+}
+
+/// The one discovery pass both public shapes project from: `(name, source label, raw entry)`,
+/// first-wins and name-sorted. See [`discover_servers`] for the precedence rules.
+fn discover_entries(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> Result<Vec<(String, &'static str, Value)>, ExitCode> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
     } else {
@@ -232,7 +296,7 @@ pub(crate) fn discover_servers(
         ]
     };
 
-    let mut found: Vec<DiscoveredServer> = Vec::new();
+    let mut found: Vec<(String, &'static str, Value)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
     // `--mcp-config` first (highest precedence): a JSON string or a file with an `mcpServers` map.
@@ -246,7 +310,7 @@ pub(crate) fn discover_servers(
                 return Err(ExitCode::from(2));
             }
         };
-        append_servers(&mut found, &mut seen, "cli", servers_map(&root));
+        append_server_configs(&mut found, &mut seen, "cli", servers_map(&root));
     }
 
     for (source, path) in sources {
@@ -260,7 +324,7 @@ pub(crate) fn discover_servers(
                 return Err(ExitCode::from(2));
             }
         };
-        append_servers(&mut found, &mut seen, source, map);
+        append_server_configs(&mut found, &mut seen, source, map);
     }
 
     // #572: plugin roots LAST — lowest precedence, and dropped by `--strict-mcp-config` with the
@@ -274,11 +338,11 @@ pub(crate) fn discover_servers(
                 .into_iter()
                 .map(|(server, entry)| (format!("plugin_{plugin}_{server}"), entry))
                 .collect();
-            append_servers(&mut found, &mut seen, "plugin-mcp-file", Some(qualified));
+            append_server_configs(&mut found, &mut seen, "plugin-mcp-file", Some(qualified));
         }
     }
 
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
 
@@ -334,8 +398,12 @@ pub fn dump_mcp(
 }
 
 /// Append servers from a raw `mcpServers` map, skipping names already seen (first source wins).
-fn append_servers(
-    found: &mut Vec<DiscoveredServer>,
+///
+/// The raw entry is kept whole — the flattened [`DiscoveredServer`] is a projection of exactly this
+/// shape ([`project_server`]), never a separate parse, so a field one of them can see is a field
+/// both can.
+fn append_server_configs(
+    found: &mut Vec<(String, &'static str, Value)>,
     seen: &mut Vec<String>,
     source: &'static str,
     map: Option<std::collections::BTreeMap<String, Value>>,
@@ -348,27 +416,33 @@ fn append_servers(
             continue;
         }
         seen.push(name.clone());
-        let command = config
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let args = config
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        found.push(DiscoveredServer {
-            name,
-            source,
-            command,
-            args,
-        });
+        found.push((name, source, config));
+    }
+}
+
+/// Flatten one raw entry to the dump shape. The only consumer of the entry fields, so a field the
+/// dump must not show simply stays dropped here.
+fn project_server(name: String, source: &'static str, config: &Value) -> DiscoveredServer {
+    let command = config
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let args = config
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    DiscoveredServer {
+        name,
+        source,
+        command,
+        args,
     }
 }
 
@@ -846,7 +920,21 @@ pub fn dump_max_turns(max_turns: Option<u32>, json_out: bool) -> ExitCode {
 /// The `--disallowed-tools` removal (#164) is applied here too, so the flag's effect on the
 /// advertised set is observable without a live model. `--allowed-tools` is a pre-approval list
 /// and does not change the set (that is the whole point of it — see `crate::toolsel`).
-pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
+///
+/// #917: MCP is part of the surface a model is handed, and this report omitted it entirely — so a
+/// server configured in a settings layer could be reported Connected by `jack mcp list` and be
+/// advertised by a session, yet be absent here. It now runs the SAME discovery → connect → bridge
+/// path `prepare` runs, over the same `--mcp-config` / `--strict-mcp-config` / plugin roots, and
+/// appends what that yields. Connecting is acceptable: nothing is spawned when no server is
+/// configured, and this dump exists to describe a session, so it pays what a session pays.
+/// Resource tools and the removal filter behave exactly as in a turn.
+pub async fn dump_tools(
+    json_out: bool,
+    disallowed: &[String],
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
@@ -875,10 +963,55 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // `--disallowed-tools find_tools` is silently undone by the loader's own registration
     // (#348).
     set.disallow(&removed);
+    // #917: the MCP half, discovered exactly as a session's `prepare` discovers it — a discovery
+    // error returns the code its own diagnostic already printed, and a connect failure is only a
+    // warning, both mirroring `prepare`. The definitions are collected and appended to the
+    // advertised list below rather than registered into `set`: this report dispatches nothing, so
+    // a definition vector is all it needs (the live turn registers them to make calls reachable).
+    let mut mcp_defs: Vec<jack_provider::ToolDefinition> = Vec::new();
+    // The transport is what connects, so a build without it reports the surface it already had.
+    #[cfg(feature = "live-transport")]
+    if let Some(ctx) = context() {
+        match discover_server_configs(&ctx, mcp_config, strict, plugin_dirs) {
+            Ok(servers) => {
+                if !servers.is_empty() {
+                    let map: serde_json::Map<String, Value> = servers.into_iter().collect();
+                    let cfg = json!({ "mcpServers": map }).to_string();
+                    match crate::turn::connect_mcp_servers(&cfg).await {
+                        Ok(connected) => {
+                            // #431: the MCP bridge has no `-p`/interactive dispatch here, but an
+                            // entry the bridge would not reach is still not a tool the model is
+                            // handed, and `list_resources`/`read_resource` exist precisely once a
+                            // server HAS connected. Registering them keeps the report honest for
+                            // exactly the reason `prepare` does, and no call is made from here.
+                            mcp_defs = connected.defs;
+                            // #348: a removed tool is neither advertised nor pooled here either.
+                            crate::surface::without_removed(&mut mcp_defs, &removed);
+                            crate::turn::register_resource_tools(
+                                &mut set,
+                                &mut mcp_defs,
+                                connected.sessions,
+                                &removed,
+                            );
+                        }
+                        Err(msg) => eprintln!("warning: MCP servers unavailable: {msg}"),
+                    }
+                }
+            }
+            Err(code) => return code,
+        }
+    }
+    #[cfg(not(feature = "live-transport"))]
+    {
+        let _ = (mcp_config, strict, plugin_dirs, &mut mcp_defs);
+    }
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
     // and `Agent` (#181) launchers, which live outside `jack_tools` and were silently omitted here.
-    let advertised = crate::surface::advertised_tool_definitions(&set, &removed);
+    let mut advertised = crate::surface::advertised_tool_definitions(&set, &removed);
+    // #431: the re-advertise already emitted every tool registered in the set — the resource tools
+    // among them — so the MCP vector is appended without re-adding a name the list carries.
+    crate::surface::extend_absent(&mut advertised, mcp_defs);
     // #341: bound the eager/loaded split by the catalogue this report just built, so a build
     // without `Grep` never claims it preloaded.
     crate::deferred::sync_catalogue(&selector, &advertised);
