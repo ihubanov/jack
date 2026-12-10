@@ -326,7 +326,6 @@ pub(crate) async fn mcp_reconnect(
         transport: jack_mcp::TransportConfig::Stdio {
             command,
             args: server.args.clone(),
-            env: Default::default(),
         },
     };
     // `spawn_and_connect` lives in the `tui`-gated turn module; the menu is only ever built there.

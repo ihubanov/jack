@@ -1308,82 +1308,6 @@ fn process_matches(pid: u64, starttime: Option<u64>) -> bool {
     }
 }
 
-/// The `comm` field (2) of `/proc/<pid>/stat` — the process's own short name, the string `top` and
-/// `ps` show.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn proc_comm(pid: u64) -> Option<String> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Between the FIRST `(` and the LAST `)`: the field is parenthesised precisely because it may
-    // itself hold spaces and parentheses.
-    let inner = raw.split_once('(')?.1.rsplit_once(')')?.0;
-    Some(inner.to_string())
-}
-
-/// BSD `ps` is the only comm source off procfs; anything else has no portable equivalent.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn proc_comm(pid: u64) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-o", "comm=", "-p"])
-        .arg(pid.to_string())
-        .output()
-        .ok()?;
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // `ps -o comm=` prints the full path on some hosts; the basename is what `/proc` would give.
-    Some(name.rsplit('/').next().unwrap_or(&name).to_string())
-}
-
-/// Is `pid` still the **exact process a record names** — same start time *and* same command name?
-///
-/// [`process_matches`] alone falls back to plain liveness when the record carries no `starttime`,
-/// which is true of every sentinel written before #218 and of any host where the start time could
-/// not be read. Liveness alone cannot tell the recorded node from an unrelated process that
-/// inherited its pid, and every signalling path would then signal a stranger. Adding the RECORDED
-/// name closes that hole without depending on `getppid()`: the name travels in the record, so it
-/// says what THIS node was, not who happens to be the parent right now — which in CI is the test
-/// harness (#920).
-///
-/// A record carrying no name (written by an older Jack) keeps the old behaviour.
-fn recorded_process_matches(pid: u64, starttime: Option<u64>, comm: Option<&str>) -> bool {
-    if !process_matches(pid, starttime) {
-        return false;
-    }
-    match comm {
-        Some(recorded) => proc_comm(pid).is_some_and(|c| c == recorded),
-        None => true,
-    }
-}
-
-/// The process-group id of `pid` (`pgrp`, field 5 of `/proc/<pid>/stat`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn proc_pgid(pid: u64) -> Option<u64> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the LAST `)`: token 0 = state (field 3), so field 5 is token index 2.
-    raw.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(2)?
-        .parse()
-        .ok()
-}
-
-/// Does `pid` lead its OWN process group?
-///
-/// `kill(-pid)` addresses the group whose **id** is `pid`. That is the node's own group only when
-/// the node leads it; otherwise it is some other group — under `systemd-run --scope` the scope the
-/// node joined, and for a plain child the spawner's own group, which in CI is the test harness's.
-/// Signalling it there reaches processes this code did not start, which is how a group signal lands
-/// on the harness (#920).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn leads_its_group(pid: u64) -> bool {
-    proc_pgid(pid) == Some(pid)
-}
-
-/// Off procfs there is no portable `pgrp` read, so callers keep the group form there.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn leads_its_group(_pid: u64) -> bool {
-    true
-}
-
 /// THIS process as a JSON attacher entry (`pid` + `starttime`), for the sentinel's `attachers`.
 fn self_attacher() -> serde_json::Value {
     let pid = u64::from(std::process::id());
@@ -3202,39 +3126,6 @@ pub(crate) fn status_report() -> Option<NodeStatus> {
     let home = sage_home()?;
     let sentinel = read_sentinel_json(&home);
     Some(node_status(sentinel.as_ref(), attached_existing()))
-}
-
-/// Record THIS process as an attacher of Jack's **already-running** node (#920).
-///
-/// [`ensure`] is the only other claim site, and it is not on every attach path: a session that
-/// inherits `JACK_SAGE_URL` (which Jack exports for its children) takes `SageSurface::from_env`'s
-/// explicit-URL branch and joins the node without `ensure` ever running, and a session that
-/// re-attaches through the #733 backoff (`try_reattach`) needs its claim back after the node it was
-/// attached to died. Unclaimed, those sessions used the node invisibly, so the spawner's own exit
-/// found an empty `attachers` list, took itself for the LAST attacher and stopped the node under
-/// every one of them (#920 — the fleet's recall fell to `keyword_only` while ten sessions were
-/// live).
-///
-/// Best-effort by design: a claim that cannot be recorded leaves the node running for the #903
-/// watchdog to reap, which is the pre-#920 behaviour and never a reason to fail the attach itself.
-pub(crate) fn claim_attached() {
-    // Same rule as [`ensure`]: the crate's own unit tests must not spawn a node.
-    if cfg!(test) {
-        return;
-    }
-    let Some(home) = sage_home() else {
-        return;
-    };
-    if std::fs::create_dir_all(&home).is_err() {
-        return;
-    }
-    let lock = home.join("start.lock");
-    let Ok(_held) = acquire_lock(&lock) else {
-        return; // the node is still theirs; the watchdog covers an unrecorded claim
-    };
-    if register_attacher(&home).is_ok() {
-        ATTACHED.store(true, Ordering::SeqCst);
-    }
 }
 
 /// Ensure Jack's SAGE node is up and return its base URL.
@@ -5260,13 +5151,9 @@ fn restart_adopted_ollama(addr: &str, pid: u64, starttime: u64) -> Result<(), St
 /// falling back to the pid; Windows has no adopted-engine path to reach here.
 #[cfg(unix)]
 fn terminate_managed(pid: u64) {
-    // The group form addresses the group whose ID is `pid` — which is this engine's group only
-    // when the engine leads it. Sending it to a pid that does NOT lead its group reaches whatever
-    // group happens to own that id (the scope, or the spawner's own group and, in CI, the test
-    // harness). Signal the group only when it is genuinely the child's.
-    if pid <= i32::MAX as u64 && leads_its_group(pid) {
-        // SAFETY: a negative pid names the process group; failure (already gone) is ignored, and
-        // the pid itself is signalled below.
+    if pid <= i32::MAX as u64 {
+        // SAFETY: a negative pid names the process group SAGE created; failure (already gone) is
+        // ignored, and the pid itself is signalled below.
         let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
     }
     terminate_gracefully(pid);
@@ -5280,8 +5167,7 @@ fn terminate_managed(pid: u64) {
 /// Stop the managed engine without asking. Unix signals its process group, then the pid.
 #[cfg(unix)]
 fn kill_managed(pid: u64) {
-    // Same guard as [`terminate_managed`]: the group is the engine's only when it leads it.
-    if pid <= i32::MAX as u64 && leads_its_group(pid) {
+    if pid <= i32::MAX as u64 {
         // SAFETY: a negative pid names the process group; failure is ignored and the pid itself is
         // signalled below.
         let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
@@ -7783,8 +7669,7 @@ pub(crate) fn stop() -> Result<String, String> {
     // allowed to SIGTERM a stranger. `process_matches` is false for a dead pid and for a recycled
     // one (mismatched start time), so both collapse to the same safe "stale" outcome.
     let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
-    let comm = v.get("comm").and_then(serde_json::Value::as_str);
-    if !recorded_process_matches(pid, starttime, comm) {
+    if !process_matches(pid, starttime) {
         let _ = std::fs::remove_file(sentinel(&home));
         return Ok(format!(
             "removed a stale Jack SAGE node sentinel (pid {pid} was already gone)"
@@ -7997,19 +7882,12 @@ fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u6
     let from_sentinel = read_sentinel_json(home).and_then(|v| {
         let pid = v.get("pid").and_then(serde_json::Value::as_u64)?;
         let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
-        let comm = v
-            .get("comm")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        Some((pid, starttime, comm))
+        Some((pid, starttime))
     });
-    // The spawn-time fallback carries no name: the caller only had the pid and its start time.
-    let Some((pid, starttime, comm)) =
-        from_sentinel.or_else(|| fallback.map(|(p, st)| (p, st, None)))
-    else {
+    let Some((pid, starttime)) = from_sentinel.or(fallback) else {
         return;
     };
-    if !recorded_process_matches(pid, starttime, comm.as_deref()) {
+    if !process_matches(pid, starttime) {
         return;
     }
     // SAFETY: `kill` on a pid just matched by identity; a pid that died in between only gives ESRCH.
@@ -9296,7 +9174,6 @@ fn spawn_and_wait(
     let pid = node_pid.map_or_else(|| u64::from(child.id()), u64::from);
     let mut record = serde_json::json!({
         "pid": pid,
-        "comm": proc_comm(pid),
         "starttime": proc_starttime(pid),
         "addr": rest,
         "ports": { "rest": ports.rest, "tls": ports.tls,

@@ -1277,8 +1277,6 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
 pub async fn run_interactive(
     model: Option<&str>,
     mcp_config: Option<&str>,
-    // #917: `--strict-mcp-config`, carried to the shared discovery exactly as `prepare` carries it.
-    strict_mcp_config: bool,
     permission_mode: Option<&str>,
     plan: &SessionPlan,
     name: Option<&str>,
@@ -2751,49 +2749,24 @@ pub async fn run_interactive(
     if let Some(line) = jack_config::no_local_build_notice() {
         jack_provider::debug::log(&line);
     }
-    // The discovered servers, connected once for the session — ONE builder with `-p` and `jack mcp
-    // list` (#917). Before this the interactive path connected `--mcp-config` only, so every
-    // settings-layer and plugin-root `.mcp.json` server was silently absent from a TUI session
-    // while `-p` in the same folder reached it.
+    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     // #431: `mcp_sessions` is what the MCP resource tools read through; it lives for the session.
     let mut mcp_sessions: Vec<Arc<jack_mcp::ServerSession>> = Vec::new();
     // #694: the servers this session's config declared eager (see `turn::config_eager_specs`).
     let mut config_eager: Vec<String> = Vec::new();
-    // `context_for`, not `context`: this session already holds both, and re-reading the process env
-    // would let it discover from a different layer set than the one it was launched with.
-    let mcp_ctx = crate::dump::context_for(&config_home, &cwd).expect("cwd and config home known");
-    let discovered_servers = match crate::dump::discover_session_servers(
-        &mcp_ctx,
-        mcp_config,
-        strict_mcp_config,
-        plugin_dirs,
-    ) {
-        Ok(servers) => servers,
-        Err(code) => return code,
-    };
-    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = if discovered_servers.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        // One string, connected once: the bridge keys servers off this map, so per-server
-        // `env`/`type`/`url` survive (the flattened listing shape drops them).
-        let cfg = serde_json::json!({
-            "mcpServers": discovered_servers
-                .into_iter()
-                .collect::<serde_json::Map<String, serde_json::Value>>(),
-        })
-        .to_string();
-        // #694: read the eager declarations off the string about to be connected.
-        config_eager.extend(crate::turn::config_eager_specs(&cfg));
-        match crate::turn::connect_mcp_servers(&cfg).await {
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
+        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
             Ok(connected) => {
+                config_eager.extend(crate::turn::config_eager_specs(cfg));
                 mcp_sessions.extend(connected.sessions);
                 (connected.tools, connected.defs, connected.instructions)
             }
             Err(msg) => {
-                eprintln!("error: discovered MCP servers: {msg}");
+                eprintln!("error: --mcp-config: {msg}");
                 return ExitCode::from(1);
             }
-        }
+        },
     };
     // #315: the built-in roster, resolved from the settings layers read above (local → project →
     // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
@@ -2832,7 +2805,7 @@ pub async fn run_interactive(
     // #431: the MCP resource tools, present only when a server actually connected. Registered into
     // the set (so dispatch reaches them through the runtime) and pushed to `mcp_defs` BEFORE the
     // catalogue is extended, so they join the deferred pool with the bridged tools as one list.
-    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, denied.removed());
+    crate::turn::register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
     tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
@@ -5774,6 +5747,31 @@ pub async fn run_interactive(
                             detail,
                         })
                         .await;
+                        // #913: a turn that ends with background work still running says so, and
+                        // says HOW to reach it. Without it the reply simply stops while a shell
+                        // grinds on behind an idle-looking bar, and the operator has no thread to
+                        // pull — the "hard to find" complaint itself. Drawn only when there IS such
+                        // work (the dead-key class #145/T-50), and with the live binding, so a
+                        // rebind renames it and an unbound action says so instead of naming a dead
+                        // chord.
+                        let running = ui.background_task_count();
+                        if running > 0 {
+                            let key = keymap
+                                .composer_binding(ComposerKey::ToggleBackgroundTasks)
+                                .map(|k| k.label());
+                            let tail = match key {
+                                Some(key) => format!("{key} to see it"),
+                                None => "no key bound to the list".to_string(),
+                            };
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: format!(
+                                    "{running} background {} still running \u{b7} {tail}",
+                                    if running == 1 { "task" } else { "tasks" }
+                                ),
+                            })
+                            .await;
+                        }
                         // #851: a fired LOOP holds an overlap mark for exactly this window — from
                         // the fire until the turn it caused ends. Without this clear the mark could
                         // only ever lift by staleness, so a healthy loop would stall a full

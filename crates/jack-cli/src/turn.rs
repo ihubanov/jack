@@ -45,10 +45,6 @@ pub struct Launch<'a> {
     pub model: Option<&'a str>,
     /// `--mcp-config`.
     pub mcp_config: Option<&'a str>,
-    /// `--strict-mcp-config` (#917): discover servers from `--mcp-config` ALONE, ignoring the
-    /// settings layers, the project `.mcp.json` and plugin roots. Handed to the one discovery call
-    /// so a strict launch and `--dump-mcp --strict-mcp-config` agree.
-    pub strict_mcp_config: bool,
     /// `--messaging-socket-path` (#168): the held session's peer inbox socket path, when given.
     /// `None` uses Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`. Only the held session binds an
     /// inbox; a plain `-p` turn ignores this. The path is taken as given (never validated).
@@ -915,7 +911,6 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let Launch {
         model,
         mcp_config,
-        strict_mcp_config,
         system,
         system_append,
         plan,
@@ -944,7 +939,6 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let mut prep = match prepare(
         model,
         mcp_config,
-        strict_mcp_config,
         plan,
         permission_mode,
         skip_permissions,
@@ -1977,7 +1971,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let Launch {
         model,
         mcp_config,
-        strict_mcp_config,
         messaging_socket_path,
         system,
         system_append,
@@ -2020,7 +2013,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let mut prep = match prepare(
         model,
         mcp_config,
-        strict_mcp_config,
         plan,
         permission_mode,
         skip_permissions,
@@ -2944,7 +2936,6 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     if already {
         return;
     }
-    reclaim_dead_leases(path);
     // A journal that cannot be read is not a failure of the resume: the transcript is still the
     // record of what happened, and refusing the run over a hand-edited graph would make the
     // recovery path less available than the thing it recovers. An unreadable graph therefore
@@ -2967,52 +2958,6 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
     });
-}
-
-/// Reclaim leases whose holder process is gone, before a resumed session is handed the list (#120).
-///
-/// The pool sweeps too, but only when it starts — and the note is rendered strictly earlier, so
-/// without this the first thing a resumed model reads is "~" against work whose process was killed
-/// an instant ago. Worse, the row is also still CAS-refused for the rest of a 90 s lease, so the
-/// resume both reports a dead subtask as live and cannot restart it.
-///
-/// The claimed state is rewritten in the **journal**, not just the lease directory: a swept row's
-/// subtask goes back to `Open`, exactly as the pool's own sweep records it. Best-effort by design —
-/// a resume must not fail because the claims dir is unwritable, and every doubt leaves the old
-/// state in place rather than inventing an `open` for a row somebody may still hold.
-fn reclaim_dead_leases(graph_path: &Path) {
-    let claims = jack_graph::claims::Claims::new(graph_path.with_extension("claims"));
-    let journal = jack_graph::Journal::new(graph_path);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    // The sweep drops the claim files of dead holders. Ignore its returned list: the derivation
-    // below is a superset, and it must also catch the row that has NO claim file at all.
-    let _ = claims.sweep(now_ms);
-    let Ok(graph) = journal.replay() else {
-        return;
-    };
-    for node in graph.nodes() {
-        if node.kind != jack_graph::NodeKind::Subtask
-            || graph.state(&node.id) != Some(jack_graph::NodeState::Running)
-        {
-            continue;
-        }
-        // A `running` row with a live lease is genuinely in flight — leave it alone. Anything else
-        // (a dead holder's file the sweep just removed, or no file at all) is stale: the state was
-        // written by a process that is gone, so it is `Open` again and may be resumed.
-        match claims.holder(&node.id) {
-            Ok(Some(_)) => {}
-            _ => {
-                let _ = journal.append(&jack_graph::GraphEvent::State {
-                    id: node.id.clone(),
-                    state: jack_graph::NodeState::Open,
-                    ts: now_ms,
-                });
-            }
-        }
-    }
 }
 
 /// #611 Stage 2: seed the session's root `goal` node from its task prompt.
@@ -3481,10 +3426,6 @@ struct Prepared {
 async fn prepare(
     model: Option<&str>,
     mcp_config: Option<&str>,
-    // #917: `--strict-mcp-config` — drop every FILE-configured server (the settings layers and the
-    // project/plugin `.mcp.json` files) and keep only what `--mcp-config` names. Discovery owns the
-    // rule; this just carries the flag to it.
-    strict_mcp_config: bool,
     plan: &SessionPlan,
     permission_mode: Option<&str>,
     skip_permissions: bool,
@@ -3863,47 +3804,25 @@ async fn prepare(
     let mut tools: Vec<ToolDefinition> =
         crate::surface::advertised_tool_definitions(&set, denied.removed());
 
-    // #917: the discovered servers — the SAME set `jack mcp list` and `--dump-mcp` report, from
-    // the same function (#55's `--mcp-config`, the settings layers, the project `.mcp.json` and
-    // plugin roots, first-wins). Before this, a session connected only `--mcp-config`, the squire
-    // override and plugin roots, so a server `mcp list` showed as Connected was silently never
-    // connected by a launch.
-    //
-    // `squire` is filtered out here: the built-in roster below owns that name (#315), and
-    // `disabledMcpServers` must be able to silence it. Connecting a discovered one too would double
-    // it under an override and resurrect it when disabled.
+    // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let mut mcp_sessions: Vec<Arc<ServerSession>> = Vec::new();
-    // #694: the servers this run declared eager. Read off the SAME assembled string that is
+    // #694: the servers this run declared eager. Collected from each config string as it is
     // connected, so the spec names the server exactly as its wire prefix will (`plugin_…` servers
     // are keyed already-qualified in the map, which is what the bridge uses too).
     let mut config_eager: Vec<String> = Vec::new();
-    let mut mcp_tools: McpTools = Vec::new();
-    let mut mcp_defs: Vec<ToolDefinition> = Vec::new();
-    let mut mcp_instructions: Vec<jack_core::prompt::McpInstructions> = Vec::new();
-    // #917: `context_for`, not `context` — this session already resolved its cwd and config home
-    // above, and re-reading the process env would let it discover from a different layer set than
-    // the one it was launched with.
-    let ctx = crate::dump::context_for(&config_home, &cwd).expect("cwd and config home are known");
-    let discovered_servers =
-        crate::dump::discover_session_servers(&ctx, mcp_config, strict_mcp_config, plugin_dirs)?;
-    if !discovered_servers.is_empty() {
-        // One config string, connected once: the bridge keys servers off this map, so per-server
-        // `env`/`type`/`url` survive (they are exactly what `discover_servers`' flat shape drops).
-        let discovered_cfg = serde_json::json!({
-            "mcpServers": discovered_servers.into_iter().collect::<serde_json::Map<String, Value>>(),
-        })
-        .to_string();
-        // #694: read the eager declarations off the string that is about to be connected.
-        config_eager.extend(config_eager_specs(&discovered_cfg));
-        let connected = connect_mcp_servers(&discovered_cfg).await.map_err(|msg| {
-            eprintln!("error: discovered MCP servers: {msg}");
-            ExitCode::from(1)
-        })?;
-        mcp_tools.extend(connected.tools);
-        mcp_defs.extend(connected.defs);
-        mcp_instructions.extend(connected.instructions);
-        mcp_sessions.extend(connected.sessions);
-    }
+    let (mut mcp_tools, mut mcp_defs, mut mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
+        Some(cfg) => {
+            let connected = connect_mcp_servers(cfg).await.map_err(|msg| {
+                eprintln!("error: --mcp-config: {msg}");
+                ExitCode::from(1)
+            })?;
+            config_eager.extend(config_eager_specs(cfg));
+            // #431: marked mutable here so the built-in round below can append to it too.
+            mcp_sessions.extend(connected.sessions);
+            (connected.tools, connected.defs, connected.instructions)
+        }
+    };
     // #315: the built-in roster. `Default` offers its descriptors and starts nothing; a
     // user-configured `mcpServers.squire` replaces the launch and connects eagerly like any other
     // configured server; `disabledMcpServers` silences it entirely.
@@ -3934,20 +3853,50 @@ async fn prepare(
             builtin_mcp = Some(lazy);
         }
     }
-    // #159/#160 (spec §4.4): plugin `mcp.json` servers are part of the discovered set above, bridged
-    // under the plugin-QUALIFIED name `plugin_<plugin>_<server>`, which the tool bridge renders as
-    // `mcp__plugin_<plugin>_<server>__<tool>`. That is not cosmetic: the plugin's own agents declare
-    // tools in exactly that spelling, so Jack's unqualified `mcp__<server>__<tool>` would advertise
-    // a name nothing in the plugin's `tools:` lists resolves to (§4.4). Discovery keeps them LAST
-    // and first-wins, and a declaration that will not parse is warned about there, not fatal.
+    // #159/#160 (spec §4.4): the MCP servers a plugin ROOT declares in its own `.mcp.json`.
     //
+    // Bridged under the plugin-QUALIFIED server name `plugin_<plugin>_<server>`, which the tool
+    // bridge renders as `mcp__plugin_<plugin>_<server>__<tool>`. That is not cosmetic: the plugin's
+    // own agents declare tools in exactly that spelling, so Jack's unqualified
+    // `mcp__<server>__<tool>` would advertise a name that nothing in the plugin's `tools:` lists
+    // resolves to (§4.4).
+    //
+    // A plugin with no `.mcp.json` contributes nothing (most carry none), and one that fails to
+    // connect is warned about and skipped like any other server, so a broken plugin never takes
+    // the session down with it.
+    let mut plugin_servers = serde_json::Map::new();
+    for root in plugin_dirs {
+        let Some(plugin) = crate::plugin_cmd::plugin_name(root) else {
+            continue;
+        };
+        match crate::plugin_interop::read_mcp_config(root) {
+            Ok(servers) => {
+                for (server, entry) in servers {
+                    plugin_servers.insert(format!("plugin_{plugin}_{server}"), entry);
+                }
+            }
+            Err(err) => eprintln!("warning: plugin `{plugin}` MCP declaration: {err}"),
+        }
+    }
+    if !plugin_servers.is_empty() {
+        let cfg = serde_json::json!({ "mcpServers": plugin_servers }).to_string();
+        match connect_mcp_servers(&cfg).await {
+            Ok(connected) => {
+                mcp_tools.extend(connected.tools);
+                mcp_defs.extend(connected.defs);
+                mcp_instructions.extend(connected.instructions);
+                mcp_sessions.extend(connected.sessions);
+            }
+            Err(msg) => eprintln!("warning: plugin MCP servers unavailable: {msg}"),
+        }
+    }
     // #348: a removed tool must be neither advertised nor POOLED — the deferred pool is built
     // from this list, so an unfiltered pool would let `find_tools` re-register exactly what the
     // launch removed.
     crate::surface::without_removed(&mut mcp_defs, denied.removed());
     crate::surface::without_removed(&mut builtin_defs, denied.removed());
     // #431: the MCP resource tools, when a server connected (see `register_resource_tools`).
-    register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, denied.removed());
+    register_resource_tools(&mut set, &mut mcp_defs, mcp_sessions, &denied);
     tools.extend(builtin_defs.iter().cloned());
     tools.extend(mcp_defs.iter().cloned());
     // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
@@ -6290,7 +6239,7 @@ pub(crate) fn register_resource_tools(
     set: &mut jack_tools::ToolSet,
     defs: &mut Vec<ToolDefinition>,
     sessions: Vec<Arc<jack_mcp::ServerSession>>,
-    removed: &std::collections::BTreeSet<String>,
+    denied: &crate::toolsel::DeniedTools,
 ) {
     if sessions.is_empty() {
         return;
@@ -6307,7 +6256,7 @@ pub(crate) fn register_resource_tools(
             set.register(tool);
         }
     }
-    crate::surface::without_removed(defs, removed);
+    crate::surface::without_removed(defs, denied.removed());
 }
 
 /// The eager declarations in an `mcpServers` config (#694).
@@ -6374,9 +6323,8 @@ fn load_mcp_servers(cfg: &str) -> Result<Vec<McpServerConfig>, String> {
 /// its health — so it is `pub(crate)` rather than private to the turn loop.
 pub(crate) async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, McpError> {
     match &server.transport {
-        TransportConfig::Stdio { command, args, env } => {
-            let transport: Arc<dyn McpTransport> =
-                Arc::new(StdioTransport::spawn_with_env(command, args, env)?);
+        TransportConfig::Stdio { command, args } => {
+            let transport: Arc<dyn McpTransport> = Arc::new(StdioTransport::spawn(command, args)?);
             connect(server.name.clone(), transport).await
         }
         _ => Err(McpError::Unavailable(

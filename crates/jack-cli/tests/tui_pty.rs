@@ -15266,8 +15266,13 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
             .filter(|c| !c.is_whitespace())
             .collect()
     };
+    // The PANEL's marker, not `backgroundtasks`: the status row already says `N background
+    // task(s)`, whose squashed form contains that substring once the count reaches two (the
+    // registry can hold the agent AND its shell), so the plain needle is true before `ctrl+b` is
+    // even processed and this assertion measures nothing. `to close` is painted by the panel
+    // alone — the same marker the sibling gate uses for the same reason.
     assert!(
-        !squashed_grid(&sess).contains("backgroundtasks"),
+        !squashed_grid(&sess).contains("toclose"),
         "the background list drew itself without `ctrl+b` (#295 gap 2b):\n{}",
         sess.grid_text()
     );
@@ -15280,7 +15285,7 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        squashed.contains("backgroundtasks")
+        squashed.contains("toclose")
     });
     assert!(
         opened,
@@ -22358,110 +22363,4 @@ fn keep_scratch_900() -> bool {
             )
         })
         .unwrap_or(false)
-}
-
-/// Build a `--plugin-dir` root that DECLARES an MCP server of its own (#917): a manifest naming the
-/// plugin, beside a `.mcp.json` pointing a stdio server at `python3 <stub>`.
-fn plugin_root_with_mcp_server(
-    tag: &str,
-    plugin: &str,
-    server: &str,
-    stub: &str,
-) -> std::path::PathBuf {
-    let root = short_root().join(format!("jack-917-plugin-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let manifest = root.join(".claude-plugin");
-    std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
-    std::fs::write(
-        manifest.join("plugin.json"),
-        format!("{{\"name\":\"{plugin}\",\"version\":\"0.0.1\"}}"),
-    )
-    .expect("plugin.json");
-    std::fs::write(
-        root.join(".mcp.json"),
-        format!(
-            "{{\"mcpServers\":{{\"{server}\":{{\"command\":\"python3\",\"args\":[\"{stub}\"]}}}}}}"
-        ),
-    )
-    .expect(".mcp.json");
-    root
-}
-
-/// The MCP stdio probe stub shipped for exactly this kind of observation.
-///
-/// #897: `None` when the stub is absent (a publish-export tree prunes `conformance/`), so the
-/// caller reports it and skips rather than failing on a file the export withholds.
-fn probe_stub() -> Option<String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../conformance/tools/mcp_probe_server.py");
-    let Ok(found) = path.canonicalize() else {
-        eprintln!(
-            "SKIP (#897): {} is absent (a publish-export tree prunes conformance/), so gate917a \
-             cannot run; it did NOT pass vacuously",
-            path.display()
-        );
-        return None;
-    };
-    Some(found.to_string_lossy().into_owned())
-}
-
-/// Everything the mock gateway captured, as text.
-fn captured_text(captured: &BodyLog) -> String {
-    String::from_utf8_lossy(&captured.lock().unwrap().clone()).into_owned()
-}
-
-/// GATE 917-A — an INTERACTIVE session reaches a `--plugin-dir` plugin's `.mcp.json` server.
-///
-/// The reported defect: the `-p` path connected plugin servers (the block at `turn.rs`), the TUI
-/// path did not, so the same folder behaved differently depending on how it was entered — a
-/// plugin's declared server was silently absent from every interactive session. The two paths now
-/// share ONE builder, and this gate is what makes that checkable: a plugin root is handed to a real
-/// pty session, one prompt is submitted to a mock gateway, and the request that reaches the model
-/// must offer the plugin-qualified tool.
-///
-/// Shown failing first: before the shared builder the interactive path connected `--mcp-config`
-/// only, so neither the tool nor the server's instructions appeared in the request and the wait
-/// times out.
-///
-/// The tool travels in `<available-deferred-tools>` (a one-line stub — MCP tools are deferred by
-/// §7 and that listing IS the advertisement), and the server's `instructions` travel verbatim: two
-/// independent strings only a CONNECTED server can contribute, so a green cannot mean "the string
-/// is in a file".
-#[test]
-fn gate917a_interactive_session_reaches_a_plugin_declared_mcp_server() {
-    let _serial = pty_lock();
-    let home = private_home("gate917a");
-    let Some(stub) = probe_stub() else { return };
-    let root = plugin_root_with_mcp_server("a", "demo", "probe", &stub);
-    let root_arg = root.to_string_lossy().into_owned();
-    let (base, captured) = serve_capturing("ACK917A");
-
-    let sess = boot_accept(&base, &home, &[], &["--plugin-dir", root_arg.as_str()]);
-    submit(&sess, "GO_917A");
-    await_or_block!(
-        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
-        "no provider request was captured after submit:\n{}",
-        sess.grid_text()
-    );
-    let req = captured_text(&captured);
-
-    // The plugin-qualified name, not a bare `mcp__probe__…`: the qualification is how the plugin's
-    // own agent definitions address it (§4.4), so an unqualified green would not be the property.
-    let wire = "mcp__plugin_demo_probe__probe_echo";
-    assert!(
-        req.contains(wire),
-        "#917: the interactive request does not offer the plugin's MCP tool {wire} \
-         (an interactive session connects no plugin-declared server). request = {:?}",
-        req.chars().rev().take(3000).collect::<String>()
-    );
-    assert!(
-        req.contains("Use probe_echo to echo text back verbatim."),
-        "#917: the plugin server connected but its `instructions` never reached the model; \
-         request = {:?}",
-        req.chars().rev().take(3000).collect::<String>()
-    );
-    sess.quit();
-    let _ = sess.wait_exit_code(20);
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&root);
 }

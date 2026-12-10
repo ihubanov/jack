@@ -153,17 +153,18 @@ pub trait BackgroundShells: Send + Sync {
     /// The directory this session's job output files belong in (created by the caller).
     fn output_dir(&self) -> PathBuf;
 
-    /// Whether the job is still running, or `None` when this seam cannot say (#869).
-    ///
-    /// A watcher tailing a job's log has no child of its own to wait on, so without this it cannot
-    /// tell a quiet job from a dead one and sits out the whole stall window after the producer has
-    /// already exited. `None` keeps a seam that does not track jobs honest rather than guessing.
-    fn is_running(&self, _job_id: &str) -> Option<bool> {
-        None
-    }
-
     /// A job has started: record it so the session shows it as running.
     fn started(&self, job: &ShellJob);
+
+    /// A job wrote more output (#913): its log grew, so the child is alive and the stall clock
+    /// restarts.
+    ///
+    /// Without this the registry only ever stamped a shell's `last_activity_at` at `register`, and
+    /// a shell's output goes straight to its capture file — it makes no model call and no tool
+    /// call, so nothing else could stamp it. At the 300 s default a watcher printing a heartbeat
+    /// every 90 s therefore went to `stalled` with a fresh line in its log. A default no-op keeps
+    /// a seam that does not track the clock compiling.
+    fn progressed(&self, _id: &str) {}
 
     /// A job has reached a terminal state: deposit its report and close its record.
     fn finished(&self, completion: ShellCompletion);

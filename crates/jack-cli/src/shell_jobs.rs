@@ -61,14 +61,6 @@ impl BackgroundShells for ShellJobs {
         self.dir.clone()
     }
 
-    fn is_running(&self, job_id: &str) -> Option<bool> {
-        self.tasks
-            .snapshot()
-            .iter()
-            .find(|entry| entry.id == job_id)
-            .map(|entry| entry.status.is_live())
-    }
-
     fn started(&self, job: &ShellJob) {
         // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
         // in the registry's side tables so `TaskEntry` stays plain data.
@@ -99,6 +91,14 @@ impl BackgroundShells for ShellJobs {
             input_tokens: 0,
             output_tokens: 0,
         });
+    }
+
+    /// #913: a job's log grew, so it is alive. `touch` is the right verb, not `note_activity`: a
+    /// background shell has no tool name to render, and `note_activity` would overwrite the row's
+    /// activity with an empty string. `touch` stamps the clock, un-stalls an entry the predicate
+    /// already flagged, and leaves the rendered activity alone — the row keeps saying what it is.
+    fn progressed(&self, id: &str) {
+        self.tasks.touch(id);
     }
 
     fn finished(&self, completion: ShellCompletion) {
@@ -216,5 +216,52 @@ mod tests {
             .find(|e| e.id == "shell-1")
             .expect("entry still present");
         assert_eq!(entry.status, TaskStatus::Failed);
+    }
+
+    /// #913: a shell's log growing is its only sign of life — it makes no model call and no tool
+    /// call — so the poller reports it. `progressed` must un-stall a row the predicate already
+    /// flagged AND leave the rendered activity alone: a shell has no tool name, so `note_activity`
+    /// (which overwrites it) would blank the row.
+    #[test]
+    fn growth_unstalls_a_flagged_job_without_blanking_its_activity() {
+        let tasks = TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let jobs = ShellJobs::new(
+            Arc::clone(&tasks),
+            channel.clone(),
+            PathBuf::from("/tmp/jack-jobs"),
+        );
+        jobs.started(&job());
+        // The stall predicate flagged it, which is the reported symptom. `mark_stalled` sweeps
+        // every running entry, so time is moved past both clocks rather than naming an id.
+        let stalled = tasks.mark_stalled(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
+        assert_eq!(stalled.len(), 1, "the predicate flagged the job");
+        let entry = tasks
+            .snapshot()
+            .into_iter()
+            .find(|e| e.id == "shell-1")
+            .expect("the job is registered");
+        assert_eq!(entry.status, TaskStatus::Stalled, "precondition");
+
+        jobs.progressed("shell-1");
+
+        let entry = tasks
+            .snapshot()
+            .into_iter()
+            .find(|e| e.id == "shell-1")
+            .expect("the entry survives");
+        assert_eq!(
+            entry.status,
+            TaskStatus::Running,
+            "a shell that wrote more output is running again"
+        );
+        assert_eq!(
+            entry.brief, "make all",
+            "the row still says what it is running — growth must not blank the activity"
+        );
     }
 }

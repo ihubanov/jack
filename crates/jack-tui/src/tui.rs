@@ -1525,6 +1525,11 @@ pub struct TuiUi<B: Backend> {
     /// Terminal row → spawn id for each agent row drawn in the pinned activity pane (#387), so a
     /// click can open the agent under the pointer. Rebuilt on every frame, like `selection_view`.
     agent_hit_rows: Mutex<Vec<(u16, String)>>,
+    /// The cell the `run:` chip occupied on the last frame, so a click on it opens the
+    /// background-task panel (#913). `None` when no chip was drawn — an idle session, or one whose
+    /// chip the `…` fit shed. Rebuilt on every frame, so a stale rect can never swallow a click the
+    /// bar has since moved off.
+    background_chip_rect: Mutex<Option<Rect>>,
     /// The in-progress or last mouse selection (#343).
     selection: Mutex<Option<Selection>>,
     /// The transcript pane as last drawn: the map a mouse cell is resolved through (#343).
@@ -1831,6 +1836,7 @@ impl<B: Backend> TuiUi<B> {
             last_total_rows: Mutex::new(0),
             last_view_rows: Mutex::new(0),
             agent_hit_rows: Mutex::new(Vec::new()),
+            background_chip_rect: Mutex::new(None),
             selection: Mutex::new(None),
             selection_view: Mutex::new(None),
             copy_hint: Mutex::new(None),
@@ -2570,6 +2576,16 @@ impl<B: Backend> TuiUi<B> {
                 if let Some(pill) = self.pill_rect() {
                     if row == pill.y && col >= pill.x && col < pill.x + pill.width {
                         self.scroll_to_live();
+                        return;
+                    }
+                }
+                // #913: the `run:` chip IS the way into the background-task panel — clicking it is
+                // the same control the chord drives. Checked against the rect the last frame
+                // painted, so it can only fire on a cell the operator can actually see, and a
+                // press on it never starts a text selection.
+                if let Some(chip) = *self.background_chip_rect.lock().unwrap() {
+                    if row == chip.y && col >= chip.x && col < chip.x + chip.width {
+                        *self.background_list_open.lock().unwrap() = true;
                         return;
                     }
                 }
@@ -4345,7 +4361,19 @@ impl<B: Backend> TuiUi<B> {
             self.monitor_rows.lock().unwrap().len(),
             *self.schedules.lock().unwrap(),
         );
-        if let Some(text) = crate::irc::act_field(acts.0, acts.1, acts.2, acts.3, acts.4) {
+        // #913: the key that opens the panel is named on this cell while work runs. The row that
+        // says something is running is the one place the operator looks when they cannot find it,
+        // and it named no key. Read from the live keymap, so a rebind renames it and an unbound
+        // action drops it (T-50) — the idle `tasks` chip already works this way.
+        let open_key = self
+            .keymap
+            .lock()
+            .unwrap()
+            .composer_binding(crate::keymap::ComposerKey::ToggleBackgroundTasks)
+            .map(|key| key.label());
+        if let Some(text) =
+            crate::irc::act_field(acts.0, acts.1, acts.2, acts.3, acts.4, open_key.as_deref())
+        {
             fields.push(field_group(&text, field_style));
         }
         // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
@@ -7803,6 +7831,36 @@ impl<B: Backend> TuiUi<B> {
                 bar_rows[0].width,
                 waiting_for_you,
             );
+            // #913: publish the chip's cell as a terminal `Rect` for the mouse handler, BEFORE
+            // `spans` is moved into the paragraph. Read back off the very spans that are about to
+            // be painted rather than recomputed from the inputs, so the click target cannot drift
+            // from the row — a chip the `…` fit shed leaves `None` and swallows nothing.
+            *self.background_chip_rect.lock().unwrap() = {
+                // The chip is drawn as `[` + `run: …` + `]` — three spans, the brackets coming
+                // from `field_group` — so the cell is found on the text span and backed up over
+                // its opening bracket. Keyed on the `run: ` prefix, which #772 fixes and no other
+                // field on this bar uses.
+                let mut col = 0u16;
+                let mut hit = None;
+                for span in &spans {
+                    let text = span.content.as_ref();
+                    let width = text.chars().count() as u16;
+                    if text.starts_with("run: ") {
+                        // `col` sits on the text because the `[` was its own span; back up one for
+                        // it and count both brackets into the width.
+                        hit = Some((col.saturating_sub(1), width + 2));
+                        break;
+                    }
+                    col = col.saturating_add(width);
+                }
+                hit.filter(|_| bar_rows[0].width > 0)
+                    .map(|(col, width)| Rect {
+                        x: bar_rows[0].x + col,
+                        y: bar_rows[0].y,
+                        width,
+                        height: 1,
+                    })
+            };
             // #738: the `irc` bar is a colour block, so the band is painted as the paragraph's
             // own background rather than per span — an unfilled tail stays blue instead of
             // showing the terminal's default behind a half-width row.
@@ -17592,6 +17650,116 @@ mod tests {
         assert!(
             !bar.contains(" sh") && !bar.contains(" mon"),
             "a finished kind must leave the field, not read `0`:\n{bar:?}"
+        );
+    }
+
+    /// #913: the `run:` cell that says something is running is the one place the operator looks
+    /// when they cannot find it, and it named no key at all. It now carries the LIVE binding —
+    /// renamed by a rebind, dropped when the action is unbound (T-50).
+    #[tokio::test]
+    async fn irc_act_field_names_the_live_background_key() {
+        let ui = TuiUi::new(TestBackend::new(140, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("bob");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![shell_row("s1", "SHELL_KEY_FIELD")],
+        })
+        .await;
+        let bar_of = |screen: String| {
+            screen
+                .lines()
+                .find(|line| line.contains("bob(+jack)"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"))
+        };
+        let bar = bar_of(frame(&ui));
+        assert!(
+            bar.contains("run: 1 sh (^B)"),
+            "the cell that says work is running must name the key that shows it (#913):\n{bar:?}"
+        );
+
+        // A rebind renames it: the drawn key is never the literal `^B`.
+        let mut rebound = crate::keymap::Keymap::defaults();
+        rebound.bind_composer(
+            ComposerKey::ToggleBackgroundTasks,
+            Key::parse("ctrl+n").expect("ctrl+n"),
+        );
+        ui.set_keymap(rebound);
+        let bar = bar_of(frame(&ui));
+        assert!(
+            bar.contains("run: 1 sh (^N)"),
+            "the key comes from the live table, not a hard-coded ^B (T-50):\n{bar:?}"
+        );
+        assert!(!bar.contains("^B"), "the old key must be gone:\n{bar:?}");
+
+        // Unbound: the counts still draw, and no dead chord is advertised.
+        let mut unbound = crate::keymap::Keymap::defaults();
+        unbound.unbind_composer(ComposerKey::ToggleBackgroundTasks);
+        ui.set_keymap(unbound);
+        let bar = bar_of(frame(&ui));
+        // The chip must close straight after the text. A bare `(` on the row is no test: the mode
+        // cell `bob(+jack)` carries one whether or not a key is drawn.
+        assert!(
+            bar.contains("run: 1 sh]"),
+            "an unbound action draws the field without a key:\n{bar:?}"
+        );
+    }
+
+    /// #913: the `run:` chip is a CLICK TARGET for the panel — the key it names and the click are
+    /// one control. The rect is published from the painted row, so a press on a cell the bar never
+    /// drew (an idle session, or below the chip) still falls through to the other handlers.
+    #[tokio::test]
+    async fn clicking_the_run_chip_opens_the_background_panel() {
+        let ui = TuiUi::new(TestBackend::new(140, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("bob");
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![shell_row("s1", "SHELL_CLICK_ME")],
+        })
+        .await;
+        // Draw once so the chip cell is published; nothing is open before the click.
+        let _ = frame(&ui);
+        assert!(
+            !ui.background_list_open(),
+            "the panel must not be open before the click"
+        );
+        let chip = ui
+            .background_chip_rect
+            .lock()
+            .unwrap()
+            .expect("the drawn chip has no click cell");
+        assert!(chip.width > 0, "the chip cell has no width");
+
+        ui.on_mouse(MouseHint::Down(chip.x, chip.y));
+        assert!(
+            ui.background_list_open(),
+            "a click on the run chip did not open the background panel"
+        );
+        // The panel is open, so the click was consumed rather than starting a text selection.
+        assert!(
+            ui.selection.lock().unwrap().is_none(),
+            "the chip is a control, so a press on it must not begin a selection"
+        );
+
+        // A cell just past the chip's right edge is NOT the chip: the rect is exact, not the row.
+        let ui2 = TuiUi::new(TestBackend::new(140, 12));
+        ui2.set_theme(Theme::irc());
+        ui2.set_nick("bob");
+        ui2.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui2.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![shell_row("s1", "SHELL_CLICK_ME")],
+        })
+        .await;
+        let _ = frame(&ui2);
+        let chip = ui2.background_chip_rect.lock().unwrap().expect("no chip");
+        ui2.on_mouse(MouseHint::Down(chip.x + chip.width + 20, chip.y));
+        assert!(
+            !ui2.background_list_open(),
+            "a press well past the chip must not open the panel"
         );
     }
 

@@ -44,7 +44,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jack_sage::judge_server;
-use jack_sage::rerank_server::RerankLocation;
 use serde_json::{json, Value};
 
 /// The connect/read timeout for one probe. A vitals run must not hang on a wedged endpoint — the
@@ -196,20 +195,6 @@ pub enum Expectation {
     /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
     /// backend because an install that has not switched has nothing to have built.
     IndexFresh,
-    /// The OpenMP runtime the bundled reranker links is installed — #859.
-    ///
-    /// The requirement was documented (`docs/install-windows.md` names `libgomp1` twice) and nothing
-    /// checked it: the bundled `llama-server` links `libgomp.so.1`, a minimal image does not ship it,
-    /// and the only symptom was the reranker failing to start with `libgomp.so.1: cannot open shared
-    /// object file` in `rerankd.log` — a log an operator has no reason to open. `install.sh` now
-    /// warns about it up front; this row is the one that speaks on an install that already ran.
-    ///
-    /// A miss is a FAIL, or a WARN when the reranker is configured OFF, because the tier is optional:
-    /// an install that never runs the reranker has lost nothing, and one that does has lost recall
-    /// quality silently. It reads only the host (`ldconfig`, then a `dlopen` of the engine itself),
-    /// so a fresh `jack vitals` can answer it; it SKIPs off Linux, where the runtime is not a
-    /// separate package.
-    LibgompPresent,
 }
 
 impl Expectation {
@@ -236,7 +221,6 @@ impl Expectation {
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
             Self::IndexFresh => "dynmem-index",
-            Self::LibgompPresent => "libgomp-present",
         }
     }
 
@@ -299,9 +283,6 @@ impl Expectation {
             Self::IndexFresh => {
                 "on the sqlite backend the index exists and is not behind the store it is built \
                  from (#861)"
-            }
-            Self::LibgompPresent => {
-                "the OpenMP runtime the bundled reranker links is installed (#859)"
             }
         }
     }
@@ -390,11 +371,6 @@ impl Expectation {
                 "run `jack dynmem reindex` — the index is derived and is rebuilt from \
                  chunks.jsonl, which the rebuild never touches",
             ),
-            // #859: the package name is the fix on every distro family; the check overrides this
-            // with the distro's own install command, which is the part a reader cannot derive.
-            Self::LibgompPresent => {
-                Some("install the OpenMP runtime (libgomp1 / libgomp / libgomp.so.1)")
-            }
         }
     }
 }
@@ -555,9 +531,6 @@ pub fn run_all() -> Vec<Check> {
         check_gate_verdict_source(config_home.as_deref()),
         check_gate_verdict_rate(config_home.as_deref()),
         check_binary(config_home.as_deref()),
-        // #859: beside the binary row because both are local facts about the INSTALL rather than
-        // about a live session — this one the host's own package state.
-        check_libgomp(),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_dense_tier_engaged(),
@@ -2404,155 +2377,6 @@ fn check_binary(config_home: Option<&Path>) -> Check {
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
-
-/// Is the OpenMP runtime the bundled reranker links installed on this host? — #859.
-///
-/// The requirement is DOCUMENTED (`docs/install-windows.md`: `libgomp1` is needed by the optional
-/// local reranker; minimal images do not ship it) and nothing checked it, so the only symptom was
-/// the reranker failing to start with `libgomp.so.1: cannot open shared object file` in a log an
-/// operator has no reason to open. `install.sh` now warns up front; this row is the one that speaks
-/// on an install which already ran.
-///
-/// Two probes, the cheap one first: `ldconfig -p` is a cache lookup and answers most hosts. Where
-/// `ldconfig` is absent (a minimal image is exactly the case that lacks it) the bundled engine is
-/// `dlopen`ed instead — the loader's own answer, so a miss is the real launch failure and not a
-/// guess about a cache.
-///
-/// Severity follows the tier's optionality: a miss is a `FAIL` because a configured reranker will
-/// not start, but only a `WARN` when the reranker is configured OFF, since such an install has lost
-/// nothing. `SKIP` off Linux: macOS and Windows carry their own OpenMP path, so there is no
-/// separate package to be missing.
-fn check_libgomp() -> Check {
-    if !cfg!(target_os = "linux") {
-        return Check::skip(
-            Expectation::LibgompPresent,
-            "not a Linux host — the runtime is a distro package only on Linux",
-        );
-    }
-    libgomp_check(
-        libgomp_resolves(),
-        reranker_configured_off(),
-        &libgomp_install_command(),
-    )
-}
-
-/// The judgement itself, split from the probes so the four arms are testable on any host — the
-/// probes answer host questions the CI image may answer either way.
-///
-/// `resolves` is the loader's verdict, `reranker_off` the operator's own decline, and `run` the
-/// distro's install command. Every arm except the PASS names `run` in the evidence: `--json`
-/// carries the fix line separately, and a caller reading only the evidence must still get it.
-fn libgomp_check(resolves: bool, reranker_off: bool, run: &str) -> Check {
-    let expectation = Expectation::LibgompPresent;
-    if resolves {
-        return Check::pass(
-            expectation,
-            "the OpenMP runtime resolves, so the bundled reranker can link it",
-        );
-    }
-    let check = if reranker_off {
-        Check::warn(
-            expectation,
-            format!(
-                "libgomp missing — the reranker is configured OFF, so nothing is broken today, \
-                 but a `JACK_RERANK=fetch` install cannot start its engine; run: {run}"
-            ),
-        )
-    } else {
-        Check::fail(
-            expectation,
-            format!("libgomp missing — reranker cannot start; run: {run}"),
-        )
-    };
-    check.with_fix(run)
-}
-
-/// Does the dynamic loader resolve `libgomp`? `ldconfig -p` first, then a real `dlopen` of it (and
-/// of each engine in the reranker record) for a host with no `ldconfig`.
-fn libgomp_resolves() -> bool {
-    if let Ok(out) = std::process::Command::new("ldconfig").arg("-p").output() {
-        if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("libgomp.so") {
-            return true;
-        }
-    }
-    dlopen_resolves("libgomp.so.1") || reranker_engines_load()
-}
-
-/// `dlopen` one soname and report whether it loaded, for hosts with no `ldconfig -p` cache.
-///
-/// `RTLD_NOW` mirrors what a launch costs: a lazy bind would report success for a library whose own
-/// dependencies are missing.
-#[cfg(target_os = "linux")]
-fn dlopen_resolves(soname: &str) -> bool {
-    let Ok(name) = std::ffi::CString::new(soname) else {
-        return false;
-    };
-    // SAFETY: `name` is NUL-terminated and outlives the call; `dlopen`/`dlclose` are the documented
-    // pair for a handle they returned.
-    unsafe {
-        let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
-        if handle.is_null() {
-            return false;
-        }
-        libc::dlclose(handle);
-    }
-    true
-}
-
-/// Non-Linux hosts never call it, and there is no `dlopen` there — keep the build single-shaped.
-#[cfg(not(target_os = "linux"))]
-fn dlopen_resolves(_soname: &str) -> bool {
-    false
-}
-
-/// Can the reranker's OWN engines load on this host? A record engine that `dlopen`s proves the
-/// runtime is present even where `ldconfig` cannot be consulted, and it is the failure the operator
-/// would actually meet. The record is resolved the way the runtime resolves it
-/// ([`RerankLocation::locate`]: `<jack-exe>/../etc/jack/rerank-engine.json`), so the row inspects
-/// the same file a launch would — a second derivation is how a check comes to inspect a different
-/// tree than the run reads.
-fn reranker_engines_load() -> bool {
-    let Ok(location) = RerankLocation::locate() else {
-        return false;
-    };
-    location
-        .engine_candidates(None, None)
-        .iter()
-        .any(|engine| dlopen_resolves(&engine.bin().to_string_lossy()))
-}
-
-/// The install command for the OpenMP runtime on THIS host's package manager, or the generic
-/// package name when no manager is recognised. `install.sh` prints the same class of line up front
-/// (#859); the two stay separate because the script must not depend on the CLI and vice versa.
-fn libgomp_install_command() -> String {
-    for (manager, command) in [
-        ("apt", "sudo apt install libgomp1"),
-        ("dnf", "sudo dnf install libgomp"),
-        ("pacman", "sudo pacman -S libgomp"),
-    ] {
-        if std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {manager}"))
-            .output()
-            .is_ok_and(|out| out.status.success())
-        {
-            return command.to_string();
-        }
-    }
-    "install your distro's OpenMP runtime (package libgomp1 / libgomp — libgomp.so.1)".to_string()
-}
-
-/// Is the reranker configured OFF for this install? `JACK_RERANK=skip` (or its false-y spellings) is
-/// the operator's own decline, and it is what turns a miss into a mere WARN. The install record's
-/// absence is NOT off — that is the fault this row exists for.
-fn reranker_configured_off() -> bool {
-    jack_config::env_first_set(&["JACK_RERANK"]).is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "skip" | "0" | "no" | "off" | "false"
-        )
-    })
-}
 
 /// Does the reasoning agent's lesson store actually load? — #640.
 ///
@@ -4662,61 +4486,5 @@ mod tests {
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Fail, "{}", check.evidence);
         assert!(check.evidence.contains("vector"), "{}", check.evidence);
-    }
-
-    // ---- #859: the libgomp row ---------------------------------------------------------------
-    //
-    // The judgement is split from the probes so these arms run on any host: `resolves` and
-    // `reranker_off` are the two answers. Every arm but the PASS must carry the install command —
-    // a FAIL whose evidence names no remedy is exactly the silence #859 was filed about.
-
-    #[test]
-    fn a_resolving_runtime_passes() {
-        let check = libgomp_check(true, false, "sudo apt install libgomp1");
-        assert_eq!(check.level, Level::Pass);
-        assert!(!check.evidence.contains("install"), "{}", check.evidence);
-    }
-
-    /// A miss on an install that wants the reranker is the real failure: the engine cannot start.
-    #[test]
-    fn a_missing_runtime_with_the_reranker_on_fails() {
-        let check = libgomp_check(false, false, "sudo apt install libgomp1");
-        assert_eq!(check.level, Level::Fail);
-        assert!(
-            check.evidence.contains("sudo apt install libgomp1"),
-            "the remedy must ride the evidence, not only the fix line: {}",
-            check.evidence
-        );
-        assert_eq!(check.fix.as_deref(), Some("sudo apt install libgomp1"));
-    }
-
-    /// The reranker declined is the same miss, but nothing is broken today — a WARN, not a FAIL,
-    /// and it still names the remedy so the operator can change their mind.
-    #[test]
-    fn a_missing_runtime_with_the_reranker_off_warns() {
-        let check = libgomp_check(false, true, "sudo dnf install libgomp");
-        assert_eq!(check.level, Level::Warn);
-        assert!(
-            check.evidence.contains("configured OFF"),
-            "{}",
-            check.evidence
-        );
-        assert!(
-            check.evidence.contains("sudo dnf install libgomp"),
-            "{}",
-            check.evidence
-        );
-    }
-
-    /// Off Linux the runtime is not a separate package, so the row compares nothing and says so
-    /// (#217: a PASS would claim a check that never ran).
-    #[test]
-    fn the_row_skips_off_linux() {
-        let check = check_libgomp();
-        if cfg!(target_os = "linux") {
-            assert_ne!(check.level, Level::Skip, "{}", check.evidence);
-        } else {
-            assert_eq!(check.level, Level::Skip, "{}", check.evidence);
-        }
     }
 }
