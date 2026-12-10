@@ -3181,6 +3181,11 @@ pub struct Agent {
     /// mutable because the turn path borrows the agent, and because a hand-off must stand the
     /// directive down mid-turn.
     dispatch_state: DispatchState,
+    /// #910: how many times this turn's guards have already refused each call, keyed by tool and
+    /// canonical input, so an identical retry is recognised and eventually not re-run. Per-turn
+    /// like `dispatch_state`, and interior mutable for the same reason: the turn path borrows the
+    /// agent.
+    refusal_ledger: crate::hooks::RefusalLedger,
     /// The yes/no judge for `judged` mode and for a "do it here" phrase. `None` fails open: the
     /// directive stays armed (spec :424).
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
@@ -3725,6 +3730,9 @@ impl Agent {
             // #702: nothing learned yet, so the first request states exactly the configured effort.
             effort_memory: Arc::new(crate::effort::EffortMemory::new()),
             dispatch_state: DispatchState::default(),
+            refusal_ledger: crate::hooks::RefusalLedger::default(),
+            refusal_ledger: crate::hooks::RefusalLedger::default(),
+            refusal_ledger: crate::hooks::RefusalLedger::default(),
             dispatch_judge: None,
             route_state: crate::route::RouteState::default(),
             route_judge: None,
@@ -8982,6 +8990,10 @@ impl Agent {
         self.dispatch_state.reset();
         // #794: routing is per-run too — a route taken last turn must not leak into this one.
         self.route_state.reset();
+        // #910: refusal counts are per-turn too — a guard that refused a print early in a long
+        // session is not refusing the same thing an hour later, and the operator has had the
+        // chance to change the world in between.
+        self.refusal_ledger.reset();
         // #390: the armed inspection budget is per-turn, so its latch is cleared with the directive
         // it guards. Without this, one nudged turn would silence every later turn's reminder.
         self.armed_inspection_nudged.store(false, Ordering::Relaxed);
@@ -9160,21 +9172,59 @@ impl Agent {
                 None,
             );
         }
-        // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
-        // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
-        // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
-        // stays paired.
+        // #910: this exact call has already been refused `MAX_IDENTICAL_REFUSALS` times this turn,
+        // so the guard's answer is known and re-earning it costs a whole model round — the waste
+        // this issue measures (47 refusals in five hours, one round each). The call is not offered
+        // to the guard and not run; the model gets the guard's last reason back with a steer to
+        // change approach. Checked BEFORE the gate: that is what makes the third attempt cost
+        // nothing. It sits inside the observer arm because a refusal is only ever a hook's.
         if let Some(obs) = observer {
+            let already = self.refusal_ledger.count(name, input);
+            if already >= crate::hooks::MAX_IDENTICAL_REFUSALS {
+                let reason = self
+                    .refusal_ledger
+                    .last_reason(name, input)
+                    .unwrap_or_default();
+                jack_provider::debug::log(&format!(
+                    "hooks: {name} not re-run, already refused {already} times this turn"
+                ));
+                obs.notice(&format!(
+                    "{name} has been refused {already} times this turn; not offering it again"
+                ));
+                return (
+                    ToolOutput {
+                        content: crate::hooks::refusal_escalation(name, already, &reason, true),
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                );
+            }
+            // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
+            // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
+            // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
+            // stays paired.
             let gate = obs.pre_tool_decision(id, name, input);
             for notice in gate.notices {
                 obs.notice(&notice);
             }
             if let Some(reason) = gate.deny {
+                // The guard really ran and refused again. On the attempt that reaches the cap the
+                // steer is added to the guard's own words, so the model is told to stop before it
+                // spends another round discovering the short-circuit above.
+                let refusals = self.refusal_ledger.note(name, input, &reason);
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
+                let content = if refusals >= crate::hooks::MAX_IDENTICAL_REFUSALS {
+                    crate::hooks::refusal_escalation(name, refusals, &reason, false)
+                } else {
+                    reason
+                };
                 return (
                     ToolOutput {
-                        content: reason,
+                        content,
                         blocks: None,
                         transcript: None,
                         is_error: true,
