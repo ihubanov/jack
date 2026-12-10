@@ -716,12 +716,18 @@ mod tests {
             vec![
                 "board",
                 "ci-watch",
+                "fewer-permission-prompts",
+                "keybindings",
+                "orchestrate",
                 "peers",
+                "remember",
                 "review",
                 "security-review",
-                "team"
+                "skillify",
+                "team",
+                "update-config"
             ],
-            "the compiled-in bundled set (#176, #302, #851)"
+            "the compiled-in bundled set (#176, #302, #851, #852)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -748,10 +754,16 @@ mod tests {
             vec![
                 "board",
                 "ci-watch",
+                "fewer-permission-prompts",
+                "keybindings",
+                "orchestrate",
                 "peers",
+                "remember",
                 "review",
                 "security-review",
-                "team"
+                "skillify",
+                "team",
+                "update-config"
             ]
         );
     }
@@ -806,6 +818,83 @@ mod tests {
         assert!(
             skill.body.contains("conclusion"),
             "the body must state the conclusion-field rule (#845)"
+        );
+    }
+
+    /// #852: the six session-automation skills must be registered AND carry a description that can
+    /// trigger. Same contract as the `ci-watch` test above: a skill whose description shares no word
+    /// with a user's ask is never a route candidate. Each axis list is how the ask is phrased, so a
+    /// rewrite that drops one names the axis it lost.
+    #[test]
+    fn the_session_automation_skills_are_listed_and_trigger() {
+        let set = discover_bundled();
+        let axes: &[(&str, &[&str])] = &[
+            ("remember", &["fact", "memory", "scope", "recall"]),
+            ("skillify", &["procedure", "skill", "session", "verify"]),
+            ("orchestrate", &["subagent", "fan", "concurren", "verify"]),
+            (
+                "update-config",
+                &["settings", "hooks", "permission", "scope"],
+            ),
+            ("keybindings", &["key", "rebind", "tui", "context"]),
+            (
+                "fewer-permission-prompts",
+                &["transcript", "read-only", "allowlist", "prompt"],
+            ),
+        ];
+        for (name, skill_axes) in axes {
+            assert!(
+                bundled_names().contains(name),
+                "{name} must be a registered bundled skill, not only a directory"
+            );
+            let skill = set.get(name).unwrap_or_else(|| panic!("{name} parses"));
+            let description = skill.description.trim().to_lowercase();
+            assert!(!description.is_empty(), "an empty description never routes");
+            for axis in *skill_axes {
+                assert!(
+                    description.contains(axis),
+                    "{name} lost the `{axis}` axis a user's ask shares: {description}"
+                );
+            }
+            assert!(!skill.body.is_empty(), "{name} carries no body");
+        }
+    }
+
+    /// #852: the two scope-bearing skill families have to keep the rule that decides whether the
+    /// change is safe — config names its layers and asks first; the allowlist skill keeps narrow
+    /// over broad. Without these a skill rewrites into generic advice.
+    #[test]
+    fn the_config_and_allowlist_skills_keep_their_safety_rules() {
+        let set = discover_bundled();
+        let config = set.get("update-config").expect("update-config parses");
+        for layer in [
+            ".jack/settings.local.json",
+            ".jack/settings.json",
+            "settings.json",
+        ] {
+            assert!(
+                config.body.contains(layer),
+                "the body must name the `{layer}` scope"
+            );
+        }
+        assert!(
+            config.body.contains("confirm"),
+            "the body must confirm before writing a widening change"
+        );
+        let allow = set
+            .get("fewer-permission-prompts")
+            .expect("fewer-permission-prompts parses");
+        assert!(
+            allow.body.contains("read-only"),
+            "only read-only calls may be proposed"
+        );
+        assert!(
+            allow.body.contains("narrow"),
+            "the body must prefer a narrow rule to a bare tool name"
+        );
+        assert!(
+            allow.body.contains("count"),
+            "a proposal without a count behind it is a guess"
         );
     }
 }
