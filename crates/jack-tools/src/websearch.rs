@@ -4802,8 +4802,10 @@ mod tests {
                     }
                     let mut body = vec![0u8; len];
                     use std::io::Read;
+                    // `return`, not `continue`: this handler is a closure, not a loop, and it answers
+                    // exactly one request per connection before dropping the socket.
                     if reader.read_exact(&mut body).is_err() {
-                        continue;
+                        return;
                     }
                     let body = String::from_utf8_lossy(&body).to_string();
                     let frame: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -4952,8 +4954,87 @@ mod tests {
         reply.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
     }
 
-    /// The `q=` each page-opening call actually carried, decoded back to text.
+    /// The header goes into the HEADER terminator, not into the body, and only the first time.
     ///
+    /// The three mock tests drive this only through a whole live RPC, so a mock that silently
+    /// stopped calling it — or a body that happened to contain `\r\n\r\n` — would still look
+    /// green. This pins the string the reply has to carry: the split must be the header/body
+    /// boundary, and a body carrying its own blank line must not have it rewritten.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_single_use_header_lands_in_the_header_terminator_only() {
+        let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"a\":1}";
+        let closed = close_connection(reply.to_string());
+        assert_eq!(
+            closed,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nConnection: close\r\n\r\n{\"a\":1}",
+            "the header must join the header block, leaving the body intact"
+        );
+        // Once per reply: a body of its own with a blank line keeps its shape.
+        let body_with_break = "HTTP/1.1 200 OK\r\n\r\npre\r\n\r\npost";
+        assert_eq!(
+            close_connection(body_with_break.to_string()),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npre\r\n\r\npost"
+        );
+        // A reply with no terminator at all is handed back unchanged rather than mangled.
+        assert_eq!(
+            close_connection("HTTP/1.1 200 OK".to_string()),
+            "HTTP/1.1 200 OK"
+        );
+    }
+
+    /// SERVE the endpoint and FETCH from it, then read the reply off the socket.
+    ///
+    /// The row above pins the function in isolation and the RPC rows go through the tool, but
+    /// neither looks at the bytes on the wire — so a mock that served one of its other reply
+    /// strings without `close_connection` would leave every one of them green while the pooling
+    /// bug came back. This opens the socket by hand and asserts the served header directly.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_server_actually_serves_the_single_use_header() {
+        use std::io::{BufRead, BufReader, Write};
+        let (endpoint, _, _) = fake_browser_server(NavPolicy::Obey);
+        let authority = endpoint
+            .trim_start_matches("http://")
+            .trim_end_matches("/sse");
+        let mut stream = std::net::TcpStream::connect(authority).expect("connect to the mock");
+        // An `initialize` body, so the mock takes its 200 branch rather than the no-session 400.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        write!(
+            stream,
+            "POST /sse HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write the request");
+        stream.flush().ok();
+
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        // Read the header block exactly, stopping at the blank line: asserting on the whole
+        // stream would also match a `Connection: close` that leaked into the body.
+        loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).unwrap_or(0) > 0,
+                "socket closed early"
+            );
+            if line.trim_end().is_empty() {
+                break;
+            }
+            head.push_str(&line);
+        }
+        assert!(
+            head.contains("Connection: close"),
+            "the served reply must declare the connection single-use, headers were: {head:?}"
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "the 200 branch was served: {head:?}"
+        );
+    }
+
+    /// The `q=` each page-opening call actually carried, decoded back to text.    ///
     /// Both tools count: the FIRST search lands on the session it just created — `create_session`
     /// is passed the url and no navigate follows — while a later search has to navigate. Reading
     /// only navigates would therefore lose the first query entirely.
