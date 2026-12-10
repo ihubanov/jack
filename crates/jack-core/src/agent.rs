@@ -729,6 +729,27 @@ impl ReportFold {
 /// judgement.
 const REPORT_BACK_NUDGE: &str = "[report-back] Your last message did not tell the user the outcome of the finished background work. Report it to the user now — what it produced and whether it succeeded.";
 
+/// #923: the one-turn nudge that continues a run whose background child stopped at the progress
+/// bound. Same user-role text shape as [`REPORT_BACK_NUDGE`], and injected at most **once per run**.
+///
+/// The base sentence is the operator rule ("a budget never stops the job"); the tool clause is
+/// appended by [`bound_continuation_nudge`] only when the run actually holds tools, because a lead
+/// whose definitions were all folded away cannot resume anything and the offer would be a lie.
+const BOUND_CONTINUE_NUDGE: &str = "[child-bound] The background report above is PARTIAL: its child hit a budget, not the end of the task. The job is unfinished. Continue it now — resume the child with what it established, or do the rest yourself. Do not end the turn on the partial report.";
+
+/// The tool clause of [`BOUND_CONTINUE_NUDGE`], appended when the run still holds definitions.
+const BOUND_CONTINUE_TOOLS: &str = " You still hold tools: use them.";
+
+/// #923: the continuation nudge for a run carrying `advertised`, the definitions the next request
+/// will send. See [`BOUND_CONTINUE_NUDGE`].
+fn bound_continuation_nudge(advertised: &[ToolDefinition]) -> String {
+    if advertised.is_empty() {
+        BOUND_CONTINUE_NUDGE.to_string()
+    } else {
+        format!("{BOUND_CONTINUE_NUDGE}{BOUND_CONTINUE_TOOLS}")
+    }
+}
+
 /// #611 Stage 2: the marker a planner turn's re-plan is folded in under. A `Planner` decision is
 /// the only thing that produces this, so its presence in the history says exactly one planner
 /// inference was spent — which is what the §9 A/B counts.
@@ -1036,10 +1057,15 @@ impl CompletionNotification {
     pub fn folded(&self, fold: ReportFold) -> String {
         // #463: only a terminal report is a completion. A monitor window is an `update` — the
         // status word is what tells the lead whether it still owes the watch more of its turn.
+        // #923: a bound-stopped report is not a finished one, and the status word is what the lead
+        // reads first. Worded "unfinished: continuing" so the report cannot be filed as a verdict
+        // by a lead skimming the fold — the same reason the bound note is appended below.
         let status = if !self.terminal {
             "update"
         } else if self.is_error {
             "failed"
+        } else if self.bound_note.is_some() {
+            "unfinished: continuing"
         } else {
             "completed"
         };
@@ -5534,6 +5560,16 @@ impl Agent {
         // It must survive intervening tool rounds — a report answered with a tool call and then a
         // silent final turn is exactly the swallow the gate exists to prevent.
         let mut pending_report: Option<String> = None;
+        // #923: a report folded this run was stopped by the child progress bound, so the job is
+        // unfinished. The operator rule is that a budget never stops the job: the lead owes the
+        // rest of it and must not end the turn on the partial report. Latched for the RUN so the
+        // end-of-turn check holds the turn open once, whatever later rounds do. A looping child
+        // never reaches the bound (the stall arm stops it first), so it is never continued — the
+        // latch only remembers that the BOUND, not the stall, ended a child.
+        let mut bound_report_folded = false;
+        // #923: the continuation that latch buys, spent ONCE. A model that ignores the nudge must
+        // not get a second one, or the loop below could spin on a lead that never resumes.
+        let mut bound_continued = false;
         // §10.2 (#303 S3): this turn's tool calls as the gate's judges see them, whether the turn
         // was already blocked once (the stop-loop invariant), and whether the next model call must
         // be non-streaming — the retry after a block is forced atomic so a tool call cannot be
@@ -6047,8 +6083,14 @@ impl Agent {
             // channel look empty by the time that check ran and the arm continued over a reply that
             // was already a status — the very report the #596 re-land wants delivered by the relay.
             let mut report_folded = false;
-            if let Some(text) = self.fold_background_reports(&mut messages) {
+            if let Some((text, bound_stopped)) = self.fold_background_reports(&mut messages) {
                 report_folded = true;
+                // #923: a bound-stopped report leaves the job unfinished, so the turn must not end
+                // on it. Latched at RUN scope and never cleared: the continuation is owed once per
+                // run, and the child that stopped is not coming back on its own.
+                if bound_stopped {
+                    bound_report_folded = true;
+                }
                 pending_report = Some(match pending_report.take() {
                     Some(prev) => format!("{prev}\n\n{text}"),
                     None => text,
@@ -8122,6 +8164,27 @@ impl Agent {
                     });
                     continue;
                 }
+            }
+            // #923: the child bound is a checkpoint, never a stop. A folded report that reached it
+            // leaves the job unfinished and the lead owes the rest, so hold the turn open once
+            // instead of ending on a partial verdict. Deliberately NOT judged: the report-back gate
+            // above asks "did you tell the user?", which a lead can satisfy about a partial report
+            // and still be half-done. Armed only by the bound and only once per run, so a looping
+            // child (stopped by the stall arm, never the bound) is not continued. Both latches are
+            // taken before the `continue`, so a model that ignores the nudge gets no second one and
+            // the run cannot spin here.
+            if bound_report_folded && !bound_continued {
+                bound_report_folded = false;
+                bound_continued = true;
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: bound_continuation_nudge(&advertised),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
             }
 
             let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
@@ -14593,7 +14656,11 @@ impl Agent {
     /// Drain the background-report channel and inject anything pending as a lead-visible user
     /// turn. Merged into a trailing user message when one is present (so two user messages never
     /// sit back-to-back), else appended as a fresh one.
-    fn fold_background_reports(&self, messages: &mut Vec<Message>) -> Option<String> {
+    ///
+    /// Returns the folded text and whether any report in the batch was **stopped by the progress
+    /// bound** (#923). The caller needs the second half because a bound-stopped report is not a
+    /// finished one: the lead owes the rest of the job and must not end its turn on it.
+    fn fold_background_reports(&self, messages: &mut Vec<Message>) -> Option<(String, bool)> {
         let Some(channel) = &self.reports else {
             return None;
         };
@@ -14624,6 +14691,9 @@ impl Agent {
             .map(|n| n.folded(self.report_fold))
             .collect::<Vec<_>>()
             .join("\n\n");
+        // #923: did any report in this batch stop at the bound rather than finish? Read before the
+        // notifications are dropped, and it decides whether the caller owes the run another turn.
+        let bound_stopped = reports.iter().any(|n| n.bound_note.is_some());
         // #328: record each report as a typed event beside the text the model reads. Resume uses
         // these, so a model or tool result quoting `REPORT_MARKER` cannot mark a live spawn as
         // reported.
@@ -14644,7 +14714,7 @@ impl Agent {
         }
         // #223: the folded text is the *outcome* the report-back gate checks the model's final
         // message against — so a fold this turn arms the gate for it.
-        Some(text)
+        Some((text, bound_stopped))
     }
 
     /// #223: whether the report-back gate should force one more turn. `true` only when the gate is
@@ -29538,6 +29608,48 @@ mod tests {
         channel
     }
 
+    /// #923: the same report, but the child stopped at the progress bound — the one shape where the
+    /// job behind the report is still open. The note is the real one `Bound::note` renders, so the
+    /// `child-bound:` tag and the PARTIAL phrasing the assertions look for are the shipped strings.
+    fn bound_work_report() -> NotificationChannel {
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-8", "insert the hooks"),
+            report: "insertion points are install.sh:487 and :1418".into(),
+            bound_note: Some(key_bound_note()),
+            is_error: false,
+            terminal: true,
+            brief: None,
+        });
+        channel
+    }
+
+    /// A bound note at the pinned caps, rendered through [`crate::ChildBoundNote::note`] rather than
+    /// retyped, so a wording change in the spec cannot leave these tests asserting stale text.
+    fn key_bound_note() -> String {
+        crate::ChildBoundNote {
+            tag: "child-bound:model-requests",
+            budget: "model-request",
+            reason: "stopped at the model-request budget".into(),
+            calls: 170,
+            requests: 120,
+            elapsed_secs: 1178,
+            limit: "2700s".into(),
+        }
+        .note(&crate::ChildPartial::Report)
+    }
+
+    /// The last USER text a request carried — where a harness nudge lands.
+    fn last_user_text(messages: &[Message]) -> Option<&str> {
+        messages
+            .iter()
+            .rev()
+            .find_map(|m| match (&m.role, m.content.first()?) {
+                (Role::User, ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
     fn user_prompt(text: &str) -> Vec<Message> {
         vec![Message {
             role: Role::User,
@@ -29608,6 +29720,127 @@ mod tests {
 
         assert_eq!(result.turns, 1);
         assert_eq!(provider.requests().len(), 1);
+    }
+
+    /// #923: the reproduction, in one test. The child stopped at its request bound with the task
+    /// unfinished; the lead folds the PARTIAL report and answers it with text and no tool call. The
+    /// turn must NOT end there — the run continues, and the request it continues on carries the
+    /// continuation nudge.
+    ///
+    /// No judge is armed on purpose: the continuation is not the report-back gate's question, so a
+    /// run without a judge must still continue.
+    #[tokio::test]
+    async fn a_bound_stopped_report_does_not_end_the_turn() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("Bound hit — let me resume from those points."))
+                .with_script(text_turn("Both hooks inserted.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(bound_work_report());
+
+        let result = agent.run(user_prompt("go")).await.unwrap();
+
+        assert_eq!(result.turns, 2, "the run continued past the partial report");
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the continuation finishes the job; nothing is left latched"
+        );
+        let second = &provider.requests()[1];
+        assert!(
+            mentions(&second.messages, "[child-bound]") == 1,
+            "the continuing request carries the nudge: {:?}",
+            last_user_text(&second.messages)
+        );
+        assert_eq!(
+            mentions(&second.messages, "child-bound:model-requests"),
+            1,
+            "and the PARTIAL note is still in the transcript above it"
+        );
+    }
+
+    /// #923: one continuation, not a loop. A lead that answers twice with plain text gets exactly
+    /// one nudge — the second turn ends the run.
+    #[tokio::test]
+    async fn the_continuation_is_offered_once() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("Resuming."))
+                .with_script(text_turn("Still resuming."))
+                .with_script(text_turn("And still.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(bound_work_report());
+
+        let result = agent.run(user_prompt("go")).await.unwrap();
+
+        assert_eq!(result.turns, 2, "two turns and stop — not a third");
+        assert_eq!(provider.requests().len(), 2);
+    }
+
+    /// #923, second guard: a child that looped is stopped by the stall arm, not the bound, so its
+    /// report carries no bound note — and must not be continued.
+    #[tokio::test]
+    async fn a_report_without_a_bound_note_is_not_continued() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("Folding that in.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report());
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 1, "a finished report ends the turn as before");
+        assert_eq!(
+            mentions(&provider.requests()[0].messages, "[child-bound]"),
+            0
+        );
+    }
+
+    /// #923 item 3: the fold's own status word. A bound-stopped report must not read as
+    /// `completed` — that single word is what a lead skimming the fold files it under.
+    #[test]
+    fn a_bound_stopped_report_is_statused_unfinished() {
+        let notification = CompletionNotification {
+            handle: SpawnHandle::new("spawn-8", "insert the hooks"),
+            report: "insertion points are install.sh:487".into(),
+            bound_note: Some(key_bound_note()),
+            is_error: false,
+            terminal: true,
+            brief: None,
+        };
+        let shown = notification.folded(ReportFold::default());
+
+        assert!(
+            shown.contains("unfinished: continuing"),
+            "the status word says the job is open: {shown}"
+        );
+        assert!(!shown.contains("completed"), "and never files it as final");
+        // The control: the same report without a bound note keeps the old word.
+        let finished = CompletionNotification {
+            bound_note: None,
+            ..notification
+        };
+        assert!(finished.folded(ReportFold::default()).contains("completed"));
     }
 
     #[tokio::test]
