@@ -4021,7 +4021,8 @@ impl SageTransport for HttpSageTransport {
     /// reason an ungrounded one is withheld on a turn that DID verify.
     fn commit_grounded_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
         let pending = self.take_staged();
-        let (grounded, ungrounded): (Vec<_>, Vec<_>) = pending.into_iter().partition(|r| r.grounded);
+        let (grounded, ungrounded): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|r| r.grounded);
         let mut counts = crate::client::StagedCommit {
             ungrounded_dropped: ungrounded.len(),
             ..crate::client::StagedCommit::default()
@@ -5758,19 +5759,28 @@ mod egress_tests {
     fn an_unverified_turn_commits_the_grounded_records_only() {
         let (endpoint, seen) = serve_write_node(accepted_submit(), None);
         let t = transport(&endpoint);
-        stage(&t, RememberRequest {
-            grounded: true,
-            ..RememberRequest::new("grounded")
-        });
-        stage(&t, RememberRequest {
-            grounded: true,
-            ..RememberRequest::new("also grounded")
-        });
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("grounded")
+            },
+        );
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("also grounded")
+            },
+        );
         stage(&t, RememberRequest::new("merely asserted"));
 
         let counts = t.commit_grounded_staged().unwrap();
 
-        assert_eq!(counts.committed, 2, "both grounded records landed: {counts:?}");
+        assert_eq!(
+            counts.committed, 2,
+            "both grounded records landed: {counts:?}"
+        );
         assert_eq!(
             counts.ungrounded_dropped, 1,
             "only the ungrounded one is dropped: {counts:?}"
@@ -5806,10 +5816,13 @@ mod egress_tests {
     fn grounded_never_reaches_the_submit_body() {
         let (endpoint, seen) = serve_write_node(accepted_submit(), None);
         let t = transport(&endpoint);
-        stage(&t, RememberRequest {
-            grounded: true,
-            ..RememberRequest::new("grounded")
-        });
+        stage(
+            &t,
+            RememberRequest {
+                grounded: true,
+                ..RememberRequest::new("grounded")
+            },
+        );
         t.commit_grounded_staged().unwrap();
         let submits: Vec<String> = seen
             .lock()
