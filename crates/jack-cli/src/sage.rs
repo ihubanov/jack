@@ -1389,6 +1389,10 @@ impl SageSurface {
                     // (no global config is written). `url` is already set in the env, but
                     // normalise it and ensure a readable key, exactly as the own-node path does.
                     std::env::set_var("JACK_SAGE_URL", &url);
+                    // #920: this path joins the node WITHOUT `ensure`, so nothing else records this
+                    // session as an attacher — and the spawner's own exit would then read an empty
+                    // attacher set and stop the node under every session attached this way.
+                    crate::sage_node::claim_attached();
                     Self::ensure_key();
                     match HttpSageTransport::from_env()? {
                         Some(live) => {
@@ -2047,9 +2051,33 @@ impl SageSurface {
                  unreachable; re-probing on a backoff (#733)",
             );
         }
-        let Some(url) = crate::sage_node::reprobe_owned_url() else {
-            self.reattach.probe_failed();
-            return false;
+        let url = match crate::sage_node::reprobe_owned_url() {
+            Some(url) => url,
+            None => {
+                // #920: nothing to re-attach to — the node was killed outright rather than
+                // restarted, and no attached session ever respawned it, so recall stayed
+                // `keyword_only` for the rest of the session. START one here, on the same backoff
+                // that gated this probe, so the session recovers on its own instead of waiting for
+                // a session that no longer exists. `ensure` takes the start lock and refuses a
+                // foreign brain exactly as at startup.
+                let Ok(url) = crate::sage_node::ensure() else {
+                    self.reattach.probe_failed();
+                    return false;
+                };
+                // `ensure` already recorded this process as an attacher; that is what keeps the
+                // node it just started alive past this session's own exit.
+                std::env::set_var("JACK_SAGE_URL", &url);
+                if !self.sage.client().transport().retarget_live(&url) {
+                    self.reattach.probe_failed();
+                    return false;
+                }
+                self.reattach.reattached();
+                crate::sage_node::memory_node_notice(&format!(
+                    "jack: memory node was gone — started a new one at {url} and re-attached; \
+                     recall is semantic again (#920)"
+                ));
+                return true;
+            }
         };
         if !self.sage.client().transport().retarget_live(&url) {
             // Nothing to move: a staging/broken/refused transport carries a reason, not a dial
@@ -2058,6 +2086,9 @@ impl SageSurface {
             self.reattach.probe_failed();
             return false;
         }
+        // #920: re-attaching without a claim is what let the spawner take itself for the last
+        // attacher and stop the node under this session.
+        crate::sage_node::claim_attached();
         // Later readers of the variable (a spawned child inheriting this process's env) must see
         // the node that is actually serving, not the dead port.
         std::env::set_var("JACK_SAGE_URL", &url);

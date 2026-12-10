@@ -157,6 +157,7 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
                     transport: TransportConfig::Stdio {
                         command: command.clone(),
                         args: server.args.clone(),
+                        env: Default::default(),
                     },
                 };
                 match turn::spawn_and_connect(&config).await {

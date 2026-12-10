@@ -6327,8 +6327,9 @@ fn load_mcp_servers(cfg: &str) -> Result<Vec<McpServerConfig>, String> {
 /// its health — so it is `pub(crate)` rather than private to the turn loop.
 pub(crate) async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, McpError> {
     match &server.transport {
-        TransportConfig::Stdio { command, args } => {
-            let transport: Arc<dyn McpTransport> = Arc::new(StdioTransport::spawn(command, args)?);
+        TransportConfig::Stdio { command, args, env } => {
+            let transport: Arc<dyn McpTransport> =
+                Arc::new(StdioTransport::spawn_with_env(command, args, env)?);
             connect(server.name.clone(), transport).await
         }
         _ => Err(McpError::Unavailable(
