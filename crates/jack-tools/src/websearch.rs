@@ -4912,14 +4912,20 @@ mod tests {
         (format!("http://127.0.0.1:{port}/sse"), calls, navigates)
     }
 
-    /// The `q=` a `playwright_navigate` actually carried, decoded back to text.
+    /// The `q=` each page-opening call actually carried, decoded back to text.
+    ///
+    /// Both tools count: the FIRST search lands on the session it just created — `create_session`
+    /// is passed the url and no navigate follows — while a later search has to navigate. Reading
+    /// only navigates would therefore lose the first query entirely.
     #[cfg(feature = "webfetch")]
     fn sent_queries(calls: &Mutex<Vec<Value>>) -> Vec<String> {
         calls
             .lock()
             .unwrap()
             .iter()
-            .filter(|call| call["tool"] == "playwright_navigate")
+            .filter(|call| {
+                call["tool"] == "playwright_navigate" || call["tool"] == "create_session"
+            })
             .filter_map(|call| call["arguments"]["url"].as_str())
             .filter_map(|url| url.split("q=").nth(1))
             .map(|query| percent_decode(query.split('&').next().unwrap_or_default()))
@@ -4976,7 +4982,9 @@ mod tests {
     async fn a_navigate_that_does_nothing_still_reads_the_requested_page() {
         let first = "owasp top ten";
         let second = "rust 2024 edition";
-        let (endpoint, calls, navigates) = fake_browser_server(NavPolicy::IgnoreAfter(1));
+        // The first search lands on its fresh session and never navigates, so the
+        // second search's navigate is the FIRST one — ignore from there, or nothing is ignored.
+        let (endpoint, calls, navigates) = fake_browser_server(NavPolicy::IgnoreAfter(0));
         let tool = WebSearch::with_host(
             &DescriptionEnv::captured(),
             Arc::new(SquireHost::with_endpoint(&endpoint)),
