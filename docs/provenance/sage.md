@@ -1437,6 +1437,44 @@ what stops the arm passing against a check that never matches anything.
 | 2026-12-10 | A sentinel naming a live pid with no `starttime` and a non-matching `comm` is left unsignalled by `jack sage stop`; the same pid with a matching `comm` is stopped | observed CI signal death (pipeline 14082, `test`, `outcome_reports_695` after `node_reattach_733`); both holes read in the tree at the sites named above | — | — |
 | 2026-12-10 | `kill(-pid)` is issued only when `pgrp == pid`, read from `/proc/<pid>/stat` field 5 | tree read: `process_group(0)` is set on the placement probe (`placement.rs:1027`) but not on the node spawn | — | — |
 
+## The repro, and what it corrected
+
+The two holes above were found by READING. Reproducing the death then showed that the FIXTURE, not
+the shipped `stop()` path, was the sender in this test, and named it concretely.
+
+Method: on the Jetson, `strace -f -e trace=kill,tkill,tgkill` around the whole
+`cargo test -p jack-cli --features live-transport --test outcome_reports_695 -- --test-threads 1`
+invocation, with **no `setsid`** — the shell, cargo and the test binary share ONE process group,
+which is the CI executor's shape. It reproduced:
+
+```
+3167337 kill(3167316, SIGTERM)   = 0
+3167316 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=3167337, si_uid=1000} ---
+error: ... (signal: 15, SIGTERM: termination signal)
+```
+
+The sender is a PLAIN-pid `kill`, not a group `kill(-pid)`. So the group guard is real and worth
+keeping, but it was not what killed this test.
+
+`write_sentinel` in this test recorded `std::process::id()` — the harness itself — with no
+`starttime` and no `comm`. `stop_locked` gates on `process_matches`, which is liveness-only without
+a `starttime`, so the node teardown signalled the very process running the assertions. It fires
+AFTER the four ACKs, which is why the run looked complete before dying and why only CI saw it.
+
+The fixture now spawns a `sleep` stand-in and records the full identity a real sentinel carries
+(pid, `starttime` from `/proc/<pid>/stat` field 22, and `comm`), and reaps it at the end of the arm.
+After the fix the same repro shows `3176316 kill(3176314, SIGTERM)` landing on the stand-in, and the
+suite passes 4/4 under the shared group.
+
+A trap worth recording: this test file is `#![cfg(feature = "live-transport")]`. Without the
+feature it compiles EMPTY and `cargo test` prints a green `0 passed ... 520 filtered out` (or
+`running 0 tests`). Two early repro runs and one whole verification were hollow for that reason.
+
+| Date | Behaviour | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | Under a shared process group the fixture's sentinel named the harness, so teardown SIGTERMed the test binary after its fourth ACK | strace of the live run on the Jetson, `si_pid` in the `SIGTERM` delivery line (`signal: 15`, rc=101) | — | — |
+| 2026-12-10 | With the sentinel naming a stand-in `sleep` (pid + starttime + comm), the same repro SIGTERMs the stand-in and the suite passes | same strace after the fix; suite 4/4 under the shared group | — | — |
+
 **Verified by:** the new arm passes, and (2) is exercised by it — the `sleep` leads its own group,
 so a mismatched name can only be spared by the name check, not by the group guard. Everything
 compiles and formats only in CI on this host (#412).
