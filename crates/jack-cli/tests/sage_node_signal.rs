@@ -498,3 +498,117 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The node's base URL from the sentinel it was started with. The sentinel's `addr` is a bare
+/// `host:port`; the `http://` prefix is what `owns_url` compares against, so it must be added here
+/// or the joined session's own-address test refuses the node it just attached to.
+fn node_url(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sentinel(dir)).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    v.get("addr")
+        .and_then(serde_json::Value::as_str)
+        .map(|a| format!("http://{a}"))
+}
+
+/// Spawn a jack that JOINS the running node through `JACK_SAGE_URL` — the explicit-URL branch of
+/// `SageSurface::from_env`, which attaches WITHOUT ever calling `ensure` — and wait until the
+/// sentinel records THIS child's own claim (#920). Returns the child.
+fn spawn_joined(dir: &Path, node: &Path, url: &str) -> Child {
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--dump-tasks")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("JACK_CONFIG_DIR", dir)
+        .env("JACK_SAGE_BIN", node)
+        .env("JACK_SAGE_URL", url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("join.err")).expect("join stderr file"),
+        ))
+        .spawn()
+        .expect("spawn joined jack");
+
+    let child_pid = u64::from(child.id());
+    let deadline = Instant::now() + ATTACH_DEADLINE;
+    loop {
+        if attacher_pids(dir).contains(&child_pid) {
+            std::thread::sleep(Duration::from_millis(250));
+            return child;
+        }
+        if Instant::now() >= deadline {
+            let err = std::fs::read_to_string(dir.join("join.err")).unwrap_or_default();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "jack joined via JACK_SAGE_URL (pid {child_pid}) recorded NO claim within \
+                 {ATTACH_DEADLINE:?} — the spawner's exit would take itself for the last attacher \
+                 and stop the node under it (#920); attachers: {:?}; join.err:\n{err}",
+                attacher_pids(dir)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// **#920**: a session that joins through `JACK_SAGE_URL` — the branch Jack's own children inherit
+/// — must COUNT as an attacher, so the spawner's exit does not stop the node under it.
+///
+/// `ensure` is the only other claim site and this path never runs it, so before the fix a joined
+/// session used the node invisibly: the owner's `detach_on_exit` saw no live claim besides its own,
+/// took itself for the LAST attacher and stopped the brain while the joined session went on reading
+/// it (recall degrading to `keyword_only` for the rest of its life).
+#[test]
+fn a_jack_joined_through_jack_sage_url_is_a_counted_attacher() {
+    let dir = scratch("urljoin");
+    common::guard_thread(&dir);
+    let node = write_fake_node(&dir);
+    let (mut owner, node_pid) = spawn_attached(&dir, &node);
+    let owner_pid = u64::from(owner.id());
+    let url = node_url(&dir).expect("the sentinel must record the node address");
+
+    // Precondition: the node is up before anyone joins it.
+    assert!(alive(node_pid), "precondition: the node should be running");
+
+    // The joined session must be recorded BEFORE the owner is signalled, or the owner's teardown
+    // legitimately has no reason to spare the node.
+    let mut joined = spawn_joined(&dir, &node, &url);
+    let joined_pid = u64::from(joined.id());
+
+    // The owner leaves. The joined session still needs the brain, so the node must survive.
+    signal(owner_pid, libc::SIGTERM);
+    assert!(
+        wait_child_status(&mut owner, LAST_ATTACHER_EXIT_BOUND).is_some(),
+        "the owner jack did not exit on SIGTERM within {LAST_ATTACHER_EXIT_BOUND:?}"
+    );
+    assert!(
+        !wait_gone(node_pid, 5),
+        "the node (pid {node_pid}) was stopped while a session attached through JACK_SAGE_URL was \
+         still using it — the joined claim was never recorded (#920); attachers: {:?}; \
+         join.err:\n{}",
+        attacher_pids(&dir),
+        std::fs::read_to_string(dir.join("join.err")).unwrap_or_default()
+    );
+    assert!(
+        sentinel(&dir).exists(),
+        "the sentinel must survive the NON-last attacher's exit"
+    );
+
+    // The joined session is now the LAST attacher, so its exit stops the node (#218).
+    signal(joined_pid, libc::SIGTERM);
+    if wait_child_status(&mut joined, LAST_ATTACHER_EXIT_BOUND).is_none() {
+        let report = exit_state_report(&dir, &mut joined, node_pid);
+        let _ = joined.kill();
+        let _ = joined.wait();
+        panic!(
+            "the joined jack did not exit on SIGTERM within {LAST_ATTACHER_EXIT_BOUND:?}: {report}"
+        );
+    }
+    assert!(
+        wait_gone(node_pid, 5),
+        "the LAST attacher's exit must stop the node (pid {node_pid})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
