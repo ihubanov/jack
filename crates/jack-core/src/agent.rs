@@ -2231,6 +2231,17 @@ struct StopDecision {
     /// in the same state, cited again. Another correction turn would buy the identical verdict, so the
     /// caller ends the turn with the gap reported once instead of re-asking.
     repeat: bool,
+    /// **#906**: the reply ends the turn WAITING — it asked the operator for something, or it plainly
+    /// reported a failure ([`crate::verify::is_waiting_turn`]).
+    ///
+    /// A correction turn cannot change an answer the operator has not given yet, nor a tool that
+    /// already errored, so the caller ends the turn reporting what is unproven instead of handing it
+    /// back. Distinct from [`Self::waiting`], which is only about a CI run still in flight: this one
+    /// names no run, and its reader is the operator rather than a pipeline.
+    ///
+    /// Structural, set from the reply's final paragraph — never from the reason's prose. It waives
+    /// the REFUSAL only: the turn still ends unverified.
+    waiting_on_user: bool,
 }
 
 /// Report one stop-gate decision to the observer and the debug trace.
@@ -2520,6 +2531,7 @@ fn rung_four(
                 waiting: false,
                 runs: Vec::new(),
                 repeat: false,
+                waiting_on_user: false,
             });
         }
     }
@@ -2624,6 +2636,7 @@ fn rung_four(
         waiting: false,
         runs: Vec::new(),
         repeat: false,
+        waiting_on_user: false,
     })
 }
 
@@ -5163,13 +5176,26 @@ impl Agent {
                     // run made that call zero times in thirteen turn-end passes. Stage BEFORE the
                     // commit so the same verified/dropped semantics apply. No verifiable outcome ⇒
                     // stage nothing and say so; a fabricated fact is worse than none.
+                    let grounded = crate::memory::completion_fact(
+                        &run.messages,
+                        history_len,
+                        capture.domain(),
+                        self.config.session_id.as_deref(),
+                    );
+                    // **#906 (2)**: an unverified turn drops everything staged, and WHY it is
+                    // unverified is usually the reply — a refused claim, a hand-off, an abort. The
+                    // fact derived here does not depend on anything the reply said: it is read off
+                    // the turn's own tool calls and their results, so it stays true when the prose
+                    // around it was wrong. Losing it with the staged buffer was silent memory loss
+                    // in the sessions that work hardest — 37 refusals overnight, each dropping its
+                    // findings.
+                    //
+                    // Written rather than staged, because `finish_turn` below drops the staged
+                    // buffer on this same bit. The node still decides what the write MEANS: a row
+                    // it cannot settle yet is held `proposed`, so "keep it" never means "assert it
+                    // is durable".
                     if verified {
-                        match crate::memory::completion_fact(
-                            &run.messages,
-                            history_len,
-                            capture.domain(),
-                            self.config.session_id.as_deref(),
-                        ) {
+                        match grounded {
                             Some(record) => {
                                 if capture.stage(&record) {
                                     jack_provider::debug::log(
@@ -5181,6 +5207,13 @@ impl Agent {
                             None => jack_provider::debug::log(
                                 "jack-memory: no durable fact (no verifiable outcome)",
                             ),
+                        }
+                    } else if let Some(record) = grounded {
+                        if capture.write(&record, observer) {
+                            jack_provider::debug::log(
+                                "jack-memory: harness wrote 1 fact from a tool result on an \
+                                 unverified turn (the reply, not the call, was unverified)",
+                            );
                         }
                     }
                     // #661: the end-of-turn memory commit is the only step in this window that was
@@ -8298,7 +8331,10 @@ impl Agent {
                 // budget. Without this the cap could never be reached: the judge arm below would
                 // spend the run's budget on the first refusal. `stop_verify` has already refused to
                 // fire again once the cap is spent, so this arm terminates.
-                if decision.evidence_refusal {
+                // **#906**: a waiting reply must NOT take this arm. It `continue`s, which skips the
+                // deferral consumer further down, so the turn would buy the round the waiver exists
+                // to save. Left out, it falls through to the shared `waiting_on_user` deferral below.
+                if decision.evidence_refusal && !decision.waiting_on_user {
                     // #659: this is a refusal the model was actually told about, under the
                     // execution-evidence budget rather than the judge's. Counted at the hand-back,
                     // where the model is told, so the number is what happened and not a guess
@@ -8344,11 +8380,21 @@ impl Agent {
                 // shown; a pending run stays pending for as long as it likes, so the round buys
                 // nothing. Deferred rather than returned so A.4 below still gets its bounded say,
                 // exactly as the spent-budget path is deferred for the #654 reason.
-                if decision.waiting || decision.repeat {
+                //
+                // **#906** joins them: a reply that ends by asking the operator, or by reporting a
+                // failure, is in the same position — the correction turn would re-run a login that
+                // is blocked on the operator, or retry a tool that has already errored. Deferred for
+                // the identical reason.
+                if decision.waiting || decision.repeat || decision.waiting_on_user {
                     jack_provider::debug::log(&format!(
                         "stop-gate-refusal: axis={} refusal={} of={budget} \
-                         defer=waiting waiting={} repeat={} reason={}",
-                        decision.axis, refusals, decision.waiting, decision.repeat, decision.reason
+                         defer=waiting waiting={} repeat={} on_user={} reason={}",
+                        decision.axis,
+                        refusals,
+                        decision.waiting,
+                        decision.repeat,
+                        decision.waiting_on_user,
+                        decision.reason
                     ));
                     deferred_ending = Some(decision);
                 } else if refusals < budget {
@@ -8654,8 +8700,14 @@ impl Agent {
                 // re-shows a pending run (WAITING) or quotes the identical result again (repeat).
                 // Both end here reporting the gap once, which is the operator's ruling that a budget
                 // must never stop the job — with a CI gate it never gets the chance.
-                if decision.waiting || decision.repeat {
-                    let (outcome, line) = if decision.waiting {
+                //
+                // **#906** takes the same exit for its own reason: the reply already handed the next
+                // move to the operator, or reported a tool that failed, so no allowance can settle
+                // it. It reports the unproven list as the WAITING arm does — the turn is genuinely
+                // not proven — and names the operator rather than a run.
+                if decision.waiting || decision.repeat || decision.waiting_on_user {
+                    let unproven = self.verify_ledger.lock_ok().unverified_summary();
+                    let (outcome, line) = if decision.waiting && !decision.waiting_on_user {
                         let runs = decision.runs.clone();
                         (
                             TurnOutcome::Waiting { runs: runs.clone() },
@@ -8664,6 +8716,21 @@ impl Agent {
                                  until they conclude",
                                 runs.join(", ")
                             ),
+                        )
+                    } else if decision.waiting_on_user && !decision.repeat {
+                        // #906: the reply already handed the next move to the operator, so the
+                        // ending says that rather than quoting the refusal back. The unproven list
+                        // is still reported — the turn is not proven — but nothing is asked of the
+                        // model a second time.
+                        let what = unproven
+                            .as_deref()
+                            .map_or(String::new(), |summary| format!(" Unproven: {summary}"));
+                        (
+                            TurnOutcome::Waiting { runs: Vec::new() },
+                            format!(
+                                "the turn ended waiting on the operator, so no correction round was \
+                                 spent on it — {}", decision.reason
+                            ) + &what,
                         )
                     } else {
                         (
@@ -8679,8 +8746,8 @@ impl Agent {
                         )
                     };
                     jack_provider::debug::log(&format!(
-                        "done-check: ending ci_waiting={} repeat={} {line}",
-                        decision.waiting, decision.repeat
+                        "done-check: ending ci_waiting={} repeat={} on_user={} {line}",
+                        decision.waiting, decision.repeat, decision.waiting_on_user
                     ));
                     if let Some(obs) = observer {
                         obs.notice(&line);
@@ -13859,6 +13926,34 @@ impl Agent {
         // complete run can never be locked out by a count it cannot change. The cap-reached case is
         // EMITTED rather than silent, because the doc comment above requires a gate that stopped
         // refusing to be distinguishable from a gate that passed.
+        //
+        // **#906**: the reply is read ONCE here, ABOVE this pre-check, because the pre-check is a
+        // refusal point that RETURNS before the ending path below ever runs. A read placed only down
+        // there cannot reach it, so #600's counted faults ("only 1 real command(s) have executed",
+        // "the last tool result was an ERROR") went on refusing a reply that had already handed the
+        // next move to the operator — the reported defect, still intact through this exit. One read
+        // now serves the pre-check, the surface arm, the criterion filter and the ending, so no two
+        // of them can describe a different text than the one that was built.
+        let reply = settings
+            .waiting_end
+            .then(|| self.last_assistant_text(messages));
+        // Whether this reply hands the next move to the operator, from the SAME string the filter is
+        // handed. Only read when the switch is armed, so an off switch still reads nothing.
+        let awaits_operator = || reply.as_deref().is_some_and(crate::verify::is_waiting_turn);
+        // **#906**: the verdict word for a refusal, and the one place the waiver changes the REPORT
+        // rather than the decision. Every check below still runs and still returns its reason — the
+        // turn is reported unverified, never verified — but a refusal against a reply that has
+        // already handed the operator the next move is not a steer: no correction round follows, so
+        // it must not be counted as one. `block` is what the steer count reads, so the refusal is
+        // emitted as `deferred` instead. Read once here, so the three refusal sites cannot disagree
+        // about the same reply.
+        let blocked = || {
+            if awaits_operator() {
+                "deferred"
+            } else {
+                "block"
+            }
+        };
         if settings.done_check {
             if evidence.rejections() >= crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS {
                 emit(
@@ -13881,7 +13976,12 @@ impl Agent {
                 // proof.
                 &goals,
             ) {
-                emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
+                emit(
+                    refusal.axis,
+                    blocked(),
+                    Some(refusal.score),
+                    &refusal.reason,
+                );
                 return Some(StopDecision {
                     axis: refusal.axis,
                     reason: refusal.reason,
@@ -13896,6 +13996,10 @@ impl Agent {
                     waiting: false,
                     runs: Vec::new(),
                     repeat: false,
+                    // #906: the pre-check is an exit of its own, so the waiver has to be answered
+                    // HERE too or a reply that handed the operator the next move still gets a
+                    // correction round spent on it. Same string, same predicate as the later sites.
+                    waiting_on_user: awaits_operator(),
                 });
             }
         }
@@ -13939,7 +14043,7 @@ impl Agent {
                 let reason = crate::verify::prove_goal_refusal(&surface);
                 emit(
                     crate::verify::AXIS_VERIFICATION,
-                    "block",
+                    blocked(),
                     Some(0.0),
                     &reason,
                 );
@@ -13957,6 +14061,8 @@ impl Agent {
                     waiting: false,
                     runs: Vec::new(),
                     repeat: false,
+                    // #906: same exit-of-its-own reason as the execution pre-check above.
+                    waiting_on_user: awaits_operator(),
                 });
             }
         }
@@ -13987,6 +14093,24 @@ impl Agent {
             // `ci_waiting` armed a criterion satisfied only by a run still in flight becomes
             // `Unverified::Waiting` instead of a §4 refusal, so the caller can end the turn rather
             // than spend a correction round on a run that is already going.
+            // **#906 (1)**: grade only the claims the reply actually MAKES. The deriver is handed
+            // the request and the log and never the reply, so a request that names a procedure comes
+            // back with the procedure's steps — the reported refusal was against login steps the
+            // reply's own text said were not reached. This is the one point where the reply is in
+            // hand, so it is where the two are reconciled. On an owned copy: the ledger keeps the
+            // deriver's words, which is what keeps the #768 hash stable across the turn.
+            //
+            // The reply was read ONCE above, before the execution pre-checks, and the ending path
+            // below takes that same string for its `waiting_on_user` — so the pre-checks, this
+            // filter and the ending can never describe different texts.
+            let filtered;
+            let criteria: &[crate::verify::DerivedCriterion] = match reply.as_deref() {
+                Some(reply) => {
+                    filtered = crate::verify::keep_asserted(criteria, reply);
+                    &filtered
+                }
+                None => criteria.as_slice(),
+            };
             let unverified = match (
                 settings.goal_kinds,
                 settings.stop_gate_relay,
@@ -13994,23 +14118,36 @@ impl Agent {
             ) {
                 // Either switch wants the reply for its own reason, and both read it the same way.
                 (true, _, true) => {
-                    let reply = self.last_assistant_text(messages);
+                    // Read ONCE above; re-taken only when the waiting path had the read
+                    // switched off, so one turn is never read twice for two arms.
+                    let reply = reply
+                        .clone()
+                        .unwrap_or_else(|| self.last_assistant_text(messages));
                     crate::verify::prove_goal_in_kinded_against_reply_waiting(
                         criteria, &task, used, &reply,
                     )
                 }
                 (true, _, false) => {
-                    let reply = self.last_assistant_text(messages);
+                    // Takes the read made above; a fresh one only if it was switched off there.
+                    let reply = reply
+                        .clone()
+                        .unwrap_or_else(|| self.last_assistant_text(messages));
                     crate::verify::prove_goal_in_kinded_against_reply(criteria, &task, used, &reply)
                 }
                 (false, true, true) => {
-                    let reply = self.last_assistant_text(messages);
+                    // Takes the read made above; a fresh one only if it was switched off there.
+                    let reply = reply
+                        .clone()
+                        .unwrap_or_else(|| self.last_assistant_text(messages));
                     crate::verify::prove_goal_in_against_reply_waiting(
                         criteria, &task, used, &reply,
                     )
                 }
                 (false, true, false) => {
-                    let reply = self.last_assistant_text(messages);
+                    // Takes the read made above; a fresh one only if it was switched off there.
+                    let reply = reply
+                        .clone()
+                        .unwrap_or_else(|| self.last_assistant_text(messages));
                     crate::verify::prove_goal_in_against_reply(criteria, &task, used, &reply)
                 }
                 (false, false, true) => crate::verify::prove_goal_in_waiting(criteria, &task, used),
@@ -14090,7 +14227,7 @@ impl Agent {
                 ));
                 emit(
                     crate::verify::AXIS_VERIFICATION,
-                    "block",
+                    blocked(),
                     Some(0.0),
                     &reason,
                 );
@@ -14113,6 +14250,12 @@ impl Agent {
                     // it and refuses normally; an unchanged one ends the turn with the gap reported
                     // once instead of spending another round on the identical answer.
                     repeat,
+                    // #906: read from the SAME string the criterion filter above was handed, so the
+                    // waiver cannot describe a different reply than the one that was graded. `reply`
+                    // is `Some` here whenever the switch is armed — that is the only arm that reaches
+                    // this block with `waiting_end` on — hence the `is_some_and` rather than a
+                    // second read.
+                    waiting_on_user: awaits_operator(),
                 });
             }
             // #768 telemetry: the passing half of the per-round pair. Two lines with the same
@@ -14161,6 +14304,7 @@ impl Agent {
                     waiting: false,
                     runs: Vec::new(),
                     repeat: false,
+                    waiting_on_user: false,
                 });
             }
         }
@@ -14283,6 +14427,7 @@ impl Agent {
             waiting: false,
             runs: Vec::new(),
             repeat: false,
+            waiting_on_user: false,
         };
         // #680 lever 2 (1): an evidence-free refusal is a no-op. This is the one block that cites
         // no failing check — the judge's verdict is an opinion, and its `reason` is prose that
@@ -28538,6 +28683,8 @@ mod tests {
                     maintenance_paths: Vec::new(),
                     // #833: off, likewise the shipped refusal path.
                     ci_waiting: false,
+                    // #906: off, likewise the shipped refusal path.
+                    waiting_end: false,
                 },
                 ..Default::default()
             },

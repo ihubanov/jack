@@ -237,6 +237,8 @@ fn settings() -> VerificationSettings {
         // the shipped #600 evidence bar.
         maintenance_paths: Vec::new(),
         ci_waiting: false,
+        // #906: off, so these rows keep measuring #651 alone and not the waiting end.
+        waiting_end: false,
     }
 }
 

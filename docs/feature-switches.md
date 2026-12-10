@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-214 switches.
+215 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -250,6 +250,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
+| `JACK_VERIFY_WAITING_END` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
 | `JACK_WATCH_MAX` | #764 | unset | The switch that raises or lowers [DEFAULT_MAX_WATCHERS]. | none | run-ending or operator-only (never default) |
 | `JACK_WEBSEARCH_HUNCH_PICK` | #153 | off | The env names for the search picker switch (§10.2 rule 1): JACK_WEBSEARCH_HUNCH_PICK. | none | experimental |
@@ -273,7 +274,7 @@ default change and a policy decision, so it is proposed rather than done.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (71) — each needs ONE measurement
+### Experimental with no evidence yet (72) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -349,6 +350,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_VERIFY_REFUSAL_EVIDENCE` | refusals with no evidence cited |
 | `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
 | `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
+| `JACK_VERIFY_WAITING_END` | refusal rounds spent on a turn that correctly ended waiting, on vs off |
 | `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
 | `JACK_WEBSEARCH_HUNCH_PICK` | search picks judged correct, picker on vs off |
 
