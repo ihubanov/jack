@@ -418,7 +418,7 @@ against an OpenAI-only gateway, and a 401 read as an A5 nonce failure blames the
 ```
 FAIL: no model endpoint: set M8_GATEWAY_URL or JACK_BASE_URL to the gateway base URL.
       Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a PASS
-FAIL: model endpoint gw.internal:9510 (from 'http://gw.internal:9510') is SET but UNREACHABLE:
+FAIL: model endpoint gw.internal:8080 (from 'http://gw.internal:8080') is SET but UNREACHABLE:
       [Errno 111] Connection refused. Refusing to run a turn that cannot have happened
 FAIL: no provider: set M8_PROVIDER (or JACK_PROVIDER) to the wire adapter the gateway speaks. ...
 FAIL: unknown provider 'openai' (from M8_PROVIDER); expected one of ['anthropic-wire', 'openai-compat']

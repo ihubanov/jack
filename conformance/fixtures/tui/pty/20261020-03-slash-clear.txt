@@ -1,5 +1,5 @@
  ▐▛███▜▌   Claude Code v1.0.0-local+ge737d8bf8.20261020                                                                 
-▝▜█████▛▘  nvidia/DeepSeek-V4.1-Flash-NVFP4 · Local model                                                               
+▝▜█████▛▘  DeepSeek-V4.1-Flash-uncensored · Local model                                                                 
   ▘▘ ▝▝    <repo>                                                               
                                                                                                                         
 ❯ /clear                                                                                                                

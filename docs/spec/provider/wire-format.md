@@ -47,7 +47,7 @@ Field values observed in the capture:
 
 | Field | Value |
 |---|---|
-| `model` | `nvidia/DeepSeek-V4.1-Flash-NVFP4` (from `ANTHROPIC_MODEL`) |
+| `model` | `DeepSeek-V4.1-Flash-uncensored` (from `ANTHROPIC_MODEL`) |
 | `stream` | `true` |
 | `max_tokens` | `32000` |
 | `thinking` | `{"type":"adaptive"}` |
@@ -121,7 +121,7 @@ spelling `{"command": "echo wire-probe", "description": "Echo wire-probe"}`).
 ### 3.2 Tool-call markup in the **text** channel (#398)
 
 A model behind the gateway can spell its tool call in the `text` channel instead of the
-structured `tool_use` block — observed on `nvidia/DeepSeek-V4.1-Flash-NVFP4` in the J2 dogfood
+structured `tool_use` block — observed on `DeepSeek-V4.1-Flash-uncensored` in the J2 dogfood
 lane (2026-10-30), where an assistant text block ended with, verbatim:
 
 ```text

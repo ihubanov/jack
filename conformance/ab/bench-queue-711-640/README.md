@@ -57,7 +57,7 @@ is on (`crates/jack-core/src/reasoning.rs:1831`; `is_on()` is `gate` alone, `:38
 switch alone would therefore be **inert in both arms** — exactly the failure this whole directory
 exists to prevent. It also gives the "same task set and attempts as #640" by construction: it is
 the same cell, the same task list, the same repeat count and the same
-`nvidia/DeepSeek-V4.1-Flash-NVFP4` endpoint, because none of that is restated per arm.
+`DeepSeek-V4.1-Flash-uncensored` endpoint, because none of that is restated per arm.
 
 Its pair is `on` -> `on-og`, judged against `on` and never against `off`, for the same reason
 `on-map` is: the rewrite is a treatment ON TOP of the armed agent, so an `off`-based comparison
@@ -272,7 +272,7 @@ bash judge-gate.sh \
     --prefix ~/jack592/prefix-<sha256> \
     --judge-tree ~/jack592/judge-prefix-661-35A \
     --judge-config ~/jack592/judge-config-661-35A \
-    --base-url http://172.30.40.9:9510 --model nvidia/DeepSeek-V4.1-Flash-NVFP4
+    --base-url http://172.30.40.9:8080 --model DeepSeek-V4.1-Flash-uncensored
 ```
 
 It starts one throwaway container **with the job's own mounts**, runs one tiny `jack --print`, and

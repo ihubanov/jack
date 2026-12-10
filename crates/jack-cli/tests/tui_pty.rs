@@ -1334,7 +1334,7 @@ impl Session {
         let mut overrides: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
             ("TERM".into(), "xterm-256color".into()),
             ("JACK_BASE_URL".into(), base_url.into()),
-            ("JACK_MODEL".into(), "org/DeepSeek-V4.1-Flash".into()),
+            ("JACK_MODEL".into(), "DeepSeek-V4.1-Flash-uncensored".into()),
             ("JACK_API_KEY".into(), "placeholder".into()),
             ("JACK_CONFIG_DIR".into(), home.as_os_str().to_owned()),
             ("HOME".into(), home.as_os_str().to_owned()),
@@ -5415,7 +5415,7 @@ fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
         .env("JACK_BASE_URL", &resume_base)
         // #445: the scripted stub has no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
-        .env("JACK_MODEL", "org/DeepSeek-V4.1-Flash")
+        .env("JACK_MODEL", "DeepSeek-V4.1-Flash-uncensored")
         .env("JACK_API_KEY", "placeholder")
         .env("JACK_CONFIG_DIR", home.path())
         .env("HOME", home.path())
@@ -12373,7 +12373,7 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
         // key, and this home holds neither a settings file nor a SAGE node (`sage_node::ensure`
         // only WARNS when the binary is missing — an absent brain is loud, not fatal). Without the
         // model the process refuses before the request leaves it, which is a different gate.
-        .env("JACK_MODEL", "org/DeepSeek-V4.1-Flash")
+        .env("JACK_MODEL", "DeepSeek-V4.1-Flash-uncensored")
         .env("JACK_API_KEY", "placeholder")
         .env("JACK_CONFIG_DIR", home.path())
         .env("HOME", home.path())

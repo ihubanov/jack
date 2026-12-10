@@ -16,7 +16,7 @@ which is not the same question as "did the superseded value stay dead" — and e
 #752/#54b numbers it already stands for.
 
 Usage: run_corrections_ab.py [--seeds 1,2,3]
-Env: DYNMEM_CHAT_URL/MODEL (:9510), DYNMEM_EMB_URL/MODEL (:9501) — the harness' usual.
+Env: DYNMEM_CHAT_URL/MODEL (:8080), DYNMEM_EMB_URL/MODEL (:9501) — the harness' usual.
 Needs bwrap/prlimit/python3; the sandbox fails closed to red, so a missing sandbox cannot fake a win.
 """
 import argparse

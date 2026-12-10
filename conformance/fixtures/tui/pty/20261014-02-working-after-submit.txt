@@ -9,7 +9,7 @@ Unhandled promise rejection (continuing): TypeError: (0 , D_o.resourceFromAttrib
 │                     ▝▜█████▛▘                    │ No recent activity                                   │
 │                       ▘▘ ▝▝                      │                                                      │
 │                                                  │                                                      │
-│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │
+│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │
 │                /tmp/tuiparity-cwd                │                                                      │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 

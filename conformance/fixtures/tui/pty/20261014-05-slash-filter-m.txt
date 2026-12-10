@@ -9,7 +9,7 @@ Unhandled promise rejection (continuing): TypeError: (0 , D_o.resourceFromAttrib
 │                     ▝▜█████▛▘                    │ No recent activity                                   │
 │                       ▘▘ ▝▝                      │                                                      │
 │                                                  │                                                      │
-│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │
+│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │
 │                /tmp/tuiparity-cwd                │                                                      │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
@@ -17,7 +17,7 @@ Unhandled promise rejection (continuing): TypeError: (0 , D_o.resourceFromAttrib
 ❯ /m
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   /mcp                                            Manage MCP servers
-  /model                                          Set the AI model for Claude Code (currently nvidia/DeepSeek-V4.1-Fl…
+  /model                                          Set the AI model for Claude Code (currently DeepSeek-V4.1-Flash-unc…
   /memory                                         Edit Claude memory files
   /mobile                                         Show QR code to download the Claude mobile app
   /plugin (marketplace)                           Manage Claude Code plugins

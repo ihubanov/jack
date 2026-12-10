@@ -498,7 +498,7 @@ const JSON_BODY_LIMIT: usize = 64 * 1024;
 /// #701: the provider error a Messages-wire body holds when it carries an error object instead of a
 /// reply, or `None` when the body is a genuine reply (or carries no error at all).
 ///
-/// The gateway returns a backend rejection as `HTTP 200` + a JSON error body (observed: the
+/// The :8080 gateway returns a backend rejection as `HTTP 200` + a JSON error body (observed: the
 /// backend answered `400` "Unexpected reasoning effort high. Supported: xhigh/medium/low" and the
 /// gateway re-labelled it `200`). On THIS wire such a body carries no `event:`/`data:` fields, so it
 /// decoded to ZERO events and the run was reported as "the stream ended with zero content blocks" —
@@ -1779,7 +1779,7 @@ mod tests {
     #[test]
     fn encode_matches_the_pinned_endpoint_and_body_shape() {
         let request = Request {
-            model: "org/DeepSeek-V4.1-Flash".into(),
+            model: "DeepSeek-V4.1-Flash-uncensored".into(),
             system: Some("be brief".into()),
             messages: vec![Message {
                 role: Role::User,
@@ -1813,7 +1813,7 @@ mod tests {
             body["system"],
             json!([{ "type": "text", "text": "be brief" }])
         );
-        assert_eq!(body["model"], "org/DeepSeek-V4.1-Flash");
+        assert_eq!(body["model"], "DeepSeek-V4.1-Flash-uncensored");
         assert_eq!(body["max_tokens"], 32000);
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "user");

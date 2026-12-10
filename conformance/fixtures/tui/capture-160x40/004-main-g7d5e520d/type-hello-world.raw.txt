@@ -26,7 +26,7 @@
        █                                                                                                                                                        
     ▄  ▀ ▄ ▄      ▄▄▄▄   ▄ ▄   ▄ ▄           ▄▄▄▄ ▄    ▄  ▄▄  ▄   ▄▄                                                                                            
    ▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀▀▀▀  ▀▀▀▀▀ ▀▀ ▀  ▀▀▀▀  ▀▀▀▀▀▀▀ ▀ ▀▀ ▀  ▀▀▀▀▀ ▀▀▀▀▀▀▀▀▀▀                                                                                      
-jack · nvidia/DeepSeek-V4.1-Flash-NVFP4 · /tmp/tui-parity-fixture · main ✱                                                                                      
+jack · DeepSeek-V4.1-Flash-uncensored · /tmp/tui-parity-fixture · main ✱                                                                                        
                                                                                                                                                                 
                                                                                                                                                                 
                                                                                                                                                                 

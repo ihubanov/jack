@@ -611,10 +611,7 @@ impl jack_tools::Asker for Hitl {
                 }
             }
         }
-        Some(jack_tools::Answer {
-            selections,
-            discuss: false,
-        })
+        Some(jack_tools::Answer { selections })
     }
 }
 

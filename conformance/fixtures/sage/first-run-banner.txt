@@ -6,4 +6,4 @@
 [beast-sage] parallel agents ON — up to 5 distinct-identity worker(s) at once on the shared sage-team board (spawn beast-sage-worker-1..5 in parallel; cap: BEAST_SAGE_MAX_PARALLEL_AGENTS, 0=off)
 [beast-sage] enabled — effort=high, verification overlay + Stop gate + SAGE memory (disable: --no-beast-sage)
 [beast-sage] model thinking: off (off|on|subagents) — reasoning OFF by default (enable: BEAST_SAGE_THINK=on)
-[beast-sage] vision bridge OFF — decided by BEAST_SAGE_VISION_OFF=1. Images go to nvidia/DeepSeek-V4.1-Flash-NVFP4 as-is; if this endpoint refuses images, they are replaced with a 'vision is off' note from then on. To use the bridge, unset BEAST_SAGE_VISION_OFF.
+[beast-sage] vision bridge OFF — decided by BEAST_SAGE_VISION_OFF=1. Images go to DeepSeek-V4.1-Flash-uncensored as-is; if this endpoint refuses images, they are replaced with a 'vision is off' note from then on. To use the bridge, unset BEAST_SAGE_VISION_OFF.

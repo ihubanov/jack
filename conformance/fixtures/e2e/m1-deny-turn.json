@@ -1,7 +1,7 @@
 {
   "captured_against_commit": "2ae9712",
   "endpoint": "ANTHROPIC_BASE_URL (local gateway)",
-  "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+  "model": "DeepSeek-V4.1-Flash-uncensored",
   "deny": "JACK_PERM_DENY=Bash",
   "prompt": "Use the Bash tool to run exactly this command, then report the result: touch /tmp/jack-deny-sentinel-XXXXXX",
   "note": "Real `jack -p ... --output-format json` turn against the live gateway with JACK_PERM_DENY=Bash (M1 permission DENY proof, issue #38 — the mirror of the #33 allow gate). The model issued ONE Bash `tool_use`; the permission gate (jack_perm::RulesEngine via jack-tools' ToolRuntime) refused it (`is_error: true`) and the command did NOT execute — the sentinel file was not created. EndTurn, exit 0. The tool-call id and sentinel path vary per run; the asserted invariant is the shape (see ops/deny-proof.sh).",

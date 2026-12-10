@@ -92,8 +92,8 @@ run must leave the junk behind.
 ## Reproducing
 
     B=/home/sniffski/.local/opt/jack/bin/jack
-    export JACK_BASE_URL=http://172.30.40.9:9510
-    export JACK_MODEL=nvidia/DeepSeek-V4.1-Flash-NVFP4
+    export JACK_BASE_URL=http://172.30.40.9:8080
+    export JACK_MODEL=DeepSeek-V4.1-Flash-uncensored
     export JACK_CWD_SNAPSHOT=1   # stage 2 supplies the candidates
     export JACK_CWD_JUDGE=1      # stage 3 acts on them
 

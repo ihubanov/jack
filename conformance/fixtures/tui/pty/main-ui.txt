@@ -6,7 +6,7 @@
 │▝▜█████▛▘│Norecentactivity│
 │▘▘▝▝││
 │││
-│nvidia/DeepSeek-V4.1-Flash-NV…·Localmodel││
+│DeepSeek-V4.1-Flash-uncensored·Localmodel││
 │/tmp/jtui3/cwd││
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 

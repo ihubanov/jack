@@ -3,7 +3,7 @@
 **Measured, not ported.** H-01 asks a question about *a service*, not about a source tree: can a
 client read a probability over two constrained label tokens from this gateway, and which of the
 constraint surfaces actually bind? The answers below come from live calls against the operator's
-judge gateway (endpoint redacted), model `nvidia/DeepSeek-V4.1-Flash-NVFP4`.
+judge gateway (endpoint redacted), model `DeepSeek-V4.1-Flash-uncensored`.
 
 Window **2026-10-22 03:36–03:39Z**, **20 sequential calls**, all through the fleet interlock
 (`probe-run`), loadavg 4.1–6.2 (below the 8 stop line). An earlier window in the same session was
@@ -19,7 +19,7 @@ response, no row is an outage artifact. Raw capture: the `#208` issue notes `133
 | 2026-10-22 | **Consequence for the judge client: `max_tokens:1` + constraint is not a usable judge on a thinking model.** The single token is always the opener, so a one-token constrained call measures the scratchpad's first token, not the verdict. The only correct shape here is hunch's `deliberate`: budget for the scratchpad, constrain the verdict, read the verdict token's logprobs. | The one-token vs deliberate rows above; `JudgeMode`/deliberate resolution already pinned in `224-judge-mode.md`. | — | — |
 | 2026-10-22 | **hunch's own `probe_constraint` is a shape discriminator, not a gateway verdict.** Run verbatim (`"Write the word hello"`, `choice:["A","B"]`): at `max_tokens:2` it gets `We`/`null` and reports `structured_outputs NOT enforced` (the one-token shape fails); at `max_tokens:2048` it gets `A` and passes. A preflight FAIL from this probe therefore does **not** prove the gateway ignores constraints — it proves the caller used the one-token shape. | Both rows; the deliberate-shape row is the same call the preflight makes. | — | — |
 | 2026-10-22 | **`stop` binds.** Same prompt, `max_tokens:60`, tokens read from `logprobs.content[]`: no `stop` → `finish_reason:"length"`, 60 tokens, generation continues past the sequence into `Lik…`; `stop:["three"]` → `finish_reason:"stop"`, 15 tokens, cut exactly at the sequence. | Controlled variation of exactly one field on one prompt. | — | — |
-| 2026-10-22 | **`logit_bias` rejects string keys; the integer-ID form is unmeasured by name.** `{"YES":100,"NO":-100}` → **400** `logit_bias contains key(s) that cannot be converted to integer token IDs: ['YES','NO']`. `/tokenize` → **404** `The model \`nvidia/DeepSeek-V4.1-Flash-NVFP4\` does not exist`, so IDs cannot be obtained from the gateway; deriving them from `prompt_token_ids` would be an inference chain, not a capture, and was not attempted. | 2 rows. | — | — |
+| 2026-10-22 | **`logit_bias` rejects string keys; the integer-ID form is unmeasured by name.** `{"YES":100,"NO":-100}` → **400** `logit_bias contains key(s) that cannot be converted to integer token IDs: ['YES','NO']`. `/tokenize` → **404** `The model \`DeepSeek-V4.1-Flash-uncensored\` does not exist`, so IDs cannot be obtained from the gateway; deriving them from `prompt_token_ids` would be an inference chain, not a capture, and was not attempted. | 2 rows. | — | — |
 | 2026-10-22 | **Effort levels, measured once each:** `low` 854 ms / 22 completion tokens, `high` 944 ms / 40, `max` 975 ms / 51, judge prompt with a 2048-token budget, all answering `YES`. | 3 rows, single sample each. | — | — |
 
 **Observed vs unobserved (#208).** *Observed*: the full OpenAI logprob surface and its

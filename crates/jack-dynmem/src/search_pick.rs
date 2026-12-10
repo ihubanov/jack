@@ -994,10 +994,10 @@ mod tests {
     fn no_mechanism_takes_the_text_only_path_and_says_why() {
         // §11.7 rule 2: the third case must exist and must take the text-only path. A probe that
         // fails must not be read as "yes".
-        let capability = NoVisionProbe.probe("org/DeepSeek-V4.1-Flash");
+        let capability = NoVisionProbe.probe("DeepSeek-V4.1-Flash-uncensored");
         assert!(matches!(capability, VisionCapability::Undetermined { .. }));
         assert_eq!(channel_from(&capability), Channel::TextOnly);
-        let line = channel_decision_line("org/DeepSeek-V4.1-Flash", &capability);
+        let line = channel_decision_line("DeepSeek-V4.1-Flash-uncensored", &capability);
         assert!(line.contains("channel=text-only"));
         assert!(line.contains("basis=undetermined"));
         assert!(

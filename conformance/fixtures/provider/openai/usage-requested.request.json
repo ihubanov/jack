@@ -2,5 +2,5 @@
   "method": "POST",
   "path": "/v1/chat/completions",
   "note": "The request #657 adds for a STREAMED turn. Captured against the benchmark gateway; the paired responses are usage-requested/-unrequested.response.http.",
-  "body": "{\"model\": \"nvidia/DeepSeek-V4.1-Flash-NVFP4\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply with exactly one word: ok\"}], \"stream\": true, \"max_tokens\": 16, \"temperature\": 0, \"stream_options\": {\"include_usage\": true}}"
+  "body": "{\"model\": \"DeepSeek-V4.1-Flash-uncensored\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply with exactly one word: ok\"}], \"stream\": true, \"max_tokens\": 16, \"temperature\": 0, \"stream_options\": {\"include_usage\": true}}"
 }

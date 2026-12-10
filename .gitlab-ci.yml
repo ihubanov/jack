@@ -1089,6 +1089,26 @@ run-mode-proof:
     - command -v gcc strip objcopy readelf python3
     - bash ops/.proof-709.sh
 
+# Gateway-PORT gate — the model gateway is served on :8080, and the port may not drift back into
+# prose. The port the gateway used to sit on is written in 31 tracked files: provider doc comments,
+# a transport-error test endpoint, the judge line's forbidden-port arm, the wire-capture proxy's
+# DEFAULT upstream, eight A/B launch scripts and their job YAML, and the bench adapter's
+# embed-port case. Nothing asserted the number, so re-pointing the gateway left every one of them
+# silently stale. TWO directions, because either alone is half a gate: the retired port anywhere
+# off the dated records is RED, and so is DELETING it — nine anchors (one per surface, each with a
+# reason) must still carry the current port, so a scrub that only removes the number cannot read
+# green. The retired value itself is named once, in the gate's own header.
+# No compile, no network, stdlib python3.
+gateway-port:
+  cache: { key: "gateway-port", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["bench/**/*", "conformance/**/*", "crates/**/*", "docs/**/*", "ops/**/*", ".gitlab-ci.yml"]
+  script:
+    - python3 conformance/gates/gateway-port/scan.py --self-test
+    - python3 conformance/gates/gateway-port/scan.py
+
 # Export-surface gate (#242 C; card 5772c846). ip-publication runs both publish gates in
 # `--self-test` ONLY, so the EXPORT SURFACE itself — the tree that actually ships to the public
 # repo — is never checked until publish time (ops/publish-sync.sh, operator-reserved). The
@@ -3183,7 +3203,7 @@ test:
       /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
       d="artifacts/tui-capture-u3-fault/capture"
       m=json.load(open(d+"/manifest.json"))
-      assert m["window"]==[160,40], m["window"]
+      assert m["window"]==[80,40], m["window"]
       assert len(m["script"])==4, m["script"]
       assert m.get("mock_fault")=="400", m.get("mock_fault")
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")

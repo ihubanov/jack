@@ -9875,6 +9875,7 @@ impl Agent {
             effort,
             suppress_effort,
             request_id: Some(request_id),
+            ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
             self.provider.stream_attempt_with(request, attempt, options)
@@ -23128,8 +23129,8 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.inbox.record(
-                        "ops",
-                        "/tmp/ops.sock",
+                        "kai",
+                        "/tmp/kai.sock",
                         "do not merge MR 115\nwait for my sign-off",
                     );
                 }
@@ -23196,7 +23197,7 @@ mod tests {
             "the item text is there"
         );
         assert!(
-            after.contains("NEW — differs from the previous message from ops"),
+            after.contains("NEW — differs from the previous message from kai"),
             "the item is marked NEW, not left to be re-judged: {after}"
         );
         assert!(
@@ -27775,6 +27776,93 @@ mod tests {
             stub.requests().len(),
             4,
             "a post-answer refusal must be retried on the short window"
+        );
+    }
+
+    /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
+    /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
+    /// issue cannot regress unnoticed.
+    ///
+    /// The name says *retried*, not *exhausted* (review, low): this pins the first retry only. The
+    /// ending on the last of [`EMPTY_REPLY_RETRY_MAX`] is #686/#813's own path — the verify-steer
+    /// arm ends "cannot verify" (`:6410-:6430`) — so a second test would re-pin that, not this.
+    #[tokio::test]
+    async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // An empty stream: no frames at all, so no stop reason and no content.
+                .with_frames(vec![])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the empty stream must be retried");
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "an empty stream with no stop reason must be retried, not ended"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #871 review: a mid-stream reset AFTER a tool call began must still stop the retry.
+    ///
+    /// The idle arm has always guarded this (`tool_started` at :9365); the transient arm did not,
+    /// so a cut after the first `ToolCallDelta` re-sent the whole request, the model re-emitted the
+    /// call, and the tool RAN TWICE — the issue's own "edits in flight". The retry is not merely
+    /// wasteful here, it is a duplicate effect.
+    #[tokio::test]
+    async fn a_reset_after_a_tool_call_began_is_not_retried() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // A call starts streaming, and only THEN the socket cuts.
+                .with_frames(vec![
+                    Ok(Event::TextDelta {
+                        text: "checking".into(),
+                    }),
+                    Ok(Event::ToolCallDelta {
+                        id: "call-1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: r#"{"command":"cargo test"}"#.into(),
+                    }),
+                    Err(ProviderError::Transport("connection reset by peer".into())),
+                ])
+                // The retry that must NOT be taken: a second, different answer.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "second try".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent
+            .run(vec![])
+            .await
+            .expect_err("an action boundary ends the turn instead of replaying it");
+
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "a tool call had begun, so the request must not be re-sent"
+        );
+        assert!(
+            err.to_string().contains("connection reset by peer"),
+            "the cause still reaches the operator: {err}"
         );
     }
 
@@ -33873,7 +33961,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        inbox.record("ops", "/tmp/ops.sock", "do not merge !115");
+        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages);
         assert!(
             messages[1]

@@ -4,7 +4,7 @@
   "oracle": "DIRECT probe of the local gateway (ANTHROPIC_BASE_URL): byte-identical Anthropic Messages request sent twice, once stream:true and once stream:false, compared. Not via the reference CLI — this probes the GATEWAY/model behavior the plan calls a landmine.",
   "quirk_under_test": "plan §3: 'vLLM streaming can return end_turn + text with no tool_use, while non-streaming returns the tool call for a byte-identical request (worst on empty-{} tools).'",
   "probe": {
-    "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    "model": "DeepSeek-V4.1-Flash-uncensored",
     "tool": {"name": "noop", "description": "A no-op tool with no arguments.", "input_schema": {"type": "object", "properties": {}}},
     "system": "You have exactly one tool: `noop`. When the user says 'go', call the noop tool and nothing else.",
     "user": "go"

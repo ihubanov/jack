@@ -1,7 +1,7 @@
 ===== RUN3 TOPK (raw cosine top-k, baseline) =====
 
 ================ CONTEXT vs DYNAMIC-MEMORY — real-verified head-to-head ================
-seeds=[1, 2, 3]  k=5  recall_mode=topk(raw cosine)  threshold=0.475  ctx_budget=inf  model=nvidia/DeepSeek-V4.1-Flash-NVFP4
+seeds=[1, 2, 3]  k=5  recall_mode=topk(raw cosine)  threshold=0.475  ctx_budget=inf  model=DeepSeek-V4.1-Flash-uncensored
 
 noise |      APPLY green (verified)      |     mean prompt tokens (apply)    | mem/ctx
       |  baseline   context    memory   |   context        memory           | tok ratio
@@ -20,7 +20,7 @@ TOPK_EXIT=0
 ===== RUN3 HUNCH (real hunch-public library, same main model, deliberate) =====
 
 ================ CONTEXT vs DYNAMIC-MEMORY — real-verified head-to-head ================
-seeds=[1, 2, 3]  k=5  recall_mode=hunch(cand_n=20, p_yes>=0.5, judge=SAME main model)  threshold=0.475  ctx_budget=inf  model=nvidia/DeepSeek-V4.1-Flash-NVFP4
+seeds=[1, 2, 3]  k=5  recall_mode=hunch(cand_n=20, p_yes>=0.5, judge=SAME main model)  threshold=0.475  ctx_budget=inf  model=DeepSeek-V4.1-Flash-uncensored
 
 noise |      APPLY green (verified)      |     mean prompt tokens (apply)    | mem/ctx
       |  baseline   context    memory   |   context        memory           | tok ratio

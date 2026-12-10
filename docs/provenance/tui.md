@@ -885,6 +885,28 @@ Design seam (no reference behavior): the asset/rendition split and the three wid
 | 2026-11-14 | A turn that ends with background work still live emits one `Info` notice naming the count and the live key (`N background tasks still running · ^B to see it`), so an ending reply never leaves a grinding shell behind an idle-looking bar with no thread to pull. Drawn only when the count is non-zero (the dead-key class #145/T-50) and with `composer_binding`, so an unbound action says `no key bound to the list` instead of naming a dead one. **Established by:** the issue's second half — the turn-end was the exact moment the operator lost the shell — and the existing rule that a hint is sourced from the table. **Non-coverage:** the line is emitted on the CLI's turn path only; the `-p` driver has no bar and was not touched. | — | — |
 | 2026-11-14 | The second row's grading test reaches the stall predicate through its real signature. `TaskRegistry::mark_stalled` takes `(limit, ttfb, now)` and sweeps **every running entry** — it does not take an id list — so the test ages both clocks past `now` and asserts the single transition, rather than naming `shell-1` and passing a bare `60`. **Established by:** the compile break `E0061: this method takes 3 arguments but 2 arguments were supplied` on the live-transport test leg, read against `mark_stalled`'s own body, which filters on `entry.status == Running` and computes idleness from `last_activity_at`; `register` stamps that clock, so time, not an id, is what selects the row. **Non-coverage:** the assertion on the transition count is incidental to the defect — the graded claim is still that `progressed` un-stalls a row the predicate flagged without blanking its activity. | — | — |
 
+# Provenance — tui — #835 the footer notice marquees instead of being cut
+
+**Provenance class: `operator-specified` — the behaviour is the operator's own request in the
+issue, so nothing here was read off a reference.** The issue names the animation, its holds and
+its pace; what is Jack's is the carrier (the row's dim-detail token, the ping-pong arithmetic).
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-07 | **A footer notice wider than the bar scrolls as a PING-PONG marquee — hold, scroll left, hold, scroll back, repeat — so the whole sentence becomes readable, where a bare edge clip left the tail unreachable.** The example is the issue's own: `the model's reply was unusable (the model repeated itself without answering) and its retry was unusable too; th…`. Ordered by the issue: hold ~1.5 s at each end, scroll at ~8–10 cols/s. Encoded as `MARQUEE_HOLD_FRAMES = 45` and `MARQUEE_FRAMES_PER_COLUMN = 3` at the splash timer's own `ANIM_FPS = 30`, giving 1.5 s and ~9 cols/s. The window cuts on BOTH edges and spends its `…` marks out of the same budget, so a scrolled slice can never overflow the row the way a bare `skip(offset)` would. | `docs`-less: the issue text (`projects/13/issues/835`) plus unit tests `tui::tests::an_over_long_notice_scrolls_to_its_tail_and_back` (tail arrives through a real frame, then the head returns) and `a_fitting_notice_never_moves`. | — | — |
+| 2026-12-07 | **Only the MESSAGE scrolls; the row's leading context — spinner, verb, elapsed — is held fixed**, so a long notice does not trade away the operator's only sign the turn is alive. The leading spans' width (each plus its ` ` separator) is reserved out of the bar before the window is sized, and the trailing spans are re-appended after it. With nothing trailing there is nothing to reserve. | `tui::tests::the_leading_context_stays_fixed_while_the_notice_scrolls` — 400 ticks, asserting the row still starts with the verb it started with. | — | — |
+| 2026-12-07 | **Typing pauses it, and a fitting notice never ticks.** The driver's condition is `overflowing AND composer empty`, so the row is never redrawn under the caret mid-edit and an idle session with a short message runs no frames. The frame counter is reset by `set_live_notice`, so a NEW message starts at its head; the offset is derived, never stored, so a clear needs no cleanup. | `tui::tests::typing_pauses_the_marquee_at_80_and_160_columns` (both widths the issue names) and `a_fitting_notice_never_moves`. | — | — |
+
+**The gate found while implementing this: `animate` is about the STARTUP ART** (no resume, a
+primary rendition, `ui.splash = full`). The marquee spawn was first nested inside it, which left an
+over-long notice permanently cut at its head in a resumed session, under `ui.splash = compact`/`off`,
+and under a NO_COLOR/irc rendition — three cases the issue's behaviour plainly covers. It is now
+ungated; the tick only advances a counter and the draw still decides for itself whether to paint.
+
+**Non-coverage:** the animation is frame-indexed, not wall-clock, so a slow render slows the scroll
+rather than dropping columns; and the pace is asserted by the constants' derivation, not by a
+timed screen capture.
+
 # Provenance — tui — #922 plugin commands registered after the first frame
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |

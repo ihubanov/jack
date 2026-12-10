@@ -129,12 +129,12 @@ fn run_held_with_stdin(test: &str, lines: &[&str]) -> (String, String, bool) {
             "--session-id",
             "99999999-9999-4999-8999-999999999999",
             "--model",
-            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "DeepSeek-V4.1-Flash-uncensored",
         ])
         .env("JACK_BASE_URL", &base_url)
         // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
-        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_MODEL", "DeepSeek-V4.1-Flash-uncensored")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)
@@ -196,12 +196,12 @@ fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
             "--session-id",
             "99999999-9999-4999-8999-999999999999",
             "--model",
-            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "DeepSeek-V4.1-Flash-uncensored",
         ])
         .env("JACK_BASE_URL", &base_url)
         // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
-        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_MODEL", "DeepSeek-V4.1-Flash-uncensored")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)

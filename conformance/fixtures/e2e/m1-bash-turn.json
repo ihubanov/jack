@@ -1,7 +1,7 @@
 {
   "captured_against_commit": "4532979",
   "endpoint": "ANTHROPIC_BASE_URL (local gateway)",
-  "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+  "model": "DeepSeek-V4.1-Flash-uncensored",
   "prompt": "Use the Bash tool to run exactly this command, then report its output: echo jack-m1-gate",
   "note": "Real `jack -p ... --output-format json` turn against the live gateway (M1 gate, issue #33). Bash called once, result fed back, exit 0. Model output + tool-call id vary per run; the asserted invariant is the shape (see crates/jack-cli/tests/m1_gate.rs).",
   "transcript": {

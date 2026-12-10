@@ -1,7 +1,7 @@
 {
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "captured_against_version": "1.0.0-local+g77c04285d.20261004",
-  "oracle": "logging forward-proxy (conformance/tools/wire_capture_proxy.py) between the reference and the real local gateway; ANTHROPIC_BASE_URL=http://127.0.0.1:8789 -> <gateway>:9510",
+  "oracle": "logging forward-proxy (conformance/tools/wire_capture_proxy.py) between the reference and the real local gateway; ANTHROPIC_BASE_URL=http://127.0.0.1:8789 -> <gateway>:8080",
   "endpoint": {
     "method": "POST",
     "path": "/v1/messages?beta=true",
@@ -36,7 +36,7 @@
     "stream"
   ],
   "field_values": {
-    "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    "model": "DeepSeek-V4.1-Flash-uncensored",
     "stream": true,
     "max_tokens": 32000,
     "thinking": {

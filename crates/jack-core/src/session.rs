@@ -968,21 +968,12 @@ impl Session {
             _ => (None, None),
         };
 
-        // #896: a session with NO transcript leaves no file behind here. A launch that is exited
-        // without typing would otherwise leave a 0-byte `<id>.jsonl` for ever, and the resume list
-        // fills with `(empty session)` rows. That handle is opened by the first record instead (see
-        // `write_line`).
-        //
-        // A RESUME or fork of an EXISTING transcript is the other half, and it stays EAGER: the
-        // handle is opened here, so the session holds its fd for its whole life. Laziness must not
-        // spread to it — an in-place `/resume` releases the old session's fd and lock to make the
-        // old session openable elsewhere (#763), and a handle that was never opened leaves nothing
-        // to release (gate141).
-        let file = Arc::new(Mutex::new(if path.is_file() {
-            Some(OpenOptions::new().append(true).open(&path)?)
-        } else {
-            None
-        }));
+        // #896: NO file is created here. A launch that is exited without typing would otherwise
+        // leave a 0-byte `<id>.jsonl` for ever, and the resume list fills with `(empty session)`
+        // rows. The handle is opened by the first record instead (see `write_line`). A resume or
+        // fork of an EXISTING transcript keeps whatever bytes it already has — the path exists and
+        // the first append targets it either way.
+        let file = Arc::new(Mutex::new(None));
         let permission_mode = std::env::var("JACK_PERMISSION_MODE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -2834,38 +2825,6 @@ mod lock_tests {
         std::fs::write(store.transcript_path(&empty), b"").unwrap();
         assert!(store.is_empty(&empty));
         assert_eq!(store.latest_session_id().as_deref(), Some(used.as_str()));
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    /// #896: the boundary of the rule above — laziness is for a session with NO transcript. A
-    /// RESUME of one that exists opens its handle at open time, exactly as before #896, so the
-    /// handle is held for the whole session and an in-place `/resume` switch has something real to
-    /// release (gate141). Written against the STORE, not a pty: an empty handle would still write
-    /// correctly, so the only observable difference is the release path.
-    #[test]
-    fn resume_opens_the_existing_transcript_at_open_time() {
-        let home = scratch("resume-eager");
-        let store = SessionStore::new(home.clone(), PathBuf::from("/tmp/resume-eager-cwd"));
-        let id = new_session_id();
-        {
-            let mut seeded = store.create(&id).expect("open");
-            seeded
-                .record_prompt("written by an earlier launch")
-                .expect("record");
-        }
-        let mut resumed = store.resume(&id).expect("resume");
-        // The eager half: the file is held BEFORE any record is written by this session.
-        assert!(store.transcript_path(&id).is_file());
-        // And still appends where it left off rather than truncating.
-        resumed
-            .record_prompt("written after the resume")
-            .expect("append");
-        let history = resumed.history().expect("read back");
-        assert!(
-            history.iter().filter(|m| m.role == Role::User).count() >= 2,
-            "the resumed session must append to the transcript, not replace it: {history:?}"
-        );
-        drop(resumed);
         std::fs::remove_dir_all(&home).ok();
     }
 

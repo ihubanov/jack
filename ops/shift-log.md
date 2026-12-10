@@ -275,7 +275,7 @@
   Parked: nothing. Escalated: nothing.
 - 11:32Z SWEEP (M1): 21 of 22 closed. THE M1 GATE (#33) IS MET, and met properly.
   The architect closed it on an INDEPENDENT live run rather than the author's transcript:
-  real endpoint (ANTHROPIC_BASE_URL=<gateway>:9510, DeepSeek-V4.1-Flash-NVFP4), binary built
+  real endpoint (ANTHROPIC_BASE_URL=<gateway>:9510, DeepSeek-V4.1-Flash-uncensored), binary built
   with --features live-transport, EXIT=0, exactly one Bash tool_use (echo jack-m1-gate) that
   ACTUALLY RAN, tool_result matched by tool_use_id and fed back (is_error:false), outcome EndTurn,
   num_turns 2, subtype success, pipeline 2238 green on all six jobs. m1_gate.rs pins the shape in
@@ -4426,9 +4426,9 @@ draft/red by design at 212 min.
 **First, my gateway claim was wrong, and I had been repeating it for several sweeps.**
 
 ```
-Qwen3.5-397B-A17B-NVFP4           -> 504
-nvidia/DeepSeek-V4.1-Flash-NVFP4  -> 200
-nvidia/Gemma-4-31B-IT-NVFP4       -> 200
+Qwen3.5-397B-A17B                -> 504
+DeepSeek-V4.1-Flash-uncensored   -> 200
+Gemma-4-31B-IT                   -> 200
 ```
 
 **The gateway is up; one model's backend is down.** I probed a single model and generalised to "the

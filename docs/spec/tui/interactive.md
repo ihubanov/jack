@@ -101,7 +101,7 @@ With onboarding/trust pre-seeded, the main screen shows (stripped):
 With **`pyte`** available (Python venv), `capture_tui.py` also writes a **cell-exact**
 `rendered.txt` (spacing/layout preserved). The welcome screen (fixture `tui/pty/welcome-pyte.txt`):
 
-- a rounded **welcome box** — `Welcome back!`, the logo, the model line (`nvidia/DeepSeek-… · Local model`)
+- a rounded **welcome box** — `Welcome back!`, the logo, the model line (`DeepSeek-… · Local model`)
   and the cwd;
 - a right **panel**: `Tips for getting started` / `Ask Claude to create a new app or clone a repository`
   and `Recent activity / No recent activity`;

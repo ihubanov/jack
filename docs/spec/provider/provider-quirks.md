@@ -16,7 +16,7 @@ CLI — sending a byte-identical Anthropic Messages request twice and comparing 
 **Quirk (plan §3):** *"vLLM streaming can return `end_turn` + text with **no `tool_use`**, while
 non-streaming returns the tool call for a byte-identical request (worst on empty-`{}`-arg tools)."*
 
-**Probe:** one request body — model `nvidia/DeepSeek-V4.1-Flash-NVFP4`, system *"call the `noop`
+**Probe:** one request body — model `DeepSeek-V4.1-Flash-uncensored`, system *"call the `noop`
 tool and nothing else"*, user *"go"*, one tool **`noop` with an empty `{}` input schema** — sent
 once `stream:true` and once `stream:false` to `ANTHROPIC_BASE_URL`, then compared.
 

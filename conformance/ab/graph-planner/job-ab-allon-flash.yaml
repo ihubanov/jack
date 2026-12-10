@@ -10,8 +10,8 @@ jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
 agents:
   - name: jack
     import_path: "jack_agent:JackAgent"
-    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
-    base_url: "http://172.30.40.9:9510"
+    model_name: "DeepSeek-V4.1-Flash-uncensored"
+    base_url: "http://172.30.40.9:8080"
     model_api_format: openai_chat_completions
     model_api_key_name: JACK_API_KEY
     env:

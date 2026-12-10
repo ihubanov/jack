@@ -26,7 +26,7 @@ forwards to the real gateway and logs `NNN-request.json` + `NNN-response.http` p
 ## Controlled run (for reproduction)
 
 ```
-python3 conformance/tools/wire_capture_proxy.py 8789 <gateway> 9510 /tmp/wire &
+python3 conformance/tools/wire_capture_proxy.py 8789 <gateway> 8080 /tmp/wire &
 ANTHROPIC_BASE_URL=http://127.0.0.1:8789 CLAUDE_CONFIG_DIR=/tmp/wire/cfg HOME=/tmp/wire/home \
   node <reference>/dist/cli.mjs -p "Reply with exactly the word: ok" --output-format json
 # tool turn: -p "Use the Bash tool to run exactly: echo wire-probe…" --permission-mode bypassPermissions

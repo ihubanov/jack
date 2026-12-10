@@ -12,7 +12,7 @@ tasks_exec.SPEC (executable conventions; each test `from solution import fn, hel
 so baseline-APPLY ~ 0 by construction). In-memory growing pool (correct for a single-run compounding demo).
 
 Usage: run_loop_verified.py [--seeds 1,2,3 --k 5 --threshold 0.475]
-Env (same as the harness): DYNMEM_CHAT_URL/MODEL (:9510 DeepSeek), DYNMEM_EMB_URL/MODEL (:9501 gte-Qwen2).
+Env (same as the harness): DYNMEM_CHAT_URL/MODEL (:8080 DeepSeek), DYNMEM_EMB_URL/MODEL (:9501 gte-Qwen2).
 Needs bwrap/prlimit/python3 (sandbox fails closed -> red, never a false green).
 """
 import argparse, os, random, re, statistics, sys

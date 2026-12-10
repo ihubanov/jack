@@ -56,7 +56,7 @@ async fn agent_completes_a_streamed_turn_and_calls_a_tool() {
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {
-            model: "nvidia/DeepSeek-V4.1-Flash-NVFP4".into(),
+            model: "DeepSeek-V4.1-Flash-uncensored".into(),
             ..Default::default()
         },
     )

@@ -6,7 +6,7 @@
 │                     ▝▜█████▛▘                    │ No recent activity                                   │             
 │                       ▘▘ ▝▝                      │                                                      │             
 │                                                  │                                                      │             
-│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │             
 │    <repo>    │                                                      │             
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
   ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        
@@ -22,7 +22,7 @@
 │                     ▝▜█████▛▘                    │ No recent activity                                   │             
 │                       ▘▘ ▝▝                      │                                                      │             
 │                                                  │                                                      │             
-│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │             
 │    <repo>    │                                                      │             
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
   ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        
