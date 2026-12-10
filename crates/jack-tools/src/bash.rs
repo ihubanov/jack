@@ -1603,6 +1603,9 @@ fn spawn_background(
     let job_description = description.to_string();
     let job_command = command.to_string();
     let job_path = output_path.clone();
+    // #913: the progress poller reads the log's size, and `job_path` is moved into the completion
+    // at the end of the thread — so the poller needs its own handle on the same file.
+    let probe_path = job_path.clone();
     std::thread::spawn(move || {
         // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
         // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
@@ -1618,8 +1621,25 @@ fn spawn_background(
         let signal = status.as_ref().and_then(|s| s.signal());
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
+        // #913: a background job produces no model call and no tool call — its only sign of life is
+        // its log growing. Without a stamp the registry's `last_activity_at` stayed at `register`
+        // and the stall predicate flagged a healthy watcher at the 300 s default, while that job's
+        // log was still receiving a heartbeat line every 90 s. The size is compared on a coarser
+        // cadence than the 50 ms liveness poll: one `stat` a second is nothing, and the stall
+        // budget is measured in minutes.
+        let mut last_len = std::fs::metadata(&probe_path).map_or(0, |meta| meta.len());
+        let mut since_check = 0u8;
         while group_has_live_member(group) {
             std::thread::sleep(Duration::from_millis(50));
+            since_check += 1;
+            if since_check >= 20 {
+                since_check = 0;
+                let len = std::fs::metadata(&probe_path).map_or(last_len, |meta| meta.len());
+                if len != last_len {
+                    last_len = len;
+                    background.progressed(&job_id);
+                }
+            }
         }
         live_groups()
             .lock()
@@ -3878,6 +3898,8 @@ mod tests {
         dir: PathBuf,
         started: std::sync::Mutex<Vec<crate::ShellJob>>,
         finished: std::sync::Mutex<Vec<crate::ShellCompletion>>,
+        /// #913: one entry per `progressed` call, so the poller's log-growth stamp is assertable.
+        progressed: std::sync::Mutex<Vec<String>>,
     }
 
     /// The scratch dir AND the background jobs a test started, cleaned up on every exit path.
@@ -3958,6 +3980,10 @@ mod tests {
 
         fn finished(&self, completion: crate::ShellCompletion) {
             self.finished.lock().unwrap().push(completion);
+        }
+
+        fn progressed(&self, id: &str) {
+            self.progressed.lock().unwrap().push(id.to_string());
         }
     }
 
@@ -4197,6 +4223,88 @@ mod tests {
             "the exit-time report carries what the watcher wrote: {}",
             done[0].output_tail
         );
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #913: a background job's only sign of life is its log growing. The poller must therefore
+    /// report growth as progress, or the registry clock stays at `register` and a healthy watcher
+    /// printing a heartbeat is flagged `stalled` at the 300 s default.
+    ///
+    /// The loop CANNOT exit on its own: it waits for a gate only this test writes, so the progress
+    /// observed below is a property of the control flow and not of a lucky sleep.
+    #[tokio::test]
+    async fn a_writing_background_job_reports_progress() {
+        let (sinks, ctx) = recording_shells("progress");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let command = format!(
+            "echo PROGRESS-FIRST; while [ ! -e '{gate}' ]; do sleep 0.02; done; echo PROGRESS-LAST",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "heartbeat",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "dispatch: {out:?}");
+        let job = sinks
+            .started
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the job was recorded as started");
+
+        // The poller samples once a second, so the growth must be seen within a couple of seconds.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if !sinks.progressed.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the poller never reported the log growth as progress (#913)"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "progress must not be mistaken for completion while the loop still runs"
+        );
+
+        // Second growth: the stamp is per change, not once per job — a job that keeps writing keeps
+        // un-stalling rather than going quiet again after its first line.
+        let seen = sinks.progressed.lock().unwrap().len();
+        std::fs::write(&gate, b"go").expect("release the loop");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sinks.progressed.lock().unwrap().len() <= seen {
+            assert!(
+                Instant::now() < deadline,
+                "a further growth did not report progress again (#913)"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            sinks
+                .progressed
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|id| id == &job.id),
+            "progress is stamped against the job's own id"
+        );
+        // Release the completion so the guard's kill lands on nothing.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the job never finished");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let _ = std::fs::remove_dir_all(sinks.dir.clone());
     }
 
