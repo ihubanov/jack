@@ -4199,7 +4199,6 @@ pub fn classify_owned_domains(status: u16, body: &str, domain: &str) -> Ownershi
 
 /// Classify a `POST /v1/domain/register` answer (#909). `409` is a domain that already exists —
 /// convergence, not a refusal, because the repair only needs the domain to exist under SOME owner.
-#[must_use]
 pub fn classify_domain_register(status: u16, body: &str) -> Result<(), String> {
     match status {
         200..=202 | 409 => Ok(()),
@@ -4230,7 +4229,6 @@ pub fn classify_proposal(status: u16, body: &str) -> Result<String, String> {
 }
 
 /// Classify a `POST /v1/domain/reassign` answer (#909). Pure.
-#[must_use]
 pub fn classify_reassign(status: u16, body: &str) -> Result<(), String> {
     match status {
         200..=202 | 409 => Ok(()),

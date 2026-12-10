@@ -3484,8 +3484,13 @@ pub(crate) fn ensure() -> Result<String, String> {
     // #909: the companion must OWN the domain Jack writes to, on a fresh node (where the genesis
     // bootstrap covers it, so this is the no-op arm) AND on an attach to a node born before the fix
     // (where nobody owns it and EVERY write is refused `domain_claim_restricted`, permanently).
-    // Runs with the lock released, before the reranker work, and never fails the startup.
-    ensure_agent_domain_owned(&home);
+    // Runs with the lock released and DETACHED, never failing the startup. Detached because a node
+    // that does not answer the ownership read costs it the full `OWNERSHIP_TIMEOUT`; on a fresh
+    // node the genesis bootstrap already covered the domain, so the read is a no-op with nothing
+    // to order the reranker behind. Inline, that wait hid the reranker status read from a session
+    // that had already attached (the #448 keyword-only test grades exactly that status read).
+    let ownership_home = home.clone();
+    std::thread::spawn(move || ensure_agent_domain_owned(&ownership_home));
     // #505 / #436 S1: whichever reranker this node serves.
     //
     // * **Jack's GPU server** — spawned before the node, which was handed the env triple. Its
