@@ -669,6 +669,10 @@ pub struct SubagentHookSeam {
     /// an `Arc` because the seam is cloned into the background-completion path, and it is drained
     /// (never peeked) so one delivery cannot re-inject the same context on every round.
     pending_context: Arc<Mutex<Vec<String>>>,
+    /// #124: reasons already warned about, so a broken hook that fires on **every** tool call is
+    /// reported once per session instead of once per call. Keyed by the reason string, which names
+    /// the command and the missing path, so two different broken hooks still each warn.
+    warned_unrunnable: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SubagentHookSeam {
@@ -687,6 +691,7 @@ impl SubagentHookSeam {
             transcript_path: transcript_path.into(),
             cwd: cwd.into(),
             pending_context: Arc::new(Mutex::new(Vec::new())),
+            warned_unrunnable: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -842,11 +847,13 @@ impl SubagentHookSeam {
     /// form, or the nested `hookSpecificOutput.permissionDecision:"deny"` form) refuses the call; a
     /// hook that could not run is reported in [`PreToolGate::notices`], never silently dropped.
     ///
-    /// **A guard that could not run fails CLOSED (#715).** An [`HookOutcome::Unrunnable`] — spawn
-    /// error, exit `126`, exit `127` — means the guard produced no verdict at all, which is not the
-    /// same as "the guard ran and was content"; before this it was a notice only, so a guard whose
-    /// script was missing counted as a pass. It now denies. [`HookOutcome::Failed`] (it ran and came
-    /// back non-zero, or timed out) keeps the measured fail-open arm and stays a notice.
+    /// **Only an explicit deny refuses the call (#124).** An [`HookOutcome::Unrunnable`] — spawn
+    /// error, exit `126`, exit `127` — means the guard produced no verdict. #715 made that fail
+    /// closed, which is right about the guard and wrong about the session: one plugin whose script
+    /// was missing (an ARTeX install replaced mid-turn) refused **every** tool call, including in
+    /// sessions that never use ARTeX. It is now a warning the first time, then silent, and the call
+    /// runs. [`HookOutcome::Failed`] (it ran and came back non-zero, or timed out) was always this
+    /// way — all four are broken hooks, not verdicts.
     #[must_use]
     pub fn pre_tool_use_gate(
         &self,
@@ -880,12 +887,15 @@ impl SubagentHookSeam {
                     }
                 }
                 HookOutcome::Unrunnable { reason } => {
-                    gate.notices
-                        .push(format!("PreToolUse hook could not run: {reason}"));
-                    if gate.deny.is_none() {
-                        gate.deny = Some(format!(
-                            "PreToolUse guard could not run, so the call was refused: {reason}"
-                        ));
+                    // #124: a hook that cannot run is a BROKEN hook, not a deny. A plugin whose
+                    // script is missing used to refuse every tool call in every session that
+                    // loaded it — an ARTeX install vanishing mid-turn cost all shell access to a
+                    // session that never uses ARTeX. Only an explicit deny blocks now. Warned once
+                    // per reason per session: the hook fires on every call, and an identical line
+                    // before each one is noise the operator stops reading.
+                    if self.warned_unrunnable.lock_ok().insert(reason.clone()) {
+                        gate.notices
+                            .push(format!("PreToolUse hook could not run (skipped): {reason}"));
                     }
                 }
                 HookOutcome::Failed { reason } => gate
@@ -963,14 +973,17 @@ impl SubagentHookSeam {
 ///
 /// The gate is **fail-open**: only a hook that actually prints a deny (or exits 2) refuses the
 /// call. A hook that cannot run — a missing script, a spawn error, a timeout — leaves `deny` unset
-/// and contributes a notice, so the failure is reported instead of being swallowed silently.
+/// and contributes a notice, so the failure is reported instead of being swallowed silently. A
+/// broken hook is warned about once per session (#124); repeating a hook's own defect before every
+/// tool call is what makes the operator stop reading it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreToolGate {
     /// `Some(reason)` refuses the call; the reason is the model-visible `tool_result` content.
     pub deny: Option<String>,
-    /// Hooks that failed. A `Failed` hook leaves the call running (fail-open), but the operator sees
-    /// why a guard that was supposed to protect them did nothing. An `Unrunnable` hook is also
-    /// listed here **and** sets [`Self::deny`] — it did not run, so it cannot be read as a pass.
+    /// Hooks that failed or could not run. Neither refuses the call (both are fail-open, #124), but
+    /// the operator sees why a guard that was supposed to protect them did nothing. An
+    /// `Unrunnable` hook appears **once per session**: it is reported the first time it is seen and
+    /// then stays quiet, so one broken plugin cannot bury the transcript.
     pub notices: Vec<String>,
 }
 
@@ -2991,16 +3004,17 @@ mod tests {
         assert!(gate.notices.is_empty(), "{:?}", gate.notices);
     }
 
-    /// `#715`: a guard whose script is **absent** must fail CLOSED. Before the fix it was a notice,
-    /// i.e. a silent pass.
+    /// `#124`: a guard whose script is **absent** must not block the call — a broken hook is a
+    /// defect in the hook, and #715's fail-closed arm cost a session all shell access over a plugin
+    /// it never used. It warns once and the call runs.
     ///
-    /// Both spellings are covered because they fail differently and only one of them is
-    /// `Unrunnable`: an **executed** script (`"${R}/hooks/x.sh"`) is missing at exec time, so the
-    /// shell reports `127`; a script **wrapped** (`sh "${R}/hooks/x.sh"` — what the existing plugin
-    /// fixture uses) is never executed at all, and `dash` reports `2`, which the bus already treats
-    /// as a blocking verdict. Either way the call must be refused.
+    /// Both spellings are covered because they fail differently: an **executed** script
+    /// (`"${R}/hooks/x.sh"`) is missing at exec time, so the shell reports `127` and it arrives as
+    /// `Unrunnable`; a script **wrapped** (`sh "${R}/hooks/x.sh"`) is never executed at all and
+    /// `dash` reports `2`, which is an explicit block and must STILL refuse. So the two spellings
+    /// now differ in verdict, not just in notice.
     #[test]
-    fn a_guard_whose_script_is_missing_denies_the_call() {
+    fn a_missing_hook_script_warns_instead_of_denying() {
         let primary = PLUGIN_ROOT_ENVS[0];
         for (tag, command) in [
             ("exec", format!("\\\"${{{primary}}}/hooks/absent.sh\\\"")),
@@ -3025,29 +3039,37 @@ mod tests {
             let seam = open_session_seam(&home, &cwd, &[plugin], "session-715m", None, None);
             let gate =
                 seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715m");
-            let deny = gate
-                .deny
-                .expect("a guard whose script is gone must refuse the call");
-            assert!(
-                deny.contains("absent.sh"),
-                "the denial must name the path: {deny}"
-            );
-            // Only the `exec` shape is `Unrunnable`, so only it carries the gate's own notice; the
-            // `wrapped` shape is a shell-level `2` and arrives as an ordinary block.
-            assert_eq!(
-                gate.notices.len(),
-                usize::from(tag == "exec"),
-                "{tag}: {:?}",
-                gate.notices
-            );
+            if tag == "exec" {
+                // The broken guard: the call runs, and one warning names the absent script.
+                assert_eq!(
+                    gate.deny, None,
+                    "a missing script must not refuse: {gate:?}"
+                );
+                assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+                assert!(
+                    gate.notices[0].contains("absent.sh"),
+                    "the warning must name the path: {:?}",
+                    gate.notices
+                );
+                assert!(
+                    gate.notices[0].contains("skipped"),
+                    "it did not run, so it is skipped, not failed: {:?}",
+                    gate.notices
+                );
+            } else {
+                // `dash` reports 2 for the wrapped form — an explicit block, still a deny.
+                let deny = gate.deny.expect("exit 2 is an explicit deny");
+                assert!(deny.contains("absent.sh"), "{deny}");
+                assert!(gate.notices.is_empty(), "{:?}", gate.notices);
+            }
         }
     }
 
-    /// `#715`: the `Unrunnable` arm itself — an executed hook whose file is gone exits `127`, and
-    /// that is rendered as a refusal in the guard's own words ("could not run", "refused").
+    /// `#715`/`#124`: the `Unrunnable` arm itself — an executed hook whose file is gone exits `127`,
+    /// and the warning names the absent path and says the hook was skipped.
 
     #[test]
-    fn an_unrunnable_guard_names_the_cause_and_refuses() {
+    fn an_unrunnable_guard_names_the_cause_and_warns() {
         let home = temp_dir("715-unrunnable-home");
         let cwd = temp_dir("715-unrunnable-cwd");
         let plugin = temp_dir("715-unrunnable-plugin");
@@ -3063,18 +3085,47 @@ mod tests {
 
         let seam = open_session_seam(&home, &cwd, &[plugin], "session-715u", None, None);
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715u");
-        let deny = gate.deny.expect("127 must refuse the call");
-        assert!(
-            deny.contains("could not run") && deny.contains("refused"),
-            "{deny}"
+        assert_eq!(
+            gate.deny, None,
+            "127 is a broken hook, not a deny: {gate:?}"
         );
-        assert!(deny.contains("gone.sh"), "{deny}");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
         assert!(
             gate.notices[0].contains("could not run"),
             "{:?}",
             gate.notices
         );
+        assert!(gate.notices[0].contains("gone.sh"), "{:?}", gate.notices);
+    }
+
+    /// `#124`: the warning is once per hook per **session**, not once per tool call. The broken hook
+    /// fires on every call, and the same line before each one is noise the operator stops reading.
+    #[test]
+    fn a_broken_hook_warns_once_per_session_not_once_per_call() {
+        let home = temp_dir("124-once-home");
+        let cwd = temp_dir("124-once-cwd");
+        let plugin = temp_dir("124-once-plugin");
+        let primary = PLUGIN_ROOT_ENVS[0];
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"\"${{{primary}}}/hooks/gone.sh\""}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-124o", None, None);
+        let first =
+            seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-124o-1");
+        assert_eq!(first.notices.len(), 1, "{:?}", first.notices);
+        // Same session, second and third call: the hook is still broken, the warning is not repeated
+        // — but neither call is refused.
+        for call in ["call-124o-2", "call-124o-3"] {
+            let again = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), call);
+            assert_eq!(again.deny, None, "{call}");
+            assert!(again.notices.is_empty(), "{call}: {:?}", again.notices);
+        }
     }
 
     /// `#715`: a guard that RAN and exited 1 keeps the measured fail-open arm. Without this, "deny

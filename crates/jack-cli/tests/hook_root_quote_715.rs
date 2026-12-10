@@ -1,5 +1,6 @@
-//! #715 acceptance: a plugin hook whose command **quotes** its plugin-root variable works, and a
-//! hook that **cannot run at all** is a refusal rather than a silent pass.
+//! #715/#124 acceptance: a plugin hook whose command **quotes** its plugin-root variable works, and
+//! a hook that **cannot run at all** is reported rather than a silent pass — without stopping the
+//! tool call (#124).
 //!
 //! Both arms drive the shipped binary through a scripted `-p` turn, so this is the wiring a user
 //! gets rather than the library called directly:
@@ -8,10 +9,10 @@
 //!    refuses the tool call, and the refusal reaches the transcript. Before #715 the expansion
 //!    emitted a single-quoted path *inside* the author's own quotes, the shell found no such file,
 //!    exited `127`, and the guard silently did nothing — the tool ran.
-//! 2. **A guard whose script is gone refuses too.** The same shape pointed at a script that was
-//!    never written must name the failure and not let the call through. This is the fail-closed
-//!    half: a guard that could not execute has given no opinion, and reading that as consent is
-//!    exactly the miss.
+//! 2. **A guard whose script is gone warns and the call still runs.** The same shape pointed at a
+//!    script that was never written must name the missing path on stderr — but it no longer refuses
+//!    the call (#124): a guard that could not execute has given no opinion, and #715 read that as a
+//!    refusal, which let one broken plugin stop every tool call in the session.
 //!
 //! Each arm proves the tool did not run by the **marker file** its `Bash` call would create, not
 //! only by the text of a frame: a run that says "denied" while still executing the command would
@@ -160,7 +161,9 @@ fn plugin_with_quoted_guard(root: &Path, script_name: &str, script: Option<&str>
 }
 
 /// Drive one scripted `stream-json` turn against `plugin_root` and return its stdout.
-fn drive(label: &str, plugin_root: &Path) -> (Scratch, String) {
+/// The run's `(home, stdout, stderr)`. `stderr` matters: a gate *notice* is user-facing prose and
+/// reaches stderr on `-p` (the `-p` transcript carries no UI), so a warning is not in the frames.
+fn drive(label: &str, plugin_root: &Path) -> (Scratch, String, String) {
     let home = scratch(label);
     let base_url = serve();
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -195,7 +198,8 @@ fn drive(label: &str, plugin_root: &Path) -> (Scratch, String) {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    (home, stdout)
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    (home, stdout, stderr)
 }
 
 fn frames(stdout: &str) -> Vec<serde_json::Value> {
@@ -224,7 +228,7 @@ fn a_quoted_plugin_root_runs_the_guard_and_the_deny_is_honoured() {
         Some("#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"block\",\"reason\":\"715: guard refused the call\"}'\n"),
     );
 
-    let (home, stdout) = drive("quoted", &plugin.path);
+    let (home, stdout, _stderr) = drive("quoted", &plugin.path);
     let all = frames(&stdout);
     let text = tool_result_text(&all);
 
@@ -240,28 +244,28 @@ fn a_quoted_plugin_root_runs_the_guard_and_the_deny_is_honoured() {
     );
 }
 
+/// `#124`: a guard whose script is missing is a BROKEN guard, not a verdict. #715 refused the
+/// call; that stopped the session instead of the guard, so one vanished plugin script cost every
+/// tool call. The call must now run, and the reason must still reach the operator.
 #[test]
-fn a_guard_whose_script_is_missing_refuses_instead_of_passing() {
+fn a_guard_whose_script_is_missing_warns_and_lets_the_call_run() {
     let plugin = scratch("missing-plugin");
     // The script is deliberately NOT written.
     plugin_with_quoted_guard(&plugin.path, "gone.sh", None);
 
-    let (home, stdout) = drive("missing", &plugin.path);
-    let all = frames(&stdout);
-    let text = tool_result_text(&all);
+    let (home, stdout, stderr) = drive("missing", &plugin.path);
 
-    // The miss #715 closes: this used to be a notice, so the call proceeded. It must now read as a
-    // refusal that names the cause, and the call must not run.
     assert!(
-        text.contains("could not run"),
-        "a guard that cannot run must be refused in its own words. tool_result text was:\n{text}\n---\nstdout:\n{stdout}"
+        home.path.join(MARKER).exists(),
+        "the guarded command did not run — a broken guard must not stop the call. stdout:\n{stdout}"
+    );
+    // The warning still names the cause and the path, so the defect is not silent.
+    assert!(
+        stderr.contains("could not run"),
+        "a guard that cannot run must still be reported in its own words. stderr was:\n{stderr}\n---\nstdout:\n{stdout}"
     );
     assert!(
-        text.contains("gone.sh"),
-        "the refusal must name the path that is missing. tool_result text was:\n{text}"
-    );
-    assert!(
-        !home.path.join(MARKER).exists(),
-        "the call ran despite the guard being unable to run. stdout:\n{stdout}"
+        stderr.contains("gone.sh"),
+        "the warning must name the path that is missing. stderr was:\n{stderr}"
     );
 }

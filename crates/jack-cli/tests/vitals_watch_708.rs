@@ -37,6 +37,18 @@ const RECALL_ROUNDS: usize = 2;
 
 // ---- HTTP plumbing ---------------------------------------------------------------------------
 
+/// The `starttime` (field 22) of `/proc/<pid>/stat`, read the way the CLI reads it.
+///
+/// Fields are taken after the LAST `)`, because `comm` may itself contain spaces and parens.
+fn proc_starttime(pid: u32) -> u64 {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read stat");
+    let rest = raw.rsplit_once(')').expect("stat has a comm field").1;
+    rest.split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse().ok())
+        .expect("starttime is field 22")
+}
+
 /// Read a whole HTTP/1.1 request off a socket, honouring `Content-Length`.
 ///
 /// A body-only read would truncate a request whose head and body arrive in separate segments, and
@@ -285,19 +297,40 @@ impl Home {
         }
     }
 
-    /// Record the stub as Jack's OWN node (`<home>/sage/jack-node.json`). The pid is this test
-    /// process, which is alive for the whole run, so the liveness half of the ownership check
-    /// passes; without this the transport refuses the node and no recall is attempted at all.
-    fn write_sentinel(&self, addr: &str) {
+    /// Record the stub as Jack's OWN node (`<home>/sage/jack-node.json`), naming a STAND-IN process.
+    ///
+    /// The pid must NOT be this test process (#920). On teardown the CLI stops "the node" by the pid
+    /// the sentinel records, and the record used to carry `std::process::id()` with no `starttime`
+    /// and no `comm`. Liveness alone then matched, so the SIGTERM landed on the harness itself: the
+    /// run printed its lines and the binary died `signal: 15`, which CI reads as a test failure —
+    /// and because test-threads=1 puts it mid-suite, the NEXT test never even started.
+    ///
+    /// So a real `sleep` stands in for the node and carries the full identity a real sentinel has —
+    /// pid, start time and name. The node is then genuinely a different process from the harness and
+    /// the teardown signals it instead. The `Child` is handed back for the caller to reap.
+    fn write_sentinel(&self, addr: &str) -> std::process::Child {
+        let mut stand_in = Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn a stand-in node process");
+        let pid = stand_in.id();
         let dir = self.path.join("sage");
         std::fs::create_dir_all(&dir).expect("sage home");
-        let sentinel =
-            serde_json::json!({ "pid": std::process::id(), "addr": addr, "attachers": [] });
+        let sentinel = serde_json::json!({
+            "pid": pid,
+            "starttime": proc_starttime(pid),
+            // `/proc/<pid>/comm`, truncated to 15 bytes by the kernel. `sleep` fits, so the CLI's
+            // recorded-name comparison matches it as-is.
+            "comm": "sleep",
+            "addr": addr,
+            "attachers": [],
+        });
         std::fs::write(
             dir.join("jack-node.json"),
             serde_json::to_vec(&sentinel).expect("sentinel is JSON"),
         )
         .expect("write sentinel");
+        stand_in
     }
 
     /// Seed `<home>/dynmem/chunks.jsonl` with chunks that carry NO vector.
@@ -465,10 +498,20 @@ fn a_startup_fail_shows_its_line_naming_the_broken_piece() {
 fn a_mid_session_degradation_warns_exactly_once() {
     let home = Home::new("watch-oncd");
     let (addr, seen) = degraded_node();
-    home.write_sentinel(&addr);
+    // The stand-in the sentinel names, so the teardown has something other than the harness to
+    // signal (#920). Reaped below either way.
+    let mut stand_in = home.write_sentinel(&addr);
     let gateway = recall_gateway();
 
     let run = run(&home.path, &gateway, Some(&addr), &[]);
+
+    // Reap the stand-in: `try_wait` also proves the CLI left it alone, since a stand-in the
+    // teardown SIGTERMed has already exited here and returns its status rather than needing the
+    // `kill` below.
+    if matches!(stand_in.try_wait(), Ok(None)) {
+        let _ = stand_in.kill();
+    }
+    let _ = stand_in.wait();
 
     let requests = (*seen.lock().unwrap()).clone();
     let attempts = requests
