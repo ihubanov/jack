@@ -22195,7 +22195,18 @@ fn gate165_a_dead_input_loop_reports_itself_and_exits() {
 #[test]
 fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
     let _serial = pty_lock();
-    let before = temp_census_900();
+    // The census runs in a temp dir PRIVATE to this gate, not the process-wide one. `cargo test`
+    // runs these gates in parallel threads of one process, so a sibling's session can create a
+    // `jack-*` entry while this gate is mid-flight: pipeline 14066 counted
+    // `jack-tui-pty-34796-45` from a parallel gate (656 vs 655) and reddened a correct product.
+    // Handing the child its OWN `TMPDIR` scopes the count to what THIS session creates, which is
+    // exactly what the issue asked to assert.
+    let census_root = common::ScratchDir::new(
+        short_root().join(format!("jack-900-census-{}", std::process::id())),
+    );
+    let census_dir = census_root.join("tmp");
+    std::fs::create_dir_all(&census_dir).expect("per-gate temp dir");
+    let before = temp_census_900(&census_dir);
     let before_names: Vec<String> = before
         .iter()
         .map(|path| path.display().to_string())
@@ -22217,7 +22228,18 @@ fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
         tool_use_turn_body("call_900", "Bash", &input),
         text_turn_body("G900_DONE"),
     ]);
-    let sess = Session::start(&base_url, &home);
+    // The home stays OUTSIDE the census dir on purpose: it is this gate's own guard and outlives
+    // the body, so counting it would make the delta a constant 1.
+    let census_env = census_dir.display().to_string();
+    let sess = Session::start_full(
+        &base_url,
+        &home,
+        &[],
+        true,
+        &[("TMPDIR", census_env.as_str())],
+        true,
+        None,
+    );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -22268,7 +22290,7 @@ fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
     );
     drop(sess);
 
-    let after = temp_census_900();
+    let after = temp_census_900(&census_dir);
     if keep_scratch_900() {
         eprintln!(
             "jack: JACK_KEEP_SCRATCH is set — {} jack-* entries kept, delta {} expected non-zero",
@@ -22287,13 +22309,19 @@ fn gate215_a_pty_session_leaves_no_new_scratch_dir_behind() {
         before.len(),
         "the session left {} new scratch entr(ies) in {}: {survivors:?}",
         after.len().saturating_sub(before.len()),
-        std::env::temp_dir().display()
+        census_dir.display()
     );
 }
 
-/// Every `jack-*` entry in the temp dir, sorted — the census [`gate215`] counts.
-fn temp_census_900() -> Vec<std::path::PathBuf> {
-    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(std::env::temp_dir())
+/// Every session scratch LEAF under the census dir, sorted — the census [`gate215`] counts.
+///
+/// Not the top-level `jack-*` entries: the layout is `TMPDIR/jack-<uid>/s/<leaf>`, and the per-uid
+/// root and its `s` segment are deliberately left in place after a session ends (see
+/// `jack_core::scratch::discard`). Counting depth 1 therefore reports a constant delta of 1 for a
+/// pristine `TMPDIR` — the empty `jack-<uid>` — while never looking at the leaf that the cleanup is
+/// actually about. Walking to the leaf is what makes the delta mean "this session leaked".
+fn temp_census_900(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
             entries
                 .flatten()
@@ -22302,6 +22330,16 @@ fn temp_census_900() -> Vec<std::path::PathBuf> {
                     path.file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| name.starts_with("jack-"))
+                })
+                .flat_map(|uid_root| {
+                    std::fs::read_dir(uid_root.join("s"))
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .map(|entry| entry.path())
+                                .collect::<Vec<std::path::PathBuf>>()
+                        })
+                        .unwrap_or_default()
                 })
                 .collect()
         })
