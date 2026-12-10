@@ -588,18 +588,6 @@ impl Lazy {
                 }
                 let (spec, version) = self.spec_and_version();
                 let pinned = resolved_pin().is_some();
-                if floats {
-                    // Every install of a new release looks like a hang for its first minute, so
-                    // the notice is owed only to the launch that can actually install.
-                    //
-                    // #746: this is the exact call that painted over the composer row. It is the
-                    // first Squire call of a session, so it lands with the TUI already drawing —
-                    // `emit_notice` hands the line to the renderer as a transcript note whenever
-                    // one is installed, and keeps the stderr write for headless runs.
-                    emit_notice(&install_notice(&spec));
-                }
-                let (spec, version) = self.spec_and_version();
-                let pinned = resolved_pin().is_some();
                 // #842: the operator's own cache already holds a Squire, so first use after an
                 // upgrade launches that instead of waiting minutes for npm. Only for the floating
                 // tag — an explicit pin names the release the operator wants, cache or not.
@@ -638,6 +626,11 @@ impl Lazy {
                         // Every install of a new release looks like a hang for its first minute, so
                         // the notice is owed only to the launch that can actually install — which
                         // is exactly the launch the cache missed.
+                        //
+                        // #746: this is the exact call that painted over the composer row. It is the
+                        // first Squire call of a session, so it lands with the TUI already drawing —
+                        // `emit_notice` hands the line to the renderer as a transcript note whenever
+                        // one is installed, and keeps the stderr write for headless runs.
                         if floats {
                             emit_notice(&install_notice(&spec));
                         }
@@ -1059,6 +1052,21 @@ mod tests {
             eprintln!("SKIP (#842): no node on this runner, so the cached launch cannot run");
             return;
         };
+        // The launch only starts if this Node clears the same floor the real one does, and the
+        // fleet's build host is behind it (`ensure_node_floor` runs before the cache is consulted).
+        // Skipping keeps the scan assertions above meaningful without redding on an old Node.
+        let Ok(report) = std::process::Command::new(&node).arg("--version").output() else {
+            eprintln!("SKIP (#842): `{node} --version` did not run");
+            return;
+        };
+        let raw = String::from_utf8_lossy(&report.stdout);
+        let mut parts = raw.trim().trim_start_matches('v').split('.');
+        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if (major, minor) < NODE_FLOOR {
+            eprintln!("SKIP (#842): node {major}.{minor} is below the {NODE_FLOOR:?} floor");
+            return;
+        }
         let scratch = std::env::temp_dir().join(format!(
             "jack-842-cache-{}-{}",
             std::process::id(),
