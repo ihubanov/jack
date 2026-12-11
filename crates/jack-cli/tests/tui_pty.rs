@@ -14383,28 +14383,21 @@ fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
     let root_arg = root.to_str().expect("utf-8 plugin root").to_string();
     let sess = boot_accept(&base, &home, &[], &["--plugin-dir", root_arg.as_str()]);
 
-    // (a) The dropdown: typing the namespaced prefix offers the command.
-    for b in b"/probeplug" {
-        sess.send(&[*b]);
-    }
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("/probeplug:probe-cmd")),
-        "the completion menu did not offer the loaded plugin command (#535):\n{}",
-        sess.grid_text()
-    );
-    // Clear the draft with Ctrl-U, which also closes the dropdown: the menu's candidates are
-    // derived from the composer text (`slash_menu::matches`), so an empty composer offers nothing.
-    // No Esc here — a lone Esc followed closely by another byte is read as one `Alt+<key>` by the
-    // pty, which swallowed the Ctrl-U and left the draft in place (see the Esc-Esc note in T-16).
-    sess.send(&[0x15]); // Ctrl-U
-    await_or_block!(
-        sess.wait_until(|s| !s.composer_row().contains("probeplug")),
-        "Ctrl-U did not clear the namespaced draft, so `/help` below would be appended to it; \
-         composer row = {:?}",
-        sess.composer_row()
-    );
-
-    // (b) `/help` names it in its `implemented:` clause — the same string the unit test parses.
+    // ORDER MATTERS (#922). `/help` comes FIRST because it is the gate's REGISTRATION BARRIER.
+    //
+    // The runner registers the plugin set with `set_plugin_commands` AFTER the first frame is
+    // painted (#839) while the key reader is already live. Typing `/probeplug` into that startup
+    // window matched an EMPTY set, offered nothing, and simply sat there — the dropdown is
+    // recomputed on each keystroke, and there were no further keystrokes to recompute it. A paced
+    // CI run always typed late enough; a plain checkout did not, so the gate failed there and
+    // passed in CI. `set_plugin_commands` now refreshes the menu (that is the product half of
+    // #922), but awaiting an observable that only exists once registration has LANDED is what
+    // makes this gate self-contained instead of racing that window.
+    //
+    // `/help` is the right barrier rather than a lone `/`: a bare slash really does match every
+    // command, but the dropdown PAGES, so a long namespaced name can fall off the visible rows.
+    // `/help` renders its `implemented:` clause from the same registry with no paging and no
+    // provider request, so its appearance proves the exact thing the dropdown below needs.
     submit(&sess, "/help");
     await_or_block!(
         sess.wait_until(|s| {
@@ -14416,6 +14409,18 @@ fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
             flat.contains("/probeplug:probe-cmd")
         }),
         "`/help` did not name the loaded plugin command (#512/#535):\n{}",
+        sess.grid_text()
+    );
+
+    // (a) The dropdown, now that the registry is known to be populated: typing the namespaced
+    // prefix offers the command. `submit` cleared the composer above, so this starts from empty and
+    // needs no Ctrl-U (and so does not depend on the Esc/Ctrl-U pty timing note in T-16).
+    for b in b"/probeplug" {
+        sess.send(&[*b]);
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("/probeplug:probe-cmd")),
+        "the completion menu did not offer the loaded plugin command (#535):\n{}",
         sess.grid_text()
     );
 
