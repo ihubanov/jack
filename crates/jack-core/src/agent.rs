@@ -40142,7 +40142,7 @@ mod request_equivalence_170 {
                     })
                     .cloned()
                     .collect();
-                (!content.is_empty()).then(|| Message {
+                (!content.is_empty()).then_some(Message {
                     role: message.role,
                     content,
                     is_meta: message.is_meta,
