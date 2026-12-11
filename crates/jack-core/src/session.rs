@@ -2870,8 +2870,6 @@ mod lock_tests {
     }
 
     /// #896 (2): delete removes the transcript and every id-keyed sidecar.
-
-    /// #896 (2): delete removes the transcript and every id-keyed sidecar.
     #[test]
     fn delete_removes_the_transcript_and_its_sidecars() {
         let home = scratch("delete");
