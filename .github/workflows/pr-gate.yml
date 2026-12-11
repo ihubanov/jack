@@ -544,14 +544,15 @@ jobs:
           # so a fold that grows a gate cannot forget to include it.
           map="${{ toJSON(steps) }}"
           bad=0
-          # `steps` only lists steps that declare an id, and while this step runs its OWN
-          # `outcome` is still unset — so grade the `gate_*` rows only and skip `fold`.
+          # The Python below sits at THIS block's own indent, so YAML stripping leaves it at column
+          # 0. Indented further, it reached `python -c` already offset and died with
+          # "IndentationError: unexpected indent" — the fold failed on its own body, not on a gate.
           rows=$(printf '%s' "$map" | python3 -c '
-            import json,sys
-            for s in json.load(sys.stdin):
-                i=s.get("id","")
-                if i.startswith("gate_"):
-                    print(s.get("outcome","missing") + "|" + i)') || exit 1
+          import json,sys
+          for s in json.load(sys.stdin):
+              i=s.get("id","")
+              if i.startswith("gate_"):
+                  print(s.get("outcome","missing") + "|" + i)') || exit 1
           # `grep -c` exits 1 on empty input; under `set -e` that killed the guard before it
           # could report, so the vacuous case reddened with no explanation.
           n=$(printf '%s\n' "$rows" | grep -c . || true)
