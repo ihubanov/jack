@@ -46,6 +46,14 @@ impl Transport for ReplayTransport {
 
 /// Build an agent whose transport replays `bodies`, returning the shared call counter.
 fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsize>) {
+    agent_over_config(bodies, AgentConfig::default())
+}
+
+/// As [`agent_over`], with the caller's own [`AgentConfig`] fields applied over the model.
+fn agent_over_config(
+    bodies: impl IntoIterator<Item = String>,
+    config: AgentConfig,
+) -> (Agent, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = ReplayTransport {
         bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),
@@ -56,7 +64,7 @@ fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsi
         Box::new(provider),
         AgentConfig {
             model: "nvidia/Qwen3.8-Flash-Next-NVFP4".into(),
-            ..Default::default()
+            ..config
         },
     );
     (agent, calls)
@@ -203,4 +211,106 @@ async fn the_empty_retry_keeps_the_transcript_alternating() {
         nudged,
         "the retry instruction must reach the model: {roles:?}"
     );
+}
+
+/// #169: on an UNATTENDED run a spent ladder must not end the turn — it backs off and re-fires.
+///
+/// The reported cell was an operator-authorized overnight lane: four empties 35 ms apart spent the
+/// fast budget, the turn ended, and because nobody was at a keystroke nothing ever fired the
+/// autonomous loop again — 4h47m of silence with the standing prompt unanswered.
+///
+/// This is the assertion that fails on main: main spends `EMPTY_REPLY_RETRY_MAX + 1` calls and
+/// ends, so an unattended run could never make a call past that. Here the ladder is followed by
+/// `EMPTY_ESCAPE_ROUNDS` backed-off escapes, so the run keeps going past the fast budget.
+///
+/// The wait is shortened through `JACK_EMPTY_ESCAPE_BASE_MS` rather than waiting the real ~56 s.
+#[tokio::test]
+async fn an_unattended_run_backs_off_and_re_fires_instead_of_ending() {
+    // The base wait is read per escape, so set it before the first one and restore it after.
+    let previous = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+
+    let (agent, calls) = agent_over_config(
+        // Enough empty bodies to cover the first ask, the whole fast ladder AND every escape: the
+        // transport serves an empty body once the queue runs dry, which would blur "the escapes ran"
+        // into "the replay ran out".
+        (0..=(TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    let asked = calls.load(Ordering::SeqCst);
+    assert!(
+        asked > TRIES + 1,
+        "an unattended run must spend calls PAST the fast ladder — main ends at {} and idles, this \
+         made {asked}",
+        TRIES + 1
+    );
+    // The escape walks its WHOLE bound before it is allowed to end, so the permanently-empty model
+    // still terminates instead of looping forever.
+    assert_eq!(
+        asked,
+        TRIES + 1 + jack_core::EMPTY_ESCAPE_ROUNDS as usize,
+        "every escape round is spent, and then the turn ends on the bound"
+    );
+    assert_eq!(
+        result.verdict("nvidia/Qwen3.8-Flash-Next-NVFP4"),
+        TurnVerdict::Empty(EmptyTurn::NoContent),
+        "the run still ends honestly: it stopped on a bound, it did not answer"
+    );
+    // The escape's own instruction reaches the model, and it is merged into the user turn rather
+    // than pushed as a second consecutive one — the adapters reject that.
+    let escaped = result.messages.iter().any(|m| {
+        m.content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains("[empty-reply/escaped]"),
+            _ => false,
+        })
+    });
+    assert!(escaped, "the escape continuation must reach the model");
+    let roles: Vec<Role> = result.messages.iter().map(|m| m.role).collect();
+    for pair in roles.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "two consecutive turns share a role, which the wire rejects: {roles:?}"
+        );
+    }
+
+    match previous {
+        Some(value) => std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", value),
+        None => std::env::remove_var("JACK_EMPTY_ESCAPE_BASE_MS"),
+    }
+}
+
+/// #169: an ATTENDED session keeps the shipped ending — a reader is present to answer.
+///
+/// Without this row the escape could be widened to every session by accident and quietly change
+/// what an operator sees at their own keyboard.
+#[tokio::test]
+async fn an_attended_run_still_ends_at_the_fast_ladder() {
+    let (agent, calls) = agent_over_config(
+        (0..=(TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: false,
+            ..Default::default()
+        },
+    );
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        TRIES + 1,
+        "no escape is spent when a reader is present"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
 }
