@@ -42,6 +42,7 @@ through, so it cannot truncate.
 The store-level test is the cheap half: an empty handle would still WRITE correctly, so the only
 observable difference is the release path — which is why the pty gate, not the unit test, is the one
 that actually fails without the eager open.
+
 # Provenance — session
 
 Observation-backed provenance for the **session** area. Append-only; part of the split index at

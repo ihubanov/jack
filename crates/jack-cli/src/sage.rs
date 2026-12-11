@@ -4782,9 +4782,15 @@ fn opinion_from_turn(turn: &jack_provider::AssistantTurn) -> SecondOpinion {
 /// One letter is the whole answer, but a reasoning model spends its budget on a scratchpad before
 /// writing one — a 64-token cap was measured to come back empty on EVERY row of a 50-row replay,
 /// which the gate then read as "no letter" and silently held. `!2029` raised the same call class for
-/// the same reason; this is the same floor.
+/// the same reason.
+///
+/// 512 was still too low: on the 2026-12-11 replay of 50 real held rows **6 of them** reasoned for
+/// 2,400-2,600 characters and spent all 512 tokens before answering, so those six stayed held on a
+/// budget fault rather than on their content. A hold is safe but it is still a lost lasting memory,
+/// and a cap the route routinely exhausts is a silent partial outage of the gate. The cap is now
+/// well clear of the observed ceiling; the reasoning size is what scales, not the one-letter answer.
 #[cfg(any(feature = "live-transport", test))]
-const GATE_OPINION_MAX_TOKENS: u32 = 512;
+const GATE_OPINION_MAX_TOKENS: u32 = 2048;
 
 /// Why a main-route reply carried no letter at all (#831).
 ///
@@ -8495,11 +8501,12 @@ mod tests {
             why.contains(&GATE_OPINION_MAX_TOKENS.to_string()),
             "the cap that was hit is named so the raise is obvious: {why}"
         );
-        // And the cap really is above the one that failed.
+        // And the cap really is above the ones that failed — the 64-token cap of !2029, and the
+        // 512-token cap the 2026-12-11 replay starved 6 of 50 rows with.
         const {
             assert!(
-                GATE_OPINION_MAX_TOKENS >= 512,
-                "the 64-token cap that starved this arm must not come back"
+                GATE_OPINION_MAX_TOKENS >= 2048,
+                "neither the 64-token nor the 512-token cap may come back"
             )
         };
     }
