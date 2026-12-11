@@ -9886,7 +9886,6 @@ impl Agent {
             effort,
             suppress_effort,
             request_id: Some(request_id),
-            ..CallOptions::NONE
         };
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
             self.provider.stream_attempt_with(request, attempt, options)
