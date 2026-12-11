@@ -4126,29 +4126,18 @@ pub async fn run_interactive(
                 let mut waits: Vec<(String, u64)> = waits_registry
                     .live()
                     .iter()
-                    .map(|watch| {
-                        (
-                            format!("watch {}", watch.description()),
-                            watch.age_secs(),
-                        )
-                    })
+                    .map(|watch| (format!("watch {}", watch.description()), watch.age_secs()))
                     .collect();
-                waits.extend(monitor_relay.live().iter().map(|monitor| {
-                    (
-                        format!("monitor {}", monitor.description),
-                        monitor.age_secs,
-                    )
-                }));
                 waits.extend(
-                    tasks
-                        .live_background()
-                        .iter()
-                        .filter_map(|entry| {
-                            entry
-                                .elapsed_secs(now)
-                                .map(|secs| (format!("agent {}", entry.label()), secs))
-                        }),
+                    monitor_relay.live().iter().map(|monitor| {
+                        (format!("monitor {}", monitor.description), monitor.age_secs)
+                    }),
                 );
+                waits.extend(tasks.live_background().iter().filter_map(|entry| {
+                    entry
+                        .elapsed_secs(now)
+                        .map(|secs| (format!("agent {}", entry.label()), secs))
+                }));
                 crate::vitals::record_active_waits(waits);
             }
             tokio::select! {

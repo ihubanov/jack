@@ -1581,7 +1581,8 @@ pub(crate) fn check_settings_profile() -> Check {
 }
 
 /// The pure core of [`check_index_fresh`]: the backend arrives as a bool, so a test does not have to
-/// race the process environment to reach either arm.fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
+/// race the process environment to reach either arm.
+fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     let expectation = Expectation::IndexFresh;
     if !on_sqlite {
         return Check::skip(
@@ -3635,7 +3636,10 @@ mod tests {
         let check = active_waits_check(Some(waits), ACTIVE_WAIT_WARN_SECS);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         let oldest = check.evidence.find("monitor CI").expect("oldest is named");
-        let younger = check.evidence.find("agent quick").expect("all waits listed");
+        let younger = check
+            .evidence
+            .find("agent quick")
+            .expect("all waits listed");
         assert!(oldest < younger, "oldest first: {}", check.evidence);
         assert!(check.evidence.contains("40m"), "{}", check.evidence);
     }
