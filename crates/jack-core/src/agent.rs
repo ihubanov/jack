@@ -40253,7 +40253,9 @@ mod request_equivalence_170 {
                 ]
             } else {
                 vec![
-                    Ok(Event::TextDelta { text: "done".into() }),
+                    Ok(Event::TextDelta {
+                        text: "done".into(),
+                    }),
                     Ok(Event::MessageStop {
                         stop_reason: StopReason::EndTurn,
                     }),
@@ -40281,7 +40283,9 @@ mod request_equivalence_170 {
         ) -> Vec<jack_dynmem::RecalledItem> {
             vec![jack_dynmem::RecalledItem {
                 id: "recall:subject".into(),
-                text: format!("the session's subject is {SUBJECT}: lane fields lost by the resumer"),
+                text: format!(
+                    "the session's subject is {SUBJECT}: lane fields lost by the resumer"
+                ),
                 source: jack_dynmem::RecallSource::Transcript,
                 is_prompt: false,
                 provenance: jack_dynmem::RecallProvenance::default(),
