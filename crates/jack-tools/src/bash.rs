@@ -3015,15 +3015,22 @@ fn exclude_ancestors(command: &str, excluded: &[u32]) -> String {
         if quoted == "pkill" || quoted == "pgrep" {
             // Take the option run and the first non-option word after it as the pattern.
             let mut signal: Option<String> = None;
+            let mut matched_f = false;
             let mut j = i + 1;
             while j < words.len() && words[j].starts_with('-') {
-                // `-f` itself needs nothing: the rewrite is expressed with `pgrep -f` regardless.
-                if words[j].starts_with("-9") || words[j].starts_with("-SIG") {
-                    signal = Some(words[j].to_string());
+                // `-f` is not carried into the rewrite — it is expressed with `pgrep -f` anyway.
+                // But the GATE matters: without `-f` the match is on `comm` alone, which a
+                // launcher's name cannot carry text in, so that sweep must come back untouched.
+                let opt = words[j];
+                if opt.contains('f') && !opt.starts_with("-SIG") {
+                    matched_f = true;
+                }
+                if opt.starts_with("-9") || opt.starts_with("-SIG") {
+                    signal = Some(opt.to_string());
                 }
                 j += 1;
             }
-            if j < words.len() {
+            if matched_f && j < words.len() {
                 // The line is split on whitespace, not parsed, so a separator written against the
                 // pattern (`needle;`) stays glued to it. It must trail the WHOLE rewrite, not ride
                 // into `pgrep` where it would end that pipeline early.
@@ -3822,12 +3829,15 @@ mod tests {
         let out_path = std::env::temp_dir().join(format!("jack127-{token}.txt"));
         let exe = std::env::current_exe().expect("test exe");
         // The needle goes into the wrapper's `-c` TEXT, so it lands in the launcher's cmdline —
-        // the only place `pkill -f` can find it. `export` rather than `exec`, unlike the harness's
-        // own `printf | exec`: `exec` would replace this shell and take the needle out of the
-        // cmdline with it, but the harness's `bash` survives as the pipeline's parent, so the shell
-        // that has to be spared stays alive here too.
+        // the only place `pkill -f` can find it. `export` rather than `exec` in the script, because
+        // an explicit `exec` would replace the wrapper and take the needle out of its cmdline.
+        //
+        // The trailing `exit $?` is load-bearing, not tidiness: `bash -c` execs its LAST command as
+        // an optimisation, so the needle-bearing shell is gone either way and the sweep finds
+        // nothing to spare — the test then passes, or fails, for the wrong reason. Ending on a
+        // builtin keeps the wrapper alive to be excluded, and still reports the payload's status.
         let script = format!(
-            "export JACK127_TOKEN={token}; {} --exact '{}' --nocapture",
+            "export JACK127_TOKEN={token}; {} --exact '{}' --nocapture; exit $?",
             exe.display(),
             "bash::tests::a_sweep_over_an_ancestors_text_keeps_the_session_alive"
         );
