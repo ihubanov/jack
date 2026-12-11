@@ -85,6 +85,17 @@ pub(crate) const MAX_MODEL_REQUESTS: u32 = 120;
 /// The environment variable an operator sets to override [`MAX_MODEL_REQUESTS`] for a run.
 pub(crate) const MAX_MODEL_REQUESTS_ENV: &str = "JACK_CHILD_MAX_MODEL_REQUESTS";
 
+/// #106: how many times one child may be **continued** past its bound.
+///
+/// The operator rule is that a budget never stops the job, so a cap is a checkpoint: a child that
+/// reaches one while still changing the workspace is handed a fresh window and carries on, instead
+/// of being stopped mid-task with nothing written. This count bounds that, because "still changing
+/// the workspace" is not the same claim as "still converging" — a child that keeps churning is
+/// continued a few times and then stopped with a PARTIAL report, which is the shape the lead's
+/// #923 continuation nudge handles. Two renewals put the ceilings at tripling the shipped caps
+/// (1800 calls), far past the incident's 1094, so a child doing real work is never cut short by it.
+pub(crate) const MAX_RENEWALS: u32 = 2;
+
 /// #782: a per-subtask budget a **caller** supplies, rather than only the process environment.
 ///
 /// Until #782 the caps were reachable only through `JACK_CHILD_MAX_*`, which is process-global:
@@ -165,6 +176,26 @@ impl Caps {
                 .map_or(self.max_wall, |d| d.min(self.max_wall)),
         }
     }
+
+    /// #106: these caps with one more window on every axis — the "continue, do not stop" move.
+    ///
+    /// The new window is the one **in force**, not the shipped default: an operator override or a
+    /// tightened subtask budget is the size the child is actually working in, and adding the default
+    /// instead would renew a 3-call cap to 603 (so it could never trip again) while barely moving a
+    /// 900-call one. Windows therefore double, so the ceiling is at most `2^MAX_RENEWALS ×` the cap
+    /// the run started with — bounded, and proportional to the cap the caller chose.
+    ///
+    /// Every axis, not only the one that tripped: a child that tripped the wall clock has usually
+    /// spent most of its call budget too, so renewing the clock alone would trip the call axis at
+    /// the very next boundary and burn the second renewal a second later.
+    #[must_use]
+    pub(crate) fn renewed(self) -> Self {
+        Self {
+            max_tool_calls: self.max_tool_calls.saturating_mul(2),
+            max_model_requests: self.max_model_requests.saturating_mul(2),
+            max_wall: self.max_wall.saturating_mul(2),
+        }
+    }
 }
 
 /// Which cap tripped.
@@ -179,7 +210,7 @@ pub(crate) enum Axis {
 }
 
 impl Axis {
-    /// The stable, greppable machine tag (`docs/spec/agents/child-progress-bound.md` §3.1).
+    /// The stable, greppable machine tag (`docs/spec/agents/child-progress-bound.md` §3.3).
     pub(crate) fn tag(self) -> &'static str {
         match self {
             Axis::WallClock => "child-bound:wall-clock",
@@ -240,7 +271,7 @@ pub struct Bound {
     pub tag: &'static str,
     /// Which budget expired, as a noun phrase (`tool-call`) — #782 item 2's carrying half.
     pub budget: &'static str,
-    /// The human reason, worded exactly as `docs/spec/agents/child-progress-bound.md` §3.1 pins it.
+    /// The human reason, worded exactly as `docs/spec/agents/child-progress-bound.md` §3.3 pins it.
     pub reason: String,
     /// Tool calls in the child's transcript at the tripping boundary.
     pub calls: usize,
@@ -314,7 +345,7 @@ impl Trip {
     }
 
     /// The child-facing and lead-facing reason, worded exactly as
-    /// `docs/spec/agents/child-progress-bound.md` §3.1 pins it.
+    /// `docs/spec/agents/child-progress-bound.md` §3.3 pins it.
     pub(crate) fn reason(&self) -> String {
         match self.axis {
             Axis::WallClock => format!(
@@ -349,8 +380,8 @@ impl Trip {
     /// The one meta instruction the child receives on its single write-up turn. The request it rides
     /// offers **no tool definitions**, so the only possible answer is the write-up.
     ///
-    /// `<reason>` carries **both** halves of §3.1: the stable machine tag (which §3 names as the
-    /// reason) and the human sentence (which §3.1 lists as child-facing). One without the other
+    /// `<reason>` carries **both** halves of §3.3: the stable machine tag (which §3 names as the
+    /// reason) and the human sentence (which §3.3 lists as child-facing). One without the other
     /// would satisfy one reading of the spec and violate the other, so both ride the same line.
     pub(crate) fn meta_instruction(&self) -> Message {
         Message {
@@ -381,6 +412,36 @@ impl Trip {
              </child-bound>",
             self.reason()
         )
+    }
+
+    /// #106: the instruction the child receives when it is **continued** past its bound instead of
+    /// being stopped — the same event as [`Self::meta_instruction`], answered the other way. It
+    /// rides with the tools back, so the child reads the window and the work as one message.
+    ///
+    /// It carries the counters at the trip and the axis's tag, so the child can size what is left
+    /// rather than repeat the same shape blindly: a model-request trip wants fewer, denser rounds;
+    /// a tool-call trip wants fewer, larger calls; a wall-clock trip wants no more surveying.
+    pub(crate) fn continue_instruction(&self, renewals: u32) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!(
+                    "<child-bound>\n\
+                     The {} was reached ({} at the trip) but the task is NOT finished, so you are \
+                     being CONTINUED rather than stopped — the budget has been raised and your \
+                     tools are back (continuation {} of {}). Carry on with the work now. Spend the \
+                     new window differently from the old one: a budget that expires twice the same \
+                     way stops the run.\n\
+                     </child-bound>",
+                    self.axis.label(),
+                    self.reason(),
+                    renewals,
+                    MAX_RENEWALS,
+                ),
+            }],
+            // Harness feedback, not the child's ask: never a cue or a pin (#228).
+            is_meta: true,
+        }
     }
 }
 
@@ -747,8 +808,8 @@ mod tests {
         assert!(text.contains("<child-bound>"), "{text}");
         assert!(text.contains("</child-bound>"), "{text}");
         assert!(text.contains("You are being stopped because"), "{text}");
-        // Both halves of §3.1's reason ride the instruction: the tag (§3 calls it the reason) and
-        // the human sentence (§3.1 calls it child-facing).
+        // Both halves of §3.3.s reason ride the instruction: the tag (§3 calls it the reason) and
+        // the human sentence (§3.3 calls it child-facing).
         assert!(text.contains(tripped.tag()), "{text}");
         assert!(text.contains(tripped.reason().as_str()), "{text}");
         assert!(text.contains("Do not plan further"), "{text}");

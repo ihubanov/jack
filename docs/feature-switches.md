@@ -36,7 +36,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-220 switches.
+221 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -192,6 +192,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SAGE_NODE_MEMORY_MAX` | #147 | 8G | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_NODE_NO_SCOPE` | #603 | unset | Set this to run the node in the attacher's cgroup, the pre-#603 behaviour. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_NODE_OOM_POLICY` | #147 | continue | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
+| `JACK_SAGE_OUTBOX` | #125 | on | Env override for the outbox directory (JACK_SAGE_OUTBOX). | none | experimental |
 | `JACK_SAGE_OUTCOME_CREDIT` | #695 | attempt | Jack's switch for the granularity of a recalled memory's outcome credit (#695), default attempt. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_OUTCOME_RANKING` | #695 | off | Jack's switch for the node's recall outcome ranking (#695), default OFF. | none | experimental |
 | `JACK_SAGE_RECALL_DEDUPE` | #690 | off | The recall dedupe arm (#690), default OFF. | conformance/ab/recall-690/RESULTS.md | experimental |
@@ -278,7 +279,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (75) — each needs ONE measurement
+### Experimental with no evidence yet (76) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -336,6 +337,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_SAGE_EVIDENCE` | recall precision with the evidence arm on vs off |
 | `JACK_SAGE_GATE_ACTIVE` | extra recall round-trips per turn when no gate runs |
 | `JACK_SAGE_MEMORY_GATE` | unscoped judge calls per turn, gate on vs off |
+| `JACK_SAGE_OUTBOX` | writes dropped after the held-retries ran out, outbox on vs off |
 | `JACK_SAGE_OUTCOME_RANKING` | ranking quality judged blind, ranking on vs off |
 | `JACK_SANDBOX` | unconfined writes reaching the tree under confinement |
 | `JACK_SCRATCH_TMPDIR` | stray temp files left in the repo with enforcement on vs off |
