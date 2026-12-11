@@ -1,5 +1,5 @@
 #!/bin/bash
-# #169: regenerate crates/jack-cli/src/generated/self-map.json on the Jetson (#412: no laptop build),
+# #169: regenerate crates/jack-cli/src/generated/self-map.json on the build host (#412: no laptop build),
 # then pull the artifact back. Mirrors ops/self-map-regen.sh --write with JACK_BIN supplied.
 set -u
 top="$(git rev-parse --show-toplevel)" || exit 2

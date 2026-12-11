@@ -1,5 +1,5 @@
 #!/bin/bash
-# #169: fmt + the tests this change touches, on the Jetson. No local cargo (#412).
+# #169: fmt + the tests this change touches, on the build host. No local cargo (#412).
 set -u
 top="$(git rev-parse --show-toplevel)" || exit 2
 cd "$top" || exit 2
