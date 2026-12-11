@@ -3,6 +3,10 @@
 
     ops/feature-switches-gen.py [--root DIR] [--out FILE] [--tsv FILE]
 
+The output file is NOT committed (#123) — .gitignore covers it. It is generated here, in CI, and
+into the release export by ops/publish-export.sh, where it IS published (docs/recommended-settings.md
+links it). Committing it made every two branches that add a switch conflict on a generated file.
+
 WHY. Every behaviour change ships opt-in (house rule), and nothing ever PROMOTED one after it
 proved itself, so "opt-in" decayed into "off forever": #824 measured that every switch the operator
 runs with is OFF in the product when unset (only JACK_THEME=toxic matches), and a fresh install
