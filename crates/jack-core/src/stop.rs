@@ -164,6 +164,15 @@ impl TurnOutcome {
             ),
             // #833: the runs are named, so the reader can go and look. "Waiting" must not read as a
             // failure of the work — the work was done; the pipeline simply has not finished.
+            //
+            // #915: this variant ALSO carries the turn that ended waiting on the OPERATOR, with an
+            // empty list. Rendering those as "waiting on CI ()" claimed a CI wait with no run and
+            // hid the fact that the operator had to answer, so the empty list says what it is.
+            TurnOutcome::Waiting { runs } if runs.is_empty() => Some(
+                "the turn is waiting on the operator; the work is done as far as it can be until \
+                 they answer, and nothing is wrong"
+                    .to_string(),
+            ),
             TurnOutcome::Waiting { runs } => {
                 Some(format!(
                 "the turn is waiting on CI ({}); the work is done as far as it can be until {} \
@@ -297,5 +306,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #915: the same variant carries the CI wait (with runs) and the operator wait (without), so
+    /// an empty list must not render as a CI wait with nothing in the brackets — that claimed a run
+    /// that did not exist and hid that the user had to answer.
+    #[test]
+    fn an_empty_run_list_reads_as_waiting_on_the_operator() {
+        let operator = TurnOutcome::Waiting { runs: Vec::new() }
+            .failure_detail(1)
+            .expect("waiting is not a normal end");
+        assert!(
+            operator.contains("waiting on the operator"),
+            "the empty list names who is being waited on: {operator}"
+        );
+        assert!(
+            !operator.contains("CI"),
+            "no CI wait may be claimed with no run: {operator}"
+        );
+        assert!(!operator.contains("()"), "no empty brackets: {operator}");
+
+        // The CI arm is unchanged: the run is named, and it says which sort of wait this is.
+        let ci = TurnOutcome::Waiting {
+            runs: vec!["w1".to_string()],
+        }
+        .failure_detail(1)
+        .expect("waiting is not a normal end");
+        assert!(ci.contains("waiting on CI (w1)"), "{ci}");
+        assert!(ci.contains("that run"), "one run is 'that run': {ci}");
     }
 }
