@@ -210,7 +210,13 @@ fn graph_journals(home: &Path) -> Vec<PathBuf> {
 }
 
 fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jack"))
+    spawn_print_env(home, base_url, args, &[])
+}
+
+/// [`spawn_print`] with extra environment, for an arm that needs its own switch pinned.
+fn spawn_print_env(home: &Path, base_url: &str, args: &[&str], extra: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
+    command
         .args(args)
         .env("JACK_BASE_URL", base_url)
         // #445: these scripted stubs have no judge; the gate's default-on would fail closed here.
@@ -226,9 +232,11 @@ fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
         .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jack --print")
+        .stderr(Stdio::piped());
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command.spawn().expect("spawn jack --print")
 }
 
 /// Replay a journal and return the content of every subtask in it, or `None` when the file does not
@@ -473,6 +481,79 @@ fn without_the_journal_the_resume_carries_no_list() {
         !first.contains(jack_graph::RESTORED_TODOS_HEADER),
         "the journal is gone, so the resume must not claim to have restored the list. \
          request: {first}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// #120 criterion 1: a SECOND resume must still reclaim. The idempotency guard suppresses the
+/// restored note once the transcript carries it — and the reclaim used to sit behind that guard, so
+/// only the first resume ever swept. A row the second kill left `running` then survived: reported to
+/// the model as live work, and CAS-refused for the rest of its lease.
+///
+/// The stale lease here is written EXPIRED with a LIVE pid (1), so the reclaim is proven to be
+/// driven by the expiry rather than by a lazy `!pid_is_alive` check.
+#[test]
+fn a_second_resume_still_reclaims_a_stale_subtask() {
+    let home = scratch_home("arm-c");
+    let session_id = "44444444-4444-4444-8444-444444444444";
+    write_then_kill(&home, session_id);
+
+    // First resume: this is the one that carries the note, and the one a guard would let through.
+    let (_first, _rows) = resume_and_capture_first_request(&home, session_id);
+
+    let journal = graph_journals(&home).into_iter().next().expect("a journal");
+    let graph = jack_graph::Journal::new(&journal).replay().expect("replay");
+    let subtask = graph
+        .nodes()
+        .find(|node| {
+            node.kind == jack_graph::NodeKind::Subtask
+                && node.fields["content"].as_str() == Some(ITEM_TWO)
+        })
+        .map(|node| node.id.clone())
+        .expect("the journalled second item");
+
+    // Hold it again, as a killed worker would have: the state goes back to `running` and an
+    // EXPIRED lease names a process that is still alive.
+    jack_graph::Journal::new(&journal)
+        .append(&jack_graph::GraphEvent::State {
+            id: subtask.clone(),
+            state: jack_graph::NodeState::Running,
+            ts: 1,
+        })
+        .expect("mark the subtask running");
+    let claims = jack_graph::claims::Claims::new(journal.with_extension("claims"));
+    let stale = claims.path_for(&subtask);
+    std::fs::create_dir_all(stale.parent().expect("claims dir")).expect("claims dir");
+    std::fs::write(
+        &stale,
+        "{\"token\":\"dead\",\"pid\":1,\"expires_at_ms\":0}\n",
+    )
+    .expect("write the stale lease");
+
+    // Count the records BEFORE the second resume. The live pool may legitimately re-claim the row
+    // moments after it is reclaimed, so neither "the state is Open" nor "the claim file is gone"
+    // stays true for long. The durable witness is a `state: open` RECORD for this subtask appearing
+    // after this point: the reclaim writes one, and a later claim can only add `running` beside it,
+    // never erase it.
+    let before = std::fs::read_to_string(&journal)
+        .expect("journal")
+        .lines()
+        .count();
+
+    // Second resume. The transcript already carries the note, so the guard fires; the reclaim must
+    // still run and return the row to `Open`.
+    let (_second, _rows2) = resume_and_capture_first_request(&home, session_id);
+
+    let text = std::fs::read_to_string(&journal).expect("journal after");
+    let reopened = text
+        .lines()
+        .skip(before)
+        .any(|line| line.contains(&subtask) && line.contains("open"));
+    assert!(
+        reopened,
+        "the second resume skipped the reclaim, so a dead worker's row stayed live. Nothing was \
+         re-opened; records written after the second resume:\n{}",
+        text.lines().skip(before).collect::<Vec<_>>().join("\n")
     );
     let _ = std::fs::remove_dir_all(&home);
 }
