@@ -838,6 +838,37 @@ const CAP_ESCAPE_EFFORT: &str = "low";
 /// only once, so the pair cannot re-arm itself and the bound is 2 rounds per run, not 2 per rung.
 const CAP_ESCAPE_ROUNDS: u32 = 2;
 
+/// #153: the nudge that rides rung 3 — thinking OFF **and** an instruction to act.
+///
+/// Rungs 1-2 both try to make the thinking fit. This one stops asking for room and asks for
+/// OUTPUT: with the mode disabled there is no hidden-reasoning channel left to overflow, so what
+/// remains is the model's own habit. The nudge names the habit ("stop deliberating") and the move
+/// ("write the file / run the command"), because the observed run produced a beautiful plan and
+/// no artifact — 12 rounds, 250k characters of thinking, final text *"Let me work out the profile
+/// geometry numerically before writing the final script."*
+const CAP_ESCAPE_THINKING_OFF: &str = "[output-cap] Turn hidden reasoning OFF and act. Stop \
+     deliberating: write the file, or run the command, with what you already know. Refine \
+     afterwards from the result.";
+
+/// #153: a fresh context seeded with the ask, when even rung 3 overflowed.
+///
+/// Rung 4 exists because the transcript is what the model keeps re-reading: 250k characters of its
+/// own deliberation, so a smaller budget is immediately spent catching up with itself. A fresh
+/// context carries the ask and a short progress note instead — bounded by the note's own length —
+/// and the thinking has nowhere to go but the remaining work.
+const CAP_ESCAPE_RESEED: &str = "[output-cap] Continuing with a fresh context: the transcript was \
+     cleared because the deliberation outgrew the output budget. The task above still stands, the \
+     work done so far is summarised below. Do not re-plan from scratch — write the file or run the \
+     command now.";
+
+/// #153: the sanity ceiling on the cycles of rungs 3-4, so a wedged model still terminates on a
+/// deployment that declared no wall clock.
+///
+/// The ladder's real bound is the wall clock (`PlanGate::budget_remains`); this only stops a run
+/// that has no ceiling at all from looping forever. Generous on purpose — every cycle spends a real
+/// model call, so reaching 16 means the provider is answering, just badly.
+const CAP_ESCAPE_CYCLES: u32 = 16;
+
 /// #564: how many windows of ONE monitor stay verbatim in the lead's history.
 ///
 /// A monitor deposits a window every sample interval for as long as it runs, and each one is folded
@@ -1595,6 +1626,17 @@ impl PromptQueue {
         delivered.clear();
     }
 
+    /// #129: is any prompt marked delivered but still queued?
+    ///
+    /// The REPL needs this to tell a turn that CARRIED the prompt from one that merely touched it.
+    /// A settled turn normally discards the mark (the prompt reached the model inside it), but a
+    /// turn whose reply carried no content produced nothing for the operator to read — the prompt
+    /// went in and no answer came back, so dropping it is the silent loss #129 reports.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        !self.delivered.lock_ok().is_empty()
+    }
+
     /// #332: the turn ended unsafely — cancelled, errored, aborted. Anything marked may not have
     /// reached the model, so forget the marks and leave the prompts queued for their own turn.
     pub fn clear_delivered(&self) {
@@ -2019,6 +2061,30 @@ fn empty_escape_base_ms() -> u64 {
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(EMPTY_ESCAPE_BASE_MS)
 }
+/// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
+///
+/// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
+/// refuses, the refusal is fed back as the final user message, the provider answers with an empty
+/// 200 (`input_tokens=0 output_tokens=0`), the gate sees a fresh turn with nothing to judge and
+/// refuses again. `refusals` never moves while the replies stay empty — the judge arm counts at the
+/// HAND-BACK, which an empty turn never reaches — so a budget gated on `refusals >= budget` stayed
+/// false forever. 80 blocks in 16 minutes in the report, and the pane showed "Working" throughout.
+///
+/// It is a count of the model's SILENCE, fed by the fact (an empty reply) rather than by any
+/// decision, so it cannot be starved by the arms it is meant to rescue. The bound is the retry
+/// latch's on purpose: three silent answers in a run is a broken provider, and the report's own
+/// acceptance asks for no more than budget + 1 calls.
+pub const EMPTY_REPLY_SILENCES: u32 = 3;
+
+/// The wait before re-asking after a silent reply, while the gate is still in play. Doubles per
+/// empty.
+///
+/// Same reasoning as [`EMPTY_REPLY_RETRY_BASE_MS`] and the same fault, but the #813 latch's 500 ms
+/// ladder has to reach the third empty (4 s total) and it is spent by the time the interesting
+/// case is live. The reported turns re-fired about every 3 s for the whole 16 minutes, so the
+/// gateway never got a quiet interval in which to recover — which is exactly why the burst came
+/// back empty instead of self-healing as the issue notes it does when left alone.
+const EMPTY_REPLY_SILENCE_BASE_MS: u64 = 2_000;
 
 /// #804: the wording every verify steer carries, whatever arm produced it.
 ///
@@ -3555,8 +3621,19 @@ pub struct Agent {
     /// #390: the verification child's tool budget latches. `verification_exhausted` is set the
     /// moment a call is refused because the budget is spent; `verification_report_asked` marks the
     /// single report request the loop makes before it terminates the run `BudgetExhausted`.
+    ///
+    /// #118: a spend no longer ends verification on its own. `verification_window_left` is what
+    /// the CURRENT window has left to spend — a call is refused at zero, and a renewal refills it,
+    /// up to [`crate::read_budget::MAX_VERIFICATION_RENEWALS`] times; only a spend with no renewal
+    /// left asks for the report and settles the run `BudgetExhausted`.
+    ///
+    /// A countdown rather than arithmetic on the transcript: a refused call keeps its `ToolUse`
+    /// block, and a renewal lands after it, so "uses minus window start" measures rounds rather
+    /// than allowances and drifts off a budget by one per renewal.
     verification_exhausted: AtomicBool,
     verification_report_asked: AtomicBool,
+    verification_window_left: AtomicUsize,
+    verification_renewed: AtomicUsize,
     /// #393: true until this agent's first `run`. The teams-ended note is a statement about a
     /// **process boundary** (#253), and only the first run in a process can observe one — every
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
@@ -3888,6 +3965,8 @@ impl Agent {
             read_budget_report_asked: AtomicBool::new(false),
             verification_exhausted: AtomicBool::new(false),
             verification_report_asked: AtomicBool::new(false),
+            verification_window_left: AtomicUsize::new(crate::read_budget::VERIFICATION_BUDGET),
+            verification_renewed: AtomicUsize::new(0),
             first_run: AtomicBool::new(true),
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
@@ -5717,6 +5796,32 @@ impl Agent {
         // headless run ever spends these, so an interactive session is byte-identical.
         let mut cap_escapes: u32 = 0;
         let mut cap_escape_effort: Option<&'static str> = None;
+        // #153: the rungs above the caller's own retry.
+        //
+        // `cap_escape` is the switch, read once per run. `cap_escape_thinking_off` silences hidden
+        // reasoning from here on, and its being set is also what moves the ladder past rung 3;
+        // `cap_escape_cycles` counts the rung 3/4 loop so a deployment with no wall clock still
+        // terminates.
+        let cap_escape = jack_config::cap_escape_from_env();
+        let mut cap_escape_thinking_off = false;
+        let mut cap_escape_cycles: u32 = 0;
+        // The original ask, kept aside for the reseed: the first user turn of `messages`, which is
+        // what the fresh context is seeded WITH. Read here, before any harness turn can be pushed.
+        let original_ask: String = messages
+            .iter()
+            .find(|message| message.role == Role::User && !message.is_meta)
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         // #515: a reply in a language the user does not read is discarded and regenerated. Bounded
         // PER TURN, by the operator ruling: "one redo per turn. If the redo also fails, show it with
         // a visible `[language guard]` marker." Cleared whenever a turn is accepted, so a long
@@ -5802,6 +5907,13 @@ impl Agent {
         // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
         let mut child_bound: Option<crate::child_bound::Trip> = None;
         let mut bound_write_up_asked = false;
+        // #106: how many times this child has been continued past its bound, and the caps in force
+        // once one has (`None` until then). The standing rule is that a budget never stops the job,
+        // so a trip with the child still changing the workspace re-arms the window instead of
+        // ending the run; `MAX_RENEWALS` bounds that, and only a trip inside a renewal that shows
+        // the child is looping ends it.
+        let mut bound_renewals: u32 = 0;
+        let mut renewed_caps: Option<crate::child_bound::Caps> = None;
         // #577 (spec §4/§6.2): the `Brief` correction budget for THIS run. `brief_rejected` is the
         // first rejection the model was shown, kept only so the second one can quote it; the latch
         // is spent the moment a second rejection arrives, and `brief_failed` carries the sentence
@@ -5821,6 +5933,11 @@ impl Agent {
         // question — so the two bounded arms cannot add up to a spin. The run's, not the user
         // turn's: a headless run has no later prompt in which a fresh budget could start.
         let mut waiting_continues: u32 = 0;
+        // **#132**: how many times this unattended run has refused a stop because the reply itself
+        // said a requirement was still unmet. The RUN's, and deliberately NOT bounded by a fixed
+        // count alone: the arm re-arms itself on every round while wall-clock budget remains, and
+        // this counter exists so the trace says which refusal it was.
+        let mut declared_unmet_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -6247,6 +6364,7 @@ impl Agent {
                         streamed,
                         call_max_tokens,
                         cap_escape_effort,
+                        cap_escape_thinking_off,
                         observer,
                         &active_model,
                         cancel,
@@ -6282,6 +6400,7 @@ impl Agent {
                                         streamed,
                                         call_max_tokens,
                                         cap_escape_effort,
+                                        cap_escape_thinking_off,
                                         observer,
                                         fallback,
                                         cancel,
@@ -6363,6 +6482,7 @@ impl Agent {
                                 streamed,
                                 call_max_tokens,
                                 cap_escape_effort,
+                                cap_escape_thinking_off,
                                 observer,
                                 &active_model,
                                 cancel,
@@ -6405,7 +6525,34 @@ impl Agent {
                         Err(other) => return Err(other),
                     }
                 }
-                Err(err) => return Err(err),
+                // #94: a call the TRANSPORT could not complete is not an answer either, and under
+                // an armed gate it has to be counted like a silent one. The check below has not
+                // seen it, so left alone the gate refires on the last refusal message, the call
+                // fails again, and the trace fills with refusals that no budget is watching. Past
+                // the bound the failure is surfaced AS ITSELF rather than blamed on the gate.
+                Err(err) => {
+                    if self.config.verify.gate || is_verify_steer(&messages) {
+                        empty_refusals += 1;
+                        if empty_refusals > EMPTY_REPLY_SILENCES {
+                            return Err(err);
+                        }
+                        let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                            .saturating_add(jitter_ms());
+                        jack_provider::debug::log(&format!(
+                            "transport-failure round={turns} empty_refusals={empty_refusals} \
+                             of={EMPTY_REPLY_SILENCES} action=wait wait={wait}ms error={err}"
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "the model call failed ({err}) — retrying after {wait} ms \
+                                 ({empty_refusals} of {EMPTY_REPLY_SILENCES})"
+                            ));
+                        }
+                        self.backoff_sleep(wait).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
             // #598: this model call is COMPLETE, so whatever the provider reported for it is owed
             // to the run total — accumulated before the cancel check below, because a call that
@@ -6452,6 +6599,7 @@ impl Agent {
                             false,
                             call_max_tokens,
                             cap_escape_effort,
+                            cap_escape_thinking_off,
                             observer,
                             &active_model,
                             cancel,
@@ -6666,9 +6814,27 @@ impl Agent {
             let escape_raise_available = self.config.dispatch.headless
                 && cap_escapes < CAP_ESCAPE_ROUNDS
                 && call_max_tokens < CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
+            // #153: rungs 3-4 are bounded by their own cycle count, not `CAP_ESCAPE_ROUNDS` — that
+            // constant is the two ONCE-per-run rungs above them, and reusing it here is what ended
+            // the run: the third overflow had nothing left to spend.
             let escape_effort_available = self.config.dispatch.headless
                 && cap_escapes < CAP_ESCAPE_ROUNDS
                 && self.provider.accepts_effort();
+            // Rung 3 needs nothing of the wire — a disabled thinking mode is a body field every
+            // adapter already carries — so it is available whenever the ladder is.
+            let escape_silence_available = self.config.dispatch.headless
+                && cap_escape
+                && !cap_escape_thinking_off
+                && cap_escape_cycles < CAP_ESCAPE_CYCLES;
+            // Rung 4 is the LAST resort and is guarded by the wall clock alone: it throws the
+            // transcript away, so it must not fire while a cheaper rung could still work, and it
+            // must not fire once the clock says the run is over anyway.
+            let escape_reseed_available = self.config.dispatch.headless
+                && cap_escape
+                && cap_escape_thinking_off
+                && cap_escape_cycles < CAP_ESCAPE_CYCLES
+                && !original_ask.is_empty()
+                && self.plan_gate.lock_ok().budget_remains(Instant::now());
             if empty_capped && (escape_raise_available || escape_effort_available) {
                 let ceiling = CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
                 let cause = last_turn.empty_cause();
@@ -6721,6 +6887,79 @@ impl Agent {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
                         text: EMPTY_CAP_RETRY.to_string(),
+                    }],
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #153 rung 3: both budget levers are spent, so stop asking for room and ask for
+            // ACTION instead. Hidden reasoning is switched off for the rest of the run, so there is
+            // no reasoning channel left to overflow, and the nudge names the move to make. Still
+            // no ending: the wall clock has not run out.
+            if empty_capped && cap_escape && escape_silence_available {
+                cap_escape_cycles += 1;
+                cap_escape_thinking_off = true;
+                let cause = last_turn.empty_cause();
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} reasoning_tokens={} cause={cause} \
+                     action=escape-thinking-off cycle={cap_escape_cycles}",
+                    last_turn.stop_word(),
+                    last_turn.reasoning_tokens,
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{cause} — unattended run: switching thinking OFF and asking for the \
+                         artifact instead of ending"
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: CAP_ESCAPE_THINKING_OFF.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #153 rung 4: silence did not fit either, so the CONTEXT is the problem — the model
+            // is re-reading its own deliberation every round. Replace the transcript with the ask
+            // and a short progress note: the thinking has nowhere to go but the remaining work.
+            // Last resort, so it is guarded by the wall clock as well as the cycle cap; past this
+            // the run ends, which is the one bound the ruling allows.
+            if empty_capped && cap_escape && escape_reseed_available {
+                cap_escape_cycles += 1;
+                let cause = last_turn.empty_cause();
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={cause} \
+                     action=escape-reseed cycle={cap_escape_cycles} kept={}",
+                    last_turn.stop_word(),
+                    last_turn.thinking_chars,
+                    messages.len(),
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{cause} — unattended run: restarting from a fresh context seeded with \
+                         the task and the progress so far, instead of ending"
+                    ));
+                }
+                // The ask first, exactly as it was handed in, then the note. Nothing of the
+                // deliberation survives, so the next round starts from a small request.
+                messages.clear();
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: original_ask.clone(),
+                    }],
+                    is_meta: false,
+                });
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: format!(
+                            "{CAP_ESCAPE_RESEED} Rounds spent so far: {turns}. Thinking is OFF \
+                             for the rest of this run."
+                        ),
                     }],
                     is_meta: true,
                 });
@@ -6811,24 +7050,17 @@ impl Agent {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
-                // model calls the issue asks for: the claim turn, then `budget` silent ones. The
-                // last of those is always a steer, because the gate refuses the empty before it, so
-                // gating on `steer` cannot end the run on a turn the gate has not judged. #804's
-                // condition below is kept as its own arm (a steer whose refusal budget is spent
-                // ends at once), so nothing that ended before ends later.
-                let silence_spent = steer && empty_refusals >= budget;
-                // #169: is this the round that ENDS the turn? There are two arms below that can end
-                // it and the escape must sit ahead of BOTH, so the union is computed here rather
-                // than duplicated into each one.
+                // model calls the issue asks for: the claim turn, then `budget` silent ones.
                 //
-                // * `silence_spent` and the `refusals >= budget` sibling are the ARMED-gate ending
-                //   (`action=end-verify-steer`). This is the one that actually fired in the report:
-                //   an install arms the gate, so the fast retry below — which is gated on
-                //   `!verify.gate` — never ran, and the run went from empty straight to the gate
-                //   and then to the end. Keying the escape on the unarmed ladder alone (as the
-                //   first cut did) made it dead code on every installed session, including the
-                //   reported one.
-                // * the ladder-spent unarmed case ends later, at the `note_stranded` fall-through.
+                // The count is NOT gated on `steer`. /#94: requiring a steer made the bound
+                // unreachable in the case it was written for. The gate only refuses what it can
+                // JUDGE, and a turn with zero blocks carries nothing to judge, so every attempt to
+                // extend on the third empty came back empty too, the gate never refused, and the
+                // kick-out condition could not fire. That is the loop: `empty_refusals` climbed
+                // while the run went nowhere, because the guard demanded a state the provider was
+                // no longer producing. #804's condition below is kept as its own arm (a steer whose
+                // refusal budget is spent ends at once), so nothing that ended before ends later.
+                let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
                 let gate_silence_spent = silence_spent
                     || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
                 let unarmed_spent =
@@ -6900,15 +7132,16 @@ impl Agent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget} \
-                         empty_refusals={empty_refusals}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
                     // #892: the operator has to SEE why the turn stopped, not just the trace.
                     if let Some(obs) = observer {
                         obs.notice(&format!(
-                            "the model returned nothing {empty_refusals} time(s) after the gate \
-                             refused; stopping"
+                            "the model returned nothing {empty_refusals} time(s) in a row after \
+                             the check was refused {} time(s); stopping",
+                            refusals
                         ));
                     }
                     let spent = {
@@ -7034,10 +7267,13 @@ impl Agent {
                 // #892: only on an UNSTEERED turn. A steered empty turn that is not yet at the end
                 // of the budget goes back to the gate rather than ending here, so it is logged as
                 // `continue` and is not counted as stranded.
-                if steer || self.config.verify.gate {
+                // #94: gated on the COUNT, not on the kind of turn. An armed gate always counts
+                // (the arm above), so every empty it will see goes back to it; a gate that is not
+                // armed counts only steers and otherwise keeps #725's `action=end`.
+                if empty_refusals > 0 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=continue \
-                         empty_refusals={empty_refusals} of={budget}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -7064,6 +7300,26 @@ impl Agent {
                             "{cause} — the reply stayed empty{escapes}; stopping the turn"
                         ));
                     }
+                }
+                // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as
+                // the provider would answer — about 3 s in the report, empirically the length of the
+                // blip itself — so the same burst was re-entered until it ended rather than being
+                // waited out. The single #813 wait further up is not enough here: it is spent at the
+                // first empty and this path then had none at all.
+                //
+                // `backoff_sleep` is the transport's own waiter, so a cancel during the wait still
+                // ends the turn (#433). The wait is a function of the COUNT, so the ladder is the
+                // same on every round and a re-entry cannot reset it by having no steer.
+                if empty_refusals > 0 && empty_refusals <= EMPTY_REPLY_SILENCES {
+                    let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                        .saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=wait \
+                         empty_refusals={empty_refusals} wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    self.backoff_sleep(wait).await;
                 }
             }
 
@@ -7835,6 +8091,7 @@ impl Agent {
                     // result is one sentence twice. The reason's own prefix is the test, because
                     // `is_error` is true for every failure and would also silence the arm on a
                     // loop that merely exited non-zero.
+                    // Taken BEFORE `content` consumes `out.content` below.
                     let refused_here = out
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
@@ -7849,11 +8106,24 @@ impl Agent {
                     // twice reports the watcher it already has. `converted_end` is consumed at the
                     // round boundary below — the round's `tool_result` must reach the transcript
                     // first, or the `tool_use` is left unpaired (#306 S2).
-                    if convert_waits && refused_here && name == "Bash" {
-                        if let Some(command) = input.get("command").and_then(Value::as_str) {
-                            if let Some(conversion) =
-                                crate::poll_nudge::WaitConversion::for_command(command)
-                            {
+                    // #90: a refusal is no longer the only way into this — a repeated
+                    // sub-floor nap is a loop the floor let through, and the second one converts
+                    // on the same terms. Both arrive as `NapAction::Convert`; `to_convert` is what
+                    // separates them from the note-only arm below.
+                    let mut nap_action = poll_nudge.observe(&name, &input, refused_here);
+                    let to_convert = matches!(nap_action, crate::poll_nudge::NapAction::Convert);
+                    // Set when a conversion was wanted and could not be performed, so the soft
+                    // note still fires: a repeat the parses cannot place (a nap not at an edge)
+                    // must not be silently dropped.
+                    let mut convert_failed = false;
+                    if convert_waits && to_convert && name == "Bash" {
+                        let conversion = input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .and_then(crate::poll_nudge::WaitConversion::for_command);
+                        convert_failed = conversion.is_none();
+                        {
+                            if let Some(conversion) = conversion {
                                 // The key in a local and the lookup CLONED: an
                                 // `Option<&String>` would keep `armed_waits` borrowed, and the
                                 // `None` arm inserts into it.
@@ -7913,6 +8183,13 @@ impl Agent {
                             }
                         }
                     }
+                    // Nothing watched it, so fall back to the soft note (once per run) rather than
+                    // leaving a repeat that looked like a wait unanswered.
+                    if convert_failed || !convert_waits {
+                        if let Some(note) = poll_nudge.note_once() {
+                            nap_action = crate::poll_nudge::NapAction::Note(note);
+                        }
+                    }
                     // #680 W1: the repeat nudge. A call whose identity (name + canonical input)
                     // already ran this turn, with no real change since, is ANNOTATED — never
                     // blocked — with what that earlier run answered. `stall_effect` is the loop's
@@ -7939,7 +8216,19 @@ impl Agent {
                             note.chars().count(),
                         ));
                     }
-                    if let Some(note) = poll_nudge.observe(&name, &input, refused_here) {
+                    // The note arm is only the SOFT case now (#90): a wait nobody converted. A
+                    // converted one already reads the redirect in its own result text. With the
+                    // conversion armed but unavailable — the floor turned off, or no armer — the
+                    // wait still earns its note, which is exactly the arm this nudge was written
+                    // for (#764 item 5).
+                    let note_wanted = match nap_action {
+                        crate::poll_nudge::NapAction::Note(note) => Some(note),
+                        crate::poll_nudge::NapAction::Convert if !convert_waits => {
+                            poll_nudge.note_once()
+                        }
+                        _ => None,
+                    };
+                    if let Some(note) = note_wanted {
                         crate::repeat_nudge::append_note(&mut content, note);
                         // The witness: armed, the arm is otherwise invisible in the transcript's
                         // own record of the run.
@@ -8190,7 +8479,10 @@ impl Agent {
                 // round's results are in the transcript and before the next model request. The
                 // first boundary at which either cap holds wins, and its counters are recorded
                 // once (a later boundary must not move the numbers the lead is shown).
-                if let Some(caps) = bound_caps {
+                // #106: the caps are the renewed ones once a continuation has raised them. The
+                // floor stays the run's own spawn instant, so the raised wall clock bounds the
+                // child's TOTAL lifetime rather than granting a fresh one from here.
+                if let Some(caps) = renewed_caps.or(bound_caps) {
                     if child_bound.is_none() {
                         // `turns` is the request axis: it is incremented once per completed model
                         // request and by nothing else, which is exactly what #782 axis C counts.
@@ -8201,6 +8493,54 @@ impl Agent {
                             bound_started,
                             Instant::now(),
                         ) {
+                            // #106: the standing rule is that a budget never stops the job, so the
+                            // trip is first read as a checkpoint: while the child is still
+                            // changing the workspace it is continued with a raised window instead
+                            // of being stopped mid-task. A stalled child is not continued — the
+                            // stall arm owns that verdict, and continuing a loop only spends more
+                            // windows on it. `MAX_RENEWALS` bounds the raising.
+                            if bound_renewals < crate::child_bound::MAX_RENEWALS
+                                && stall_ruler.consecutive_no_progress() == 0
+                            {
+                                bound_renewals += 1;
+                                renewed_caps = Some(caps.renewed());
+                                bound_write_up_asked = false;
+                                child_bound = None;
+                                // The write-up turn emptied these and the child needs them back to
+                                // do the work. Rebuilt here rather than left to the step above,
+                                // because that one only fires for a selector — a child without one
+                                // would otherwise be continued with no tools at all and trip again
+                                // the moment it asked for one.
+                                advertised = match &selection {
+                                    Some(sel) => self
+                                        .tools()
+                                        .iter()
+                                        .filter(|def| sel.is_loaded(&def.name))
+                                        .cloned()
+                                        .collect(),
+                                    None => self.tools().clone(),
+                                };
+                                messages.push(trip.continue_instruction(bound_renewals));
+                                if let Some(obs) = observer {
+                                    obs.notice(&format!(
+                                        "child bound reached — {}; continued instead of stopped \
+                                         (renewal {}/{})",
+                                        trip.reason(),
+                                        bound_renewals,
+                                        crate::child_bound::MAX_RENEWALS,
+                                    ));
+                                }
+                                jack_provider::debug::log(&format!(
+                                    "jack-child-bound: renewed agent={} tag={} renewals={} \
+                                     calls={} elapsed={}s",
+                                    self.config.agent_id.as_deref().unwrap_or_default(),
+                                    trip.tag(),
+                                    bound_renewals,
+                                    trip.calls,
+                                    trip.elapsed.as_secs(),
+                                ));
+                                continue;
+                            }
                             if let Some(obs) = observer {
                                 obs.notice(&format!(
                                     "child bound reached — {}; asked for the write-up",
@@ -8208,7 +8548,8 @@ impl Agent {
                                 ));
                             }
                             jack_provider::debug::log(&format!(
-                                "jack-child-bound: tripped agent={} tag={} calls={} elapsed={}s",
+                                "jack-child-bound: tripped agent={} tag={} calls={} elapsed={}s \
+                                 renewals={bound_renewals}",
                                 self.config.agent_id.as_deref().unwrap_or_default(),
                                 trip.tag(),
                                 trip.calls,
@@ -8251,6 +8592,40 @@ impl Agent {
                 // goal text here (a verification child judges someone else's work), so `unproven`
                 // stays `None` and the sentence degrades honestly.
                 if self.verification_exhausted.load(Ordering::Relaxed) {
+                    // #118: the budget is a window, not a verdict. While a renewal is left, hand
+                    // the allowance back and let the run carry on from the calls it already made —
+                    // on TB4 the 40 calls had brought the verifier to the exact check that would
+                    // have caught the failure, and ending there failed the task unverified.
+                    let renewed = self.verification_renewed.load(Ordering::Relaxed);
+                    if renewed < crate::read_budget::MAX_VERIFICATION_RENEWALS {
+                        self.verification_renewed.fetch_add(1, Ordering::Relaxed);
+                        self.verification_exhausted.store(false, Ordering::Relaxed);
+                        // Re-seed the window start at the calls made so far: the refused call is
+                        // already in the transcript, so it stays charged to the window it spent and
+                        // the next window begins exactly here.
+                        self.verification_window_left
+                            .store(crate::read_budget::VERIFICATION_BUDGET, Ordering::Relaxed);
+                        let prior = crate::read_budget::tool_uses(&messages);
+                        messages.push(crate::read_budget::verification_renewal_text(
+                            renewed + 2,
+                            prior,
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "verification budget renewed (window {}/{}) — {} calls so far, \
+                                 carrying on",
+                                renewed + 2,
+                                crate::read_budget::MAX_VERIFICATION_RENEWALS + 1,
+                                prior
+                            ));
+                        }
+                        jack_provider::debug::log(&format!(
+                            "jack-verification-budget: renewed agent={} window={} uses={prior}",
+                            self.config.agent_id.as_deref().unwrap_or_default(),
+                            renewed + 1,
+                        ));
+                        continue;
+                    }
                     if self.verification_report_asked.swap(true, Ordering::Relaxed) {
                         return Ok(RunResult {
                             messages,
@@ -8644,6 +9019,57 @@ impl Agent {
                 // failure, is in the same position — the correction turn would re-run a login that
                 // is blocked on the operator, or retry a tool that has already errored. Deferred for
                 // the identical reason.
+                // **#132: a reply that says the task is still not met does not end an unattended
+                // run that still has time.** Placed AHEAD of the refusal-budget arm below and
+                // deliberately not drawing on it: our own budgets must never end a job early, so a
+                // fixed `max_refusals` of 3 cannot be what stops this. What stops it is the task's
+                // own wall clock — `budget_remains` reads the `-p` caller's `--timeout`, and the
+                // run's ordinary budget check ends it once that is gone. Interactive runs never
+                // reach here: a reader is attached and the remainder is already theirs to answer.
+                if decision.axis == crate::verify::AXIS_DECLARED_UNMET
+                    && self.config.verify.declared_unmet
+                    && self.config.dispatch.headless
+                    && self
+                        .plan_gate
+                        .lock_ok()
+                        .budget_remains(std::time::Instant::now())
+                {
+                    declared_unmet_continues += 1;
+                    // #659/#661: counted like every other refusal the model is TOLD about, so the
+                    // run's tally and the terminal frame report it instead of the arm staying
+                    // invisible in the trace.
+                    self.stop_gate.lock_ok().count_refusal();
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} declared-unmet={} of=wall-clock budget=time \
+                         action=continue reason={}",
+                        decision.axis, declared_unmet_continues, decision.reason
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the reply says a requirement is still unmet and this run is headless \
+                             with time left — continuing instead of ending (declared-unmet {})",
+                            declared_unmet_continues
+                        ));
+                    }
+                    // The reason first: it is the model's own finding, restated for it. The
+                    // narration says what to do differently about it.
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\n{}",
+                                decision.reason,
+                                crate::narration::DECLARED_UNMET_CONTINUE
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as every sibling arm: a streamed retry can drop the very tool
+                    // call the continuation is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
                     jack_provider::debug::log(&format!(
                         "stop-gate-refusal: axis={} refusal={} of={budget} \
@@ -8986,25 +9412,34 @@ impl Agent {
                     // different things — `waiting_end` governs the interactive waiver, this one the
                     // headless continuation — so a harness that drops the first must not silence
                     // the second. Everything else here is unchanged.
+                    // #147: bounded by the task's OWN WALL CLOCK, not by a count. The standing
+                    // rule is that a budget never stops the job, and the count was ending these
+                    // runs anyway: a TB4 trial used its two continuations and then ended on the
+                    // third question with 89% of the budget unspent. `budget_remains` reads the
+                    // `-p` caller's `--timeout`; with none declared it is true, and the run's own
+                    // ordinary budget check is what ends it.
                     if self.config.dispatch.headless
                         && self.config.verify.waiting_headless
                         && decision.waiting_on_user
                         && !decision.waiting
                         && !decision.repeat
-                        && waiting_continues < crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                        && self
+                            .plan_gate
+                            .lock_ok()
+                            .budget_remains(std::time::Instant::now())
                     {
                         waiting_continues += 1;
                         jack_provider::debug::log(&format!(
                             "waiting-end-headless: round={turns} continues={waiting_continues} \
-                             operator=none action=continue assumption=best-stated-reading \
-                             reason={}",
+                             bound=wall-clock operator=none action=continue \
+                             assumption=best-stated-reading reason={}",
                             decision.reason
                         ));
                         if let Some(obs) = observer {
                             obs.notice(&format!(
-                                "the reply ended by asking the operator, but this run is headless — \
-                                 continuing on the best stated assumption ({waiting_continues}/{})",
-                                crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                                "the reply ended by asking the operator, but this run is headless \
+                                 — choosing the recommended option instead (question {})",
+                                waiting_continues
                             ));
                         }
                         messages.push(Message {
@@ -9798,6 +10233,9 @@ impl Agent {
         max_tokens: u32,
         // #815: an escape round's own effort, winning over the session's for that call only.
         escape_effort: Option<&'static str>,
+        // #153: silence hidden reasoning for this call (rung 3+). Wins over the policy below: the
+        // whole point is that the policy was still asking for thinking when the cap was spent.
+        escape_silence: bool,
         // #822: send no effort hint at all for this attempt (the one-shot repair after a 400 that
         // named the value it refused).
         suppress_effort: bool,
@@ -9965,6 +10403,14 @@ impl Agent {
         // round that would otherwise state nothing now states the drop, which is the whole point:
         // the session effort standing unchanged is exactly what overshot the cap.
         let effort = escape_effort.or(effort);
+        // #153: an escape round states `disabled` outright once rung 3 has armed it. On a wire that
+        // could not honour an effort hint rung 3 is unreachable anyway, so no guard is needed here
+        // beyond the flag itself.
+        let think_mode = if escape_silence {
+            Some("disabled")
+        } else {
+            think_mode
+        };
         // #843: a FRESH request id on every attempt. The empty-stream retry used to re-send a
         // byte-identical request, so a gateway that keyed anything on it (dedupe, a cached empty
         // body, a sticky upstream) answered the retry exactly as it had the first try. The id is
@@ -10212,6 +10658,7 @@ impl Agent {
         streamed: bool,
         max_tokens: u32,
         escape_effort: Option<&'static str>,
+        escape_silence: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         cancel: Option<&CancelToken>,
@@ -10246,6 +10693,7 @@ impl Agent {
                     streamed,
                     max_tokens,
                     escape_effort,
+                    escape_silence,
                     effort_suppressed,
                     observer,
                     model,
@@ -12100,6 +12548,9 @@ impl Agent {
     /// [`crate::read_budget::VERIFICATION_BUDGET`] calls have been made, the next call is refused
     /// unexecuted and the loop turns the run into a `BudgetExhausted` report: it cannot exceed the
     /// budget, and it cannot end as `EndTurn`.
+    ///
+    /// #118: reached again in a RENEWED window the refusal still holds — the bound moves on, but
+    /// only the loop's renewal branch lifts it, so an over-budget call can never slip through.
     fn verification_refusal(
         &self,
         name: &str,
@@ -12126,7 +12577,12 @@ impl Agent {
             _ => messages,
         };
         let uses = crate::read_budget::tool_uses(prior);
-        if uses < crate::read_budget::VERIFICATION_BUDGET {
+        // #118: spend one allowance from the CURRENT window. A renewal refills it, so a renewed
+        // run gets its full fresh budget and is not refused on its next call.
+        let left = self.verification_window_left.load(Ordering::Relaxed);
+        if left > 0 {
+            self.verification_window_left
+                .store(left - 1, Ordering::Relaxed);
             return None;
         }
         self.verification_exhausted.store(true, Ordering::Relaxed);
@@ -14712,9 +15168,29 @@ impl Agent {
         };
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
+        //
+        // **#132**: axis (D) is asked only where a continuation is worth having — an UNATTENDED run
+        // with wall-clock budget left. An interactive run already hands the remainder to a reader,
+        // so continuing past the model's own admission is a different decision there; and a run with
+        // no budget left has nothing to continue INTO. `run_budget` is the `-p` caller's `--timeout`,
+        // and `budget_remains` reads "no declared ceiling" as remaining, so an unattended run that
+        // set none keeps the arm rather than silently losing it.
+        let declared_unmet_armed = settings.declared_unmet
+            && self.config.dispatch.headless
+            && self
+                .plan_gate
+                .lock_ok()
+                .budget_remains(std::time::Instant::now());
         let proposed = std::thread::scope(|scope| {
             match scope
-                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, refusals == 0))
+                .spawn(|| {
+                    crate::verify::evaluate(
+                        judge.as_ref(),
+                        &context,
+                        refusals == 0,
+                        declared_unmet_armed,
+                    )
+                })
                 .join()
             {
                 Ok(evaluation) => evaluation,
@@ -19664,6 +20140,141 @@ mod tests {
         );
     }
 
+    /// #153: the ladder does NOT end on the third overflow. Rungs 1-2 (a bigger budget, effort
+    /// `low`) are spent by then, and the run used to close on `action=end` with 0 text — TB4
+    /// freecad-spring-clip, 23 minutes of thinking and no artifact. An unattended run must escalate
+    /// instead: rung 3 turns hidden reasoning OFF with an act-now nudge, and rung 4 restarts from a
+    /// fresh context seeded with the task.
+    ///
+    /// The stub answers nothing but max_tokens-in-reasoning for more rounds than the OLD end
+    /// threshold (two escapes) allowed, then a normal reply. The run must continue and finish.
+    #[tokio::test]
+    async fn repeated_cap_overflow_escalates_instead_of_ending_the_unattended_run() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                // Enough overflows to exhaust both shipped rungs and reach 3 and 4.
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the artifact is written")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // Already at the ceiling, so the raise rung is spent and the ladder must go on to
+                // the two escape rungs under test.
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "build the spring clip".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the ladder carries the run home");
+
+        // The defect: the run ENDED before these rounds. It must now complete with the answer.
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(run.verdict("stub-model").subtype(), "success");
+        assert_eq!(
+            assistant_text(&run.messages),
+            "the artifact is written",
+            "the run reaches the real answer instead of dying on the cap"
+        );
+
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            6,
+            "cap, its #599 retry, both escape rungs, then the ladder cycles — never an early end"
+        );
+        // Rung 3 and beyond silence the reasoning outright: that is what makes the overflow
+        // impossible rather than merely smaller, and it is why these rounds can succeed at all.
+        // Calls 0-3 are the caller's retry and the two rungs that still try to make the thinking
+        // FIT (raise is spent at this cap, so both are effort drops); none of them silences the
+        // reasoning, which is why the model keeps overflowing them.
+        assert!(
+            options[..4].iter().all(|o| o.thinking.is_none()),
+            "the budget levers alone state no thinking mode, got {:?}",
+            options.iter().map(|o| o.thinking).collect::<Vec<_>>()
+        );
+        // From the third overflow on, reasoning is OFF outright: that is what makes the overflow
+        // impossible rather than merely smaller, and it is why these rounds finally succeed.
+        assert!(
+            options[4..].iter().all(|o| o.thinking == Some("disabled")),
+            "every round from rung 3 on turns hidden reasoning OFF, got {:?}",
+            options.iter().map(|o| o.thinking).collect::<Vec<_>>()
+        );
+    }
+
+    /// #153 acceptance, the other half: an INTERACTIVE session must still surface the problem
+    /// rather than silently ending. The escape rungs stay headless-scoped, so a reader keeps the
+    /// shipped two-round shape and is present to say "go on".
+    #[tokio::test]
+    async fn an_interactive_cap_overflow_still_ends_after_the_two_shipped_rounds() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "build the spring clip".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("an interactive run ends and surfaces, it does not escape");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            2,
+            "cap and its retry — no headless escape round is spent"
+        );
+        assert!(
+            options.iter().all(|o| o.thinking.is_none()),
+            "an interactive run states no thinking override"
+        );
+        assert!(
+            run.last_turn.empty_cause().contains("max_tokens"),
+            "the cap is named to the reader: {}",
+            run.last_turn.empty_cause()
+        );
+    }
+
     /// #599: the hidden reasoning a provider reports is COUNTED, not discarded. A cap-turn's cause
     /// has to be able to say how much of the budget the thinking took, so the `usage` breakdown
     /// must survive the assembler into the final turn's facts.
@@ -22460,9 +23071,18 @@ mod tests {
         );
     }
 
-    /// #390: a verification child whose calls are CHECKS (not reads) is hard-stopped at the tool
-    /// budget. Exactly `VERIFICATION_BUDGET` calls execute, the rest are refused unexecuted, and
-    /// the run ends `BudgetExhausted` — not `EndTurn`, which the lead would read as "all clear".
+    /// #390: a verification child whose calls are CHECKS (not reads) is bounded by the tool
+    /// budget. The bound holds within a window — past `VERIFICATION_BUDGET` the call is refused
+    /// unexecuted — and the run still settles `BudgetExhausted` rather than `EndTurn`, which the
+    /// lead would read as "all clear".
+    ///
+    /// #118: the budget is no longer the END of verification. It is renewed while the run is still
+    /// working, so exactly `VERIFICATION_BUDGET` calls execute per window and the run continues
+    /// through every window before it settles. On TB4 the run stopped at 40 with the failing check
+    /// still unrun; this test now pins the continuation, not just the refusal.
+    // The env lock is a test-only window held deliberately across the await: the variables it
+    // guards must stay ours for the whole run, not just the setup.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verification_child_that_hits_the_tool_budget_ends_budget_exhausted() {
         struct CheckForever;
@@ -22495,6 +23115,17 @@ mod tests {
             }
         }
 
+        // #118: the bound under test is the tool budget. Three windows plus their refusals is more
+        // model requests than the shipped 120 allows, so the request cap would trip first and mask
+        // it — and a per-node budget can only TIGHTEN a cap, never lift it, so the process
+        // environment is the only lever a test has.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(
+            crate::child_bound::MAX_MODEL_REQUESTS_ENV,
+            (crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 2))
+                .to_string(),
+        );
         let executed = Arc::new(AtomicUsize::new(0));
         let agent = Agent::new(
             Box::new(CheckForever),
@@ -22515,15 +23146,22 @@ mod tests {
             .run(vec![budget_ask()])
             .await
             .expect("the bounded verification run completes");
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
 
+        // Every window executes its own budget, and every renewal costs exactly one call. The call
+        // at each boundary is the one refused to trigger the renewal, so it never executes.
         assert_eq!(
             executed.load(Ordering::SeqCst),
-            crate::read_budget::VERIFICATION_BUDGET,
-            "checks past the budget must be refused, never executed"
+            crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 1),
+            "each window must execute its own budget of checks and no more"
         );
         assert!(
             matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
-            "a spent verification budget is not a clean end",
+            "a spent verification budget is not a clean end: {:?}",
+            result.outcome,
         );
         let refused = result
             .messages
@@ -22544,6 +23182,238 @@ mod tests {
         let text = request_text(&result.messages);
         assert!(text.contains("what you did NOT check"), "{text}");
         assert!(text.contains("UNVERIFIED"), "{text}");
+    }
+
+    /// #118, the live TB4 shape: verification that CONVERGES just past the budget must complete.
+    ///
+    /// On TB4 the verifier had reached the check that would have caught the failure at 40 calls
+    /// and was refused, so the run ended unverified with the task's real defect still unchecked.
+    /// This stub does what a converging verifier does — keeps checking past the window and then
+    /// passers — so on the old tree the run ends `BudgetExhausted` at exactly 40 while here it ends
+    /// on its own report. That is the "continue instead of ending" the issue asks for.
+    // Same deliberate hold as the test above: the env window must span the await.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_verifier_that_converges_past_the_budget_completes_instead_of_ending() {
+        const CHECKS: usize = crate::read_budget::VERIFICATION_BUDGET + 10;
+
+        struct ConvergesLate;
+
+        impl Provider for ConvergesLate {
+            fn name(&self) -> &str {
+                "converges-late"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let checks = crate::read_budget::tool_uses(&request.messages);
+                let frames = if checks >= CHECKS {
+                    vec![
+                        Event::TextDelta {
+                            text: format!("VERDICT: PASS — {checks} checks ran"),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("late-{checks}"),
+                            name: Some("Bash".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // #118: the bound under test is the tool budget. Three windows plus their refusals is more
+        // model requests than the shipped 120 allows, so the request cap would trip first and mask
+        // it — and a per-node budget can only TIGHTEN a cap, never lift it, so the process
+        // environment is the only lever a test has.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(
+            crate::child_bound::MAX_MODEL_REQUESTS_ENV,
+            (crate::read_budget::VERIFICATION_BUDGET
+                * (crate::read_budget::MAX_VERIFICATION_RENEWALS + 2))
+                .to_string(),
+        );
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(ConvergesLate),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-verifier-late".into()),
+                agent_type: Some("verification".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the verification run completes");
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
+
+        // The boundary call is the one refused to trigger the renewal; every check after it runs.
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            CHECKS - 1,
+            "checks past the first window must still execute, not be refused"
+        );
+        assert!(
+            !matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "a verifier that finished inside its renewals must not be reported exhausted"
+        );
+        let text = request_text(&result.messages);
+        assert!(
+            text.contains("starting point, not a verdict"),
+            "the renewal must hand the allowance back in words: {text}"
+        );
+    }
+
+    /// #106, the operator rule end to end: **a budget never stops the job.**
+    ///
+    /// The incident's child tripped `child-bound:model-requests` mid-task, wrote up nothing useful,
+    /// and stopped — the work then sat undone until the supervisor noticed 18 minutes later. Here
+    /// the CAPS are tiny but the child keeps doing real work past them, so on the old tree it ends
+    /// `ChildBound` at the first cap; now each trip re-arms the window, the child regains its tools,
+    /// and the run reaches its own finishing edit and ends `EndTurn` with the work done.
+    // The same deliberate hold as the tests above: the env window must span the await.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_child_continued_past_its_bound_finishes_the_job_instead_of_stopping() {
+        // The child edits the file, i.e. asks for Edit, from call 7 on. Measured in CALLS rather
+        // than in `Edit`s so the trip genuinely lands before the edit is reached: at 3 calls per
+        // renewal window, call 7 is inside the second window.
+        const TARGET: usize = 7;
+
+        struct WorksLate;
+
+        impl Provider for WorksLate {
+            fn name(&self) -> &str {
+                "works-late"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                // Already edited? Then the job is done and the run ends on its own report. Keyed on
+                // the EDIT rather than on a count, so the exit cannot fall on the same boundary as
+                // the trip: a first draft ended the run at call 3, exactly where a 3-call cap
+                // trips, and so tested the old stop instead of the continuation.
+                let edited = request.messages.iter().any(|message| {
+                    message.content.iter().any(
+                        |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "Edit"),
+                    )
+                });
+                let frames = if edited {
+                    vec![
+                        Event::TextDelta {
+                            text: format!("wrote the change after {calls} calls"),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else if calls >= TARGET {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("edit-{calls}"),
+                            name: Some("Edit".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("call-{calls}"),
+                            name: Some("Bash".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // A three-call window trips almost at once; the shipped request cap would never hold, so it
+        // is raised out of the way rather than the tool cap being lowered.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(crate::child_bound::MAX_TOOL_CALLS_ENV, "3");
+        std::env::set_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV, "99");
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(WorksLate),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-late-worker".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash"), budget_tool("Edit")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the continued run completes");
+        std::env::remove_var(crate::child_bound::MAX_TOOL_CALLS_ENV);
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
+
+        // The job finished: an edit past the first window ran, and the run is a clean end rather
+        // than a bound stop — a continued child must never be reported as stopped.
+        let edits = result
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "Edit"))
+            .count();
+        assert!(edits >= 1, "the edit past the first window must have run");
+        assert!(
+            matches!(result.outcome, TurnOutcome::EndTurn),
+            "a continued child finishes; it is not a bound stop: {:?}",
+            result.outcome,
+        );
+        // Continued at least once, and every continuation was numbered for the child.
+        let text = request_text(&result.messages);
+        let continuations = mentions(&result.messages, "being CONTINUED");
+        assert!(continuations >= 1, "the child must be continued: {text}");
+        assert!(
+            text.contains(&format!("continuation {continuations} of")),
+            "the continuation must be numbered so the child knows what is left: {text}"
+        );
     }
 
     /// #390, the other direction: within budget, verification runs normally and ends on its own
@@ -23110,8 +23980,8 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.inbox.record(
-                        "ops",
-                        "/tmp/ops.sock",
+                        "kai",
+                        "/tmp/kai.sock",
                         "do not merge MR 115\nwait for my sign-off",
                     );
                 }
@@ -23178,7 +24048,7 @@ mod tests {
             "the item text is there"
         );
         assert!(
-            after.contains("NEW — differs from the previous message from ops"),
+            after.contains("NEW — differs from the previous message from kai"),
             "the item is marked NEW, not left to be re-judged: {after}"
         );
         assert!(
@@ -27760,6 +28630,93 @@ mod tests {
         );
     }
 
+    /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
+    /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
+    /// issue cannot regress unnoticed.
+    ///
+    /// The name says *retried*, not *exhausted* (review, low): this pins the first retry only. The
+    /// ending on the last of [`EMPTY_REPLY_RETRY_MAX`] is #686/#813's own path — the verify-steer
+    /// arm ends "cannot verify" (`:6410-:6430`) — so a second test would re-pin that, not this.
+    #[tokio::test]
+    async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // An empty stream: no frames at all, so no stop reason and no content.
+                .with_frames(vec![])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the empty stream must be retried");
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "an empty stream with no stop reason must be retried, not ended"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #871 review: a mid-stream reset AFTER a tool call began must still stop the retry.
+    ///
+    /// The idle arm has always guarded this (`tool_started` at :9365); the transient arm did not,
+    /// so a cut after the first `ToolCallDelta` re-sent the whole request, the model re-emitted the
+    /// call, and the tool RAN TWICE — the issue's own "edits in flight". The retry is not merely
+    /// wasteful here, it is a duplicate effect.
+    #[tokio::test]
+    async fn a_reset_after_a_tool_call_began_is_not_retried() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // A call starts streaming, and only THEN the socket cuts.
+                .with_frames(vec![
+                    Ok(Event::TextDelta {
+                        text: "checking".into(),
+                    }),
+                    Ok(Event::ToolCallDelta {
+                        id: "call-1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: r#"{"command":"cargo test"}"#.into(),
+                    }),
+                    Err(ProviderError::Transport("connection reset by peer".into())),
+                ])
+                // The retry that must NOT be taken: a second, different answer.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "second try".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent
+            .run(vec![])
+            .await
+            .expect_err("an action boundary ends the turn instead of replaying it");
+
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "a tool call had begun, so the request must not be re-sent"
+        );
+        assert!(
+            err.to_string().contains("connection reset by peer"),
+            "the cause still reaches the operator: {err}"
+        );
+    }
+
     /// #871 control: a real 4xx is deterministic and must NOT be retried — the fix widens the
     /// transport arm only, and a widened classifier that retried a 400 would fail here.
     #[tokio::test]
@@ -29335,6 +30292,7 @@ mod tests {
                     waiting_end: false,
                     // #918: off, likewise — and these rows are not headless anyway.
                     waiting_headless: false,
+                    declared_unmet: false,
                 },
                 ..Default::default()
             },
@@ -30843,6 +31801,138 @@ mod tests {
         assert_eq!(
             queue.take_one().map(|p| p.text),
             Some("stop — change of plan".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_survives_a_turn_that_ends_on_an_empty_reply() {
+        // #129, the data-loss half. The prompt IS folded into the first request (non-vacuous), but
+        // every stream comes back empty and with no stop reason, so the turn ends with nothing to
+        // show. #332's settled arm dropped the prompt anyway and the operator had to type it again.
+        // The REPL now keeps it: an empty verdict clears the marks instead of discarding, so the
+        // prompt keeps its own follow-up turn — which is what the pane's promise says will happen.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        // `stop_reason` on `Event::MessageStop` is not an `Option`, so "the stream ended before a
+        // stop reason" (the exact reported cell) is a stream with NO stop frame at all. The core
+        // retries such a stream once (#725), so it needs two.
+        let empty_turn = Vec::<Event>::new;
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(empty_turn())
+                .with_script(empty_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("an empty reply is a settled turn, not an error");
+
+        // Non-vacuity (i): the injection really happened — the request body carries the prompt.
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("stop — change of plan"),
+            "the prompt must have been folded before the empty turn, else this arm is vacuous"
+        );
+        // Non-vacuity (ii): the turn is genuinely the reported defect, not a normal end.
+        assert_eq!(
+            result.verdict("stub-model"),
+            TurnVerdict::Empty(EmptyTurn::NoContent),
+            "the turn must end on an empty reply for this to be #129's case"
+        );
+        assert!(
+            queue.has_delivered(),
+            "the prompt must be marked delivered — that mark is what the branch keys on"
+        );
+
+        // The REPL's settled arm, as #129 now writes it: the old unconditional discard loses it.
+        queue.clear_delivered();
+        assert_eq!(
+            queue.len(),
+            1,
+            "an empty reply must not consume the prompt — it gets its own turn"
+        );
+        assert_eq!(
+            queue.take_one().map(|p| p.text),
+            Some("stop — change of plan".to_string())
+        );
+
+        // The positive twin: on a turn that DOES answer, the same mark is discarded exactly as
+        // before — the new branch must not turn every settled turn into a re-run.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: "ok".into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(result.verdict("stub-model"), TurnVerdict::Empty(_)),
+            "twin precondition: the turn carries an answer"
+        );
+        queue.discard_delivered();
+        assert!(
+            queue.is_empty(),
+            "an answering turn still consumes the prompt — no duplicate follow-up turn"
         );
     }
 
@@ -33855,7 +34945,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        inbox.record("ops", "/tmp/ops.sock", "do not merge !115");
+        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages);
         assert!(
             messages[1]

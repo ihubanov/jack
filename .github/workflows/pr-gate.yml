@@ -195,6 +195,12 @@ jobs:
           else
             base="${{ github.event.before }}"
           fi
+          # `workflow_dispatch` carries NO `before`, so a manual run of this gate would refuse on an
+          # empty base. Fall back to the merge-base with `main` — the same diff a PR against `main`
+          # would gate — instead of failing on the event shape rather than on the tree.
+          case "$base" in
+            ''|*[!0-9a-f]*) base="$(git merge-base HEAD origin/main || true)" ;;
+          esac
           case "$base" in
             ''|*[!0-9a-f]*) echo "pr-gate: no usable diff base (got '$base')" >&2; exit 1 ;;
           esac
@@ -942,7 +948,7 @@ jobs:
 
   build-macos:
     name: build-macos (arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     needs: [sage-node-darwin]
     steps:
@@ -979,7 +985,7 @@ jobs:
 
   bundle-smoke-macos:
     name: bundle-smoke-macos
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     needs: [build-macos]
     steps:
@@ -999,7 +1005,7 @@ jobs:
 
   bundle-session-smoke-macos:
     name: bundle-session-smoke-macos
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 35
     needs: [build-macos]
     steps:

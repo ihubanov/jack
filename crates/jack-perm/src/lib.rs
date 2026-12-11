@@ -42,7 +42,7 @@ mod rules;
 mod ssh_guard;
 mod verification;
 pub use builtin_redirect::{
-    redirect_tools_for_reason, refused_rule, BuiltinRedirectEngine, RedirectRule,
+    redirect_tools_for_reason, refused_rule, unrefused_nap, BuiltinRedirectEngine, RedirectRule,
     ALLOW_SHELL_MARKER, BROWSER_REDIRECT_REASON, BROWSER_REDIRECT_TOOLS,
     BUILTIN_REDIRECT_DENIAL_PREFIX, POLL_REDIRECT_REASON, POLL_REDIRECT_TOOLS,
 };

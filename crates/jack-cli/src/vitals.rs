@@ -196,6 +196,19 @@ pub enum Expectation {
     /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
     /// backend because an install that has not switched has nothing to have built.
     IndexFresh,
+    /// No memory write is sitting in the held-write outbox — #125.
+    ///
+    /// Every process of a user signs with one key and the node allows one in-flight transaction
+    /// per signer, so concurrent sessions fence each other out. Before #125 the give-up path was a
+    /// `Rejected` the `sage_remember` caller treats as best-effort, and the memory was silently
+    /// lost — a loss rate that grew with the session count. A held write is now spooled and drained
+    /// by the next write instead.
+    ///
+    /// So a NON-ZERO count is memory that is safe but not yet in the store: not a failure, and not
+    /// a success either. It is a number that must be visible, because an outbox that only ever
+    /// grows is the same loss happening quietly. It reads one local directory, so a fresh
+    /// `jack vitals` can answer it.
+    HeldWriteOutbox,
     /// The OpenMP runtime the bundled reranker links is installed — #859.
     ///
     /// The requirement was documented (`docs/install-windows.md` names `libgomp1` twice) and nothing
@@ -210,6 +223,15 @@ pub enum Expectation {
     /// so a fresh `jack vitals` can answer it; it SKIPs off Linux, where the runtime is not a
     /// separate package.
     LibgompPresent,
+    /// The installed settings profile is named, and no switch differs from it — #88.
+    ///
+    /// A profile is only worth shipping if the operator can see it took hold: installed and then
+    /// silently overridden by a variable exported in the same shell looks exactly like installed.
+    /// This row names the active profile and lists every switch that disagrees with it, so the
+    /// divergence is one grep away instead of a hunt through three env files. It SKIPs when no
+    /// profile is installed, because an install that never ran `jack config profile` has nothing to
+    /// have diverged from.
+    SettingsProfile,
 }
 
 impl Expectation {
@@ -236,7 +258,9 @@ impl Expectation {
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
             Self::IndexFresh => "dynmem-index",
+            Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
+            Self::SettingsProfile => "settings-profile",
         }
     }
 
@@ -300,8 +324,13 @@ impl Expectation {
                 "on the sqlite backend the index exists and is not behind the store it is built \
                  from (#861)"
             }
+            Self::HeldWriteOutbox => "no memory write is waiting in the held-write outbox (#125)",
             Self::LibgompPresent => {
                 "the OpenMP runtime the bundled reranker links is installed (#859)"
+            }
+            Self::SettingsProfile => {
+                "the installed settings profile is the one in effect, and no switch differs from \
+                 it (#88)"
             }
         }
     }
@@ -390,11 +419,21 @@ impl Expectation {
                 "run `jack dynmem reindex` — the index is derived and is rebuilt from \
                  chunks.jsonl, which the rebuild never touches",
             ),
+            Self::HeldWriteOutbox => Some(
+                "a non-zero count is memory kept but not stored: the next write drains one record \
+                 each, so a backlog that does not shrink means the signing fence is starved — \
+                 check for a session holding the signer, and that JACK_SAGE_OUTBOX is on a \
+                 writable path",
+            ),
             // #859: the package name is the fix on every distro family; the check overrides this
             // with the distro's own install command, which is the part a reader cannot derive.
             Self::LibgompPresent => {
                 Some("install the OpenMP runtime (libgomp1 / libgomp / libgomp.so.1)")
             }
+            Self::SettingsProfile => Some(
+                "a switch in the environment disagrees with the installed profile — either unset \
+                 it to take the profile's value, or edit the profile so it states what you meant",
+            ),
         }
     }
 }
@@ -552,6 +591,7 @@ pub fn run_all() -> Vec<Check> {
         check_judge(),
         check_managed_judge(config_home.as_deref()),
         check_held_backlog(config_home.as_deref()),
+        check_held_outbox(),
         check_gate_verdict_source(config_home.as_deref()),
         check_gate_verdict_rate(config_home.as_deref()),
         check_binary(config_home.as_deref()),
@@ -567,6 +607,7 @@ pub fn run_all() -> Vec<Check> {
         check_forward_intent_consent(),
         check_memory_mode(),
         check_index_fresh(config_home.as_deref()),
+        check_settings_profile(),
     ]
 }
 
@@ -799,6 +840,7 @@ pub fn run_fast() -> Vec<Check> {
     vec![
         check_transcript_vectors(config_home.as_deref()),
         check_index_fresh(config_home.as_deref()),
+        check_settings_profile(),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1466,6 +1508,60 @@ pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
     )
 }
 
+/// The installed settings profile is in effect, with no switch differing from it (#88).
+///
+/// It compares the ACTIVE profile's own pairs against the live environment, so a value the operator
+/// exported over the top of the profile is named here rather than hidden behind an install that
+/// silently looks applied. A switch present in the profile and ABSENT from the environment is the
+/// common and expected case right after install (the login profile has not re-sourced yet), so it is
+/// reported as a warn with the one-line fix and never as a fault.
+pub(crate) fn check_settings_profile() -> Check {
+    let expectation = Expectation::SettingsProfile;
+    let Some(active) = crate::config::active() else {
+        return Check::skip(
+            expectation,
+            "no profile is installed — `jack config profile full` installs one",
+        );
+    };
+    let Some(text) = crate::config::text(&active) else {
+        return Check::warn(
+            expectation,
+            format!(
+                "JACK_PROFILE names `{active}`, which the bundle does not carry ({})",
+                crate::config::PROFILES.join(", ")
+            ),
+        );
+    };
+    let differing: Vec<String> = crate::config::pairs(text)
+        .into_iter()
+        .filter_map(|(key, want)| match std::env::var(key) {
+            Ok(got) if got.trim() == want => None,
+            Ok(got) => Some(format!("{key}={} (profile: {want})", got.trim())),
+            Err(_) => Some(format!("{key} unset (profile: {want})")),
+        })
+        .collect();
+    if differing.is_empty() {
+        return Check::pass(
+            expectation,
+            format!("profile `{active}` is in effect, all switches matching"),
+        );
+    }
+    let shown = differing.len();
+    let head: Vec<String> = differing.into_iter().take(5).collect();
+    let more = if shown > head.len() {
+        format!(" (+{} more)", shown - head.len())
+    } else {
+        String::new()
+    };
+    Check::warn(
+        expectation,
+        format!(
+            "profile `{active}` is installed but {shown} switch(es) differ from it: {}{more}",
+            head.join(", ")
+        ),
+    )
+}
+
 /// The pure core of [`check_index_fresh`]: the backend arrives as a bool, so a test does not have to
 /// race the process environment to reach either arm.
 fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
@@ -1906,6 +2002,40 @@ fn held_backlog_row(read: Result<HeldBacklog, String>) -> Check {
             "{} memories are held awaiting review, oldest {age} — inside the {}d expectation",
             read.pending,
             (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
+        ),
+    )
+}
+
+/// Is a write the signing fence never released still recoverable — and is the count visible
+/// (#125)?
+///
+/// The outbox is the fallback that replaced a silent loss: a held write is spooled to disk and the
+/// next write drains one record. So the number is not a pass/fail on its own — a non-zero count is
+/// memory that is safe but not yet stored — and what matters is that it can be SEEN. A count that
+/// only grows is the same loss happening quietly.
+///
+/// It reads a local directory, so a fresh `jack vitals` answers it, and SKIPs when the outbox is
+/// off because an install that never armed it has nothing spooled.
+fn check_held_outbox() -> Check {
+    let expectation = Expectation::HeldWriteOutbox;
+    // The same resolution the transport uses: `JACK_SAGE_OUTBOX` wins, else the debug dir. `true`
+    // because a `jack vitals` run carries no session flag, and the operator running vitals is
+    // exactly who this row is for.
+    let Some(dir) = jack_sage::outbox::outbox(true) else {
+        return Check::skip(expectation, "no config home, so the outbox path is unknown");
+    };
+    let pending = jack_sage::outbox::count(&dir);
+    if pending == 0 {
+        return Check::pass(
+            expectation,
+            format!("no held write is waiting in {}", dir.display()),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "{pending} held writes are spooled in {} and not yet in the store — nothing is lost,              and the next memory write drains one record each",
+            dir.display()
         ),
     )
 }

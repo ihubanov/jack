@@ -63,7 +63,7 @@ fn agent_over_config(
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {
-            model: "nvidia/Qwen3.8-Flash-Next-NVFP4".into(),
+            model: "Qwen3.8-Flash-Next".into(),
             ..config
         },
     );
@@ -108,7 +108,7 @@ async fn an_empty_reply_is_retried_and_recovers() {
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(
-        result.verdict("nvidia/Qwen3.8-Flash-Next-NVFP4"),
+        result.verdict("Qwen3.8-Flash-Next"),
         TurnVerdict::Success,
         "the retry answered, so the turn is a real success"
     );
@@ -147,7 +147,7 @@ async fn a_second_empty_reply_ends_with_a_named_cause() {
          ask — and the turn then ends rather than re-asking forever"
     );
     assert_eq!(
-        result.verdict("nvidia/Qwen3.8-Flash-Next-NVFP4"),
+        result.verdict("Qwen3.8-Flash-Next"),
         TurnVerdict::Empty(EmptyTurn::NoContent),
         "an empty final reply is never a success"
     );
@@ -164,9 +164,9 @@ async fn a_second_empty_reply_ends_with_a_named_cause() {
     // "the wrong model got routed" from "the model answered nothing".
     let named = result
         .last_turn
-        .empty_reply_error(Some("nvidia/Qwen3.8-Flash-Next-NVFP4"));
+        .empty_reply_error(Some("Qwen3.8-Flash-Next"));
     assert!(
-        named.contains("nvidia/Qwen3.8-Flash-Next-NVFP4"),
+        named.contains("Qwen3.8-Flash-Next"),
         "the error must name the model: {named}"
     );
     assert!(

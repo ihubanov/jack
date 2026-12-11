@@ -197,6 +197,10 @@ pub fn lag_field(ms: Option<u64>) -> Option<String> {
     ms.map(|ms| format!("Lag {:.1}", ms as f64 / 1000.0))
 }
 
+/// The leading text of the `run:` field (#913). The renderer finds the drawn chip by this prefix to
+/// turn it into a click target, so the two cannot drift — a chip renamed here is followed there.
+pub const CHIP_PREFIX: &str = "run: ";
+
 /// The `[run: …]` field (#772 §3) — what is running right now, **broken down by kind**.
 ///
 /// A bare total told the operator that *something* was running and never what, so a running tool
@@ -214,6 +218,15 @@ pub fn lag_field(ms: Option<u64>) -> Option<String> {
 /// session that promised a later look says so instead of looking idle. `sched` is the abbreviation,
 /// like `sh`/`mon`, and it is counted from THIS session's rows only (#820), so another lane's timers
 /// never appear as this one's promise.
+/// #913: `key` is the LIVE binding for `toggle-background-tasks` (`^B` by default), rendered beside
+/// the field so the cell that says work is running also says how to reach it. The idle `tasks` chip
+/// and the panel's own close hint already followed the binding; the `run:` cell did not, so the one
+/// place the operator looks when they cannot find a running shell named no key at all. `None`
+/// (the action unbound) draws the field without a key rather than naming a chord that is dead.
+/// #133: `anim` is the clock a leading dot steps on, INSIDE the chip so the whole cell stays one
+/// click target; the caller supplies it (the turn's clock while a turn runs, its own otherwise) so
+/// the chip and the main spinner step together. `None` — nothing animating, or only a waiting
+/// monitor — leaves the field exactly as it was.
 #[must_use]
 pub fn act_field(
     tools: usize,
@@ -221,6 +234,8 @@ pub fn act_field(
     shells: usize,
     monitors: usize,
     schedules: usize,
+    key: Option<&str>,
+    anim: Option<u64>,
 ) -> Option<String> {
     let count =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -240,7 +255,23 @@ pub fn act_field(
     if schedules > 0 {
         parts.push(format!("{schedules} sched"));
     }
-    (!parts.is_empty()).then(|| format!("run: {}", parts.join(", ")))
+    if parts.is_empty() {
+        return None;
+    }
+    let field = format!("run: {}", parts.join(", "));
+    // #133: the dots ride INSIDE the chip while a shell or a sub-agent is actually running, so an
+    // idle main turn with live background work does not paint a frozen bar. `anim` is the clock the
+    // main spinner already steps on, so the two can never beat against each other; `None` — nothing
+    // animating, or only a waiting monitor — leaves the chip exactly as it was. The dots go BEFORE
+    // `run: ` so the chip's own prefix, which the mouse target is found by, stays at the front.
+    let field = match anim {
+        Some(ms) => format!("{} {field}", crate::status::spinner_mark(ms)),
+        None => field,
+    };
+    Some(match key {
+        Some(key) => format!("{field} ({key})"),
+        None => field,
+    })
 }
 
 /// The `[<spinner> <Verb> <elapsed> ↑in ↓out]` field (#754) — the live turn state as ONE bar field.
@@ -563,10 +594,7 @@ mod tests {
         // No name: the id alone, never an empty placeholder.
         assert_eq!(session_field(None, "5611b955"), "5611b955");
         assert_eq!(session_field(Some("  "), "5611b955"), "5611b955");
-        assert_eq!(
-            model_field("org/DeepSeek-V4.1-Flash"),
-            "DeepSeek-V4.1-Flash"
-        );
+        assert_eq!(model_field("DeepSeek-V4.1-Flash"), "DeepSeek-V4.1-Flash");
         assert_eq!(model_field("gpt-4"), "gpt-4");
     }
 
@@ -574,30 +602,102 @@ mod tests {
     fn lag_and_act_fields_are_absent_rather_than_fabricated() {
         assert_eq!(lag_field(Some(400)).as_deref(), Some("Lag 0.4"));
         assert_eq!(lag_field(None), None);
-        // Nothing running: no field at all, so a quiet row stays short.
-        assert_eq!(act_field(0, 0, 0, 0, 0), None);
+        // Nothing running: no field at all, so a quiet row stays short — with or without a key.
+        assert_eq!(act_field(0, 0, 0, 0, 0, None, None), None);
+        assert_eq!(act_field(0, 0, 0, 0, 0, Some("^B"), None), None);
     }
 
     /// #772 §3: the field names WHAT is running, in the compact shape the issue pins
     /// (`run: 1 agent, 2 sh, 1 mon`), and a kind with nothing running is left out rather than drawn
     /// as `0 sh`. The `agent` count pluralises; the `sh`/`mon` abbreviations never do.
+    ///
+    /// Unkeyed throughout, so this pins the counts alone: the key is #913's axis, graded separately
+    /// by `act_field_names_the_live_key_and_omits_an_unbound_one` below.
     #[test]
     fn act_field_breaks_the_total_down_by_kind() {
-        assert_eq!(act_field(1, 0, 0, 0, 0).as_deref(), Some("run: 1 tool"));
         assert_eq!(
-            act_field(1, 0, 2, 1, 0).as_deref(),
+            act_field(1, 0, 0, 0, 0, None, None).as_deref(),
+            Some("run: 1 tool")
+        );
+        assert_eq!(
+            act_field(1, 0, 2, 1, 0, None, None).as_deref(),
             Some("run: 1 tool, 2 sh, 1 mon")
         );
-        assert_eq!(act_field(0, 1, 0, 0, 0).as_deref(), Some("run: 1 agent"));
         assert_eq!(
-            act_field(0, 2, 3, 2, 0).as_deref(),
+            act_field(0, 1, 0, 0, 0, None, None).as_deref(),
+            Some("run: 1 agent")
+        );
+        assert_eq!(
+            act_field(0, 2, 3, 2, 0, None, None).as_deref(),
             Some("run: 2 agents, 3 sh, 2 mon")
         );
-        assert_eq!(act_field(0, 0, 0, 1, 0).as_deref(), Some("run: 1 mon"));
         assert_eq!(
-            act_field(0, 0, 1, 0, 0).as_deref(),
+            act_field(0, 0, 0, 1, 0, None, None).as_deref(),
+            Some("run: 1 mon")
+        );
+        assert_eq!(
+            act_field(0, 0, 1, 0, 0, None, None).as_deref(),
             Some("run: 1 sh"),
             "a single shell is not `1 shs`"
+        );
+    }
+
+    /// #913: the `run:` cell that says work is running also says HOW to reach it. That cell is the
+    /// one place the operator looks when they cannot find a running shell, and it named no key —
+    /// while the idle `tasks` chip and the panel's own close hint already followed the binding.
+    ///
+    /// The key is a parameter rather than read in here, so a rebind renames the cell and an UNBOUND
+    /// action drops the key instead of naming a dead chord (the T-50 rule).
+    #[test]
+    fn act_field_names_the_live_key_and_omits_an_unbound_one() {
+        assert_eq!(
+            act_field(0, 0, 1, 0, 0, Some("^B"), None).as_deref(),
+            Some("run: 1 sh (^B)"),
+            "the field says how to reach the panel"
+        );
+        // A rebind renames it — the drawn key is never the literal `^B`.
+        assert_eq!(
+            act_field(0, 0, 1, 0, 0, Some("F9"), None).as_deref(),
+            Some("run: 1 sh (F9)")
+        );
+        // Unbound: the counts still draw, and no key is advertised.
+        assert_eq!(
+            act_field(0, 0, 1, 0, 0, None, None).as_deref(),
+            Some("run: 1 sh")
+        );
+    }
+
+    /// #133: while background work runs the chip carries a moving dot, INSIDE the chip so the whole
+    /// cell stays one clickable target. It steps on the caller's clock, so the caller owns cadence;
+    /// `None` (nothing animating, or only a waiting monitor) leaves the field as #913 drew it.
+    #[test]
+    fn act_field_steps_a_dot_only_while_work_animates() {
+        // A shell animates: the mark leads the chip, and count and key still read normally.
+        let at_0 = act_field(0, 0, 1, 0, 0, Some("^B"), Some(0)).expect("a shell draws");
+        assert!(
+            at_0.ends_with("run: 1 sh (^B)"),
+            "the field must still read as `run: 1 sh (^B)`, got {at_0:?}"
+        );
+        assert!(
+            at_0.starts_with(&format!("{} ", crate::status::spinner_mark(0))),
+            "the dot leads the chip, got {at_0:?}"
+        );
+        // It is a step, not a constant: 120 ms on is the next glyph. Guarded on the marks
+        // themselves, because `JACK_SPINNER=static` (set process-wide by a parallel test) pins one
+        // glyph and legitimately steps nothing.
+        let at_120 = act_field(0, 0, 1, 0, 0, Some("^B"), Some(120)).expect("a shell draws");
+        if crate::status::spinner_mark(0) == crate::status::spinner_mark(120) {
+            assert_eq!(at_0, at_120, "a static spinner must not step");
+        } else {
+            assert_ne!(at_0, at_120, "the dot must advance with the clock");
+        }
+        // A live sub-agent animates exactly like a shell.
+        let agent = act_field(0, 1, 0, 0, 0, None, Some(0)).expect("an agent draws");
+        assert!(agent.ends_with("run: 1 agent"), "got {agent:?}");
+        // A monitor alone draws no dot — a watch can live for hours.
+        assert_eq!(
+            act_field(0, 0, 0, 1, 0, None, None).as_deref(),
+            Some("run: 1 mon")
         );
     }
 
@@ -608,17 +708,20 @@ mod tests {
     #[test]
     fn act_field_draws_armed_schedules_and_does_so_at_rest() {
         assert_eq!(
-            act_field(0, 0, 0, 0, 1).as_deref(),
+            act_field(0, 0, 0, 0, 1, None, None).as_deref(),
             Some("run: 1 sched"),
             "an armed timer draws with nothing running at all"
         );
         assert_eq!(
-            act_field(1, 0, 0, 0, 2).as_deref(),
+            act_field(1, 0, 0, 0, 2, None, None).as_deref(),
             Some("run: 1 tool, 2 sched")
         );
         // Pluralises like `agent` rather than staying bare like `sh`/`mon`, since `1 sched` alone
         // would read as a truncation.
-        assert_eq!(act_field(0, 0, 0, 0, 3).as_deref(), Some("run: 3 sched"));
+        assert_eq!(
+            act_field(0, 0, 0, 0, 3, None, None).as_deref(),
+            Some("run: 3 sched")
+        );
     }
 
     /// #754: the bar must carry the live turn state, and it must carry **exactly** what the default

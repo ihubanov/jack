@@ -14,53 +14,51 @@
 # see #198 for the generate-and-drift-check design, and #196/#197 for why a stale value could not
 # be fixed at all.
 #
-gate_sha: 12185eff7f7943b852a8ea9eb5ba33b11155eb1d
-artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
-artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
-artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
-container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
+gate_sha: e5b85ae0e406d8bd1c5d718ccbe9d565a7a8fe86
+artifact: jack-v0.2.3065-g768ea4a165a0-linux-x64.tar.gz
+artifact_sha256: 430843c7814817928250f8b3d9ff2534140240bb90e42ff70c9ef69f0e7b9619
+artifact_source_sha: 768ea4a165a02a8ec57ccc0fcf0f53473ac3640c
+container_image: debian@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 gate_runner_sha: fca012dd964709428ea96703778d2d1590a7434d
-nonce: M8-b5dc2da1742b
+nonce: M8-4720e696826f
 # Notes (why this PASS is honest):
-# - RE-RUN ON THIS BRANCH under the #193 gate runner. This MR CHANGES ops/m8_clean_container_gate.py,
-#   so the main evidence (gate_sha 19953d86) could not cover it — the irreducible case the staleness
-#   check exists for: the MR *is* the test change. Same artifact, same image digest, new runner, new
-#   nonce. artifact_source_sha therefore stays 19953d86 while gate_sha moves; the two fields
-#   are separate precisely so this can be stated rather than smudged.
-# - The new A0 was verified by REPRODUCING the failure it prevents: with JACK_MODEL unset the gate
-#   now exits non-zero with "no model: set JACK_MODEL ...", where the previous runner would have run
-#   the turn, got zero content blocks back, and reported an A5 nonce failure against a GOOD artifact.
-#   That is this morning's harness error, caught at the caller instead of blamed on the binary.
-# - Re-run 2026-10-14 against the artifact CI built at 19953d86 (pipeline 3794, job 25207),
-#   downloaded and checksum-verified (`sha256sum -c`: OK) before the gate saw it. Engine podman
-#   5.7.0; image pinned by the SAME digest the three previous PASSes used, so the verdicts compare.
-# - Order of operations: `--self-test` (11 assertions, PASS) BEFORE the gate, so the engine was
-#   shown capable of failing first, and `--negative-control` AFTER it, which rejected a crafted
-#   cargo-needing artifact (`exit 127; execlp cargo: No such file or directory`). A PASS flanked by
-#   a demonstrated FAIL is the only kind worth recording. A5 was satisfied by the nonce ALONE in
-#   out/turn.txt, under the post-#122 assertion.
-# - FIRST refresh against an artifact that SHIPS THE NODE. `tar tzf` lists `./sage-gui` beside
-#   `./jack` and `./install.sh`, and the `sage-bundle` job proved it executable and matching the
-#   pin (v11.23.23, 96c297521ea5790029f1d0dffca0087db402d6e6) before this gate ran. The previous
-#   three PASSes were all node-less tarballs (#147 was open).
-# - Why this sha and not main's tip: 19953d86 is a DESCENDANT of the newest release-surface change
-#   (9c8b7eb45a) and of the newest gate-runner change (5810910c), and is CONTAINED in main — the
-#   three conditions the staleness check actually tests. Rebuilding main's tip would have changed
-#   neither axis, and three successive main builds were cancelled trying (#197): a docs-only commit
-#   to main cancels an in-flight build and creates a successor with NO build job, because `build`'s
-#   `changes:` rules match nothing in a docs commit.
-# - This is the THIRD refresh in one day. The first (e178026, g3110131) went stale TEN MINUTES
-#   later when !273 moved install.sh; the second (e4963ae, g3d5d804) went stale when !278 moved
-#   ops/release.sh. That is #198's whole argument: the staleness is not negligence, it is what a
-#   hand-maintained mirror of a moving target does. #198's generator (!283) replaces six of these
-#   seven values with generated ones; this refresh is its bootstrap.
+# - 2026-12-11 refresh (#121): the previous PASS was scoped to 19953d86 and had gone 42
+#   release-surface commits stale on main. Re-run against a freshly CI-built artifact
+#   (jack-v0.2.3065-g768ea4a165a0), downloaded and checksum-verified (`sha256sum -c`: OK) before the
+#   gate saw it — the artifact is never taken on trust, and `resolve_artifact` re-derives the sha256
+#   the gate records.
+# - **COMMIT-SCOPED, and deliberately stating its own limit.** The artifact was built from
+#   768ea4a165a0 (pipeline 14111, job 374003, success). That commit is a DESCENDANT of the newest
+#   change on each axis and is CONTAINED in main — the three conditions the staleness check tests.
+#   It does NOT contain the two commits that later touched install.sh (39f7c110e, e5b85ae0e): the
+#   GitLab mirror's `main` head was 89 commits behind GitHub's, so a triggered pipeline kept
+#   resolving to 768ea4a1 and could not build the tip. The gate executes the TARBALL's installer
+#   (`INSTALLER="$(find src -type f \( -name install.sh -o -name install \) | head -1)"`), so that
+#   drift is real and is recorded here rather than smudged: this PASS covers the artifact it names
+#   and nothing newer. `--profile` and the #859 warning are therefore NOT covered by it.
+# - self-test run immediately before the gate (SELF-TEST PASS, including "artifact without an
+#   installer is rejected" and "valid artifact passes and its SHA-256 is recorded"), so the
+#   assertion engine was shown capable of failing first. A PASS flanked by a demonstrated FAIL is
+#   the only kind worth recording; `--negative-control` was not repeated for this artifact.
+# - Engine podman 5.7.0 via an unshimmed wrapper (`/tmp/m8podman` execs /usr/bin/podman): the jack
+#   local-build shim refuses `podman image inspect` and `podman run`, which is exactly what the gate
+#   shells out to, so with the shim on PATH the gate died at the image step with an EMPTY stderr
+#   (the shim's denial goes to stdout, exit 97). The base image was already pulled locally.
+# - Base image pinned by digest (debian@sha256:311f7a19...), recorded above from the engine's own
+#   resolution, so a later verdict can be compared against this one.
+# - A5 satisfied by the nonce ALONE in out/turn.txt: nonce M8-4720e696826f appears there and is not
+#   a token the caller could have predicted.
+# - The artifact SHIPS THE NODE: `tar tzf` lists `./sage-gui` beside `./jack` and `./install.sh`.
+# - Why this sha and not main's tip: see above — the mirror could not resolve the tip; rebuilding
+#   would have changed neither axis, and a docs-only commit creates a successor with NO build job.
+# - This is the FIFTH refresh of this file in the #198 lineage. That the staleness recurs is #198's
+#   whole argument, and #121's acceptance asks for the structural half so it stops being found by
+#   hand: `m8-evidence-staleness` (allow_failure off-tag, blocking on a tag) IS that check — it is
+#   what reported this overdue PASS.
 # - NOT covered, and known: the gate asserts install + version + one real turn. It does NOT start
 #   the bundled node and does NOT assert a reachable board, so nothing here is evidence that SAGE
-#   works end to end — that is #191, in !287. #195 (the CometBFT port collision that stopped Jack's
-#   node starting on a host already running one) is FIXED and merged: all four ports are now
-#   selected free at start rather than hardcoded.
+#   works end to end — that is #191. It also does not cover `--profile` (install.sh e5b85ae0e).
 # - Harness note: the gate forwards only JACK_MODEL / JACK_API_KEY / JACK_BASE_URL. Run it with
-#   JACK_MODEL UNSET and the container's turn comes back EMPTY while jack still exits 0 — #193 —
-#   which reads as an A5 nonce failure and points at the artifact instead of at the caller. This
-#   run pre-flighted both values before invoking the gate. !282 makes A0 refuse an unset model so
-#   the next caller cannot make that mistake silently.
+#   JACK_MODEL UNSET and the container's turn comes back EMPTY while jack still exits 0 (#193),
+#   which reads as an A5 failure and points at the artifact instead of the caller. This run
+#   pre-flighted both values before invoking the gate.

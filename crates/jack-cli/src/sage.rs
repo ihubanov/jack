@@ -794,6 +794,10 @@ impl CliTransport {
             )));
         };
         let live = live.enable_write_audit(jack_provider::debug::enabled());
+        // #125: an earlier session may have left held writes spooled. Drain them
+        // now, spawned, so a session that never writes again cannot strand them
+        // and this turn never waits on the node.
+        live.spawn_startup_drain();
         let live = SageSurface::with_replaces_decider(live);
         SageSurface::enroll(&live, sage_role().as_deref());
         self.promote_onto(live);
@@ -1399,6 +1403,10 @@ impl SageSurface {
                             // #456: emit the REPLACES arm assertion and, when enabled, the
                             // write-audit JSONL. Default off for both.
                             let live = live.enable_write_audit(jack_provider::debug::enabled());
+                            // #125: an earlier session may have left held writes spooled. Drain them
+                            // now, spawned, so a session that never writes again cannot strand them
+                            // and this turn never waits on the node.
+                            live.spawn_startup_drain();
                             let live = Self::with_replaces_decider(live);
                             Self::announce_replaces_arm();
                             Self::enroll(&live, role.as_deref());
@@ -1427,6 +1435,10 @@ impl SageSurface {
                                 // #456: emit the REPLACES arm assertion and, when enabled, the
                                 // write-audit JSONL. Default off for both.
                                 let live = live.enable_write_audit(jack_provider::debug::enabled());
+                                // #125: an earlier session may have left held writes spooled. Drain them
+                                // now, spawned, so a session that never writes again cannot strand them
+                                // and this turn never waits on the node.
+                                live.spawn_startup_drain();
                                 let live = Self::with_replaces_decider(live);
                                 Self::announce_replaces_arm();
                                 Self::enroll(&live, role.as_deref());
@@ -1825,6 +1837,19 @@ impl SageSurface {
             live.report_memory_outcome(memory_id, outcome)
                 .map(|answer| format!("{answer:?}"))
         })
+    }
+
+    /// Drain spooled held writes on the way out (#125), on the exiting thread.
+    ///
+    /// A spawned drain dies with the process, so a clean exit runs this synchronously. Fail-soft
+    /// and `None` without a live wire: an exit must never fail on housekeeping.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn drain_outbox_on_exit(&self) {
+        let _ = self
+            .sage
+            .client()
+            .transport()
+            .live(|live| live.drain_outbox_now());
     }
 
     fn wrap(transport: CliTransport) -> Self {
@@ -4782,9 +4807,15 @@ fn opinion_from_turn(turn: &jack_provider::AssistantTurn) -> SecondOpinion {
 /// One letter is the whole answer, but a reasoning model spends its budget on a scratchpad before
 /// writing one — a 64-token cap was measured to come back empty on EVERY row of a 50-row replay,
 /// which the gate then read as "no letter" and silently held. `!2029` raised the same call class for
-/// the same reason; this is the same floor.
+/// the same reason.
+///
+/// 512 was still too low: on the 2026-12-11 replay of 50 real held rows **6 of them** reasoned for
+/// 2,400-2,600 characters and spent all 512 tokens before answering, so those six stayed held on a
+/// budget fault rather than on their content. A hold is safe but it is still a lost lasting memory,
+/// and a cap the route routinely exhausts is a silent partial outage of the gate. The cap is now
+/// well clear of the observed ceiling; the reasoning size is what scales, not the one-letter answer.
 #[cfg(any(feature = "live-transport", test))]
-const GATE_OPINION_MAX_TOKENS: u32 = 512;
+const GATE_OPINION_MAX_TOKENS: u32 = 2048;
 
 /// Why a main-route reply carried no letter at all (#831).
 ///
@@ -6550,6 +6581,8 @@ mod tests {
             // #475: no embedder key in the fixture.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         }
     }
 
@@ -8495,11 +8528,12 @@ mod tests {
             why.contains(&GATE_OPINION_MAX_TOKENS.to_string()),
             "the cap that was hit is named so the raise is obvious: {why}"
         );
-        // And the cap really is above the one that failed.
+        // And the cap really is above the ones that failed — the 64-token cap of !2029, and the
+        // 512-token cap the 2026-12-11 replay starved 6 of 50 rows with.
         const {
             assert!(
-                GATE_OPINION_MAX_TOKENS >= 512,
-                "the 64-token cap that starved this arm must not come back"
+                GATE_OPINION_MAX_TOKENS >= 2048,
+                "neither the 64-token nor the 512-token cap may come back"
             )
         };
     }
@@ -9076,6 +9110,8 @@ mod tests {
             // #475: the mock endpoint needs no key.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         };
         let live = HttpSageTransport::new(config).unwrap();
         let transport = CliTransport::new(TransportMode::live(live));

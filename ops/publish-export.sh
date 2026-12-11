@@ -51,3 +51,20 @@ done < "$LIST"
 shopt -u globstar nullglob dotglob
 
 echo "publish-export: wrote fresh snapshot to $OUT (pruned $pruned excluded path(s))."
+
+# 3. The VERSION file (#138). The published tree has NO history and therefore no tags, so a build
+#    of it cannot derive a version by `git describe` and falls back to the manifest literal — which
+#    is how every public build came to call itself 0.2.0 while an installed copy reported 0.2.29xx,
+#    i.e. the upgrade read as a DOWNGRADE. Writing the internal derived number into the export
+#    makes its numbering CONTINUE (`0.2.30xx+`) and the comparison sane again.
+#
+#    Best effort, never fatal: on a checkout without reachable tags the file is simply absent and
+#    the old fallback applies exactly as before, so this cannot turn a working export into a
+#    failing one. The file is TOP LEVEL, so the new-top-level-path tripwire in publish-sync.sh
+#    still asks for `--allow-new-path VERSION` the first time it appears.
+if derived="$(bash "$ROOT/scripts/release.sh" --print-derived-version 2>/dev/null)" && [ -n "$derived" ]; then
+  printf '%s\n' "$derived" > "$OUT/VERSION"
+  echo "publish-export: wrote VERSION $derived"
+else
+  echo "publish-export: no derived version here — VERSION not written (the public build will fall back)"
+fi

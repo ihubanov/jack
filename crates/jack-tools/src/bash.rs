@@ -851,6 +851,10 @@ impl Tool for Bash {
         let Some(command) = input.get("command").and_then(Value::as_str) else {
             return Outcome::error("Bash: missing required `command`");
         };
+        // Holds the #127 rewrite, when there is one; unused on non-Linux, which never rewrites.
+        // Assigned only where #127 rewrites, which is the Linux path alone.
+        #[allow(unused_variables, unused_mut)]
+        let mut rewritten: String;
         // #504: a session may not rewrite its own `--debug` evidence log. This is a best-effort
         // LEXICAL scan — an obvious `>`/`>>` redirect or a `cp`/`mv`/`tee` naming the sink — not a
         // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
@@ -886,6 +890,28 @@ impl Tool for Bash {
         // #428: with confinement OFF this is `None` and `run` takes the untouched pre-#428 spawn
         // path — no spec built, no backend consulted, no bytes changed.
         let spec = self.confinement.is_on().then(|| sandbox_spec(ctx));
+        // #127: a sweep whose pattern also matches an ANCESTOR kills the launcher — and with it the
+        // session — because the prompt sits in the launcher's argv (#680 only got the command text
+        // out of the WRAPPER's argv). Resolve the match set before anything spawns and re-express
+        // the sweep to skip those pids; `ancestry` carries the sentence the result is tagged with.
+        // Rewritten here rather than in `run`/`spawn_background` so the two spawn sites cannot
+        // drift, and Linux-only because it is read from `/proc`.
+        #[cfg(target_os = "linux")]
+        let (command, ancestry) = {
+            let excluded = sweep_hits_own_ancestry(command);
+            if excluded.is_empty() {
+                // Nothing of our own is in the match set: the exact pre-#127 path.
+                (command, None)
+            } else {
+                let note = ancestry_note(command, &excluded);
+                rewritten = exclude_ancestors(command, &excluded);
+                // Shadowed so every later use — the spawn AND the created-path scan — sees the
+                // line that actually runs.
+                (&rewritten as &str, Some(note))
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ancestry: Option<String> = None;
         // #431: a background request is dispatched, not awaited. The schema has carried this
         // property since the tool was captured; until now it was accepted-and-ignored, which made
         // the tool's own description ("you'll be notified when it finishes") false. The session
@@ -1035,6 +1061,25 @@ impl Tool for Bash {
                 self.repeat
                     .record(round, &cache_dir, &key, content, data.as_ref());
             }
+        }
+        // #127: the exclusion is a fact about THIS call, so it rides the result. Added after the
+        // repeat cache has recorded the bare content, so a later replay does not stack the note.
+        if let Some(note) = ancestry {
+            outcome = match outcome {
+                Outcome::Ok { content, data } => Outcome::Ok {
+                    content: if content.is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n{content}")
+                    },
+                    data,
+                },
+                // A failed sweep body still explains itself; the note is not a success claim.
+                Outcome::Error { message } => Outcome::Error {
+                    message: format!("{note}\n{message}"),
+                },
+                other => other,
+            };
         }
         // #680: the command may have created paths the model will want to read back. Recorded AFTER
         // the run, so the record is of files that now exist — never of a name a command merely
@@ -1603,6 +1648,9 @@ fn spawn_background(
     let job_description = description.to_string();
     let job_command = command.to_string();
     let job_path = output_path.clone();
+    // #913: the progress poller reads the log's size, and `job_path` is moved into the completion
+    // at the end of the thread — so the poller needs its own handle on the same file.
+    let probe_path = job_path.clone();
     std::thread::spawn(move || {
         // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
         // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
@@ -1612,15 +1660,62 @@ fn spawn_background(
         // state, then read what the tree wrote. `TaskStop` is still the escape: its stopper
         // signals the group, and this poll then sees it empty.
         // #775: the same distinction the foreground path draws — a death is not a missing code.
-        let status = child.wait().ok();
+        //
+        // #913: the launcher is reaped with `try_wait`, never `wait`. A command may be ONE
+        // long-lived shell (a heartbeat loop, a `tail -f`), and `wait` then blocks for the whole
+        // job — the sampler below would only start once the log was already finished, so it could
+        // never see it grow and reported no progress at all. The group poll, not the reaping,
+        // decides the job is over (#463).
+        let mut status: Option<std::process::ExitStatus> = None;
+        // #913: a background job produces no model call and no tool call — its only sign of life is
+        // its log growing. Without a stamp the registry's `last_activity_at` stayed at `register`
+        // and the stall predicate flagged a healthy watcher at the 300 s default, while that job's
+        // log was still receiving a heartbeat line every 90 s. The size is compared on a coarser
+        // cadence than the 50 ms liveness poll: one `stat` a second is nothing, and the stall
+        // budget is measured in minutes.
+        //
+        // The baseline is ZERO, not the size at this point: the log was freshly truncated by
+        // `File::create` before the fork, so zero is the job's true starting size. Reading the
+        // metadata HERE instead would adopt whatever the shell had already written as the baseline,
+        // and a fast first line (`echo PROGRESS-FIRST`) then lands before the sampler's first tick
+        // and is never counted as growth — the test's whole premise.
+        let mut last_len = 0u64;
+        let mut since_check = 0u8;
+        loop {
+            // Reap without blocking. The launcher's status is kept for the completion, and a
+            // forked tree it left behind keeps the loop turning.
+            if status.is_none() {
+                status = child.try_wait().ok().flatten();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            since_check += 1;
+            if since_check >= 20 {
+                since_check = 0;
+                let len = std::fs::metadata(&probe_path).map_or(last_len, |meta| meta.len());
+                if len != last_len {
+                    last_len = len;
+                    background.progressed(&job_id);
+                }
+            }
+            // Over only when the launcher is reaped AND nothing in its group is still alive.
+            if status.is_some() && !group_has_live_member(group) {
+                break;
+            }
+        }
+        // One last sample. A job's final write usually lands between two ticks — the shell echoes
+        // and exits well inside the sampling second — so without this the last line a job ever
+        // wrote is the one growth never stamped, and a short-lived writer reads as silent. The
+        // size is taken even when the file has gone, and `last_len` is not consulted: this sample
+        // exists to record the end state, and a no-growth tick here stamps nothing.
+        let final_len = std::fs::metadata(&probe_path).map_or(last_len, |meta| meta.len());
+        if final_len != last_len {
+            background.progressed(&job_id);
+        }
         let exit_code = status.as_ref().and_then(|s| s.code());
         #[cfg(unix)]
         let signal = status.as_ref().and_then(|s| s.signal());
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
-        while group_has_live_member(group) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
         live_groups()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1969,6 +2064,16 @@ fn run(
                 match action {
                     crate::observe::Action::Continue => {}
                     _ => {
+                        // The answer may have arrived after the child had ALREADY exited. The
+                        // loop asks the judge on a schedule, so on a loaded runner the answer can
+                        // land in the window between the child's exit and this iteration's exit
+                        // check, and a bare kill would then report "stopped after 2s" for a call
+                        // that in fact finished and wrote its output. Reap first: a child that is
+                        // gone keeps its own exit and its own stdout, and only a still-running one
+                        // is killed by the judgement.
+                        if let Ok(Some(status)) = child.try_wait() {
+                            break Some(status);
+                        }
                         let _ = child.kill();
                         #[cfg(unix)]
                         kill_group(group);
@@ -2784,6 +2889,171 @@ fn trim_quotes(word: &str) -> &str {
     word
 }
 
+/// #127: this process and every ancestor up to init, nearest first.
+///
+/// The exposure is the LAUNCHER, not the wrapper: #680 already keeps the command text out of the
+/// wrapper's own argv, but a harness runs Jack as `bash -c '… printf %s \'<prompt JSON>\' | exec
+/// jack'`, so the prompt sits in a PARENT's cmdline. A `pkill -f` naming text the prompt contains
+/// then kills the launcher and, through it, the session — a lost TB4 trial.
+///
+/// Best-effort: a short or unreadable chain returns what it has. `/proc` only, so non-Linux is
+/// covered by the caller's `cfg` and never guesses.
+#[cfg(target_os = "linux")]
+fn self_and_ancestors() -> Vec<u32> {
+    let mut out = vec![std::process::id()];
+    let mut pid = std::process::id();
+    // Bounded: a corrupt chain must not spin, and no real ancestry is this deep.
+    for _ in 0..64 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            break;
+        };
+        // `pid (comm) state ppid …` — `comm` may contain spaces and parens, so read after the LAST
+        // `)`. `nth(1)` is `ppid` because `nth(0)` is the state.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            break;
+        };
+        let Some(ppid) = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|f| f.parse::<u32>().ok())
+        else {
+            break;
+        };
+        if ppid == 0 || out.contains(&ppid) {
+            break;
+        }
+        out.push(ppid);
+        pid = ppid;
+    }
+    out
+}
+
+/// #127: whether `pattern` matches `pid` the way `pkill -f` would — a plain substring over the
+/// whole NUL-joined cmdline.
+#[cfg(target_os = "linux")]
+fn cmdline_contains(pid: u32, pattern: &str) -> bool {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+    line.contains(pattern)
+}
+
+/// #127: the `-f` patterns in `command` that a sweep will signal, paired with the ancestor pids
+/// they match.
+///
+/// Only `pkill`/`pgrep` with `-f` are read: that is the shape whose match set can run to an
+/// ancestor, and the shape the issue reports. `killall` matches on `comm` and `kill %N` on a job
+/// spec, neither of which reaches a launcher holding text, so both stay on the plain path.
+#[cfg(target_os = "linux")]
+fn sweep_hits_own_ancestry(command: &str) -> Vec<u32> {
+    let ancestors = self_and_ancestors();
+    let mut hits: Vec<u32> = Vec::new();
+    let words: Vec<&str> = command.split_whitespace().map(trim_quotes).collect();
+    for (i, word) in words.iter().enumerate() {
+        if *word != "pkill" && *word != "pgrep" {
+            continue;
+        }
+        // `-f` may be bundled (`pkill -9 -f p`); any following word is the pattern.
+        let has_f = words[i + 1..]
+            .iter()
+            .take_while(|w| w.starts_with('-'))
+            .any(|w| w.contains('f'));
+        if !has_f {
+            continue;
+        }
+        let Some(pattern) = words[i + 1..].iter().find(|w| !w.starts_with('-')) else {
+            continue;
+        };
+        for pid in &ancestors {
+            // A pid already recorded by another pattern is not a second finding.
+            if !hits.contains(pid) && cmdline_contains(*pid, pattern) {
+                hits.push(*pid);
+            }
+        }
+    }
+    hits
+}
+
+/// #127: the sentence a call carries when part of its match set is our own ancestry.
+#[cfg(target_os = "linux")]
+fn ancestry_note(command: &str, excluded: &[u32]) -> String {
+    format!(
+        "(#127) excluded {} of your own ancestor process(es) ({}) from `{}` — without this the \
+         sweep matched the launcher holding the prompt and killed the session.",
+        excluded.len(),
+        excluded
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        command.trim()
+    )
+}
+
+/// #127: rewrite every `pkill -f <pattern>` to skip our ancestors.
+///
+/// `pkill` has no "except these pids", so the sweep is re-expressed as the issue suggests —
+/// `pgrep -f <pattern> | grep -vx <pids> | xargs -r kill` — which sends SIGTERM exactly as the
+/// bare `pkill` did. Any signal flag the original carried is preserved.
+#[cfg(target_os = "linux")]
+fn exclude_ancestors(command: &str, excluded: &[u32]) -> String {
+    if excluded.is_empty() {
+        return command.to_string();
+    }
+    let list = excluded
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\\|");
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let quoted = trim_quotes(word);
+        if quoted == "pkill" || quoted == "pgrep" {
+            // Take the option run and the first non-option word after it as the pattern.
+            let mut signal: Option<String> = None;
+            let mut matched_f = false;
+            let mut j = i + 1;
+            while j < words.len() && words[j].starts_with('-') {
+                // `-f` is not carried into the rewrite — it is expressed with `pgrep -f` anyway.
+                // But the GATE matters: without `-f` the match is on `comm` alone, which a
+                // launcher's name cannot carry text in, so that sweep must come back untouched.
+                let opt = words[j];
+                if opt.contains('f') && !opt.starts_with("-SIG") {
+                    matched_f = true;
+                }
+                if opt.starts_with("-9") || opt.starts_with("-SIG") {
+                    signal = Some(opt.to_string());
+                }
+                j += 1;
+            }
+            if matched_f && j < words.len() {
+                // The line is split on whitespace, not parsed, so a separator written against the
+                // pattern (`needle;`) stays glued to it. It must trail the WHOLE rewrite, not ride
+                // into `pgrep` where it would end that pipeline early.
+                let raw = words[j];
+                let pattern = raw.trim_end_matches([';', '|', '&']);
+                let tail = &raw[pattern.len()..];
+                let kill = match &signal {
+                    Some(sig) => format!("kill {sig}"),
+                    None => "kill".to_string(),
+                };
+                out.push(format!(
+                    "pgrep -f {pattern} | grep -vx '{list}' | xargs -r {kill}{tail}"
+                ));
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(word.to_string());
+        i += 1;
+    }
+    out.join(" ")
+}
+
 /// #817: the visible sentence a shrunk call carries, so the reuse is obvious in the transcript.
 fn repeat_marker(round: u64) -> String {
     format!("(unchanged, cached from round {round}; pass force to re-run)")
@@ -3168,9 +3438,18 @@ mod tests {
                 )
                 .await;
             let elapsed = started.elapsed();
+            // The descendant `cat` blocks forever on a FIFO nobody writes, so an UNBOUNDED drain
+            // would hang on it. Two independent witnesses, neither a hand-picked second: the
+            // outcome must be `Ok` (asserted below — the shell's own 20 s `timeout` firing would
+            // come back as an error), and the call must finish inside the product's OWN budget for
+            // this path — the drain grace plus the group-exit wait. The allowance on top is for
+            // fork, shell startup and thread scheduling, which is all a loaded runner can add and
+            // none of it is the drain's own behaviour.
+            let budget = PIPE_DRAIN_GRACE + GROUP_EXIT_WAIT + Duration::from_secs(3);
             assert!(
-                elapsed < Duration::from_secs(5),
-                "the drain is bounded even though the descendant `cat` inherited the pipe: {elapsed:?}"
+                elapsed < budget,
+                "the drain is bounded even though the descendant `cat` inherited the pipe: \
+                 {elapsed:?}, budget {budget:?}"
             );
             match out {
                 Outcome::Ok { data, .. } => {
@@ -3504,6 +3783,141 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    /// #127: a `pkill -f` naming text an ANCESTOR holds must not take the session down.
+    ///
+    /// The TB4 loss: the harness runs Jack as `bash -c '… printf %s \'<prompt JSON>\' | exec jack'`,
+    /// so the prompt — naming `submission/solve.py` — sat in the LAUNCHER's argv. The model's
+    /// `pkill -f "submission/solve.py"` then matched the launcher and killed it; the trial ended on
+    /// exit 143 with nothing to show. #680 only moved the COMMAND text out of the wrapper's argv —
+    /// the ancestry stayed exposed, which is what this covers.
+    ///
+    /// The outer half IS the harness shape: a wrapper `bash -c` whose argv holds the needle, with
+    /// this test process re-launched under it. The inner half then sweeps for the needle through the
+    /// tool, so a lap round the real path is what grades the fix; the outer asserts the wrapper
+    /// survived and the inner reported the exclusion.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sweep_over_an_ancestors_text_keeps_the_session_alive() {
+        // Inner pass, re-launched under the wrapper below.
+        if std::env::var("JACK127_INNER").is_ok() {
+            let needle =
+                std::env::var("JACK127_TOKEN").expect("the token is set by the outer pass");
+            // The launcher this sweep must spare: the nearest ancestor whose cmdline holds the
+            // token. Recorded BEFORE the sweep, since a killed launcher cannot be asked after.
+            let launcher = self_and_ancestors()
+                .into_iter()
+                .find(|pid| cmdline_contains(*pid, &needle))
+                .expect("some ancestor holds the needle");
+            let out = Bash::new()
+                .call(
+                    json!({ "command": format!("pkill -f {needle} 2>/dev/null") }),
+                    &ctx(),
+                )
+                .await;
+            // `pgrep`/`pkill` exit 1 when nothing matched, and the exclusion can legitimately
+            // empty the match set — the ancestor was the only hit. So the STATUS is not the
+            // assertion here; liveness is. Take the text from either arm: the #127 note rides a
+            // failure too, since a failed sweep body must still explain itself.
+            let body = match out {
+                Outcome::Ok { content, .. } => content,
+                Outcome::Error { message } => message,
+                other => panic!("the sweep over our launcher failed: {other:?}"),
+            };
+            let alive = Path::new(&format!("/proc/{launcher}")).exists();
+            std::fs::write(
+                std::env::var("JACK127_OUT").unwrap(),
+                format!("alive={alive}\nlauncher={launcher}\n{body}"),
+            )
+            .unwrap();
+            assert!(alive, "the sweep killed our launcher (pid {launcher})");
+            return;
+        }
+        // `pid-nanos`: unique per run, so a stale process from an earlier run cannot
+        // answer the sweep, and distinctive enough that `pkill -f` matches only this
+        // wrapper.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let token = format!("jack127-{}-{nanos}", std::process::id());
+        let out_path = std::env::temp_dir().join(format!("jack127-{token}.txt"));
+        let exe = std::env::current_exe().expect("test exe");
+        // The needle goes into the wrapper's `-c` TEXT, so it lands in the launcher's cmdline —
+        // the only place `pkill -f` can find it. `export` rather than `exec` in the script, because
+        // an explicit `exec` would replace the wrapper and take the needle out of its cmdline.
+        //
+        // The trailing `exit $?` is load-bearing, not tidiness: `bash -c` execs its LAST command as
+        // an optimisation, so the needle-bearing shell is gone either way and the sweep finds
+        // nothing to spare — the test then passes, or fails, for the wrong reason. Ending on a
+        // builtin keeps the wrapper alive to be excluded, and still reports the payload's status.
+        let script = format!(
+            "export JACK127_TOKEN={token}; {} --exact '{}' --nocapture; exit $?",
+            exe.display(),
+            "bash::tests::a_sweep_over_an_ancestors_text_keeps_the_session_alive"
+        );
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("JACK127_INNER", "1")
+            .env("JACK127_OUT", &out_path)
+            .status()
+            .expect("the wrapper shell must start");
+        // Signal death is the defect: the wrapper is `bash`, and SIGTERM leaves `code()` `None`.
+        assert!(
+            status.code().is_some(),
+            "the launcher was killed by the sweep (status {status:?})"
+        );
+        // NOT `status.success()`: the exclusion can empty the match set and `pkill` then exits 1,
+        // which is a real possible outcome and not a failure. Liveness is the claim; the inner
+        // pass asserts it too, but read it here so a killed launcher reports as such.
+        let report = std::fs::read_to_string(&out_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_path);
+        assert!(
+            report.contains("alive=true"),
+            "the sweep killed our launcher, or never ran: {report:?} (status {status:?})"
+        );
+        assert!(
+            report.contains("#127"),
+            "the result must say the ancestry was excluded: {report:?}"
+        );
+    }
+
+    /// #127: the rewrite keeps the signal it was given and leaves everything else alone.
+    ///
+    /// `pkill -9 -f x` became a SIGTERM sweep in the first draft, which silently weakened it, and a
+    /// non-sweep command must come back byte-identical or every call pays for the feature.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ancestry_rewrite_keeps_the_signal_and_touches_nothing_else() {
+        assert_eq!(
+            exclude_ancestors("pkill -9 -f needle", &[7]),
+            "pgrep -f needle | grep -vx '7' | xargs -r kill -9"
+        );
+        assert_eq!(
+            exclude_ancestors("pkill -f needle; echo done", &[7]),
+            "pgrep -f needle | grep -vx '7' | xargs -r kill; echo done"
+        );
+        // Nothing of ours matched: the line is returned untouched, byte for byte.
+        assert_eq!(exclude_ancestors("pkill -f needle", &[]), "pkill -f needle");
+        assert_eq!(exclude_ancestors("cargo test", &[7]), "cargo test");
+        // A sweep without `-f` matches on `comm` only, which can never reach a launcher.
+        assert_eq!(exclude_ancestors("pkill -9 cargo", &[7]), "pkill -9 cargo");
+    }
+
+    /// #127: our own pid is always in the resolved ancestry, and the chain is ordered nearest
+    /// first — the property the "exempt by pid" rewrite rests on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ancestry_chain_starts_at_us_and_climbs() {
+        let chain = self_and_ancestors();
+        assert_eq!(chain.first().copied(), Some(std::process::id()));
+        assert!(chain.len() >= 2, "a test has a parent: {chain:?}");
+        assert!(
+            chain.iter().all(|pid| *pid != 0),
+            "0 is not a pid: {chain:?}"
+        );
     }
 
     /// #504: the guard is wired into `Bash::call`, not merely tested as a pure rule. The redirect
@@ -3878,6 +4292,8 @@ mod tests {
         dir: PathBuf,
         started: std::sync::Mutex<Vec<crate::ShellJob>>,
         finished: std::sync::Mutex<Vec<crate::ShellCompletion>>,
+        /// #913: one entry per `progressed` call, so the poller's log-growth stamp is assertable.
+        progressed: std::sync::Mutex<Vec<String>>,
     }
 
     /// The scratch dir AND the background jobs a test started, cleaned up on every exit path.
@@ -3958,6 +4374,10 @@ mod tests {
 
         fn finished(&self, completion: crate::ShellCompletion) {
             self.finished.lock().unwrap().push(completion);
+        }
+
+        fn progressed(&self, id: &str) {
+            self.progressed.lock().unwrap().push(id.to_string());
         }
     }
 
@@ -4200,6 +4620,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(sinks.dir.clone());
     }
 
+    /// #913: a background job's only sign of life is its log growing. The poller must therefore
+    /// report growth as progress, or the registry clock stays at `register` and a healthy watcher
+    /// printing a heartbeat is flagged `stalled` at the 300 s default.
+    ///
+    /// The loop CANNOT exit on its own: it waits for a gate only this test writes, so the progress
+    /// observed below is a property of the control flow and not of a lucky sleep.
+    #[tokio::test]
+    async fn a_writing_background_job_reports_progress() {
+        let (sinks, ctx) = recording_shells("progress");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let gate = sinks.dir.join("gate");
+        let _ = std::fs::remove_file(&gate);
+        let command = format!(
+            "echo PROGRESS-FIRST; while [ ! -e '{gate}' ]; do sleep 0.02; done; echo PROGRESS-LAST",
+            gate = gate.display()
+        );
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": command,
+                    "description": "heartbeat",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "dispatch: {out:?}");
+        let job = sinks
+            .started
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the job was recorded as started");
+
+        // The poller samples once a second, so the growth must be seen within a couple of seconds.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if !sinks.progressed.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the poller never reported the log growth as progress (#913)"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            sinks.finished.lock().unwrap().is_empty(),
+            "progress must not be mistaken for completion while the loop still runs"
+        );
+
+        // Second growth: the stamp is per change, not once per job — a job that keeps writing keeps
+        // un-stalling rather than going quiet again after its first line.
+        let seen = sinks.progressed.lock().unwrap().len();
+        std::fs::write(&gate, b"go").expect("release the loop");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sinks.progressed.lock().unwrap().len() <= seen {
+            assert!(
+                Instant::now() < deadline,
+                "a further growth did not report progress again (#913)"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            sinks
+                .progressed
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|id| id == &job.id),
+            "progress is stamped against the job's own id"
+        );
+        // Release the completion so the guard's kill lands on nothing.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the job never finished");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
     /// #463: the job is the whole process tree, not the launcher shell.
     ///
     /// `$SHELL -c "( loop ) &"` forks the real work and exits at once. Completion used to fire on
@@ -4367,6 +4869,7 @@ mod tests {
         after: Duration,
         action: crate::observe::Action,
         looks: std::sync::atomic::AtomicUsize,
+        completed: std::sync::atomic::AtomicUsize,
     }
 
     impl Slow {
@@ -4375,11 +4878,18 @@ mod tests {
                 after,
                 action,
                 looks: std::sync::atomic::AtomicUsize::new(0),
+                completed: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
         fn looks(&self) -> usize {
             self.looks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Looks that have RETURNED. Read as a causal witness that needs no clock: if this is
+        /// still 0 when the call is back, the call did not wait for the judgement.
+        fn completed(&self) -> usize {
+            self.completed.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -4387,6 +4897,8 @@ mod tests {
         fn look(&self, _request: &crate::observe::ObserveRequest) -> crate::observe::Action {
             self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(self.after);
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.action.clone()
         }
     }
@@ -4426,11 +4938,17 @@ mod tests {
             other => panic!("a late judgement ended a call that had finished: {other:?}"),
         }
         // The look really was taken (the case is not vacuous), and the call still returned without
-        // waiting for it: a synchronous look could not return inside its own thinking time.
+        // waiting for it. Asserted on the observer's own counters rather than on the clock: a raw
+        // `elapsed < judge_takes` compares two wall clocks, so on a loaded CI runner it reds for
+        // scheduling alone even when the code is right. `completed == 0` is the causal statement —
+        // the judgement had NOT returned, so nothing but asynchrony can explain the call being
+        // back — and it stays true however much the runner stalls the threads.
         assert_eq!(observer.looks(), 1, "the scheduled look was never taken");
-        assert!(
-            elapsed < judge_takes,
-            "the call waited for the judge: {elapsed:?} (the judge takes {judge_takes:?})"
+        assert_eq!(
+            observer.completed(),
+            0,
+            "the call returned only after the judge, so the look was not asynchronous \
+             (waited {elapsed:?}, judge takes {judge_takes:?})"
         );
     }
 

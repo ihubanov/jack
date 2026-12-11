@@ -665,6 +665,37 @@ pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 /// (and so a session can report it beside them). Jack's own name (#153 class 2).
 pub const REPEAT_SHRINK_KEYS: &[&str] = &["JACK_REPEAT_SHRINK"];
 
+/// #153: the switch that lets an unsuccessful reasoning-overflow escape keep ESCALATING instead of
+/// ending the run: `JACK_CAP_ESCAPE`.
+///
+/// Truthy (the default) walks the whole ladder — a larger budget, effort `low`, thinking OFF with an
+/// act-now nudge, then a fresh context — and a round that overflows at every setting keeps cycling,
+/// bounded by the wall clock. Falsy restores the pre-#153 behaviour, where the ladder ran out after
+/// two rungs and the next empty cap turn ENDED the run, which is what a benchmark arm needs to
+/// A/B. Read once per run: a switch that flipped mid-run would make the ladder's own account of
+/// itself a lie.
+pub const CAP_ESCAPE_KEYS: &[&str] = &["JACK_CAP_ESCAPE"];
+
+/// Resolve the cap-escape switch from the process environment (see [`CAP_ESCAPE_KEYS`]).
+///
+/// **ON by default** — the direction the issue rules for: a budget never stops the job.
+#[must_use]
+pub fn cap_escape_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+    }
+}
+
+/// Resolve the cap-escape switch from the process environment.
+#[must_use]
+pub fn cap_escape_from_env() -> bool {
+    cap_escape_enabled(env_first_set(CAP_ESCAPE_KEYS).as_deref())
+}
+
 /// The env name for the per-round **thinking policy** (#680 Lever B): `JACK_THINK_POLICY`.
 ///
 /// **OFF by default.** Unset (or empty) keeps today's behaviour exactly: the run states no
@@ -1658,6 +1689,34 @@ mod tests {
         }
     }
 
+    /// #153: the cap-escape switch is the OPPOSITE direction to its neighbours — ON unless
+    /// explicitly falsy. The issue's ruling is that a budget never stops the job, so the shipped
+    /// default must escalate; only a deliberate `0`/`off` restores the old ending, which is what an
+    /// A/B arm sets. Pure, so no test mutates (or races on) the process environment.
+    #[test]
+    fn cap_escape_is_on_unless_explicitly_falsy() {
+        for on in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("1"),
+            Some("true"),
+            Some("YES"),
+            Some("nonsense"),
+        ] {
+            assert!(
+                cap_escape_enabled(on),
+                "{on:?} must leave the cap escape ON"
+            );
+        }
+        for off in ["0", "off", "false", "no", "FALSE", " off "] {
+            assert!(
+                !cap_escape_enabled(Some(off)),
+                "{off:?} must turn the cap escape OFF"
+            );
+        }
+    }
+
     /// #823: the local-build switch is OFF unless explicitly truthy, exactly like every other Jack
     /// switch. A typo must never start refusing commands, and here the refusal is a compile the
     /// model was about to run. Pure, so no test mutates (or races on) the process environment.
@@ -2132,6 +2191,8 @@ mod tests {
             MAX_OUTPUT_TOKENS_KEYS,
             // #817: repeat shrink. Jack's own name, like every other knob.
             REPEAT_SHRINK_KEYS,
+            // #153: the cap-escape escalation switch. Jack's own name, like every other knob.
+            CAP_ESCAPE_KEYS,
             // #680 Lever B: the per-round thinking policy. Jack's own name, like every knob.
             THINK_POLICY_KEYS,
             // #661: the capped effort the `budget` policy states. Jack's own name, like every knob.

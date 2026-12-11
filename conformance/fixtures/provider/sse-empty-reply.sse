@@ -1,5 +1,5 @@
 event: message_start
-data: {"type":"message_start","message":{"id":"chatcmpl-empty-686","type":"message","role":"assistant","content":[],"model":"nvidia/Qwen3.8-Flash-Next-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"chatcmpl-empty-686","type":"message","role":"assistant","content":[],"model":"Qwen3.8-Flash-Next","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
 
 event: message_delta
 data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":26850,"output_tokens":0}}

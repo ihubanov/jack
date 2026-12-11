@@ -701,6 +701,10 @@
           "path": "crates/jack-provider/src/lib.rs"
         },
         {
+          "name": "JACK_PROFILE",
+          "path": "crates/jack-cli/src/config.rs"
+        },
+        {
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -863,6 +867,10 @@
         {
           "name": "JACK_SAGE_NODE_OOM_POLICY",
           "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_SAGE_OUTBOX",
+          "path": "crates/jack-sage/src/outbox.rs"
         },
         {
           "name": "JACK_SAGE_OUTCOME_CREDIT",
@@ -1083,6 +1091,10 @@
         {
           "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-tools/src/gate_scope.rs"
+        },
+        {
+          "name": "JACK_VERIFY_DECLARED_UNMET",
+          "path": "crates/jack-core/src/verify.rs"
         },
         {
           "name": "JACK_VERIFY_DONE_CHECK",

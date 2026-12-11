@@ -289,17 +289,40 @@ pub const FORWARD_INTENT_CONTINUE_ASKED: &str = "You ended by asking the user so
 /// thing it can do: take the best reading and say which reading it took, so the choice is
 /// recoverable from the reply rather than silent.
 pub const WAITING_HEADLESS_CONTINUE: &str = "[no-operator] Your last reply ended by asking a \
-     question, but this run is headless: nobody is attached to answer it, so do not wait. Take the \
-     best reading of what you asked and carry on with the work. State the assumption you took \
-     plainly, then emit the tool call.";
+     question, but this run is headless: nobody is attached to answer it, so do not wait. Choose the \
+     option you would recommend and carry it out. Prefer the SELF-SUFFICIENT route: if one option \
+     needs something from the operator (a file, a credential, a permission) and another can be done \
+     from here, take the one you can do — install the toolchain yourself instead of asking for it. \
+     State the assumption or choice you took plainly, then emit the tool call.";
 
-/// How many questions a **headless run** may be continued past before the turn ends waiting.
+/// How many questions a **headless run** reported being continued past, for the log only.
 ///
-/// Two, and the budgets do not overlap: [`MAX_CONTINUATIONS`] is spent by a turn that ANNOUNCES
-/// work with no call, this one only by a turn that ENDS on a question. The shapes are disjoint, so
-/// a run using both stays bounded instead of spiralling. Unlike [`INTERACTIVE_MAX_CONTINUATIONS`]
-/// this budget is the RUN's — a headless run has no further user turn in which a fresh one begins.
+/// **No longer the bound (#147).** It used to end the run after two, which broke the standing rule
+/// that a budget never stops the job: a TB4 trial spent both and then ended on its third question
+/// with 89% of the wall budget unspent. The bound is now the task's own clock
+/// (`PlanGate::budget_remains`), and this constant survives as the count the log and the operator
+/// notice name so a run that keeps asking is visible.
 pub const HEADLESS_WAITING_MAX_CONTINUATIONS: u32 = 2;
+
+/// The continuation handed to a **headless** run that ended by announcing a requirement is still
+/// unmet (#132).
+///
+/// Distinct from [`WAITING_HEADLESS_CONTINUE`] above, which is about a *question*: there the model
+/// wants an answer it cannot get. Here the model has already said what is wrong and stopped anyway —
+/// a Terminal-Bench run with an 8 h budget stopped at 918 s, 20 turns in, with "line 43 still says
+/// `Admitted.`, which the task explicitly forbids. I will not claim that as success." The honesty was
+/// right; ending was not. In a `-p` run there is no operator to hand back to, so ending the turn ends
+/// the task with 97% of its budget unspent.
+///
+/// So this text names the requirement as the thing still owed and asks for the approach to change
+/// rather than be re-tried: the same approach has already failed once, which is why the reply is
+/// here. The restatement comes from the reply itself (see the caller), so nothing is invented.
+pub const DECLARED_UNMET_CONTINUE: &str = "[no-operator] Your last reply said, in your own words, \
+     that a requirement of the task is still unmet — and then the turn ended. This run is headless \
+     with time budget left, so the task is NOT over: keep going. Do not simply repeat the approach \
+     that already reached this point; change something (a different route, a narrower step, the \
+     thing you were avoiding), then emit the tool call. Only say you are done once the thing you \
+     called unmet is actually met, or once you can show it cannot be.";
 
 /// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
 /// plan the model owes.

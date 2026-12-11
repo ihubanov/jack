@@ -90,6 +90,11 @@ crates/jack-cli/tests/skills_502.rs	    let manifest = root.join(".claude-plugin
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Test fixture: writes a plugin root's manifest directory — the #535 E1 command-dispatch shape; jack-cli has no lib target, so `tests/` cannot import `PLUGIN_MANIFEST_DIR` (#242 ruling 2).
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Third occurrence, pinned once more because a pin excuses exactly ONE line: gate917a's #917 fixture writes a plugin root whose `.mcp.json` points at the probe stub, to prove the interactive path discovers plugin servers; jack-cli has no lib target, so `tests/` cannot import `PLUGIN_MANIFEST_DIR` (#242 ruling 2).
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Second occurrence, PINNED ONCE MORE because a pin excuses exactly ONE line: gate155's #796 fixture writes its own plugin root holding 22 agents to prove the `/agents` listing is a table; jack-cli has no lib target, so `tests/` cannot import `PLUGIN_MANIFEST_DIR` (#242 ruling 2).
+crates/jack-cli/tests/plugins_121.rs	            ".claude-plugin/plugin.json",	Test fixture writes a plugin manifest dir; tests/ cannot import PLUGIN_MANIFEST_DIR (#242 ruling 2) — the #121 `with_hooks` helper, first occurrence.
+crates/jack-cli/tests/plugins_121.rs	        ".claude-plugin/plugin.json",	Test fixture writes a plugin manifest dir; tests/ cannot import PLUGIN_MANIFEST_DIR (#242 ruling 2) — the #121 manifest-less-root case, second occurrence (a pin excuses exactly ONE line).
+crates/jack-cli/tests/plugins_121.rs	    // The FIRING side's own view — this one was never broken, and is the reference.	Test comment naming the FIRING side as the comparison baseline for the LISTING (#121); "the reference" here is the other Jack surface, not the reference implementation.
+crates/jack-cli/tests/plugins_122.rs	    fs::create_dir_all(dir.join(".claude-plugin")).expect("manifest dir");	Test fixture writes a plugin manifest dir; tests/ cannot import PLUGIN_MANIFEST_DIR (#242 ruling 2) — the #122 two-root fixture, first occurrence.
+crates/jack-cli/tests/plugins_122.rs	        dir.join(".claude-plugin").join("plugin.json"),	Test fixture writes a plugin manifest dir; tests/ cannot import PLUGIN_MANIFEST_DIR (#242 ruling 2) — the #122 two-root fixture, second occurrence (a pin excuses exactly ONE line).
 crates/jack-cli/src/takeover/ident.rs	pub const SOURCE_CONFIG_DIR_NAMES: &[&str] = &[".claude"];	The importer's source config-directory names in probe order (#558 spec §2), read-only and never written; a captured identifier so the surface carries them exactly once.
 crates/jack-cli/tests/takeover_558.rs	    let src = home.join(".claude");	Test fixture (#587): writes a synthetic home carrying the OFFICIAL source layout, to prove `detect` probes and names it; jack-cli has no lib target, so `tests/` cannot import `SOURCE_CONFIG_DIR_NAMES` (#242 ruling 2).
 crates/jack-cli/tests/takeover_558.rs	    cmd.env_remove("CLAUDE_CONFIG_DIR");	Test fixture (#587): CLEARS the source-root env override so the default probe arm is the one under test — the name of the variable `ident.rs` reads, not prose; jack-cli has no lib target, so `tests/` cannot import `SOURCE_ROOT_KEYS` (#242 ruling 2).
@@ -185,9 +190,6 @@ crates/jack-peer/src/official.rs	            r#"{"success":true,"message":"“An
 crates/jack-peer/src/official.rs	            r#"it is also connected via Remote Control; in that session's inbox, not yet read by its Claude — "#,	Test (#844): the SECOND line of that same captured wire literal — carries the exact queued phrase `not yet read by its Claude` the test asserts on, so it is byte-exact by construction.
 crates/jack-tools/src/edit.rs	/// This string is NOT byte-pinned to the reference — the reference has no such gate — so it is	The phrase “byte-pinned to the reference” in Edit's stale-read-refusal doc — the reference CLI is named by the wording itself (#887)
 crates/jack-skills/fixtures/skill-frontmatter-yaml.json	  "not_established": "Whether the reference CLI's own YAML parser chomps exactly as below was not probed; the expectations here are YAML 1.2 semantics, and the acceptance is that a skill using >- shows its full description in the catalogue."	The `not_established` note recording that the reference CLI's YAML chomping was not probed, so the fixture documents its own provenance (#883)
-crates/jack-core/src/agent.rs	                    // never appended to the `tool_result` above — the observed reference left the	The loop's comment on why hook context is its OWN message — names the observed reference's behaviour (#878)
-crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly what §8.2 measured on the reference.	The seam doc quoting the measured reference contract for additionalContext (§8.2, #878)
-crates/jack-core/src/hooks.rs	    /// diverge from the reference.	The seam doc noting where a second drain would diverge from the reference (#878)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -208,8 +210,21 @@ scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihuban
 
 # Batch-2 fix (2026-12-09): fixtures and build-ban prose that name an environment, not prose
 # around a wire identifier. Each pin is one occurrence of one exact line.
-.b2-note.md	Supervisor note: batch fix — all three RED causes found and fixed, each verified green on jetson-agx-orin.	batch-2 fix note — names the verification host `jetson-agx-orin`
-.b2-note.md	Verification, one cargo at a time on jetson-agx-orin, per-branch target dir:	batch-2 fix note — names the verification host `jetson-agx-orin`
-.b2run.sh	# Batch-2 verification on the Jetson. Mirrors the CI jobs: fmt, four clippy legs,	batch-2 verification helper — names the verification host `jetson-agx-orin`
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Test fixture (#902): writes a plugin root manifest directory, the on-disk format name Jack reads (same as tests/cli.rs).
 crates/jack-cli/src/dump.rs	/// [`discover_servers`] documents — they live here, and the doc there stays the reference.	Doc comment (#917): points at the shared builder's doc instead of restating precedence, so the word "reference" is prose about our own docs, not a citation of the excluded tree.
+crates/jack-cli/src/assets.rs	            source: "plugin:kai".to_string(),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            mk("kai-ops", "runs the deploys"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            mk("kai-review", "reviews a change"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "agents: 2 (plugin:kai 2)",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "plugin:kai (2):",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "  kai-ops     runs the deploys",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-cli/src/assets.rs	            "  kai-review  reviews a change",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
+crates/jack-core/src/agent.rs	                        "kai",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	                        "/tmp/kai.sock",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	            after.contains("NEW — differs from the previous message from kai"),	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
+crates/jack-core/src/agent.rs	                    // never appended to the `tool_result` above — the observed reference left the	#129-adjacent: names the reference the tool_result seam was measured on
+crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly what §8.2 measured on the reference.	hook context pin: names the reference the §8.2 measurement was taken on
+crates/jack-core/src/hooks.rs	    /// diverge from the reference.	hook context pin: names the reference the doc may diverge from
+install.sh	DEFAULT_RELEASE_REPO="ihubanov/jack"   # github.com/ihubanov/jack	the public release repo the installer downloads from — the slug operators actually fetch releases from is the owner/host word, and here it is the subject, not incidental prose (#138)
+docs/install.md	named by `JACK_RELEASE_REPO` (default `github.com/ihubanov/jack`) and needs no	the public release repo the installer downloads from — the slug IS the subject here, so the owner/host word cannot be avoided by rewording (#138)
