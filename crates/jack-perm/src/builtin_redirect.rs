@@ -35,6 +35,12 @@
 //! same marker the hook accepted, and it is deliberately greppable in the transcript: an operator
 //! reviewing a session can see every command that bypassed the floor.
 //!
+//! **The marker does not escape the two WAIT rules** (#915). They refuse because the turn is held
+//! open, and a pasted comment cannot shorten a sleep or a loop — an operator who typed one anyway
+//! got a 24-minute in-turn wait that the rule had already told them to end. It still escapes the
+//! browser rule, where whether the CLI suits the job is a judgement worth recording. So the escape
+//! now means "admit this stand-in", not "admit this wait".
+//!
 //! ## Declared limits (not invented)
 //!
 //! Matching is on the tool-input STRING, exactly like the hook it replaces: a script that rings a
@@ -159,18 +165,47 @@ impl RedirectRule {
             Self::BareSleepWait => BARE_SLEEP_REDIRECT_TOOLS,
         }
     }
+
+    /// Whether [`ALLOW_SHELL_MARKER`] still escapes this rule (#915).
+    ///
+    /// The two wait rules do not: they refuse because the turn is HELD OPEN, and a comment cannot
+    /// shorten a sleep or a loop. The browser rule keeps the escape, because whether the CLI suits
+    /// the job is a judgement the operator can make and the marker is how they record it.
+    #[must_use]
+    pub fn survives_the_marker(self) -> bool {
+        match self {
+            Self::Browser => true,
+            Self::SleepPoll | Self::BareSleepWait => false,
+        }
+    }
 }
 
 /// Judge a `Bash` command against the #778 deny set.
 ///
 /// Returns the rule that refuses it, or `None` when the command is allowed — either because it is
-/// not a stand-in, or because it carries [`ALLOW_SHELL_MARKER`]. Pure: no I/O, no
-/// environment, so a caller (and a test) can reason about the verdict from the string alone.
+/// not a stand-in, or because it carries [`ALLOW_SHELL_MARKER`] and the rule it hit is one the
+/// marker still covers. Pure: no I/O, no environment, so a caller (and a test) can reason about the
+/// verdict from the string alone.
 #[must_use]
 pub fn refused_rule(command: &str) -> Option<RedirectRule> {
+    // #915: the marker is a pasted comment, and a pasted comment cannot shorten a wait. It keeps
+    // its escape over the STAND-IN rules — an operator may genuinely want to drive the browser
+    // themself — but the #868 floor is about the turn being held open, which no comment changes.
+    // A lane sat 24 minutes in `while pgrep ...; sleep 15; done  # jack:allow-shell` on the tag.
     if command.contains(ALLOW_SHELL_MARKER) {
-        return None;
+        if let Some(rule) = judge_command(command) {
+            // The escape holds only for a rule that still allows it; a wait rule keeps refusing.
+            if rule.survives_the_marker() {
+                return None;
+            }
+            return Some(rule);
+        }
     }
+    judge_command(command)
+}
+
+/// The rule-set judgement, with no marker involved.
+fn judge_command(command: &str) -> Option<RedirectRule> {
     // #868 review: judge the command, not the words inside its arguments — a commit message or an
     // `echo` that merely names a sleep must not count. The marker check above stays on the RAW
     // text, because the marker is a shell comment a user may paste inside a quoted string.
@@ -573,12 +608,20 @@ impl PermissionEngine for BuiltinRedirectEngine {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if !(backgrounded && rule == RedirectRule::BareSleepWait) {
+                        // #915: the marker no longer escapes a wait rule, so telling the model to
+                        // "add the marker" there would be advice that changes nothing. The wait
+                        // rules already name the route out in their own text; the stand-in rules
+                        // get the marker hint.
+                        let hint = if rule.survives_the_marker() {
+                            format!("  (Genuine need? add the marker `{ALLOW_SHELL_MARKER}`.)")
+                        } else {
+                            format!(
+                                "  (The marker `{ALLOW_SHELL_MARKER}` does not shorten a wait — \
+                                 end the turn with a watcher instead.)"
+                            )
+                        };
                         return Decision::Deny {
-                            reason: format!(
-                                "{}  (Genuine need? add the marker `{}` to the command.)",
-                                rule.reason(),
-                                ALLOW_SHELL_MARKER
-                            ),
+                            reason: format!("{}{hint}", rule.reason()),
                         };
                     }
                 }
@@ -1044,11 +1087,16 @@ mod tests {
         );
     }
 
-    /// The escape marker still wins over the new rule, the reason recovers its redirect tools, and
-    /// the reason names the route out rather than only the fault.
+    /// The reason recovers its redirect tools and names the route out rather than only the fault.
+    /// The marker no longer escapes this rule (#915) — a pasted comment cannot shorten a wait.
     #[test]
-    fn the_long_sleep_rule_is_escaped_and_recovers_its_tools() {
-        assert_eq!(refused_rule("sleep 590  # jack:allow-shell"), None);
+    fn the_long_sleep_rule_survives_the_marker_and_recovers_its_tools() {
+        assert_eq!(
+            refused_rule("sleep 590  # jack:allow-shell"),
+            Some(RedirectRule::BareSleepWait),
+            "a pasted comment must not switch off the wait floor"
+        );
+        assert!(!RedirectRule::BareSleepWait.survives_the_marker());
         assert_eq!(
             redirect_tools_for_reason(BARE_SLEEP_REDIRECT_REASON),
             Some(BARE_SLEEP_REDIRECT_TOOLS)
@@ -1209,7 +1257,9 @@ mod tests {
             Some(RedirectRule::BareSleepWait),
             "the quoted `for` must not bail the real sleep"
         );
-        // The marker still works from inside a quoted string, since it is matched on the raw text.
+        // The marker is matched on the raw text, so it IS seen inside a quoted string — but a
+        // quoted sleep is not a wait (`echo` runs nothing), so this row stays allowed for the
+        // quoting, not for the marker (#915).
         assert_eq!(refused_rule("echo 'sleep 600' # jack:allow-shell"), None);
         // #868 review: `-c` is not only a shell flag. grep/wc/ls `-c` carry an operand that NAMES a
         // sleep without running one, so anchoring `-c` to a shell is what keeps these allowed.
@@ -1269,8 +1319,12 @@ mod tests {
         );
         // A short payload is still short.
         assert_eq!(refused_rule("bash -c 'sleep 5'"), None);
-        // And the marker still wins over a payload, from anywhere in the raw text.
-        assert_eq!(refused_rule("bash -c 'sleep 600' # jack:allow-shell"), None);
+        // The marker is still READ here (raw text), but it no longer escapes the wait rule: the
+        // payload really does sleep ten minutes, so the comment cannot make it shorter.
+        assert_eq!(
+            refused_rule("bash -c 'sleep 600' # jack:allow-shell"),
+            Some(RedirectRule::BareSleepWait)
+        );
     }
 
     /// #905: `refused_rule` must TERMINATE, on the shapes the issue notes recorded.

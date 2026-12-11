@@ -454,9 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn a_short_sleep_is_not_a_wait_and_a_marker_can_cancel_one() {
+    fn a_short_sleep_is_not_a_wait_and_a_wait_survives_the_marker() {
         assert!(WaitConversion::for_command("sleep 5").is_none());
-        assert!(WaitConversion::for_command("sleep 590 # jack:allow-shell").is_none());
+        // #915: a pasted comment cannot shorten a wait, so a marked long sleep is still converted.
+        assert!(WaitConversion::for_command("sleep 590 # jack:allow-shell").is_some());
     }
 
     #[test]
@@ -617,13 +618,13 @@ mod tests {
     }
 
     #[test]
-    fn the_escape_marker_suppresses_it() {
-        // `# jack:allow-shell` is the operator's own exemption, and `refused_rule` honours it —
-        // reusing the detector inherits that for free rather than needing a second rule.
+    fn the_marker_no_longer_suppresses_it() {
+        // `refused_rule` is reused, so this detector inherits the rule's marker decision. #915 made
+        // the wait rules survive the tag: a `# jack:allow-shell` loop still holds the turn open.
         let command = format!("{LOOP} # jack:allow-shell");
         assert!(armed()
             .observe("Bash", &json!({"command": command}), false)
-            .is_none());
+            .is_some());
     }
 
     #[test]
