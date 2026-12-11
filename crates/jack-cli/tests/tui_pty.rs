@@ -16791,22 +16791,13 @@ fn gate117_a_live_monitor_is_listed_and_stoppable_from_the_background_surface() 
     // The stop chord is TAUGHT on the panel, derived from the live keymap (T-50) rather than
     // hard-coded: nothing on the pane introduced this instrument, so a panel that did not name it
     // would leave the operator with `ctrl+k` — the key that ends everything, which is the issue.
-    let taught = sess.wait_until(|s| squashed(s).contains("^Xtostop"));
+    let title_squashed = squashed(&sess);
     assert!(
-        taught,
+        title_squashed.contains("^Xtostop"),
         "the panel does not name its stop key (#617): the panel title must advertise the live \
          binding, so a rebind is named under its new key and an unbind drops the hint (T-50).\n\
-         grid:\n{}",
-        sess.grid_text()
+         grid:\n{open}"
     );
-    // WAITED, not snapshotted — so this `assert!` sits on the very line CI cites, `16795`, and the
-    // fix moves no coordinate. It used to take one `squashed(&sess)` here and assert on it, which
-    // is a race: `ctrl+b` makes the panel EXIST before its title is complete, because the title is
-    // rebuilt each frame from `rows.len()` and the live keymap (`tui.rs`, the block title). The
-    // frame caught in between carries the panel and its row but not the finished title, so the gate
-    // failed at random — it passed at 00:08Z/00:43Z/01:13Z and failed at 01:43Z on the same commit
-    // range, and on branches that never touch the panel. Same class as gate160's nick row: wait on
-    // the condition, never on one frame's copy of it.
 
     // (3) THE STOP. The watch is the ONLY row, so it is the selected one, and `ctrl+x` must end it
     // without touching anything else — that is the whole difference from `ctrl+k`.

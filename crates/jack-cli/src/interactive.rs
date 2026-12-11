@@ -6391,12 +6391,6 @@ pub async fn run_interactive(
             "quit"
         };
         capture.record_session_end(reason, None);
-        // #125: hand any spooled held writes one last attempt on the way out — only on a clean
-        // quit. A spawned drain dies with the process, and a terminal-error exit is already slow,
-        // so this is the one synchronous drain and it is tightly capped. Fail-soft, never fatal.
-        if failed.is_none() {
-            sage_surface.drain_outbox_on_exit();
-        }
     }
     // #714: the dense tier's counters, once per session and only when the switch is on. The summary
     // is `None` with `JACK_TRANSCRIPT_DENSE` off, so the default costs no line at all rather than a
