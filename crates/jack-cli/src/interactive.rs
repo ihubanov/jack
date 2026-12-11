@@ -9028,6 +9028,10 @@ mod tests {
         cancel_foreground_tasks(&tasks);
 
         for id in ["sub-a", "sub-b"] {
+            // The token is what Esc can actually set: `TaskRegistry::cancel` raises it and runs the
+            // stopper, then returns. The row's STATUS settles later, in the child's own exit path
+            // (`finish_if_live`), because only the child knows when it stopped. Asserting `Cancelled`
+            // here asserts a phase this function never reaches.
             assert!(
                 tasks
                     .cancellation(id)
@@ -9035,15 +9039,15 @@ mod tests {
                     .is_cancelled(),
                 "{id} outlived the cancel"
             );
-            assert_eq!(
+            assert!(
                 tasks
                     .snapshot()
                     .iter()
                     .find(|e| e.id == id)
                     .expect("the row is still listed")
-                    .status,
-                jack_core::tasks::TaskStatus::Cancelled,
-                "{id} was not settled as cancelled"
+                    .status
+                    .is_live(),
+                "{id} left the live set — the footer would drop the row before it reported"
             );
         }
         assert!(
