@@ -8939,25 +8939,34 @@ impl Agent {
                     // different things — `waiting_end` governs the interactive waiver, this one the
                     // headless continuation — so a harness that drops the first must not silence
                     // the second. Everything else here is unchanged.
+                    // #147: bounded by the task's OWN WALL CLOCK, not by a count. The standing
+                    // rule is that a budget never stops the job, and the count was ending these
+                    // runs anyway: a TB4 trial used its two continuations and then ended on the
+                    // third question with 89% of the budget unspent. `budget_remains` reads the
+                    // `-p` caller's `--timeout`; with none declared it is true, and the run's own
+                    // ordinary budget check is what ends it.
                     if self.config.dispatch.headless
                         && self.config.verify.waiting_headless
                         && decision.waiting_on_user
                         && !decision.waiting
                         && !decision.repeat
-                        && waiting_continues < crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                        && self
+                            .plan_gate
+                            .lock_ok()
+                            .budget_remains(std::time::Instant::now())
                     {
                         waiting_continues += 1;
                         jack_provider::debug::log(&format!(
                             "waiting-end-headless: round={turns} continues={waiting_continues} \
-                             operator=none action=continue assumption=best-stated-reading \
-                             reason={}",
+                             bound=wall-clock operator=none action=continue \
+                             assumption=best-stated-reading reason={}",
                             decision.reason
                         ));
                         if let Some(obs) = observer {
                             obs.notice(&format!(
-                                "the reply ended by asking the operator, but this run is headless — \
-                                 continuing on the best stated assumption ({waiting_continues}/{})",
-                                crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                                "the reply ended by asking the operator, but this run is headless \
+                                 — choosing the recommended option instead (question {})",
+                                waiting_continues
                             ));
                         }
                         messages.push(Message {

@@ -865,6 +865,10 @@
           "path": "crates/jack-cli/src/sage_node.rs"
         },
         {
+          "name": "JACK_SAGE_OUTBOX",
+          "path": "crates/jack-sage/src/outbox.rs"
+        },
+        {
           "name": "JACK_SAGE_OUTCOME_CREDIT",
           "path": "crates/jack-sage/src/outcome.rs"
         },

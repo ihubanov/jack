@@ -794,6 +794,10 @@ impl CliTransport {
             )));
         };
         let live = live.enable_write_audit(jack_provider::debug::enabled());
+        // #125: an earlier session may have left held writes spooled. Drain them
+        // now, spawned, so a session that never writes again cannot strand them
+        // and this turn never waits on the node.
+        live.spawn_startup_drain();
         let live = SageSurface::with_replaces_decider(live);
         SageSurface::enroll(&live, sage_role().as_deref());
         self.promote_onto(live);
@@ -1399,6 +1403,10 @@ impl SageSurface {
                             // #456: emit the REPLACES arm assertion and, when enabled, the
                             // write-audit JSONL. Default off for both.
                             let live = live.enable_write_audit(jack_provider::debug::enabled());
+                            // #125: an earlier session may have left held writes spooled. Drain them
+                            // now, spawned, so a session that never writes again cannot strand them
+                            // and this turn never waits on the node.
+                            live.spawn_startup_drain();
                             let live = Self::with_replaces_decider(live);
                             Self::announce_replaces_arm();
                             Self::enroll(&live, role.as_deref());
@@ -1427,6 +1435,10 @@ impl SageSurface {
                                 // #456: emit the REPLACES arm assertion and, when enabled, the
                                 // write-audit JSONL. Default off for both.
                                 let live = live.enable_write_audit(jack_provider::debug::enabled());
+                                // #125: an earlier session may have left held writes spooled. Drain them
+                                // now, spawned, so a session that never writes again cannot strand them
+                                // and this turn never waits on the node.
+                                live.spawn_startup_drain();
                                 let live = Self::with_replaces_decider(live);
                                 Self::announce_replaces_arm();
                                 Self::enroll(&live, role.as_deref());
@@ -1825,6 +1837,19 @@ impl SageSurface {
             live.report_memory_outcome(memory_id, outcome)
                 .map(|answer| format!("{answer:?}"))
         })
+    }
+
+    /// Drain spooled held writes on the way out (#125), on the exiting thread.
+    ///
+    /// A spawned drain dies with the process, so a clean exit runs this synchronously. Fail-soft
+    /// and `None` without a live wire: an exit must never fail on housekeeping.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn drain_outbox_on_exit(&self) {
+        let _ = self
+            .sage
+            .client()
+            .transport()
+            .live(|live| live.drain_outbox_now());
     }
 
     fn wrap(transport: CliTransport) -> Self {
@@ -6550,6 +6575,8 @@ mod tests {
             // #475: no embedder key in the fixture.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         }
     }
 
@@ -9076,6 +9103,8 @@ mod tests {
             // #475: the mock endpoint needs no key.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         };
         let live = HttpSageTransport::new(config).unwrap();
         let transport = CliTransport::new(TransportMode::live(live));
