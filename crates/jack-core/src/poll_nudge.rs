@@ -55,6 +55,25 @@ pub const POLL_NUDGE_NOTE: &str = "this call waits the turn instead of ending it
     `Schedule`; for a condition with no output, `Monitor`; for a child that notifies you at exit, \
     `Bash` with `run_in_background`.";
 
+/// **#90**: the nap length at which a REPEAT is a loop.
+///
+/// The floor refuses a single call of `LONG_SLEEP_SECONDS` (60) or more, and the block that
+/// motivated this sat below it: the lanes polled a CI queue with `sleep 45; gh pr view …`. One of
+/// those is a pause and stays inline, so the pattern is not visible in one call — only in two in a
+/// row, which is a poll loop however short its nap. Below this the call is a genuine inter-command
+/// pause (`sleep 5; cat out.log`), where no watcher can beat the inline run.
+pub const REPEAT_NAP_SECONDS: u64 = 30;
+
+/// The one line a REPEATED sub-floor nap is told.
+///
+/// Same destination as [`POLL_NUDGE_NOTE`], different premise: this command was not refused, so the
+/// model gets a reason the pattern is a wait rather than a bare "use the tool". It fires on the
+/// second identical nap, which is the earliest point the shape is actually a loop.
+pub const REPEAT_NAP_NOTE: &str = "this is the second `sleep` poll in a row, so the turn is being \
+    held for a wait, not a pause: each round costs a model call and the check only sees what its \
+    `grep` predicted. `WatchOutput` watches the job for you — state the goal in words and it wakes \
+    you only when something needs you. For a pure time wait use `Schedule`.";
+
 /// #868 slice 2: the switch that turns the refusal into a **conversion**.
 ///
 /// Separate from [`POLL_NUDGE_SWITCH`] because the two do different things to a run: the nudge
@@ -104,6 +123,13 @@ pub enum Convertibility {
         /// The command with its trailing sleep removed.
         check: String,
     },
+    /// **#90**: a nap in FRONT of the check — `sleep 45 && gh pr view …`, the shape the lanes
+    /// actually looped. Unlike [`Self::TailNap`] the nap has already been paid when this is built,
+    /// so it is the CHECK (with its pace reset to ours) that is watched.
+    HeadNap {
+        /// The check, with its leading nap stripped.
+        check: String,
+    },
     /// Nothing but the sleep. `sleep 590` blocks exactly as hard as a loop, but there is nothing to
     /// re-read, so the watcher only has to report when the nap is over.
     BareNap {
@@ -120,7 +146,17 @@ impl Convertibility {
     /// which the floor honours and which therefore yields nothing here.
     #[must_use]
     pub fn for_command(command: &str) -> Option<Self> {
-        match jack_perm::refused_rule(command)? {
+        let rule = jack_perm::refused_rule(command);
+        if rule.is_none() {
+            // #90: a sub-floor nap the floor let through. Only from [`REPEAT_NAP_SECONDS`] up, and
+            // only when a caller has already decided the repeat is a loop — so a lone pause still
+            // converts back to nothing.
+            if jack_perm::unrefused_nap(command)? < REPEAT_NAP_SECONDS {
+                return None;
+            }
+            return unrefused_shape(command);
+        }
+        match rule? {
             // A loop already re-checks; it is exactly the shape a watcher runs.
             jack_perm::RedirectRule::SleepPoll => Some(Self::Loop),
             // A headless browser is refused for what it DRIVES, not for how long it takes, so
@@ -156,22 +192,55 @@ impl Convertibility {
     pub fn watch_command(&self) -> String {
         match self {
             Self::Loop => String::new(),
-            Self::TailNap { check } => {
+            Self::HeadNap { check } | Self::TailNap { check } => {
                 format!("while true; do {check}; sleep {CONVERTED_INTERVAL_SECS}; done")
             }
             Self::BareNap { seconds } => format!("sleep {seconds}; echo waited"),
         }
     }
 
-    /// The command the watcher's label and goal are phrased from — the model's own words, so the
-    /// wake reports the wait the model wrote rather than the harness's rewording of it.
-    #[must_use]
-    pub fn phrased_from<'a>(&self, command: &'a str) -> &'a str {
+    /// The words the watcher's label and goal are phrased from — the model's own, so the wake
+    /// reports the wait the model wrote rather than the harness's rewording of it.
+    ///
+    /// A `HeadNap` is described by its CHECK: the nap is already paid, so calling the wait "sleep"
+    /// would name the half that is over and label the watcher after the wrong program.
+    pub fn phrased_from(&self, command: &str) -> String {
         match self {
-            Self::BareNap { .. } => "sleep",
-            _ => command.trim(),
+            Self::BareNap { .. } => "sleep".to_string(),
+            Self::HeadNap { check } => check.clone(),
+            _ => command.trim().to_string(),
         }
     }
+}
+
+/// The shape of an unrefused nap, split from [`Convertibility::for_command`]'s refused path (#90).
+///
+/// Three forms, in the order they are tried: nothing but the nap, a nap in front of the check (the
+/// lanes' form — `sleep 45 && gh pr view …`), and a check with the nap behind it. `&&` separates as
+/// well as `;` does, because a nap and its check are frequently joined that way.
+fn unrefused_shape(command: &str) -> Option<Convertibility> {
+    let segments: Vec<&str> = command
+        .split([';', '\n'])
+        .flat_map(|segment| segment.split("&&"))
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let (first, last) = (segments.first()?, segments.last()?);
+    if let Some(seconds) = sleep_operand(first) {
+        let check = segments[1..].join("; ");
+        return Some(if check.is_empty() {
+            Convertibility::BareNap { seconds }
+        } else {
+            Convertibility::HeadNap { check }
+        });
+    }
+    let seconds = sleep_operand(last)?;
+    let check = segments[..segments.len() - 1].join("; ");
+    Some(if check.is_empty() {
+        Convertibility::BareNap { seconds }
+    } else {
+        Convertibility::TailNap { check }
+    })
 }
 
 /// A whole sleep operand — `sleep 30`, or `sleep 30s` — as seconds.
@@ -238,7 +307,7 @@ impl WaitConversion {
     #[must_use]
     pub fn for_command(command: &str) -> Option<Self> {
         let shape = Convertibility::for_command(command)?;
-        let phrased = shape.phrased_from(command).to_string();
+        let phrased = shape.phrased_from(command);
         // The silence this wait normally shows, so the stall window can be sized to it rather than
         // left at the tool's default: the nap for a bare one, the re-check pace otherwise.
         let expected_silence = match &shape {
@@ -359,11 +428,51 @@ fn truthy(value: &str) -> bool {
 /// per agent lifetime.
 #[derive(Debug)]
 pub struct PollNudge {
-    /// Whether anything is looked at all. Disarmed, [`Self::observe`] answers `None` before it
-    /// touches the matcher, so a disarmed run pays one branch per call.
+    /// Whether anything is looked at all. Disarmed, [`Self::observe`] answers
+    /// [`NapAction::None`] before it touches the matcher, so a disarmed run pays one branch per
+    /// call.
     armed: bool,
     /// Set by the first note. Past it, the run is never told again.
     fired: bool,
+    /// Whether a wait this latch reports is CONVERTED or only noted. Never armed by this type — the
+    /// caller owns the watcher — but it decides which answer is owed.
+    convert: bool,
+    /// #90: consecutive calls carrying a sub-floor nap of at least [`REPEAT_NAP_SECONDS`].
+    ///
+    /// The floor's own rules cannot see these — that is the whole point, they are below its bar —
+    /// so the pattern only exists ACROSS calls. Reset the moment a call naps less, so a single
+    /// pause between two waits still reads as two waits.
+    repeat_naps: u8,
+}
+
+/// What one call's nap means for the run (#90).
+///
+/// Carries `is_some`/`is_none` so a caller reads like it did against the old `Option` note.
+///
+/// A boolean stopped being enough once a wait could be one the floor let through: a refused one is
+/// CONVERTED (watched, turn ended) while a repeated sub-floor one still has a live turn to annotate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NapAction {
+    /// Not a wait, or the run has already been told.
+    None,
+    /// Refused by the floor, or a repeat that crossed the bar: arm a watcher for it.
+    Convert,
+    /// A wait the grep could not act on, with a live turn: tell the model.
+    Note(&'static str),
+}
+
+impl NapAction {
+    /// Whether this call is a wait at all.
+    #[must_use]
+    pub fn is_some(self) -> bool {
+        self != Self::None
+    }
+
+    /// Whether nothing is owed for this call.
+    #[must_use]
+    pub fn is_none(self) -> bool {
+        self == Self::None
+    }
 }
 
 impl PollNudge {
@@ -371,8 +480,10 @@ impl PollNudge {
     #[must_use]
     pub fn new(settings: PollNudgeSettings) -> Self {
         Self {
-            armed: settings.nudge,
+            armed: settings.nudge || settings.convert,
+            convert: settings.convert,
             fired: false,
+            repeat_naps: 0,
         }
     }
 
@@ -380,25 +491,80 @@ impl PollNudge {
     ///
     /// * `name` — the tool's name; anything but `Bash` answers `None` immediately.
     /// * `input` — the call's input, whose `command` is what gets judged.
-    /// * `refused` — whether the permission floor already DENIED this call, in which case the
-    ///   denial result carries the same redirect text and the note would be the second telling.
-    pub fn observe(
-        &mut self,
-        name: &str,
-        input: &serde_json::Value,
-        refused: bool,
-    ) -> Option<&'static str> {
-        if !self.armed || self.fired || name != "Bash" || refused {
-            return None;
+    /// * `refused` — whether the permission floor already DENIED this call. Its denial result
+    ///   carries the same redirect text, so with no conversion available the note would be the
+    ///   second telling and is suppressed.
+    pub fn observe(&mut self, name: &str, input: &serde_json::Value, refused: bool) -> NapAction {
+        if !self.armed || name != "Bash" {
+            return NapAction::None;
         }
-        let command = input.get("command").and_then(serde_json::Value::as_str)?;
-        // #868: BOTH wait shapes are the nudge's business. The module doc's one-detector rule cuts
-        // the other way here — the floor gained a rule, so an equality test on `SleepPoll` alone
-        // would leave the nudge silent on exactly the bare `sleep 590` shape the issue reports.
-        if !matches!(
+        let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+            return NapAction::None;
+        };
+        // `# jack:allow-shell` is the operator's own exemption and it outranks BOTH arms. The
+        // refused arm inherits it from `refused_rule`, but the unrefused arm below does not — a
+        // marked sub-floor nap would otherwise be counted and converted against their wishes.
+        if command.contains(jack_perm::ALLOW_SHELL_MARKER) {
+            self.repeat_naps = 0;
+            return NapAction::None;
+        }
+        // #868: BOTH refused wait shapes are the wait. With a converter wired the caller wants
+        // them CONVERTED — this latch cannot arm anything itself, so that is all it can say. With
+        // none, the denial result already carries the same redirect and a second telling is waste,
+        // so a refused call says nothing; an unrefused one is still owed the note.
+        let refused_wait = matches!(
             jack_perm::refused_rule(command),
             Some(jack_perm::RedirectRule::SleepPoll | jack_perm::RedirectRule::BareSleepWait)
-        ) {
+        );
+        if refused_wait {
+            if self.convert {
+                return NapAction::Convert;
+            }
+            return if refused {
+                NapAction::None
+            } else {
+                self.note_once_or_none()
+            };
+        }
+        // #90: a nap the floor let through, counted across calls. Sub-floor napping was invisible to
+        // every rule above — `holds_the_turn`'s bar is a single call, so `sleep 45` never reached
+        // one and the lanes looped it for hours. The SECOND in a row is a loop, and a loop is what
+        // the conversion exists for; the first is still a pause and stays inline.
+        let nap = jack_perm::unrefused_nap(command).unwrap_or(0);
+        if nap < REPEAT_NAP_SECONDS {
+            self.repeat_naps = 0;
+            return NapAction::None;
+        }
+        self.repeat_naps = self.repeat_naps.saturating_add(1);
+        if self.repeat_naps >= 2 {
+            return NapAction::Convert;
+        }
+        // The first one: nothing to convert yet. It gets the repeat note — a different sentence
+        // from the refused one, because the premise is different (nothing refused this) — and the
+        // nudge is once per run like every other.
+        if self.fired {
+            return NapAction::None;
+        }
+        self.fired = true;
+        NapAction::Note(REPEAT_NAP_NOTE)
+    }
+
+    /// The note for a wait that will NOT be converted, once per run, or `None` when already told.
+    ///
+    /// The fallback for a call that wanted a watcher and cannot have one (the floor disarmed, or no
+    /// armer): the run still deserves to hear where waits belong, and it is the soft arm this nudge
+    /// was written for before any of it could be converted.
+    /// [`Self::note_once`] as a [`NapAction`], for the paths that answer in actions.
+    fn note_once_or_none(&mut self) -> NapAction {
+        self.note_once().map_or(NapAction::None, NapAction::Note)
+    }
+
+    /// The run's single soft note, if it has not been told yet.
+    ///
+    /// For the case a conversion was wanted and could not be performed: the wait is real, nothing
+    /// armed it, and a silent call would look like the harness had noticed nothing.
+    pub fn note_once(&mut self) -> Option<&'static str> {
+        if !self.armed || self.fired {
             return None;
         }
         self.fired = true;
@@ -491,6 +657,14 @@ mod tests {
         assert!(!settings.nudge);
     }
 
+    /// A latch with the converter wired — the production arm.
+    fn converting() -> PollNudge {
+        PollNudge::new(PollNudgeSettings {
+            nudge: true,
+            convert: true,
+        })
+    }
+
     fn armed() -> PollNudge {
         PollNudge::new(PollNudgeSettings {
             nudge: true,
@@ -505,7 +679,7 @@ mod tests {
     #[test]
     fn the_operators_loop_earns_the_note() {
         let note = armed().observe("Bash", &json!({"command": LOOP}), false);
-        assert_eq!(note, Some(POLL_NUDGE_NOTE));
+        assert_eq!(note, NapAction::Note(POLL_NUDGE_NOTE));
         assert!(
             POLL_NUDGE_NOTE.contains("`WatchOutput`"),
             "the note must name the route out"
@@ -531,12 +705,12 @@ mod tests {
                 &json!({"command": "sleep 590; glab api pipelines/9/jobs"}),
                 false
             ),
-            Some(POLL_NUDGE_NOTE)
+            NapAction::Note(POLL_NUDGE_NOTE)
         );
         // A short sleep is still not worth a sentence.
         assert_eq!(
             armed().observe("Bash", &json!({"command": "sleep 5; ls"}), false),
-            None
+            NapAction::None
         );
     }
 
@@ -594,6 +768,78 @@ mod tests {
             .is_some());
     }
 
+    /// **#90**: the lanes' own shape. `sleep 45; gh pr view` is below the floor, so the floor never
+    /// reflects it; the SECOND in a row is a loop and converts.
+    #[test]
+    fn a_repeated_sub_floor_nap_converts_on_the_second_one() {
+        let mut nudge = converting();
+        let call = json!({"command": "sleep 45; gh pr view 9 --json state"});
+        // One is a pause: nothing to arm yet, and the note is the only thing owed.
+        assert_eq!(
+            nudge.observe("Bash", &call, false),
+            NapAction::Note(REPEAT_NAP_NOTE)
+        );
+        // The second is the pattern.
+        assert_eq!(nudge.observe("Bash", &call, false), NapAction::Convert);
+    }
+
+    /// The count is CONSECUTIVE: one plain command between two naps restarts it.
+    #[test]
+    fn an_unrelated_call_resets_the_repeat_count() {
+        let mut nudge = converting();
+        let nap = json!({"command": "sleep 45; gh pr view 9"});
+        assert!(nudge.observe("Bash", &nap, false).is_some());
+        assert_eq!(
+            nudge.observe("Bash", &json!({"command": "ls"}), false),
+            NapAction::None
+        );
+        // So this counts as a FIRST one again — nothing yet, no conversion. (The note itself is
+        // once per run, so it is not repeated; the count is what is being tested.)
+        assert_eq!(nudge.observe("Bash", &nap, false), NapAction::None);
+        // ...and the one after it is the second of a fresh consecutive pair.
+        assert_eq!(nudge.observe("Bash", &nap, false), NapAction::Convert);
+    }
+
+    /// Below [`REPEAT_NAP_SECONDS`] a nap stays a genuine inter-command pause.
+    #[test]
+    fn a_nap_under_the_repeat_floor_never_counts() {
+        let mut nudge = converting();
+        for _ in 0..3 {
+            assert_eq!(
+                nudge.observe("Bash", &json!({"command": "sleep 5; cat out.log"}), false),
+                NapAction::None
+            );
+        }
+    }
+
+    /// The unrefused path also CONVERTS into a watchable shape, nap in front (the lanes' form).
+    #[test]
+    fn an_unrefused_nap_converts_from_its_front() {
+        let conversion =
+            WaitConversion::for_command("sleep 45 && gh pr view 9 --json state").expect("a wait");
+        assert_eq!(conversion.what, "gh");
+        // The nap is already paid, so the CHECK is what gets watched, on our pace.
+        assert!(conversion.command.contains("gh pr view 9"));
+        assert!(conversion
+            .command
+            .contains(&format!("sleep {CONVERTED_INTERVAL_SECS}")));
+        assert!(!conversion.command.contains("sleep 45"));
+    }
+
+    /// ...and from its tail, which is the same shape written the other way round.
+    #[test]
+    fn an_unrefused_nap_converts_from_its_tail() {
+        let conversion = WaitConversion::for_command("gh pr view 9; sleep 45").expect("a wait");
+        assert!(conversion.command.contains("gh pr view 9"));
+        assert!(!conversion.command.contains("sleep 45"));
+    }
+
+    /// A sub-floor nap under the repeat bar is not a conversion at all.
+    #[test]
+    fn a_short_nap_has_no_conversion() {
+        assert!(WaitConversion::for_command("sleep 5; ls").is_none());
+    }
+
     #[test]
     fn only_bash_is_judged() {
         let mut nudge = armed();
@@ -605,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_refused_call_is_not_told_twice() {
-        // The denial result already names WatchOutput; the note would repeat it.
+        // The denial result already names the redirect; the note would repeat it.
         let mut nudge = armed();
         assert!(nudge
             .observe("Bash", &json!({"command": LOOP}), true)
