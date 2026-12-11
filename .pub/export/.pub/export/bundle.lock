@@ -1,0 +1,132 @@
+# Jack's release BUNDLE — every component the artifact carries, in ONE place (#269).
+#
+# This file EXTENDS sage-version.lock by pointer: SAGE's pin of record stays in that file, so
+# scripts/sage-pin-check.sh and ops/sage-bundle-gate.sh keep reading exactly what they always read.
+# Do not copy the SAGE tag/sha here — a second copy is a second truth.
+#
+# It is an INPUT, never an output: hand-authored, committed, and RE-VERIFIED twice —
+#   1. at build, by ops/sage-bundle-gate.sh (artifact contents vs these pins);
+#   2. at install, by scripts/bundle-pin-check.sh (the INSTALLED binaries' own version output vs
+#      these pins). A build that rewrote this file would make the pin worthless.
+#
+# Parsing: plain KEY=VALUE, read with the same `sed -n "s/^KEY=//p"` reader as the SAGE pin.
+# Full-line comments only — no trailing comments after a value.
+#
+# Refresh rule: take the component's latest RELEASE (not main head), set its TAG and full SHA,
+# then re-build the artifact. A tag can be moved upstream; the full sha is the pin of record.
+
+BUNDLE_SCHEMA=1
+BUNDLE_SAGE_LOCK=sage-version.lock
+
+# Hunch — the dynmem judge (#224, #271). Shipped as a prebuilt zipapp:
+# `<prefix>/lib/jack/hunch.pyz`, invoked as `python3 <path>` (no shebang, no exec bit).
+# v2.3.0 is the release-tag commit, the release that adds **`hunch probe`** — the capability probe
+# `python -m hunch probe [model] --json` that answers, from what the endpoint actually does, which
+# judging mode it supports and which settings to use (schema `hunch.probe/1`). That is the whole
+# reason for this bump: #562's rule is to ask Hunch how it should run rather than carry a second,
+# hand-maintained mode table. It also adds more direct hosted providers, the Messages API among them.
+# The v2.2.0 `constrained = false` option, the v2.2.0 token-logprob reading and the v2.1.0
+# `answer`/`probability`/`reasoned` result keys are unchanged, so this is an additive bump.
+# The candidate modes are `one_token` / `deliberate` / `sample` / `unsupported`.
+# #224's rule is "latest release + an offline fallback ref", and the pin is by TAG **and** full
+# sha, so scripts/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at another commit.
+#
+# The SHA is the PEELED commit (`v2.3.0^{commit}`), not the tag object — the same convention the
+# v2.2.0 pin used. `git rev-parse v2.3.0` is the tag object 9bbb9181 and must not be pinned here.
+HUNCH_REPO=https://github.com/ihubanov/hunch
+HUNCH_TAG=v2.3.0
+HUNCH_SHA=30c0b9245f32888c53937c6dc5d657cf9ad846f8
+HUNCH_LICENCE=MIT
+
+# The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned
+# `sage-memory-judge:v17b` is served by SAGE's managed Ollama, which the node installs and starts
+# on demand. Jack bundles no judge model and no serving engine for it, so there is deliberately
+# no JUDGE_GGUF_* pin here. The Hunch zipapp above is Jack's own dynamic-memory judge
+# (#224/#271), not SAGE's write gate.
+# HUNCH_REQUIRED=1 since the CI build produces hunch.pyz (#271): `build` now `needs:` the
+# hunch-zipapp job and passes `--hunch` under --require-bundle, so an artifact without a judge
+# is never built. At INSTALL time a missing hunch is therefore a hard failure, not a shrug.
+# The escape from a red build is fixing the zipapp job, never relaxing this pin.
+HUNCH_REQUIRED=1
+
+# The Hunch judge's INTERPRETER (#516). `hunch.pyz` is a Python zipapp, and before #516 install.sh
+# required the HOST's `python3 >= 3.10`; debian:bookworm-slim has none, so the M8 clean-container
+# install died fail-closed at the judge step and no turn was reached. The linux-x64 bundle now
+# carries its own CPython from a python-build-standalone **install_only** release asset, pinned by
+# an exact URL + sha256 (never "latest"), extracted to `<prefix>/lib/jack/python` at install time.
+# `jack-hunch` prefers that interpreter and falls back to the host `python3` ONLY when the bundled
+# tree is absent. #272's fail-closed rule is unchanged: with neither interpreter, install and run
+# fail loudly rather than degrade memory silently.
+#
+# The asset is staged as a gzipped tarball at `<artifact>/python-runtime.tar.gz`; its top-level
+# member is `python/` (hence `python/bin/python3` after extraction). The PSF-2.0 text travels at
+# `python/lib/python3.12/LICENSE.txt` INSIDE that tree (verified against the extracted asset — NOT
+# `python/LICENSE`, which does not exist). `scripts/release.sh` extracts it to
+# `THIRD-PARTY-LICENSES/python.LICENSE`, so the licence obligation travels with the bytes. Re-pin =
+# new release asset, new full sha256, re-build. macOS is deliberately unchanged: its artifact is
+# built `--no-hunch`, so it ships neither the judge nor this interpreter.
+#
+# PRUNE (#516): the install_only asset is a full, UNSTRIPPED development tree (debug_info on both
+# `bin/python3.12` and `lib/libpython3.12.so.1.0`). The judge is a pure-stdlib zipapp, so
+# `scripts/release.sh` extracts the VERIFIED tarball, runs `hunch.pyz --selftest` under the bundled
+# interpreter through `scripts/python-import-trace.py` to record every `sys.modules[...].__file__`, and
+# deletes a path ONLY when the trace proves nothing under it is loaded (`PYTHON_RUNTIME_PRUNE=1`).
+# The trace, the 15 largest paths and each candidate's before/after `du -sk` are printed in the CI
+# `build` trace; the pruned tree must then pass the same `--selftest`, and `install-smoke` asserts
+# the installed runtime is under 100 MiB. The set is recorded in
+# docs/provenance/ci/516-bundled-python.md; keep the two in sync. The shipped tarball is therefore
+# DERIVED (its digest differs from the upstream pin), so release.sh writes the derived digest into
+# the ARTIFACT's bundle.lock as `PYTHON_RUNTIME_STAGED_SHA256`; `install.sh` verifies the shipped
+# bytes against that key and falls back to `PYTHON_RUNTIME_SHA256` for a non-pruned/legacy bundle.
+# `PYTHON_RUNTIME_SHA256` above remains the pin of record for the UPSTREAM asset and is what the
+# CI `build` job checks the download against.
+PYTHON_RUNTIME_RELEASE=20261026
+PYTHON_RUNTIME_VERSION=3.12.16
+PYTHON_RUNTIME_TRIPLE=x86_64-unknown-linux-gnu
+PYTHON_RUNTIME_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16+20261026-x86_64-unknown-linux-gnu-install_only.tar.gz
+PYTHON_RUNTIME_SHA256=6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de
+PYTHON_RUNTIME_BYTES=67921566
+PYTHON_RUNTIME_LICENCE=PSF-2.0
+PYTHON_RUNTIME_LICENCE_PATH=python/lib/python3.12/LICENSE.txt
+PYTHON_RUNTIME_PRUNE=1
+
+# ARCH-SPECIFIC PIN (#691): the linux-arm64 bundle cannot ship the x86_64 interpreter above. It is
+# the SAME release (20261026) and the SAME CPython (3.12.16), but the `aarch64-unknown-linux-gnu`
+# asset — a per-architecture build, not a re-pack of the x86 tree.
+#
+# WHY THIS MUST BE A SEPARATE PIN, not a re-verify of the key above: every check in the chain
+# (`build`'s `sha256sum -c`, release.sh's re-verify, install.sh's `PYTHON_RUNTIME_STAGED_SHA256`)
+# proves BYTES-IDENTITY of the file it downloaded. None asks whether that ELF can EXEC on the CPU it
+# is destined for. An arm64 bundle shipping the x86_64 bytes would verify green end to end, satisfy
+# `install.sh`'s `-x` test on `python/bin/python3`, and then die at the first Hunch call on the fleet host
+# with "Exec format error". So the architecture is pinned, not inferred from a digest.
+#
+# The unsuffixed `PYTHON_RUNTIME_*` keys above remain the x86_64 pin of record and keep their exact
+# meaning: every existing consumer (`build`, the three .github workflows, install.sh,
+# bundle-pin-check.sh) greps `^PYTHON_RUNTIME_URL=` with no arch awareness, so the suffixed keys
+# below are INVISIBLE to them and `build` is unchanged. `release.sh` selects this set only when the
+# build target is aarch64 (see the PY_KIND selection there). Do not repurpose the unsuffixed keys
+# for arm64: that would silently move the x86_64 pin.
+#
+# Verified by downloading the asset and hashing it here — not copied from the release notes:
+#   bytes=53051192  sha256=a945427411dc6851a1393533b74a4a1ac434321ae397f2ec69897a9b4fde032b
+# The LICENCE_PATH is the same relative member in every `install_only` asset of this release.
+PYTHON_RUNTIME_ARM64_RELEASE=20261026
+PYTHON_RUNTIME_ARM64_VERSION=3.12.16
+PYTHON_RUNTIME_ARM64_TRIPLE=aarch64-unknown-linux-gnu
+PYTHON_RUNTIME_ARM64_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16+20261026-aarch64-unknown-linux-gnu-install_only.tar.gz
+PYTHON_RUNTIME_ARM64_SHA256=a945427411dc6851a1393533b74a4a1ac434321ae397f2ec69897a9b4fde032b
+PYTHON_RUNTIME_ARM64_BYTES=53051192
+
+# Squire — the built-in MCP server (#157). OPTIONAL in the first cut (#269 S2).
+SQUIRE_REPO=https://github.com/ihubanov/appium-mcp
+SQUIRE_LICENCE=Apache-2.0
+SQUIRE_OPTIONAL=1
+
+# herdr-web — OPTIONAL and NOT redistributable today: the upstream repo carries no licence
+# (`license=null` on GitHub). Do not bundle it until the operator adds one or grants
+# redistribution explicitly (#269 A5).
+HERDR_WEB_REPO=https://github.com/ihubanov/herdr-web
+HERDR_WEB_LICENCE=none
+HERDR_WEB_OPTIONAL=1
+HERDR_WEB_REDISTRIBUTABLE=0

@@ -1,0 +1,17 @@
+[package]
+name = "jack-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's authoritative LOCAL task store (#436) plus the legacy SAGE-board view/journal helpers (spec docs/spec/core/task-board.md, issues #175 and #436). Tasks live in Jack's own store, never in SAGE memory."
+
+[dependencies]
+# The ONE config-home resolver (JACK_CONFIG_DIR else ~/.jack, #153) — the store and journal both
+# live under that home; no second config-dir constant.
+jack-config = { path = "../jack-config" }
+# Parsing the stored rows and the legacy `sage_backlog` payload into the board view.
+serde_json.workspace = true
+# The agent-independent task idempotency key (SHA-256), the same derivation the SAGE wire used.
+ring = "0.17"

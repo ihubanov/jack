@@ -1,0 +1,54 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# Member lockfiles: the root workspace (crates/*, owned by jack-core) has the ONE
+# authoritative /Cargo.lock. A per-crate lock is ignored by cargo once the workspace
+# lands, so committing one is only dead weight + collision risk. Builds stay standalone
+# locally until then, which regenerates an ignored lock.
+crates/*/Cargo.lock
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local env (never commit profiles/secrets)
+.env
+.env.local
+*.local
+
+# Local scratch TMPDIR for the dump-surface CLI runs/tests.
+.tmp-jack-cli-dumps/
+
+# Python bytecode (hook/harness runs)
+__pycache__/
+
+# Release build output (scripts/release.sh) — produced by CI/tags, never committed.
+/dist/
+
+# Raw gate output — unredacted, may carry internal identifiers. NOT committed; public evidence is published redacted under docs/evidence/.
+conformance/out/
+# Local disk-backed build dir (TMPDIR is a small tmpfs) — never committed.
+.tmp-build/
+
+# Reference-observation sweep scratch (jack-core #164-#172): raw probe captures, never committed.
+.tmp-sweep/
+
+# Any other root `.tmp-*` scratch. These carry machine-local absolute paths, which the publish
+# gate flags as an internal-class value. Local only, never committed — the umbrella rule keeps a
+# new scratch dir from being pushed by accident.
+/.tmp-*/
+
+# Debug-only judge request capture (#455) — holds session content, local only, never committed.
+# The default lives under the config home (`~/.jack/debug/`); these rules cover a path that a
+# `JACK_JUDGE_CAPTURE`/`--debug-file` points inside the tree.
+judge-capture.jsonl
+.jack/debug/
+
+# CI artifacts (captures, rendered PNGs) — produced by the pipeline, never committed. The #319
+# squint images are the exception the whole slice exists for: they are attached to the issue from
+# the job's uploaded artifacts, not checked in here.
+/artifacts/

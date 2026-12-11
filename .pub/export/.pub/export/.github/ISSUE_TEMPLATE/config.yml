@@ -1,0 +1,5 @@
+# Issue templates for the Jack repository.
+#
+# Blank issues stay enabled: a contributor with a question or a small fix should not have to pick a
+# form that does not fit. The one template below is the one worth structuring.
+blank_issues_enabled: true

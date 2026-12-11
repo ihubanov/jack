@@ -135,7 +135,9 @@ fn listing_a_plugin_root_reports_the_hooks_the_session_would_fire() {
         // Each row renders as `<event> [<matcher>] <command>` in `name`.
         assert!(
             listed["items"].as_array().unwrap().iter().any(|row| {
-                row["name"].as_str().is_some_and(|name| name.starts_with(event))
+                row["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(event))
                     && row["source"] == "plugin:probe"
             }),
             "{event} is fired but missing from the listing: {listed}"

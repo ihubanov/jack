@@ -1,0 +1,18 @@
+# jack-skills — deliberately NO [workspace] key here. jack-core owns the root workspace
+# Cargo.toml (members = ["crates/*"]), so this is picked up as a member automatically.
+
+[package]
+name = "jack-skills"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's markdown skill loader: discover SKILL.md skills, parse frontmatter, load on demand (plan §5)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `debug::log` for the malformed-frontmatter note (#883). Always-compiled module, no transport:
+# the `reqwest`/`tokio` halves of jack-provider are `live-transport`-gated and stay off here.
+jack-provider.workspace = true

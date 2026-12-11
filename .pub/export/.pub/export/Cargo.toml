@@ -1,0 +1,121 @@
+# Jack — Cargo workspace root.
+#
+# OWNED BY jack-core. Do NOT add a competing [workspace] table in a member crate:
+# a leaf [workspace] would fork its own workspace and fight this one.
+#
+# Members are discovered with a glob, so a new crate joins simply by appearing under
+# crates/ — no edit to this file, and no ordering conflict between the parallel
+# worktrees the dev team works in (plan §11). Every crate under crates/ must therefore
+# be a valid package (have a Cargo.toml); do not park non-crate directories there.
+#
+# Layout is fixed by the workspace layout plan (§5).
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+# The lowest rustc we actually build and test on — not an aspiration. 1.75 was declared but
+# never installed or exercised here, so it was a false floor (#111: an untested claim is the
+# same shape of green as a hidden regression). Members inherit this; keep it equal to the
+# toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
+#
+# 1.87 -> 1.86 (#117): the DECLARATION must cover a PLAIN build of BOTH feature sets — what a
+# user on the floor actually gets. Measured PLAINLY (no `--ignore-rust-version`) on
+# `rust:1.86-bookworm`: `cargo build -p jack-cli` and `--features live-transport` BOTH build. On
+# `rust:1.85-bookworm` a plain build is refused — cargo enforces this declaration, and the
+# `live-transport` set additionally needs the `icu_*` tree's own 1.86 (`icu_collections@2.2.0`).
+# (CODE-LEVEL finding, NOT the declaration: walked WITH `--ignore-rust-version`, the code builds
+# at 1.85 for both sets and fails at 1.84 — clap_lex 1.1.1 needs `edition2024`, stabilized 1.85.)
+rust-version = "1.86"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Jack crates. Path deps may only name crates that exist in this tree; the glob
+# above is what admits new members, so this list stays short.
+jack-config = { path = "crates/jack-config" }
+jack-core = { path = "crates/jack-core" }
+# The persisted task graph (#610, RFC #609 §2/§5): ONE definition of the on-disk journal, the
+# fold and the claim/lease files. A dep-light leaf (serde_json only) precisely so both the crate
+# that produces records (`jack-tools`) and the crate that consumes them (`jack-core`) can name
+# the same types instead of two structs that happen to agree. One-way: jack-graph knows nothing
+# about agents, tools or turns.
+jack-graph = { path = "crates/jack-graph" }
+jack-mcp = { path = "crates/jack-mcp" }
+jack-peer = { path = "crates/jack-peer" }
+jack-perm = { path = "crates/jack-perm" }
+jack-provider = { path = "crates/jack-provider" }
+# The client-level egress guard (`egress`, #95). `jack-provider` depends on it to refuse the
+# denylist on the model/inference HTTP path (#102); it is a dep-light leaf (serde only).
+jack-sandbox = { path = "crates/jack-sandbox" }
+# The markdown skill loader (#67) + Jack's compiled-in **bundled** skills (#176). `jack-cli`
+# accounts the `bundled` layer in `--dump-skills`.
+jack-skills = { path = "crates/jack-skills" }
+jack-tools = { path = "crates/jack-tools" }
+# The `Ui` seam + ratatui renderer. `jack-cli` constructs `TuiUi` (via the `tui` feature) to
+# launch the interactive session; the trait itself is dep-light and always available.
+jack-tui = { path = "crates/jack-tui" }
+
+# Third-party pins, shared so members agree on versions (plan §6.1).
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+futures-core = "0.3"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+# Terminal input for the interactive launch (`jack-cli`'s `tui` feature): reads keys for the
+# composer. Behind the feature so the default workspace build stays lean (same gate as
+# `jack-tui/tui`, which owns the ratatui side).
+crossterm = "0.28"
+# HTTP client for the live provider transport (#27) and the MCP SSE/HTTP transports (#52);
+# rustls avoids an OpenSSL host dep, `json` lets callers post JSON bodies directly.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Upper bound holds the fleet's DEFAULT rustc 1.87 floor: uuid 1.27.0 raises its MSRV to
+# 1.89, so an unconstrained "1" would turn the default `cargo build` red (#80). 1.26.x
+# (MSRV 1.85) is the newest 1.x that builds on 1.87.
+uuid = { version = ">=1, <1.27", features = ["v4"] }
+
+# #861: the indexed transcript store. `bundled` compiles SQLite from source and links it
+# statically, so no host `libsqlite3` is needed on any release shape (musl x86-64, linux arm64,
+# macOS arm64).
+#
+# `windows-msvc-check` is the shape this pin must NOT break. That job runs `cargo check --target
+# x86_64-pc-windows-msvc` on a LINUX host, so it needs a host `cc` to compile the bundled C — and
+# an arm64 runner's `cc` rejects the `-m64` cc-rs passes (measured: `cc: error: unrecognized
+# command-line option '-m64'`), then fails again at the archive step for want of `lib.exe`. BOTH
+# are fixed in that job's environment (an amd64-pinned image, plus
+# `AR_x86_64_pc_windows_msvc=llvm-ar`), not here. Measured: `cargo check --target
+# x86_64-pc-windows-msvc` EXIT 0 with this exact dependency in that environment.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# #861 operator decision: the vector extension is there from the FIRST slice, not deferred. `vec0`
+# virtual tables per embedding dimension are what make a dense search a KNN query instead of a
+# cosine over every row. `cc` over the vendored C is the same host-compiler requirement `rusqlite`
+# already has, so it adds no new build shape.
+sqlite-vec = "0.1"
+
+# MSRV floor for the transitive `icu` tree under `reqwest` (#111). `reqwest 0.12 -> url ->
+# idna -> idna_adapter -> icu_* 2.3.x` raises the build MSRV to 1.88, one feature flag over
+# from the #89 divergence: the default 1.87 build never enters it, but `--features
+# live-transport` does, so the declared rust-version held only for the default feature set.
+# cargo's own message names the fix — hold the tree on its last MSRV-≤1.87 line, icu 2.2.x
+# (rustc 1.86), mirroring the uuid pin above. These are *constraints*, not code deps: the
+# bound must be inherited by a member (jack-mcp, below) or Cargo ignores it on a lock
+# refresh. `<2.3` is what stops `cargo update` from silently re-bumping to the 1.88 line.
+# `icu_collections`/`icu_normalizer_data` need no line of their own: the 2.2.x parents
+# require them `~2.2.0`, which already holds them at 2.2.0.
+icu_locale_core = ">=2.0, <2.3"
+icu_normalizer = ">=2.0, <2.3"
+icu_properties = ">=2.0, <2.3"
+icu_properties_data = ">=2.0, <2.3"
+icu_provider = ">=2.0, <2.3"
+
+# Non-functional target: a single small static binary (plan §5).
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,2020 @@
+//! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
+//!
+//! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
+//! per line) and the **index** loads into memory. The default backend ranks by brute-force cosine,
+//! milliseconds at transcript scale; the optional SQLite backend (#861) ranks from its own FTS5 and
+//! `vec0` indexes instead, which is what the scale finding asks for. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
+//! is fully unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never
+//! thrown.
+//!
+//! # Chunk text stays on disk (#574)
+//!
+//! The store's text dominates its size and grows with session length, so holding every [`Chunk`]'s
+//! text in a `Vec<String>` made resident memory ~3× the file: a measured 512 MB store produced
+//! 1557 MiB peak RSS and one contiguous 1539 MiB anonymous mapping, which is the recurrence in
+//! #574. Capping that by **discarding** memories is explicitly refused — it silently loses
+//! recallable content. So this module splits the row instead:
+//!
+//! * **Resident**: the id, the vector, the namespace ([`Chunk::model`]), the producer
+//!   ([`Chunk::producer`]), `meta`, and the BM25 **corpus statistics**
+//!   ([`crate::hybrid::CorpusStats`]) — per-document token *lengths*, document frequencies and `n`.
+//! * **On disk**: the text. [`Chunk::text`] carries a byte `(offset, len)` into `chunks.jsonl`, not
+//!   the bytes. The offset is the text's position *inside its line*, recorded at open by locating it
+//!   in the line already being parsed, and at write by the file length before the append.
+//! * **Fetched per query**: the text of the `k` candidates a search returns, and — because a BM25
+//!   score cannot be computed without the document's own term frequencies — the text of each
+//!   *candidate* is streamed once per query to score it (see [`search_scoped`]). Nothing is
+//!   retained: the read is a `seek` + `read`, so no page is pinned after the call.
+//!
+//! **Ranking is unchanged, not merely similar.** [`crate::hybrid::Bm25Query`] reproduces
+//! [`crate::hybrid::bm25_scores`] bit-for-bit over the same statistics
+//! (`the_streaming_scorer_reproduces_the_in_memory_index_exactly` pins the equality of every score,
+//! not just the order). The statistics remain **store-wide** (#220), as they always were.
+//!
+//! A row whose text cannot be located in its line — a JSON escape (`\n`, `\"`, a non-ASCII
+//! surrogate pair) makes the field longer on disk than the string it decodes to — keeps its decoded
+//! text in [`ChunkText::Resident`] instead. That is a minority of rows, it is exact, and it is the
+//! one shape for which an `(offset, len)` is not honest.
+//!
+//! # Vectors are namespaced by the model that produced them (#227)
+//!
+//! Two embedders' vectors are not comparable — cosine between an fp16 model's output and another
+//! model's output is noise, so a mixed store corrupts recall *silently*. Every stored vector
+//! therefore records its producing model ([`Chunk::model`]), and a dense query names its own model
+//! ([`QueryVector`]); a chunk produced by a different model is excluded from that query's candidate
+//! pool outright.
+//!
+//! **A NULL namespace is a wildcard, never a gap.** A row written before this field existed (or
+//! without an embedder) has no namespace; it is returned by **every** model's query and ranked on
+//! its text. Its vector, however, is never cosine-scored — an unattributable vector cannot be
+//! compared with any model's. Such rows are **not** backfilled to the configured model: relabelling
+//! an old vector is the silent corruption this field exists to stop. [`unnamespaced_rows`] makes
+//! their presence reportable rather than inferred.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::embed::cosine;
+use crate::hybrid::{order_desc, rrf_fuse_scores, Bm25Query, CorpusStats, BM25_B, BM25_K1, RRF_K0};
+
+/// Where a chunk's text lives — the #574 split between the resident index and the on-disk text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkText {
+    /// The text of a chunk that has not been persisted yet: the write path holds the bytes it is
+    /// about to append, and [`add_chunk`] replaces this with the offset it landed at.
+    Pending(String),
+    /// The text's byte range **inside `chunks.jsonl`** — `len` bytes starting at `off`, which is an
+    /// offset into the file, not into the line. Read with a `seek` + `read`; never retained.
+    OnDisk {
+        /// Byte offset of the text field's contents in the store file.
+        off: u64,
+        /// Byte length of the field's contents — the UTF-8 length of the text.
+        len: u32,
+    },
+    /// The decoded text held in memory, for a row whose text could not be addressed on disk (a JSON
+    /// escape makes it longer in the line than in the string) or whose file cannot be re-read.
+    Resident(String),
+    /// #861: the row's SQLite `rowid` — the locator used when the store's backend is
+    /// [`Backend::Sqlite`]. It addresses the text in `index.sqlite` instead of the JSONL file, and is
+    /// what a sqlite-loaded chunk carries in place of [`ChunkText::OnDisk`].
+    Rowid(u64),
+}
+
+/// One stored transcript chunk.
+///
+/// #574: **no `Serialize`/`Deserialize` on this type on purpose.** The on-disk row is not this
+/// struct any more — its `text` is a byte range, not the bytes — so the two shapes are kept apart
+/// deliberately rather than by a `skip` attribute that would silently serialize an empty string and
+/// truncate the store on the next append. Serialization happens in one place ([`RowOut`]) and
+/// parsing in one place ([`Row`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chunk {
+    /// Stable id (dedupe key).
+    pub id: String,
+    /// **Where** the chunk text is — never the text itself unless it could not be addressed on disk
+    /// (#574). Read it with [`Chunk::text`] / [`VectorStore::text`].
+    pub text: ChunkText,
+    /// The embedding.
+    pub vec: Vec<f32>,
+    /// The **model that produced `vec`** — the vector's namespace (#227).
+    ///
+    /// Recorded with the vector because a vector cannot be compared with one from another model,
+    /// and config alone cannot say which model wrote an existing line. `None` means the chunk
+    /// carries no vector (the sparse-only production path) or the line predates this field; such a
+    /// chunk is never dense-scored, it only ever ranks on its text. Absent on old lines, so the
+    /// store still opens fail-open.
+    ///
+    /// #475: this is the **canonical** space id, not the name the endpoint happened to serve. The
+    /// fleet host's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
+    /// are one measured-interchangeable space, so they must share one namespace or recall splits.
+    /// Which endpoint actually wrote the row is [`Chunk::producer`].
+    pub model: Option<String>,
+    /// The **producing endpoint's own name** for the model, as the embedder reported it (#475).
+    ///
+    /// Provenance, deliberately separate from [`Chunk::model`]: the namespace is shared so both
+    /// embedders serve one recall, but an operator still needs to know which one wrote a given
+    /// vector (the fleet host vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
+    /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
+    /// sparse-only rows.
+    pub producer: Option<String>,
+    /// Optional caller metadata, shared rather than owned per row.
+    ///
+    /// #574 residual: this is the last resident term of the store. On a 1.2M-row production store it
+    /// costs ~909 MiB (measured: 1198.3 MiB with `meta`, 289.7 MiB without, identical row count),
+    /// because every row parsed its own `serde_json` tree — a `BTreeMap` node per key plus a separate
+    /// `String` per value, ~770 B/row.
+    ///
+    /// It cannot be pushed to disk the way `text` was: `jack_core::dynmem::Scope::permits` reads
+    /// `sessionId` from it for **every candidate on every query**, so an on-disk range would put a
+    /// whole-corpus read on the query path. But it does not need to be *per row* either. Real stores
+    /// are near-constant here — 2 distinct `sessionId` across 16,352 sampled rows — so the load path
+    /// [interns](MetaInterner) equal metadata and identical rows share one tree. The `Arc` is what
+    /// makes that sharing possible, and it also removes the deep clone from [`Chunk::clone`].
+    pub meta: Option<Arc<Value>>,
+}
+
+impl Chunk {
+    /// A chunk whose text is not persisted yet — the only way to build one for [`add_chunk`], which
+    /// replaces [`ChunkText::Pending`] with the on-disk range it wrote.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        vec: Vec<f32>,
+        model: Option<String>,
+        producer: Option<String>,
+        meta: Option<Value>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: ChunkText::Pending(text.into()),
+            vec,
+            model,
+            producer,
+            meta: meta.map(Arc::new),
+        }
+    }
+
+    /// The locator's rowid, when this chunk came from the sqlite backend (#861) — the one update
+    /// path that must keep the locator rather than writing a new one.
+    #[must_use]
+    pub fn rowid_of(&self) -> Option<u64> {
+        match &self.text {
+            ChunkText::Rowid(rowid) => Some(*rowid),
+            _ => None,
+        }
+    }
+
+    /// The chunk's text, if this handle can produce it without the file — a [`ChunkText::Pending`]
+    /// or [`ChunkText::Resident`] chunk. A locator chunk ([`ChunkText::OnDisk`],
+    /// [`ChunkText::Rowid`]) yields `None` here: its bytes live in the store, so read them through
+    /// [`VectorStore::text`].
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match &self.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text),
+            // Both locator forms need the store to resolve them.
+            ChunkText::OnDisk { .. } | ChunkText::Rowid(_) => None,
+        }
+    }
+}
+
+/// Shares equal [`Chunk::meta`] values between rows, so a store whose rows repeat the same metadata
+/// pays for **one** `serde_json` tree instead of one per row (#574 residual).
+///
+/// Real stores are near-constant here — 2 distinct `sessionId` across 16,352 sampled rows, 4 roles —
+/// so the ~770 B/row those trees cost collapses to a handful of allocations. Measured cost of the
+/// duplication on a 1.2M-row store: 909 MiB (1198.3 MiB with `meta`, 289.7 MiB without).
+///
+/// Two deliberate design choices:
+///
+/// * **Hashed, not keyed.** A `HashMap<String, Arc<Value>>` would store a serialized key per entry,
+///   and a store whose metas are all distinct (each classified chunk carries its own `edges`) would
+///   then hold a key per row — *worse* than the duplication it removes. This keeps only the hash, and
+///   confirms a hit with a real [`Value`] comparison, so a hash collision can never alias two
+///   different metas: the comparison is the source of truth, the hash is only a bucket selector.
+/// * **Capped.** Once the table is full it stops interning and every further row gets its own `Arc`.
+///   A pathological store is then exactly as it is today — no regression — while a realistic one gets
+///   the whole saving.
+#[derive(Debug)]
+struct MetaInterner {
+    /// `(hash, value)` pairs. A `Vec`, not a map: the table is tiny by design (the cap is far below
+    /// the number of rows), and a linear scan of a handful of `u64`s beats hashing a second time.
+    table: Vec<(u64, Arc<Value>)>,
+}
+
+/// How many distinct metas are shared before interning gives up. The point is to cover the real case
+/// (a couple of session ids and roles) with room to spare, not to index a per-row-unique store.
+const META_INTERN_CAP: usize = 256;
+
+/// #861: how many rows the index is asked for, per signal, per query. The pool is a multiple of the
+/// requested `k` because the scope and namespace filters below can veto most of it — a session
+/// scoped recall in a store holding many sessions would otherwise be handed a pool of other
+/// sessions' rows — with a floor so small `k` still has room to be filtered.
+const INDEX_POOL_FACTOR: usize = 8;
+const INDEX_POOL_MIN: usize = 64;
+
+impl MetaInterner {
+    fn new() -> Self {
+        Self { table: Vec::new() }
+    }
+
+    /// The shared handle for `value`, reusing an equal one already held when possible.
+    fn intern(&mut self, value: Value) -> Arc<Value> {
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            // `Value` is not `Hash`, so the canonical byte encoding stands in for it. The string is
+            // transient — it is dropped here, before the row is retained — so it costs no residency.
+            serde_json::to_string(&value)
+                .unwrap_or_default()
+                .hash(&mut h);
+            h.finish()
+        };
+        if let Some((_, held)) = self
+            .table
+            .iter()
+            .find(|(h, held)| *h == hash && **held == value)
+        {
+            return Arc::clone(held);
+        }
+        let shared = Arc::new(value);
+        if self.table.len() < META_INTERN_CAP {
+            self.table.push((hash, Arc::clone(&shared)));
+        }
+        shared
+    }
+}
+
+/// An id → chunk-index index over the load, so a **duplicate** line can supersede the row before it
+/// instead of becoming a second row (#706).
+///
+/// # Why a hash and not a `HashMap<String, usize>`
+///
+/// A production store is ~1.2M rows (#574). Keying by an owned id `String` would retain a second
+/// copy of every id — ~24 B of header plus the id itself per row, well over 100 MB during the load —
+/// which is the resident-memory regression #574 exists to prevent. So the key is the id's **hash**
+/// (8 bytes per slot) and the entry is confirmed by comparing the stored chunk's real id, which is
+/// already resident: the hash only selects the bucket, the comparison is the source of truth.
+///
+/// A hash collision between two *different* ids cannot be allowed to hide a duplicate, so a second
+/// id under an occupied hash spills into `collisions` and is found by a linear scan. Collisions are
+/// vanishingly rare for real ids, so that list stays empty in practice.
+#[derive(Debug, Default)]
+struct IdIndex {
+    /// id hash → index of the chunk carrying that id.
+    slots: HashMap<u64, usize>,
+    /// `(hash, index)` for ids whose hash was already taken by a different id.
+    collisions: Vec<(u64, usize)>,
+}
+
+impl IdIndex {
+    fn hash_of(id: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
+    }
+
+    /// Record `id` at `index`, or return the index it is **already** filed at.
+    ///
+    /// The comparison against `chunks` is what makes a hash collision harmless: an occupied bucket
+    /// with a different id is a collision, not a duplicate.
+    fn claim(&mut self, id: &str, index: usize, chunks: &[Chunk]) -> Option<usize> {
+        let hash = Self::hash_of(id);
+        if let Some(&held) = self.slots.get(&hash) {
+            if chunks.get(held).is_some_and(|chunk| chunk.id == id) {
+                return Some(held);
+            }
+            if let Some(&(_, other)) = self
+                .collisions
+                .iter()
+                .find(|(h, i)| *h == hash && chunks.get(*i).is_some_and(|c| c.id == id))
+            {
+                return Some(other);
+            }
+            self.collisions.push((hash, index));
+            return None;
+        }
+        self.slots.insert(hash, index);
+        None
+    }
+}
+
+/// One parsed `chunks.jsonl` line, borrowed from the line buffer it was parsed out of (#574).
+///
+/// The borrow is the point: a `Cow::Borrowed` text points **into** the line, so the store can
+/// compute the field's byte range in the file from the buffer it already holds, with no second
+/// parse and no escaping guesswork. A text that needed JSON unescaping comes back `Cow::Owned` —
+/// decoded, no longer pointing at the file — and is kept resident by [`open_vector_store`].
+#[derive(Deserialize)]
+struct Row<'a> {
+    id: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Cow<'a, str>,
+    #[serde(default)]
+    vec: Vec<f32>,
+    #[serde(default)]
+    model: Option<&'a str>,
+    #[serde(default)]
+    producer: Option<&'a str>,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+/// One `chunks.jsonl` line as it is written (#574).
+///
+/// The key set, the order and the `skip_serializing_if` rules are **unchanged** from the `Chunk`
+/// derive this replaces: `{"id","text","vec"[,"model"][,"producer"][,"meta"]}`. Operator machines
+/// hold stores written by that derive and other crates' tests parse the literal shape, so the format
+/// is pinned by `a_row_writes_the_same_shape_the_derive_did` rather than left to a derive to keep.
+#[derive(Serialize)]
+struct RowOut<'a> {
+    id: &'a str,
+    text: &'a str,
+    vec: &'a [f32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<&'a Value>,
+}
+
+/// A query embedding **together with the model that produced it** — one value, so a dense query
+/// cannot be posed without naming its vector's namespace (#227).
+///
+/// A [`Chunk`] is dense-eligible for this query only when its [`Chunk::model`] equals
+/// [`QueryVector::model`]; a vector from any other model is excluded, never merely down-ranked.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryVector<'a> {
+    /// The query embedding.
+    pub vec: &'a [f32],
+    /// The model that produced `vec` — the one namespace this query may draw vectors from.
+    pub model: &'a str,
+}
+
+/// One ranked hit: the matched chunk (resident index fields) **and** its text, which was fetched
+/// from disk for this hit alone (#574).
+///
+/// The text is a [`Cow`] borrowed from the chunk for a resident row and owned for an on-disk one, so
+/// the caller cannot tell the two apart and neither is retained after the call.
+#[derive(Debug, Clone)]
+pub struct SearchHit<'a> {
+    /// The chunk's resident fields — id, vector, namespace, producer, meta. Its [`Chunk::text`] is
+    /// the *locator*, not the text; [`SearchHit::text`] is the text.
+    pub chunk: &'a Chunk,
+    /// The chunk's text, fetched for this hit.
+    pub text: Cow<'a, str>,
+}
+
+impl SearchHit<'_> {
+    /// The hit's id (the dedupe key), for callers that only need the identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.chunk.id
+    }
+}
+
+/// An open store: its directory, its JSONL file, its resident chunk index, and the store-wide BM25
+/// statistics (#574 — the statistics stay resident, the text does not).
+#[derive(Debug, Clone)]
+pub struct VectorStore {
+    /// The store directory.
+    pub dir: PathBuf,
+    /// The JSONL chunk file.
+    pub file: PathBuf,
+    /// The resident chunk index, in insertion order. Each chunk's text is a locator (see
+    /// [`ChunkText`]), never a copy of the bytes.
+    pub chunks: Vec<Chunk>,
+    /// Store-wide BM25 corpus statistics (#574, #220): per-document token lengths, document
+    /// frequencies and `n`. Index-aligned with `chunks` — `stats.len[i]` is `chunks[i]`'s length.
+    stats: CorpusStats,
+    /// #861: the SQLite index backing this store, when the backend is `sqlite`. `None` is the flat
+    /// JSONL store — the default — and the two are otherwise indistinguishable to a caller.
+    ///
+    /// It is a path handle, not a live connection: a connection opened per operation keeps this
+    /// struct `Clone` and pins nothing across a session.
+    db: Option<crate::sqlite::Database>,
+    /// #862: `rowid` → resident index, for resolving the index's own hits (FTS5 and `vec0` both
+    /// answer in rowids) back to a [`Chunk`]. Empty on the JSONL backend, which ranks every candidate
+    /// directly and so never needs the reverse lookup.
+    by_rowid: HashMap<u64, usize>,
+}
+
+impl VectorStore {
+    /// The store-wide BM25 statistics (#574). Global by design: the scoped read narrows the
+    /// **candidates**, never these (#220).
+    #[must_use]
+    pub fn stats(&self) -> &CorpusStats {
+        &self.stats
+    }
+
+    /// Fetch one chunk's text: straight out of the chunk when it is resident, otherwise a `seek` +
+    /// `read` of the chunk's byte range in the store file (#574).
+    ///
+    /// Returns `None` only when an on-disk chunk's bytes could not be read back — a truncated,
+    /// replaced or unreadable file. The caller keeps the hit (a recall that arrived and lost its
+    /// text is visible; a hit silently dropped is not) and the failure is reported to the debug sink.
+    #[must_use]
+    pub fn text<'a>(&self, chunk: &'a Chunk) -> Option<Cow<'a, str>> {
+        match &chunk.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(Cow::Borrowed(text)),
+            ChunkText::OnDisk { off, len } => match read_range(&self.file, *off, *len) {
+                Some(text) => Some(Cow::Owned(text)),
+                None => {
+                    crate::debug::emit(
+                        crate::debug::sink().as_deref(),
+                        &format!("[store] unreadable_text id={}", chunk.id),
+                    );
+                    None
+                }
+            },
+            // #861: the sqlite locator. Nothing is pinned: the read is one indexed lookup on a
+            // per-operation connection. A missing row reads as unreadable text for the same reason an
+            // unreadable range does — the hit is kept and its loss is reported, never dropped.
+            ChunkText::Rowid(rowid) => match self
+                .db
+                .as_ref()
+                .and_then(|db| db.text(*rowid).ok())
+                .flatten()
+            {
+                Some(text) => Some(Cow::Owned(text)),
+                None => {
+                    crate::debug::emit(
+                        crate::debug::sink().as_deref(),
+                        &format!("[store] unreadable_text id={}", chunk.id),
+                    );
+                    None
+                }
+            },
+        }
+    }
+}
+
+/// Read `len` bytes at `off` from `file` and decode them as UTF-8 — the fetch half of #574.
+///
+/// A fresh handle per read is deliberate for the single-chunk accessor: the store is shared behind a
+/// `Mutex` across threads and a long-lived cursor would need its own lock or `&mut`. A query that
+/// reads many candidates shares one handle instead (see [`search_scoped`]).
+fn read_range(file: &Path, off: u64, len: u32) -> Option<String> {
+    let mut f = std::fs::File::open(file).ok()?;
+    read_at(&mut f, off, len)
+}
+
+/// The same read against an already-open handle — the form a multi-candidate query uses so it pays
+/// one `open` per query rather than one per candidate.
+fn read_at(f: &mut std::fs::File, off: u64, len: u32) -> Option<String> {
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Open (or create) the store at `dir`, loading any persisted chunks. A corrupt line is skipped,
+/// never thrown.
+///
+/// #574: the file is read **line by line** through a `BufReader`, never with `fs::read_to_string`
+/// (that whole-file form allocated the entire store as one contiguous `String`, so a 3 GB chunk file
+/// demanded a single 3 GB mapping). Each parsed line's text is **located, not copied**: the row is
+/// parsed *borrowing* the line buffer, the text's position inside that buffer becomes a file offset,
+/// and the text is then dropped with the buffer. Text that JSON-escaping makes unaddressable is kept
+/// resident instead (see [`ChunkText`]).
+///
+/// The same pass builds the store-wide BM25 statistics ([`CorpusStats`]) — one tokenization of every
+/// document, exactly as the old whole-store index did — so **open cost is unchanged in order** while
+/// nothing proportional to the text is retained.
+///
+/// # Last-wins dedupe (#706)
+///
+/// A store may hold more than one line for the same id: [`set_vector`] appends a new line rather than
+/// rewriting the file, so a vector backfill can supersede a row without a whole-file rewrite. The
+/// **later** line is the authoritative one and replaces the earlier row **in place** (its position is
+/// kept, so insertion order — and every index-aligned structure — is unchanged), and the corpus
+/// statistics are moved from the superseded text to the surviving one.
+///
+/// In-memory position therefore differs between the two writers by design: [`add_chunk`] refuses to
+/// write a second line at all, so the only duplicate a store can hold is the deliberate supersede
+/// append that this pass resolves.
+#[must_use]
+pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
+    open_vector_store_with(dir, crate::sqlite::Backend::from_env())
+}
+
+/// [`open_vector_store`] with the backend stated instead of read from the environment — the form the
+/// tests drive, so a case cannot be decided by whatever `JACK_DYNMEM_STORE` the runner happens to
+/// carry.
+#[must_use]
+pub fn open_vector_store_with(
+    dir: impl AsRef<Path>,
+    backend: crate::sqlite::Backend,
+) -> VectorStore {
+    let dir = dir.as_ref().to_path_buf();
+    let file = dir.join("chunks.jsonl");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut store = VectorStore {
+        dir,
+        file,
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+        db: None,
+        by_rowid: HashMap::new(),
+    };
+    // #861: the backend switch. `sqlite` loads the index (migrating an existing chunks.jsonl into it
+    // once, idempotently) and falls back to the JSONL load below — with ONE notice — when the index
+    // cannot be opened. `jsonl` (the default) is exactly the old path.
+    if backend == crate::sqlite::Backend::Sqlite {
+        match crate::sqlite::open(&store.dir) {
+            crate::sqlite::Open::Ok(db) => {
+                // #861: migrate the flat store in, once. A JSONL that is not there is not an error —
+                // a fresh sqlite install simply has nothing to import.
+                if let Ok((imported, skipped)) = crate::sqlite::migrate_from_jsonl(&db, &store.file)
+                {
+                    if imported > 0 || skipped > 0 {
+                        crate::debug::emit(
+                            crate::debug::sink().as_deref(),
+                            &format!(
+                                "[store] migrated_jsonl imported={imported} skipped={skipped}"
+                            ),
+                        );
+                    }
+                }
+                let loaded = store.load_from(&db);
+                if loaded.is_ok() {
+                    store.db = Some(db);
+                    return store;
+                }
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] index_unreadable err={}", loaded.unwrap_err()),
+                );
+            }
+            crate::sqlite::Open::FellBack(notice) => {
+                // The operator must be able to see this without the debug sink being on: the switch
+                // says `sqlite` and they are getting the JSONL store.
+                eprintln!("jack: {notice}");
+            }
+        }
+    }
+    store.load_from_jsonl();
+    store
+}
+
+impl VectorStore {
+    /// #861: fill the resident index from the SQLite store. Text is addressed by rowid, so nothing
+    /// proportional to the text is retained here either.
+    fn load_from(&mut self, db: &crate::sqlite::Database) -> std::io::Result<()> {
+        let rows = db.rows()?;
+        let mut metas = MetaInterner::new();
+        let mut ids = IdIndex::default();
+        let mut superseded: usize = 0;
+        for (rowid, row) in rows {
+            let chunk = Chunk {
+                id: row.id,
+                text: ChunkText::Rowid(rowid),
+                vec: crate::sqlite::decode_vec(&row.vec),
+                model: row.model,
+                producer: row.producer,
+                meta: row
+                    .meta
+                    .as_deref()
+                    .and_then(|m| serde_json::from_str::<Value>(m).ok())
+                    .map(|m| metas.intern(m)),
+            };
+            match ids.claim(&chunk.id, self.chunks.len(), &self.chunks) {
+                Some(held) => {
+                    superseded += 1;
+                    let old_text = self
+                        .text(&self.chunks[held])
+                        .unwrap_or_default()
+                        .into_owned();
+                    self.stats.replace_doc(held, &old_text, &row.text);
+                    self.chunks[held] = chunk;
+                    // Re-point the superseded row's own key: its rowid is the one this row now
+                    // carries. A stale entry for the old rowid would resolve to a row whose
+                    // locator no longer reads it.
+                    self.by_rowid.retain(|_, idx| *idx != held);
+                    self.by_rowid.insert(rowid, held);
+                }
+                None => {
+                    self.stats.add_doc(&row.text);
+                    self.by_rowid.insert(rowid, self.chunks.len());
+                    self.chunks.push(chunk);
+                }
+            }
+        }
+        if superseded > 0 {
+            crate::debug::emit(
+                crate::debug::sink().as_deref(),
+                &format!("[store] superseded_rows={superseded}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// #861: the JSONL load, unchanged — the body of the old `open_vector_store` past the struct.
+    fn load_from_jsonl(&mut self) {
+        if let Ok(f) = std::fs::File::open(&self.file) {
+            let mut reader = std::io::BufReader::new(f);
+            let mut line = String::new();
+            // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
+            // one tree instead of parsing ~770 B of it each.
+            let mut metas = MetaInterner::new();
+            // #706: id → row, so a repeated line supersedes instead of appending a second row.
+            let mut ids = IdIndex::default();
+            let mut superseded: usize = 0;
+            // The byte offset of the line about to be read. A line's contents begin at `line_start`
+            // plus however much leading whitespace `trim` removes, which is what makes the recorded
+            // range address the text field and not the indentation before it.
+            let mut line_start: u64 = 0;
+            loop {
+                line.clear();
+                // A read error ends the load: the contract is fail-open, so whatever parsed so far is
+                // kept rather than the store failing to open.
+                let read = match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let indent = line.len() - line.trim_start().len();
+                    let row_start = line_start + indent as u64;
+                    if let Some((chunk, text)) = parse_row(trimmed, row_start, &mut metas) {
+                        match ids.claim(&chunk.id, self.chunks.len(), &self.chunks) {
+                            // The later line wins. The row keeps its position, so nothing index-aligned
+                            // has to be rebuilt; only the statistics move to the surviving text.
+                            Some(held) => {
+                                superseded += 1;
+                                let old_text = chunk_text_of(self, held).unwrap_or_default();
+                                self.stats.replace_doc(held, &old_text, &text);
+                                self.chunks[held] = chunk;
+                            }
+                            None => {
+                                self.stats.add_doc(&text);
+                                self.chunks.push(chunk);
+                            }
+                        }
+                    }
+                    // else: skip a corrupt line — never let the store fail to open.
+                }
+                line_start += read as u64;
+            }
+            if superseded > 0 {
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] superseded_rows={superseded}"),
+                );
+            }
+        }
+        // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
+        // wildcards; nothing is relabelled. The sink is a file or nothing (#225), so this is a no-op
+        // unless the operator enabled the debug file.
+        let unnamespaced = unnamespaced_rows(self);
+        if unnamespaced > 0 {
+            crate::debug::emit(
+                crate::debug::sink().as_deref(),
+                &format!("[store] unnamespaced_rows={unnamespaced}"),
+            );
+        }
+    }
+}
+
+/// Parse one trimmed line into a [`Chunk`] whose text is a locator, plus that text as a **borrow of
+/// the line buffer** so the caller can feed the corpus statistics without copying it, or `None` for a
+/// corrupt row.
+///
+/// `row_start` is the line's first content byte in the file, so a borrowed text's offset is
+/// `row_start + (its position in the line)`.
+///
+/// The returned text carries the buffer's lifetime, not the chunk's: the caller uses it immediately
+/// (one [`CorpusStats::add_doc`] or [`CorpusStats::replace_doc`] call) and then drops it with the
+/// buffer. That is what keeps the load off the #574 allocation path — the returned `Cow` borrows in
+/// the common case and only the JSON-escaped minority needs an owned copy.
+fn parse_row<'a>(
+    line: &'a str,
+    row_start: u64,
+    metas: &mut MetaInterner,
+) -> Option<(Chunk, Cow<'a, str>)> {
+    let row: Row<'a> = serde_json::from_str(line).ok()?;
+    let (text, stats_text) = match row.text {
+        // No unescaping happened: the decoded text IS the bytes at this position in the line, so
+        // record its range and let the bytes go with the buffer. `u32` is ample for one chunk
+        // (a 4 GiB single chunk is not a transcript turn); a longer one falls back to resident text
+        // rather than a wrong offset.
+        Cow::Borrowed(borrowed) => {
+            let offset_in_line = borrowed.as_ptr() as usize - line.as_ptr() as usize;
+            // Guard the arithmetic rather than trust it: a borrow that somehow does not point into
+            // the line would otherwise record an offset into the wrong part of the file.
+            match (
+                line.get(offset_in_line..offset_in_line + borrowed.len()),
+                u32::try_from(borrowed.len()),
+            ) {
+                (Some(found), Ok(len)) if found == borrowed => (
+                    ChunkText::OnDisk {
+                        off: row_start + offset_in_line as u64,
+                        len,
+                    },
+                    Cow::Borrowed(borrowed),
+                ),
+                _ => (
+                    ChunkText::Resident(borrowed.to_string()),
+                    Cow::Owned(borrowed.to_string()),
+                ),
+            }
+        }
+        // Escaped text is longer on disk than decoded, so no `(offset, len)` describes it. Keep the
+        // decoded string: exact, and the only rows it touches are ones containing a character JSON
+        // must escape. This is the one arm that copies, and only because the chunk must own bytes
+        // the line buffer cannot outlive.
+        Cow::Owned(owned) => (
+            ChunkText::Resident(owned.clone()),
+            Cow::Owned(owned.clone()),
+        ),
+    };
+    let chunk = Chunk {
+        id: row.id.into_owned(),
+        text,
+        vec: row.vec,
+        model: row.model.map(str::to_string),
+        producer: row.producer.map(str::to_string),
+        meta: row.meta.map(|m| metas.intern(m)),
+    };
+    Some((chunk, stats_text))
+}
+
+/// The text the statistics currently hold for the chunk at `index` — used to move a superseded row's
+/// contribution across to the surviving text (#706). `None` when the chunk's bytes cannot be read
+/// back, in which case the supersede still lands and only the statistics under-count.
+fn chunk_text_of(store: &VectorStore, index: usize) -> Option<String> {
+    let chunk = store.chunks.get(index)?;
+    store.text(chunk).map(Cow::into_owned)
+}
+
+/// Append one chunk to memory and disk (durable + recallable next turn). Dedupes by id.
+///
+/// Returns the write result so a caller can decide; the in-memory push happens regardless **of an
+/// I/O error**, so a read-only store still recalls for the current session. Fail-open callers
+/// ignore the error. (A *refused* chunk, below, is not pushed at all.)
+///
+/// **#227:** a vector whose producing model is unrecorded is refused rather than persisted — an
+/// unattributable vector is exactly the silent corruption this store must not accept. A chunk
+/// with no vector (the sparse-only path) is unaffected.
+///
+/// #574: `chunk`'s text is written and then **replaced by the byte range it was written at**, so a
+/// chunk written this turn is recalled without re-reading the file and without staying resident.
+///
+/// # Errors
+/// Propagates any I/O error from appending to the JSONL file, and returns
+/// [`std::io::ErrorKind::InvalidInput`] for a non-empty [`Chunk::vec`] with no [`Chunk::model`].
+pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<()> {
+    // #475: record WHICH endpoint wrote this vector before the name is canonicalised — the
+    // namespace is shared so both embedders serve one recall, but the provenance stays separable.
+    // A caller that already set it (a reload, a test) is not overwritten.
+    if chunk.producer.is_none() {
+        chunk.producer = chunk.model.clone();
+    }
+    chunk.model = canonical_or_null(chunk.model);
+    if !chunk.vec.is_empty() && chunk.model.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#227: refusing to persist a vector with no producing model",
+        ));
+    }
+    if store.chunks.iter().any(|c| c.id == chunk.id) {
+        return Ok(());
+    }
+    // The bytes to write. A chunk that came back from the store has no in-hand text (its bytes are
+    // already in the file) — re-appending would duplicate the row, so it is a caller error.
+    let Some(text) = chunk.text().map(str::to_string) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#574: refusing to append a chunk whose text is already on disk",
+        ));
+    };
+    // #861: the row goes to whichever backend this store opened. Only the locator differs between
+    // them — a `rowid` for sqlite, a byte range for JSONL — so the chunk shape, the statistics and
+    // the in-memory push below are identical.
+    chunk.text = match store.db.as_ref() {
+        Some(db) => {
+            let rowid = db.insert_chunk(
+                &chunk.id,
+                &text,
+                &chunk.vec,
+                chunk.model.as_deref(),
+                chunk.producer.as_deref(),
+                chunk.meta.as_deref(),
+            )?;
+            ChunkText::Rowid(rowid)
+        }
+        None => write_row(
+            store,
+            &chunk.id,
+            &text,
+            &chunk.vec,
+            chunk.model.as_deref(),
+            chunk.producer.as_deref(),
+            chunk.meta.as_deref(),
+        )?,
+    };
+    store.stats.add_doc(&text);
+    if let Some(rowid) = chunk.rowid_of() {
+        store.by_rowid.insert(rowid, store.chunks.len());
+    }
+    store.chunks.push(chunk);
+    Ok(())
+}
+
+/// Give the chunk `id` a vector — the **write path a backfill uses** to supersede a row that was
+/// stored sparse-only (#706).
+///
+/// A vector-less row (every `DynmemStore::record` writes one: the sparse-only path) can be embedded
+/// later, off the turn's critical path, but the row is already in the file. Rewriting the file in
+/// place would mean a whole-store copy per row; instead this **appends a superseding line** and the
+/// loader's last-wins dedupe ([`open_vector_store`]) collapses the two at the next open — the same
+/// row position, the surviving line's vector, the text's statistics untouched.
+///
+/// `model` is the model that produced `vec`, as the embedder reported it; it is canonicalised like
+/// [`add_chunk`]'s, and the name as supplied is kept as [`Chunk::producer`] (#475 provenance). Moving
+/// a row to a new namespace is the point here and is **not** the silent relabel #227 forbids: the
+/// vector was re-produced by that model, so the namespace describes it truthfully. A row that already
+/// carries a vector is re-pointed, not duplicated — a re-embed supersedes the old vector.
+///
+/// Returns `Ok(false)` when there is no row with that id: a backfill runs off the turn path against a
+/// store that may have moved on, and a missing row is a no-op rather than a failure. The in-memory
+/// index is updated in the same call, so the new vector is recallable immediately, not only at the
+/// next open.
+///
+/// # Errors
+/// Propagates any I/O error from appending to the JSONL file; returns
+/// [`std::io::ErrorKind::InvalidInput`] for an empty `vec`, a blank `model` (an unattributable
+/// vector, #227), or a row whose text cannot be read back — there is nothing to re-emit for it, and
+/// writing a row without its text would corrupt the store.
+pub fn set_vector(
+    store: &mut VectorStore,
+    id: &str,
+    vec: &[f32],
+    model: &str,
+) -> std::io::Result<bool> {
+    if vec.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#706: refusing to set an empty vector",
+        ));
+    }
+    let Some(namespace) = canonical_or_null(Some(model.to_string())) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#227: refusing to persist a vector with no producing model",
+        ));
+    };
+    let Some(index) = store.chunks.iter().position(|c| c.id == id) else {
+        return Ok(false);
+    };
+    // The text is already on disk and the superseding line must repeat it verbatim, or the next open
+    // would rank the row on different words than the ones it was written with.
+    let Some(text) = store.text(&store.chunks[index]).map(Cow::into_owned) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#706: refusing to supersede a row whose text cannot be read back",
+        ));
+    };
+    let meta = store.chunks[index].meta.clone();
+    // #861: sqlite rewrites the vector in place (one UPDATE) where JSONL must append a superseding
+    // line for the loader to collapse. The in-memory update below is the same either way, so a new
+    // vector is recallable immediately on both.
+    let text_locator = match store.db.as_ref() {
+        Some(db) => {
+            db.set_vector(id, vec, &namespace, model)?;
+            ChunkText::Rowid(store.chunks[index].rowid_of().unwrap_or(0))
+        }
+        None => write_row(
+            store,
+            id,
+            &text,
+            vec,
+            Some(&namespace),
+            Some(model),
+            meta.as_deref(),
+        )?,
+    };
+    // Update the resident row in place: same position (insertion order is what every index-aligned
+    // structure depends on) and the same statistics — the text did not change, so only the vector,
+    // its namespace and its provenance move.
+    let chunk = &mut store.chunks[index];
+    chunk.text = text_locator;
+    chunk.vec = vec.to_vec();
+    chunk.model = Some(namespace);
+    chunk.producer = Some(model.to_string());
+    Ok(true)
+}
+
+/// The namespace a write records: the **canonical** space id (#475), with a blank name collapsed to
+/// `NULL` — one on-disk representation, so a blank row and a pre-#227 row read as the same wildcard.
+///
+/// #475: canonicalising at write also covers rows written before this change, because
+/// `in_namespace` canonicalises the QUERY side too.
+fn canonical_or_null(model: Option<String>) -> Option<String> {
+    let model = model.map(|m| crate::embed::canonical_namespace(&m));
+    model.filter(|m| !m.is_empty())
+}
+
+/// Serialise one `chunks.jsonl` line and append it, returning the [`ChunkText`] locator for the text
+/// as it landed on disk. Shared by [`add_chunk`] and [`set_vector`], so the two writers cannot
+/// disagree about the row shape or about where the text is.
+fn write_row(
+    store: &VectorStore,
+    id: &str,
+    text: &str,
+    vec: &[f32],
+    model: Option<&str>,
+    producer: Option<&str>,
+    meta: Option<&Value>,
+) -> std::io::Result<ChunkText> {
+    let line = serde_json::to_string(&RowOut {
+        id,
+        text,
+        vec,
+        model,
+        producer,
+        meta,
+    })
+    .unwrap_or_default();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&store.file)?;
+    // The append position is the file's length BEFORE this write — the base for the text's absolute
+    // offset. Read before the bytes go out, because after them it is the end of the row.
+    let base = f.metadata()?.len();
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    // Locate the text inside the line that was just written, so the writer and the reader cannot
+    // disagree about where a text starts. `serde_json` escapes the field for a text containing a
+    // quote/backslash/control char; then the bytes in the line are not the bytes of the string and
+    // the row is addressed the resident way — exactly how the next open will read it back.
+    Ok(match located_text_range(&line, text) {
+        Some((offset_in_line, len)) => ChunkText::OnDisk {
+            off: base + offset_in_line as u64,
+            len,
+        },
+        None => ChunkText::Resident(text.to_string()),
+    })
+}
+
+/// Where `text`'s contents begin inside the one-line JSON `row` that carries it, and how many bytes
+/// they occupy — or `None` when the written field does not contain the text verbatim (JSON escaped
+/// it, e.g. a quote, a backslash or a control character).
+///
+/// The search is anchored on the `"text":"` key so a text that also occurs in `meta` cannot be
+/// mistaken for the field, and it verifies the exact byte run against `text`.
+fn located_text_range(row: &str, text: &str) -> Option<(usize, u32)> {
+    let key = "\"text\":\"";
+    let start = row.find(key)? + key.len();
+    let end = start.checked_add(text.len())?;
+    let len = u32::try_from(text.len()).ok()?;
+    (row.get(start..end)? == text).then_some((start, len))
+}
+
+/// Number of chunks in the store.
+#[must_use]
+pub fn size(store: &VectorStore) -> usize {
+    store.chunks.len()
+}
+
+/// Hybrid top-`k` search: `cosine(query.vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
+/// fused by RRF. Returns the top hits, best first, each with its text fetched from disk. An empty
+/// store → empty.
+///
+/// The two signals are the same on both backends; only their *source* differs. The flat store scans
+/// every candidate and streams its text to score it (#574). The sqlite store asks its own indexes
+/// instead — FTS5 for the sparse half, a `vec0` KNN for the dense one — and touches the text of the
+/// `k` hits alone (`index_rank`). Ranking, scoping and the namespace rule are shared code either
+/// way, so the backends agree on the result (`the_index_ranks_like_the_flat_store`) while the index
+/// does the work a scan used to.
+///
+/// When `query` is `None` (the embedding could not be produced — config absent, endpoint
+/// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather
+/// than returning nothing: the embedding tier fails open, it never fails the turn.
+///
+/// When `query` is `Some`, only chunks produced by **that** model are dense-scored (#227): a
+/// vector from another model never contributes a rank. A chunk with **no namespace** is a wildcard
+/// — eligible under every model — but its vector is never scored; it ranks on its text alone.
+#[must_use]
+pub fn search<'a>(
+    store: &'a VectorStore,
+    query: Option<QueryVector<'_>>,
+    query_text: &str,
+    k: usize,
+) -> Vec<SearchHit<'a>> {
+    // The store-wide default is exactly the scoped search with an always-true predicate, so the two
+    // paths share one implementation.
+    search_scoped(store, query, query_text, k, |_| true)
+}
+
+/// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
+/// `true` are ranked and returned — the candidate pool a session-scoped recall draws from.
+///
+/// **Corpus statistics stay store-wide** (issue #220, the read-scoping half of ledger #228 row 21):
+/// the BM25 statistics — `df`, `n`, `avgdl`, hence IDF and length normalisation — are kept over the
+/// WHOLE store, and only the *candidate* set is narrowed before ranking. A session-filtered corpus
+/// must never compute degenerate/zero IDF; the filter is for *ranking*, not for the statistics.
+/// The model namespace (#227) narrows the same candidate set, for the same reason: a foreign
+/// model's vector must never be scored, but it stays part of the corpus's own statistics.
+///
+/// #574: a candidate's BM25 term frequencies are recomputed from its **on-disk text**, read for the
+/// duration of this call and then dropped. The alternative — retaining the per-document frequency
+/// maps — is a resident structure proportional to the corpus text, i.e. the very block this issue is
+/// about. The cost is one read + one tokenization per candidate per query, served from the page
+/// cache; the *result* is bit-identical to the old whole-store index
+/// (`the_streaming_scorer_reproduces_the_in_memory_index_exactly`).
+#[must_use]
+pub fn search_scoped<'a>(
+    store: &'a VectorStore,
+    query: Option<QueryVector<'_>>,
+    query_text: &str,
+    k: usize,
+    eligible: impl Fn(&Chunk) -> bool,
+) -> Vec<SearchHit<'a>> {
+    let chunks = &store.chunks;
+    if chunks.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    // Candidate pool: only eligible chunks are rankable — and only they can ever be returned.
+    // The model namespace (#227) is part of eligibility: a vector attributed to another model is
+    // not a candidate at all. A NULL namespace is a wildcard — a candidate under every model.
+    let candidates: Vec<usize> = (0..chunks.len())
+        .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // The sparse signal, over the store-wide statistics (#220, #574). A candidate whose text cannot
+    // be read back scores 0.0 rather than vanishing: it must still be *rankable*, just not on a
+    // signal we could not compute — the same fail-open posture the rest of this store takes.
+    //
+    // One file handle serves the whole query: the candidate set is bounded by the store, and an
+    // `open`-per-candidate would pay a syscall for a read the page cache already serves. The handle
+    // is dropped with this call, so nothing is pinned afterwards.
+    let mut handle = std::fs::File::open(&store.file).ok();
+    let read = |handle: &mut Option<std::fs::File>, chunk: &Chunk| -> Option<String> {
+        match &chunk.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
+            ChunkText::OnDisk { off, len } => read_at(handle.as_mut()?, *off, *len),
+            // #861: the sqlite locator. One indexed lookup per hit — the text of every returned hit
+            // is fetched exactly as the JSONL path fetches its range (#574).
+            ChunkText::Rowid(rowid) => store.db.as_ref()?.text(*rowid).ok().flatten(),
+        }
+    };
+    // #861: with an index, each candidate source is ONE query against it instead of a scan plus a
+    // text stream per candidate. Ranking itself does not change — the same RRF over the same two
+    // signals, under the same eligibility and namespace rules — so only the *sources* differ, and
+    // the result of a fused ranking is the same ranking. `None` means the index nominated nothing
+    // (no `vec0` table at this width, or no FTS match) and the scan below answers exactly as it did
+    // before this backend existed.
+    let ranked: Vec<usize> = match store
+        .db
+        .as_ref()
+        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible))
+    {
+        Some(ranked) => ranked,
+        None => {
+            let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
+            let sparse: Vec<f64> = candidates
+                .iter()
+                .map(|&i| match read(&mut handle, &chunks[i]) {
+                    Some(text) => bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)),
+                    None => 0.0,
+                })
+                .collect();
+            let order = match query {
+                Some(q) => {
+                    // Only a vector whose namespace is the query's model may be compared. A wildcard
+                    // (NULL-namespace) row is rankable, but its vector is unattributable: score it as
+                    // the worst possible so it can only ever rank on its text.
+                    let dense: Vec<f64> = candidates
+                        .iter()
+                        .map(|&i| {
+                            if dense_comparable(&chunks[i], q) {
+                                cosine(q.vec, &chunks[i].vec)
+                            } else {
+                                f64::NEG_INFINITY
+                            }
+                        })
+                        .collect();
+                    rrf_fuse_scores(&dense, &sparse, RRF_K0)
+                }
+                // The degradation path: no embedding ⇒ rank by the sparse (token-overlap) signal.
+                // A best-first *index order* over the candidates — `order_desc`, NOT `ranks_desc`,
+                // which returns the inverse (rank-per-index) and would scramble the result (#240).
+                None => order_desc(&sparse),
+            };
+            order
+                .into_iter()
+                .filter_map(|j| candidates.get(j).copied())
+                .collect()
+        }
+    };
+    ranked
+        .into_iter()
+        .take(k)
+        .map(|i| {
+            let chunk = &chunks[i];
+            // Fetch the text for this returned hit alone (#574). An unreadable range yields an empty
+            // hit text rather than a dropped hit: a recall that arrived and lost its text is
+            // visible, one silently dropped is not.
+            let text = match read(&mut handle, chunk) {
+                Some(text) => Cow::Owned(text),
+                None => Cow::Borrowed(""),
+            };
+            SearchHit { chunk, text }
+        })
+        .collect()
+}
+
+/// #861: the ranked chunk indices for one query, taken from the index rather than by scanning.
+///
+/// The two signals are the index's own — FTS5's `bm25` ordering for the sparse half, a `vec0` KNN
+/// for the dense one. Both answer in rowids and are resolved through [`VectorStore::by_rowid`],
+/// then narrowed by exactly the rules the scan already applied (`eligible`, the caller's scope, and
+/// the #227 namespace rule), so the fusion sees the pool the scan would have seen without touching
+/// a row neither signal nominated.
+///
+/// `None` when the index nominated nothing at all: the caller then falls back to the scan, which is
+/// how a query whose terms match no FTS token — or a store with no `vec0` table at this width — still
+/// answers instead of returning empty.
+#[must_use]
+fn index_rank(
+    store: &VectorStore,
+    db: &crate::sqlite::Database,
+    query: Option<QueryVector<'_>>,
+    query_text: &str,
+    k: usize,
+    eligible: &impl Fn(&Chunk) -> bool,
+) -> Option<Vec<usize>> {
+    let chunks = &store.chunks;
+    let pool = k.saturating_mul(INDEX_POOL_FACTOR).max(INDEX_POOL_MIN);
+    let resolve = |hits: Vec<(u64, f64)>| -> Vec<usize> {
+        hits.into_iter()
+            .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
+            .collect()
+    };
+    // The sparse half, kept in the index's own rank order. `in_namespace` is applied here rather
+    // than in SQL because it admits the NULL-namespace wildcard, which the dense KNN excludes.
+    let sparse: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
+        .into_iter()
+        .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
+        .collect();
+    // The dense half, restricted in SQL to the query's own space and re-checked here, because only
+    // a same-space, same-width, non-empty vector may be compared (#227).
+    let dense: Vec<(usize, f64)> = match query {
+        Some(q) => {
+            let space = crate::embed::canonical_namespace(q.model);
+            db.knn(q.vec, Some(&space), pool)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(rowid, distance)| store.by_rowid.get(&rowid).map(|&i| (i, distance)))
+                .filter(|(i, _)| eligible(&chunks[*i]) && dense_comparable(&chunks[*i], q))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    if sparse.is_empty() && dense.is_empty() {
+        return None;
+    }
+    // One aligned index space for the fusion — the union, dense first. A row the dense signal
+    // nominated but FTS did not ranks last on the sparse side; the mirror case scores
+    // `NEG_INFINITY` dense, which is what an uncomparable vector already scores.
+    let mut rows: Vec<usize> = Vec::with_capacity(sparse.len() + dense.len());
+    for &i in dense.iter().map(|(i, _)| i).chain(sparse.iter()) {
+        if !rows.contains(&i) {
+            rows.push(i);
+        }
+    }
+    let sparse_rank: HashMap<usize, f64> = sparse
+        .iter()
+        .enumerate()
+        .map(|(rank, &i)| (i, rank as f64))
+        .collect();
+    let dense_score: HashMap<usize, f64> = dense.iter().copied().collect();
+    let worst_sparse = sparse.len() as f64;
+    // Higher is better on both sides, as `rrf_fuse_scores` requires: the sparse rank is negated so
+    // rank 0 is the best, and `vec0`'s distance is flipped back into a similarity.
+    let sparse_scores: Vec<f64> = rows
+        .iter()
+        .map(|i| sparse_rank.get(i).map_or(-worst_sparse, |r| -r))
+        .collect();
+    let dense_scores: Vec<f64> = rows
+        .iter()
+        .map(|i| dense_score.get(i).map_or(f64::NEG_INFINITY, |d| 1.0 - d))
+        .collect();
+    let order = match query {
+        Some(_) => rrf_fuse_scores(&dense_scores, &sparse_scores, RRF_K0),
+        // The degradation path: no embedding ⇒ the sparse signal alone, best first — `order_desc`
+        // over the scores, not `ranks_desc` (#240).
+        None => order_desc(&sparse_scores),
+    };
+    Some(
+        order
+            .into_iter()
+            .filter_map(|j| rows.get(j).copied())
+            .collect(),
+    )
+}
+
+/// A chunk's namespace — the model that produced its vector. `None` (or a blank string) means
+/// **no namespace**: a row written before #227 existed, or written with no embedder.
+#[must_use]
+fn namespace_of(chunk: &Chunk) -> Option<&str> {
+    chunk.model.as_deref().filter(|model| !model.is_empty())
+}
+
+/// Rows whose namespace is missing — pre-#227 rows and rows written without an embedder. They are
+/// **wildcards** in every model's query (see `in_namespace`) and are never backfilled to the
+/// configured model; this count makes their presence reportable rather than inferred (#227).
+#[must_use]
+pub fn unnamespaced_rows(store: &VectorStore) -> usize {
+    store
+        .chunks
+        .iter()
+        .filter(|chunk| namespace_of(chunk).is_none())
+        .count()
+}
+
+/// Whether a chunk's recorded namespace and a query's model name name the **same embedding
+/// space** (#475).
+///
+/// Compared through [`crate::embed::canonical_namespace`] on BOTH sides, never as raw strings: the
+/// fleet host serves `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop `gte-Qwen2-1.5B-instruct`,
+/// and they are one measured-interchangeable space (cosine 0.999+). A raw comparison split recall
+/// in two, so a remote-written vector was invisible to a locally embedded query. Canonicalising
+/// both sides also keeps rows written BEFORE this change matching.
+fn same_space(chunk_model: &str, query_model: &str) -> bool {
+    crate::embed::canonical_namespace(chunk_model) == crate::embed::canonical_namespace(query_model)
+}
+
+/// Whether `chunk` may enter a candidate pool for `query` (#227).
+///
+/// A dense query is namespaced to the model that produced its vector: a chunk produced by a
+/// **different** model is excluded outright, never merely down-weighted — cosine across models is
+/// noise, so it must never contribute a rank. A row with **no** namespace is a **wildcard**: it is
+/// eligible under every model (adopt-as-wildcard), because the alternative — hiding it — makes the
+/// first run after this ships read as "recall broke", the same silent-corruption class reversed.
+fn in_namespace(chunk: &Chunk, query: Option<QueryVector<'_>>) -> bool {
+    match query {
+        // No dense comparison is performed, so every eligible chunk may rank on its text.
+        None => true,
+        Some(q) => match namespace_of(chunk) {
+            // A named namespace must name the query's own space (#475: canonical comparison).
+            Some(model) => same_space(model, q.model),
+            // A NULL namespace is a wildcard, never a gap.
+            None => true,
+        },
+    }
+}
+
+/// Whether `chunk`'s vector may be cosine-scored for `query`: only a vector whose recorded
+/// namespace **is** the query's model. A wildcard (NULL-namespace) row is recallable on its text,
+/// but its unattributable vector is never compared with any model's — that comparison is the
+/// corruption #227 exists to prevent.
+#[must_use]
+fn dense_comparable(chunk: &Chunk, query: QueryVector<'_>) -> bool {
+    // #227 namespaces by model; the dimension is the second half of the same rule. A vector of a
+    // different length is from a different embedding space even under the same model name (a
+    // backend or GGUF swapped behind an unchanged `JACK_EMBED_MODEL`), so it is excluded rather
+    // than prefix-scored.
+    //
+    // #475: the namespace comparison is canonical, like `in_namespace`. Two spellings of one
+    // measured-interchangeable space (the fleet host's HF id, the laptop's bare name) must score.
+    namespace_of(chunk).is_some_and(|model| same_space(model, query.model))
+        && !chunk.vec.is_empty()
+        && chunk.vec.len() == query.vec.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jack-dynmem-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// The fixture embedder these unit tests write through (#227).
+    const TEST_MODEL: &str = "test-embed-model";
+
+    fn mk(id: &str, text: &str, vec: Vec<f32>) -> Chunk {
+        // A vector is written with its producing model, exactly as `add_chunk` requires.
+        let model = if vec.is_empty() {
+            None
+        } else {
+            Some(TEST_MODEL.to_string())
+        };
+        // #574: a chunk is built pending — `add_chunk` replaces the text with the range it wrote.
+        Chunk::new(id, text, vec, model, None, None)
+    }
+
+    /// One `chunks.jsonl` line, written the way the store writes it — the test-side equivalent of
+    /// what `serde_json::to_string(&Chunk)` used to produce, for the fixtures that seed a file by
+    /// hand. Kept in this module so a change to the on-disk shape breaks here, not in five tests.
+    fn row_json(id: &str, text: &str, vec: &[f32]) -> String {
+        let model = if vec.is_empty() {
+            None
+        } else {
+            Some(TEST_MODEL)
+        };
+        serde_json::to_string(&RowOut {
+            id,
+            text,
+            vec,
+            model,
+            producer: None,
+            meta: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn open_create_append_and_dedupe_by_id() {
+        let d = tmpdir("open");
+        let mut s = open_vector_store(&d);
+        assert_eq!(size(&s), 0);
+        add_chunk(&mut s, mk("a", "hello world", vec![1.0, 0.0])).unwrap();
+        add_chunk(&mut s, mk("a", "hello world", vec![1.0, 0.0])).unwrap(); // dedupe
+        add_chunk(&mut s, mk("b", "second", vec![0.0, 1.0])).unwrap();
+        assert_eq!(size(&s), 2);
+        // Reopen: the two chunks persisted.
+        let s2 = open_vector_store(&d);
+        assert_eq!(size(&s2), 2);
+        assert_eq!(s2.chunks[0].id, "a");
+    }
+
+    #[test]
+    fn a_corrupt_line_is_skipped_not_thrown() {
+        let d = tmpdir("corrupt");
+        std::fs::create_dir_all(&d).unwrap();
+        let good = row_json("ok", "fine", &[1.0]);
+        std::fs::write(d.join("chunks.jsonl"), format!("not json\n{good}\n{{}}\n")).unwrap();
+        let s = open_vector_store(&d);
+        assert_eq!(size(&s), 1);
+        assert_eq!(s.chunks[0].id, "ok");
+    }
+
+    /// #574: the loader streams lines instead of holding the file as one `String`, and the end of
+    /// the file is the edge that breaks a naive line loop — `read_line` returns the unterminated
+    /// last line and then `Ok(0)`. A store whose final append landed without a trailing newline
+    /// must still load in full.
+    #[test]
+    fn a_final_line_without_a_trailing_newline_is_loaded() {
+        let d = tmpdir("no-final-newline");
+        std::fs::create_dir_all(&d).unwrap();
+        let a = row_json("a", "first", &[1.0]);
+        let b = row_json("b", "last", &[0.0, 1.0]);
+        // No "\n" after `b`: the last record is unterminated.
+        std::fs::write(d.join("chunks.jsonl"), format!("{a}\n{b}")).unwrap();
+        let s = open_vector_store(&d);
+        assert_eq!(
+            size(&s),
+            2,
+            "the unterminated final line must not be dropped"
+        );
+        assert_eq!(s.chunks[1].id, "b");
+    }
+
+    #[test]
+    fn search_with_a_query_vector_fuses_dense_and_sparse() {
+        let d = tmpdir("search");
+        let mut s = open_vector_store(&d);
+        // doc "tabs" is the lexical match; doc "alpha" is the dense match.
+        add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
+        add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
+        add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
+        let q = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "convention tabs",
+            3,
+        );
+        assert_eq!(hits.len(), 3);
+        // both a dense-strong and a sparse-strong chunk outrank the noise chunk.
+        assert_eq!(hits[2].id(), "noise", "weak-on-both must be last");
+    }
+
+    #[test]
+    fn search_with_no_embedding_degrades_to_token_overlap() {
+        let d = tmpdir("degrade");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
+        add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
+        // query_vec = None is the fail-open path: rank by BM25 (token overlap) alone.
+        let hits = search(&s, None, "convention tabs", 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].id(),
+            "tabs",
+            "the lexically matching chunk wins on the sparse signal"
+        );
+    }
+
+    /// #861: a sqlite-backed store must rank through the INDEX, and produce the ranking the flat
+    /// store produces — the two candidate sources (FTS5, `vec0`) may only change where the signals
+    /// come from, never the fusion, the scoping or the namespace rule.
+    #[test]
+    fn the_index_ranks_like_the_flat_store() {
+        let build = |d: &Path, sqlite: bool| -> VectorStore {
+            let mut s = if sqlite {
+                open_vector_store_with(d, crate::sqlite::Backend::Sqlite)
+            } else {
+                open_vector_store(d)
+            };
+            assert_eq!(s.db.is_some(), sqlite, "the backend under test");
+            add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
+            add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
+            add_chunk(&mut s, mk("noise", "unrelated filler", vec![0.0, 0.0])).unwrap();
+            s
+        };
+        let q = [1.0f32, 0.0];
+        let query = Some(QueryVector {
+            vec: &q,
+            model: TEST_MODEL,
+        });
+        let ids = |s: &VectorStore| -> Vec<String> {
+            search(s, query, "convention tabs", 3)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect()
+        };
+        let flat = build(&tmpdir("idx-vs-flat"), false);
+        let indexed = build(&tmpdir("idx-vs-idx"), true);
+        assert_eq!(
+            ids(&indexed),
+            ids(&flat),
+            "the index must reproduce the flat ranking, hits and order both"
+        );
+        // The hit TEXT must survive the rowid locator — a hit whose text came back empty would
+        // still match on ids alone.
+        let hits = search(&indexed, query, "convention tabs", 3);
+        assert!(
+            hits.iter().all(|h| !h.text.is_empty()),
+            "every indexed hit must carry its text"
+        );
+    }
+
+    /// #861: the index path is still scoped. A session filter must narrow the pool the index
+    /// nominates, not merely the rows after it.
+    #[test]
+    fn indexed_search_respects_the_scope() {
+        let d = tmpdir("idx-scope");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(&mut s, mk("mine", "tabs tabs convention", vec![])).unwrap();
+        add_chunk(&mut s, mk("theirs", "tabs tabs convention", vec![])).unwrap();
+        // `mk` carries no session meta; scope by id, which is all the predicate sees.
+        let hits: Vec<String> = search_scoped(&s, None, "convention", 5, |c| c.id == "mine")
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        assert_eq!(hits, vec!["mine".to_string()]);
+    }
+
+    /// #861: a query whose terms match no token must still be answered from the index by its dense
+    /// signal, rather than collapsing to empty because FTS nominated nothing.
+    #[test]
+    fn indexed_search_answers_a_query_fts_cannot_match() {
+        let d = tmpdir("idx-nomatch");
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        add_chunk(
+            &mut s,
+            mk("a", "completely different words", vec![1.0, 0.0]),
+        )
+        .unwrap();
+        add_chunk(&mut s, mk("b", "other text entirely", vec![0.0, 1.0])).unwrap();
+        let q = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "zzz-no-such-token",
+            2,
+        );
+        assert_eq!(hits.len(), 2, "the dense signal alone must still answer");
+        assert_eq!(hits[0].id(), "a", "nearest vector first");
+    }
+
+    /// #240: the no-embedding (degraded) path must return chunks **best-first**, not scrambled.
+    /// At `n >= 3` the rank-per-index inverse diverges from the best-first order, so a store whose
+    /// insertion order is not score-sorted exposes the old bug (`ranks_desc` used as indices).
+    #[test]
+    fn no_embedding_search_orders_chunks_best_first() {
+        let d = tmpdir("degrade-order");
+        let mut s = open_vector_store(&d);
+        // Deliberately un-sorted: the weakest chunk is added first, the strongest second.
+        add_chunk(&mut s, mk("noise", "weather forecast", vec![])).unwrap();
+        add_chunk(&mut s, mk("heavy", "tabs tabs tabs x", vec![])).unwrap();
+        add_chunk(&mut s, mk("light", "tabs x x x", vec![])).unwrap();
+        let hits = search(&s, None, "tabs", 3);
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
+        assert_eq!(
+            ids,
+            vec!["heavy", "light", "noise"],
+            "the degraded recall path must rank best-first, not by rank-as-index (#240)"
+        );
+    }
+
+    #[test]
+    fn search_on_an_empty_store_is_empty() {
+        let d = tmpdir("empty");
+        let s = open_vector_store(&d);
+        assert!(search(&s, None, "x", 5).is_empty());
+    }
+
+    /// #574 residual: equal metadata is stored **once**, not once per row. This is the whole point of
+    /// the interner — a production store repeats two session ids across 1.2M rows, and before this
+    /// each row paid ~770 B for its own `serde_json` tree (measured 909 MiB of retained heap).
+    #[test]
+    fn equal_meta_is_shared_between_rows() {
+        let d = tmpdir("meta-shared");
+        let mut s = open_vector_store(&d);
+        let mut a = mk("a", "first", vec![1.0]);
+        let mut b = mk("b", "second", vec![2.0]);
+        a.meta = Some(Arc::new(json!({ "sessionId": "one", "role": "user" })));
+        b.meta = Some(Arc::new(json!({ "sessionId": "one", "role": "user" })));
+        add_chunk(&mut s, a).unwrap();
+        add_chunk(&mut s, b).unwrap();
+        // Reopen: the load path is where the interning happens, not the write path.
+        let s2 = open_vector_store(&d);
+        assert_eq!(s2.chunks.len(), 2);
+        let a = s2.chunks[0].meta.as_ref().expect("a keeps its meta");
+        let b = s2.chunks[1].meta.as_ref().expect("b keeps its meta");
+        assert!(
+            Arc::ptr_eq(a, b),
+            "rows with equal meta must share one tree, not parse one each"
+        );
+        // The sharing must not lose or merge a value: distinct meta stays distinct.
+        let mut c = mk("c", "third", vec![3.0]);
+        c.meta = Some(Arc::new(json!({ "sessionId": "two" })));
+        let mut s3 = open_vector_store(&d);
+        add_chunk(&mut s3, c).unwrap();
+        let s4 = open_vector_store(&d);
+        let c = s4.chunks[2].meta.as_ref().expect("c keeps its meta");
+        assert!(!Arc::ptr_eq(a, c), "distinct meta must not be aliased");
+        assert_eq!(c.get("sessionId").and_then(|v| v.as_str()), Some("two"));
+    }
+
+    #[test]
+    fn meta_round_trips() {
+        let d = tmpdir("meta");
+        let mut s = open_vector_store(&d);
+        let mut c = mk("m", "x", vec![1.0]);
+        c.meta = Some(Arc::new(json!({ "turn": 3 })));
+        add_chunk(&mut s, c).unwrap();
+        let s2 = open_vector_store(&d);
+        assert_eq!(s2.chunks[0].meta, Some(Arc::new(json!({ "turn": 3 }))));
+    }
+
+    fn mk_session(id: &str, text: &str, session: &str) -> Chunk {
+        Chunk::new(
+            id,
+            text,
+            Vec::new(),
+            None,
+            None,
+            Some(json!({ "sessionId": session })),
+        )
+    }
+
+    fn session_of(c: &Chunk) -> Option<&str> {
+        c.meta
+            .as_ref()
+            .and_then(|m| m.get("sessionId"))
+            .and_then(|v| v.as_str())
+    }
+
+    /// #227: a NULL namespace is a wildcard (a candidate under every model) but its vector is
+    /// never dense-scored; a foreign namespace is not a candidate at all.
+    #[test]
+    fn a_null_namespace_is_a_wildcard_and_its_vector_is_never_scored() {
+        let qv = [1.0f32, 0.0];
+        let q = QueryVector {
+            vec: &qv,
+            model: TEST_MODEL,
+        };
+
+        let own = mk("own", "x", vec![1.0, 0.0]);
+        assert!(in_namespace(&own, Some(q)));
+        assert!(dense_comparable(&own, q));
+
+        let mut wildcard = mk("wild", "x", vec![1.0, 0.0]);
+        wildcard.model = None;
+        assert!(
+            in_namespace(&wildcard, Some(q)),
+            "a NULL namespace is a wildcard, never a gap"
+        );
+        assert!(
+            !dense_comparable(&wildcard, q),
+            "an unattributable vector is never scored"
+        );
+
+        let foreign = Chunk {
+            model: Some("another-model".into()),
+            ..mk("foreign", "x", vec![1.0, 0.0])
+        };
+        assert!(
+            !in_namespace(&foreign, Some(q)),
+            "a foreign namespace is not a candidate"
+        );
+        assert!(!dense_comparable(&foreign, q));
+    }
+
+    /// #227's rule is *same embedding space*, not merely same model name: a vector of another
+    /// length under the SAME model (a backend or GGUF swapped behind an unchanged
+    /// `JACK_EMBED_MODEL`, which is what a Metal tier does) is still incomparable.
+    #[test]
+    fn a_same_model_vector_of_another_dimension_is_not_dense_comparable() {
+        let qv = [1.0f32, 0.0];
+        let q = QueryVector {
+            vec: &qv,
+            model: TEST_MODEL,
+        };
+
+        let same_dim = mk("same", "x", vec![0.0, 1.0]);
+        assert!(dense_comparable(&same_dim, q));
+
+        let other_dim = mk("other", "x", vec![1.0, 0.0, 0.0]);
+        assert!(
+            !dense_comparable(&other_dim, q),
+            "a 3-dim vector under the same model must not be prefix-scored"
+        );
+    }
+
+    /// #475: the two spellings of ONE measured-interchangeable gte space must not split recall.
+    ///
+    /// The fleet host writes through `Alibaba-NLP/gte-Qwen2-1.5B-instruct`; this laptop embeds the query
+    /// through `gte-Qwen2-1.5B-instruct`. Raw string comparison put those in two namespaces, so a
+    /// remote-written vector was invisible to a local query — the store returned nothing and read
+    /// as "no memory" rather than "wrong space". Canonicalising both sides fixes it, and the
+    /// negative control pins that a genuinely different embedder is still excluded.
+    #[test]
+    fn a_remote_written_vector_is_found_by_a_locally_embedded_query() {
+        let d = tmpdir("canonical-ns");
+        let mut s = open_vector_store(&d);
+
+        // Written on the fleet host (the HuggingFace id the vLLM endpoint serves).
+        let mut remote = mk("remote", "the convention is tabs", vec![1.0, 0.0]);
+        remote.model = Some("Alibaba-NLP/gte-Qwen2-1.5B-instruct".into());
+        add_chunk(&mut s, remote).unwrap();
+        // Written on this laptop, spelled the other way and with a quantisation tag.
+        let mut local = mk("local", "also about tabs", vec![1.0, 0.0]);
+        local.model = Some("gte-Qwen2-1.5B-instruct-Q8_0".into());
+        add_chunk(&mut s, local).unwrap();
+        // A genuinely different embedding space: it must stay a foreign namespace.
+        let mut other = mk("other", "the convention is tabs", vec![1.0, 0.0]);
+        other.model = Some("bge-small-en-v1.5".into());
+        add_chunk(&mut s, other).unwrap();
+
+        // The store records ONE canonical namespace for both gte spellings (#475 provenance).
+        assert_eq!(
+            s.chunks[0].model.as_deref(),
+            Some("gte-Qwen2-1.5B-instruct"),
+            "the remote row is stored under the canonical namespace"
+        );
+        assert_eq!(
+            s.chunks[1].model.as_deref(),
+            Some("gte-Qwen2-1.5B-instruct"),
+            "so is the local quantised row"
+        );
+        assert_eq!(
+            s.chunks[2].model.as_deref(),
+            Some("bge-small-en-v1.5"),
+            "an unlisted model keeps its own namespace"
+        );
+
+        // The query is embedded locally (bare name): it must find the remote-written vector.
+        let qv = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
+        assert!(
+            ids.contains(&"remote"),
+            "a remote-written vector must be found by a local query: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"local"),
+            "the local row is in the same space: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"other"),
+            "a genuinely different embedder must stay excluded: {ids:?}"
+        );
+
+        // And the reverse direction: a query embedded through the HF-id spelling.
+        let reverse = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        let reverse_ids: Vec<&str> = reverse.iter().map(|c| c.id()).collect();
+        assert!(
+            reverse_ids.contains(&"local"),
+            "a remote-spelled query must find the local vector: {reverse_ids:?}"
+        );
+        assert!(!reverse_ids.contains(&"other"), "{reverse_ids:?}");
+    }
+
+    /// #475: canonicalisation must not merge namespaces that only LOOK alike — the mapping is the
+    /// measured-interchangeability list, not a prefix match on the gte family.
+    #[test]
+    fn a_different_gte_size_is_not_merged_with_the_canonical_space() {
+        let d = tmpdir("canonical-negative");
+        let mut s = open_vector_store(&d);
+        let mut big = mk("big", "the convention is tabs", vec![1.0, 0.0]);
+        big.model = Some("Alibaba-NLP/gte-Qwen2-7B-instruct".into());
+        add_chunk(&mut s, big).unwrap();
+
+        let qv = [1.0f32, 0.0];
+        let hits = search(
+            &s,
+            Some(QueryVector {
+                vec: &qv,
+                model: "gte-Qwen2-1.5B-instruct",
+            }),
+            "convention tabs",
+            5,
+        );
+        assert!(
+            hits.is_empty(),
+            "a 7B vector is a different space and must not be scored: {hits:?}"
+        );
+    }
+
+    /// #227: a blank model is stored as NULL, and `unnamespaced_rows` counts both.
+    #[test]
+    fn a_blank_namespace_is_stored_as_null_and_counted() {
+        let d = tmpdir("blank-ns");
+        let mut s = open_vector_store(&d);
+        let mut blank = mk("blank", "text with a blank namespace", vec![]);
+        blank.model = Some(String::new());
+        add_chunk(&mut s, blank).unwrap();
+        assert!(s.chunks[0].model.is_none());
+        assert_eq!(unnamespaced_rows(&s), 1);
+    }
+
+    /// #220 slice 4: a scoped search NEVER returns an ineligible candidate, even a lexically
+    /// stronger one — the candidate pool is the filter's.
+    #[test]
+    fn scoped_search_never_returns_an_ineligible_candidate() {
+        let d = tmpdir("scope-exclude");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk_session("a1", "the convention is tabs", "A")).unwrap();
+        add_chunk(&mut s, mk_session("b1", "the convention is tabs too", "B")).unwrap();
+        // eligible = session A only: the matching B chunk must never surface.
+        let hits = search_scoped(&s, None, "convention tabs", 5, |c| {
+            session_of(c) == Some("A")
+        });
+        assert_eq!(
+            hits.len(),
+            1,
+            "only the A chunk may be a candidate: {hits:?}"
+        );
+        assert_eq!(hits[0].id(), "a1");
+    }
+
+    /// #220 slice 4: BM25 statistics stay STORE-WIDE. Two eligible (session A) chunks have their
+    /// ranking flipped by out-of-scope (session B) chunks via the global `avgdl`; a subset-local
+    /// index (the bug) would hide those docs and rank A1 first. This is the discriminator that
+    /// fails if the index is built over the filtered candidates instead of the whole store.
+    #[test]
+    fn scoped_search_keeps_bm25_stats_store_wide() {
+        let d = tmpdir("scope-stats");
+        let long_a2 = format!("apple apple {}", "w ".repeat(18).trim()); // tf(apple)=2, len=20
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk_session("A1", "apple x", "A")).unwrap(); // tf(apple)=1, len=2
+        add_chunk(&mut s, mk_session("A2", &long_a2, "A")).unwrap();
+        // Many long out-of-scope (session B) chunks, none containing "apple": they move the
+        // store-wide avgdl — which the candidate filter must NOT hide.
+        for i in 0..10 {
+            let id = format!("B{i}");
+            let filler = "f ".repeat(300);
+            add_chunk(&mut s, mk_session(&id, filler.trim(), "B")).unwrap();
+        }
+        let scoped = search_scoped(&s, None, "apple", 2, |c| session_of(c) == Some("A"));
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(
+            scoped[0].id(),
+            "A2",
+            "with store-wide stats A2 (long, high tf) outranks A1: {scoped:?}"
+        );
+
+        // Control: statistics over ONLY the eligible docs rank A1 first — so A2-first above proves
+        // the stats are store-wide, not subset-local.
+        let mut only = open_vector_store(tmpdir("scope-stats-only"));
+        add_chunk(&mut only, mk_session("A1", "apple x", "A")).unwrap();
+        add_chunk(&mut only, mk_session("A2", &long_a2, "A")).unwrap();
+        let local = search_scoped(&only, None, "apple", 2, |_| true);
+        assert_eq!(
+            local[0].id(),
+            "A1",
+            "the subset-local ranking would put A1 first: {local:?}"
+        );
+    }
+
+    /// #706: the id index must find a duplicate by the id itself, not by the hash alone — a hash
+    /// collision between two different ids is filed separately and can never hide a duplicate, and
+    /// never reports a different id as one.
+    #[test]
+    fn the_id_index_returns_the_row_already_holding_an_id() {
+        let chunks = vec![
+            mk("taken", "x", vec![]),
+            mk("other", "y", vec![]),
+            mk("collider", "z", vec![]),
+            mk("collider", "z again", vec![]),
+        ];
+        let mut ids = IdIndex::default();
+        assert_eq!(ids.claim("taken", 0, &chunks), None);
+        assert_eq!(ids.claim("other", 1, &chunks), None);
+        assert_eq!(
+            ids.claim("taken", 2, &chunks),
+            Some(0),
+            "a repeated id must resolve to the row already holding it"
+        );
+
+        // Force the colliding case: two different ids share a bucket. The second is filed in
+        // `collisions` rather than reported as a duplicate of the first.
+        let shared = IdIndex::hash_of("taken");
+        ids.slots.insert(shared, 0);
+        // Pretend "collider" hashed into the bucket "taken" already occupies.
+        ids.slots.insert(IdIndex::hash_of("collider"), 0);
+        assert_eq!(
+            ids.claim("collider", 2, &chunks),
+            None,
+            "a different id in an occupied bucket is a collision, not a duplicate"
+        );
+        assert_eq!(
+            ids.claim("collider", 3, &chunks),
+            Some(2),
+            "the collided id is found through the collision list on a later repeat"
+        );
+    }
+
+    /// #706 + #574: a vector-less row (what `DynmemStore::record` writes) can be given a vector
+    /// later, and the superseding line must **collapse to the same single row** at the next open —
+    /// not become a second row, not move the row's position, and not disturb the text or the corpus
+    /// statistics.
+    #[test]
+    fn a_backfilled_vector_supersedes_the_row_without_duplicating_it() {
+        let d = tmpdir("set-vector");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
+        add_chunk(&mut s, mk("b", "unrelated filler about weather", vec![])).unwrap();
+        add_chunk(&mut s, mk("c", "another note", vec![])).unwrap();
+        assert_eq!(unnamespaced_rows(&s), 3, "all three start sparse-only");
+
+        let v = [0.0f32, 1.0];
+        assert!(set_vector(&mut s, "a", &v, TEST_MODEL).unwrap());
+        // Recallable immediately, not only at the next open.
+        assert_eq!(s.chunks[0].model.as_deref(), Some(TEST_MODEL));
+        assert_eq!(s.chunks[0].vec, v);
+        assert_eq!(s.chunks[0].producer.as_deref(), Some(TEST_MODEL));
+        assert_eq!(size(&s), 3, "a supersede is not an append");
+
+        // The next open must collapse the two lines for "a" into one row, in place.
+        let s2 = open_vector_store(&d);
+        assert_eq!(size(&s2), 3, "the superseded line must not become a row");
+        let order: Vec<&str> = s2.chunks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c"], "row order is preserved");
+        assert_eq!(s2.chunks[0].vec, v, "the surviving line carries the vector");
+        assert_eq!(s2.chunks[0].model.as_deref(), Some(TEST_MODEL));
+        assert_eq!(
+            s2.text(&s2.chunks[0]).as_deref(),
+            Some("the convention is tabs"),
+            "the superseded row keeps its text"
+        );
+        assert_eq!(unnamespaced_rows(&s2), 2, "only 'a' gained a namespace");
+
+        // …and the statistics count the surviving text once, exactly as a fresh corpus would.
+        let fresh = open_vector_store(tmpdir("set-vector-fresh"));
+        let _ = fresh;
+        let mut reference = CorpusStats::new();
+        for text in [
+            "the convention is tabs",
+            "unrelated filler about weather",
+            "another note",
+        ] {
+            reference.add_doc(text);
+        }
+        assert_eq!(s2.stats().n, reference.n, "one document, not two");
+        assert_eq!(s2.stats().df, reference.df);
+        assert_eq!(s2.stats().len, reference.len);
+        assert_eq!(s2.stats().total_len, reference.total_len);
+        assert_eq!(s2.stats().avgdl(), reference.avgdl());
+
+        // The backfilled row is now dense-scored: it can win a query on its vector alone.
+        let q = [0.0f32, 1.0];
+        let hits = search(
+            &s2,
+            Some(QueryVector {
+                vec: &q,
+                model: TEST_MODEL,
+            }),
+            "nothing lexical matches",
+            3,
+        );
+        assert_eq!(
+            hits.first().map(SearchHit::id),
+            Some("a"),
+            "the superseded vector must rank: {hits:?}"
+        );
+    }
+
+    /// #706: a later line for the same id wins even when both lines carry different text — the shape
+    /// a store can hold after an interrupted or hand-edited write. The row keeps its position and the
+    /// statistics follow the surviving text rather than counting both.
+    #[test]
+    fn the_last_line_for_an_id_wins_on_open() {
+        let d = tmpdir("last-wins");
+        std::fs::create_dir_all(&d).unwrap();
+        let older = row_json("dup", "the deploy port is 8080", &[1.0, 0.0]);
+        let newer = row_json("dup", "the convention is tabs", &[0.0, 1.0]);
+        let neighbour = row_json("n", "unrelated filler about weather", &[]);
+        std::fs::write(
+            d.join("chunks.jsonl"),
+            format!("{older}\n{neighbour}\n{newer}\n"),
+        )
+        .unwrap();
+
+        let s = open_vector_store(&d);
+        assert_eq!(
+            size(&s),
+            2,
+            "the duplicate must collapse to one row: {:?}",
+            s.chunks
+        );
+        assert_eq!(s.chunks[0].id, "dup");
+        assert_eq!(
+            s.text(&s.chunks[0]).as_deref(),
+            Some("the convention is tabs"),
+            "the later line is the authoritative one"
+        );
+        assert_eq!(s.chunks[0].vec, vec![0.0, 1.0]);
+
+        let mut reference = CorpusStats::new();
+        for text in ["the convention is tabs", "unrelated filler about weather"] {
+            reference.add_doc(text);
+        }
+        assert_eq!(
+            s.stats().n,
+            reference.n,
+            "the superseded text is not a document"
+        );
+        assert_eq!(s.stats().df, reference.df, "{:?}", s.stats().df);
+
+        // The superseded text's own terms must no longer be in the corpus at all.
+        assert!(
+            !s.stats().df.contains_key("8080"),
+            "a superseded line's terms must not survive: {:?}",
+            s.stats().df
+        );
+    }
+
+    /// #706: a backfill runs off the turn path against a store that may have moved on, so a row that
+    /// is gone is a no-op; an unattributable or empty vector is refused (#227) rather than written.
+    #[test]
+    fn set_vector_is_a_no_op_for_a_missing_row_and_refuses_a_bad_vector() {
+        let d = tmpdir("set-vector-refuse");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
+        assert!(
+            !set_vector(&mut s, "absent", &[1.0], TEST_MODEL).unwrap(),
+            "a missing row is a no-op, not a failure"
+        );
+        assert_eq!(size(&s), 1);
+        assert!(set_vector(&mut s, "a", &[], TEST_MODEL).is_err());
+        assert!(set_vector(&mut s, "a", &[1.0], "").is_err());
+        assert_eq!(s.chunks[0].model, None, "a refused write must not relabel");
+    }
+}

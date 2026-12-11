@@ -1,0 +1,14 @@
+# jack-bridge — deliberately NO [workspace] key here. jack-core owns the root workspace
+# Cargo.toml (members = ["crates/*"]), so this is picked up as a member automatically.
+
+[package]
+name = "jack-bridge"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's send-site bridges: strip/extract images and documents for text-only models (plan §5/§7-M7)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
