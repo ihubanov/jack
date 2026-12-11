@@ -502,13 +502,6 @@ impl PollNudge {
         let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
             return NapAction::None;
         };
-        // `# jack:allow-shell` is the operator's own exemption and it outranks BOTH arms. The
-        // refused arm inherits it from `refused_rule`, but the unrefused arm below does not — a
-        // marked sub-floor nap would otherwise be counted and converted against their wishes.
-        if command.contains(jack_perm::ALLOW_SHELL_MARKER) {
-            self.repeat_naps = 0;
-            return NapAction::None;
-        }
         // #868: BOTH refused wait shapes are the wait. With a converter wired the caller wants
         // them CONVERTED — this latch cannot arm anything itself, so that is all it can say. With
         // none, the denial result already carries the same redirect and a second telling is waste,
@@ -526,6 +519,15 @@ impl PollNudge {
             } else {
                 self.note_once_or_none()
             };
+        }
+        // `# jack:allow-shell` exempts the UNREFUSED arm only. The refused arm above already took
+        // the marker's decision from `refused_rule`, and #915 keeps the tag off the POLL rule: a
+        // marked loop still holds the turn open, so it is still refused and nudged. Checking the
+        // marker before that arm silenced the loop too (main red after #154 + #158). Here it stops
+        // a marked sub-floor nap from being counted and converted against the operator's wishes.
+        if command.contains(jack_perm::ALLOW_SHELL_MARKER) {
+            self.repeat_naps = 0;
+            return NapAction::None;
         }
         // #90: a nap the floor let through, counted across calls. Sub-floor napping was invisible to
         // every rule above — `holds_the_turn`'s bar is a single call, so `sleep 45` never reached
