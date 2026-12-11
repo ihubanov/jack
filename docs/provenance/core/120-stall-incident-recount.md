@@ -1,0 +1,18 @@
+# Provenance — core / a stall incident must be countable from the log it leaves (#120)
+
+Observation-backed provenance for criterion 2 of #120. The counts below are taken from the debug
+corpus only; the behaviour is **Jack's own design**. **No reference source was read.**
+
+Criterion 2 requires that a stall incident be *countable*, with zero unexplained, each unexplained
+shape receiving a test. The recount of 2026-12-11 was made by an ad-hoc script that was never
+committed, so nothing could re-derive it — which is itself the defect this change closes: a count
+that cannot be re-run is not evidence. The tool is now
+`conformance/ab/graph-planner/stall-incidents.py`.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-11 | **The recount, made durable: 63 logs, 1 141 749 signal lines, 2 incidents of which 1 unexplained.** Shape 1 (claimed, never finished) **0** — 0 unpaired starts of 7. Shape 2 (parent idling on a dead child) **2**, of which **1 unexplained**, `jack-2563672.txt:12612`. Shape 3 (lost lease) **0** — all 19 pool rounds in the window carry `lost=0` | `conformance/ab/graph-planner/stall-incidents.py --since=-48h` over `~/.jack/debug`; the same numbers on every re-run | `docs/spec/core/timeout-detection.md` §6.1 | — (log census; the script is the durable artifact) |
+| 2026-12-11 | **The window predates the #131 build, and the tool says so instead of implying zero.** All 19 pool rounds are old format — 0 carry `swept=`/`already_claimed=` — so shape 3 can only be read off `lost=` here. A later window gets the stronger signal. Recorded so a zero is not mistaken for a clean sweep | `strings` of the installed bundle (0 occurrences of `already_claimed=`) against the round format the script classifies; the tool prints the split per run | `docs/spec/core/timeout-detection.md` §6.1 | — |
+| 2026-12-11 | **The one unexplained row is a real wedge, not a live-log artifact.** After :12612 the main thread keeps issuing tool calls and the log exits normally, so nothing was still in flight. Its graph journal records `todo-27134a66c2896e84-0` `running` for 91 minutes before `exhausted`, and that session's claims dir is empty — i.e. `TodoWrite` wrote `in_progress` with no lease | the log's tail past the stall line; `…/fff41949-….graph.ndjson` state rows for that id (`running` → `exhausted`) | `docs/spec/core/timeout-detection.md` §6.1 | — |
+| 2026-12-11 | **The wedge's cause is the ladder being spent, and it is now held by a test.** `may_branch_steer` is false because `cited` is set, and `injection_allowed` is false because `escalated` latched, while `is_laddered()` stays true — an escalation is not an exit, so a stall arriving after one has neither rung left. The conjunction is asserted because either refusal alone would be survivable | `an_escalated_ask_leaves_a_later_stall_no_rung` (`crates/jack-core/src/planner_budget.rs`); the predicates at `:446` (`self.cited.is_none()`) and `:288-289` (`remaining() > 0 && !self.escalated`) | `docs/spec/core/timeout-detection.md` §6.1 | — (in-crate test) |
+| 2026-12-11 | **Two false-positive shapes are handled by the tool, not by eye**, both taken from the operator's own recount: `ready=0 stalled=0` is the ordinary no-frontier state (104 such lines; never counted), and a `reclaim`/`lost-lease` hit inside a Bash `command=` is command text, not a runtime event. Every pattern is anchored past the `[#N]` line-id field so `tool-call … command=grep 'lost-lease'` cannot match, and `--self-test` carries that case with a deny control beside it | `--self-test` (PASS); the anchoring in the script's `MSG` extraction | `docs/spec/core/timeout-detection.md` §6.1 | `--self-test` |
