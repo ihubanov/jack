@@ -35,11 +35,17 @@
 //! same marker the hook accepted, and it is deliberately greppable in the transcript: an operator
 //! reviewing a session can see every command that bypassed the floor.
 //!
-//! **The marker does not escape the two WAIT rules** (#915). They refuse because the turn is held
-//! open, and a pasted comment cannot shorten a sleep or a loop — an operator who typed one anyway
-//! got a 24-minute in-turn wait that the rule had already told them to end. It still escapes the
-//! browser rule, where whether the CLI suits the job is a judgement worth recording. So the escape
-//! now means "admit this stand-in", not "admit this wait".
+//! **The marker does not escape the POLL loop** (#915). The loop re-reads and re-decides on its
+//! own, so it holds the turn open however it is annotated — an operator who tagged one anyway got a
+//! 24-minute in-turn wait that the rule had already told them to end.
+//!
+//! It DOES still escape a bare ONE-SHOT sleep, and that is the deliberate line: a single command
+//! that blocks is a shape a caller may want to keep, because something must still be live to
+//! interrupt (`Esc`, `^K`) and a backgrounded `sleep 300` is the operator's own reported shape.
+//! The poll rule is tried first, so tagging cannot smuggle a loop back in. The browser rule keeps
+//! the escape too, where whether the CLI suits the job is a judgement worth recording. So the
+//! escape now means "admit this stand-in, and admit a wait I mean to interrupt" — not "admit any
+//! wait".
 //!
 //! ## Declared limits (not invented)
 //!
@@ -168,14 +174,27 @@ impl RedirectRule {
 
     /// Whether [`ALLOW_SHELL_MARKER`] still escapes this rule (#915).
     ///
-    /// The two wait rules do not: they refuse because the turn is HELD OPEN, and a comment cannot
-    /// shorten a sleep or a loop. The browser rule keeps the escape, because whether the CLI suits
-    /// the job is a judgement the operator can make and the marker is how they record it.
+    /// The POLL rule does not: it is the #915 case — a `while pgrep ...; sleep 15; done` loop held a
+    /// lane 24 minutes in-turn, and the marker only ever said "trust me", it did not shorten the
+    /// loop. A loop keeps re-reading and re-deciding on its own, so end the turn.
+    ///
+    /// The bare ONE-SHOT sleep does keep the escape, because it is a different shape: a single
+    /// command that blocks, which a caller may legitimately WANT to block. The tui_pty gates hold a
+    /// live `sleep 300` precisely so the stop chord has something to interrupt, and a backgrounded
+    /// `sleep 300` is the operator's own reported shape — without the escape, "start it, I want to
+    /// interrupt it" is unexpressible. A comment cannot shorten a sleep either, but here it is not
+    /// claiming to: it is recording that the wait is intended.
+    ///
+    /// Safe against the loop case because `judge` tries the poll rule FIRST, so a tagged loop is
+    /// still `SleepPoll` and still refused — the escape cannot smuggle a loop back in.
+    ///
+    /// The browser rule keeps the escape too, because whether the CLI suits the job is a judgement
+    /// the operator records.
     #[must_use]
     pub fn survives_the_marker(self) -> bool {
         match self {
-            Self::Browser => true,
-            Self::SleepPoll | Self::BareSleepWait => false,
+            Self::Browser | Self::BareSleepWait => true,
+            Self::SleepPoll => false,
         }
     }
 }
@@ -608,10 +627,10 @@ impl PermissionEngine for BuiltinRedirectEngine {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if !(backgrounded && rule == RedirectRule::BareSleepWait) {
-                        // #915: the marker no longer escapes a wait rule, so telling the model to
-                        // "add the marker" there would be advice that changes nothing. The wait
-                        // rules already name the route out in their own text; the stand-in rules
-                        // get the marker hint.
+                        // #915: the marker no longer escapes the POLL rule, so telling the model
+                        // to "add the marker" there would be advice that changes nothing for it —
+                        // and that rule already names the route out in its own text. The rules the
+                        // marker DOES escape (browser, bare one-shot sleep) get the hint.
                         let hint = if rule.survives_the_marker() {
                             format!("  (Genuine need? add the marker `{ALLOW_SHELL_MARKER}`.)")
                         } else {
@@ -1087,16 +1106,35 @@ mod tests {
         );
     }
 
+    /// #915 (d): the marker does NOT buy back an in-turn sleep-poll loop. This is the whole point
+    /// of the split — the loop is judged before the bare-sleep rule, so a tagged loop stays red
+    /// even though a tagged one-shot sleep is allowed.
+    #[test]
+    fn the_marker_does_not_escape_the_poll_loop() {
+        assert_eq!(
+            refused_rule("while pgrep -f fetch; do sleep 15; done  # jack:allow-shell"),
+            Some(RedirectRule::SleepPoll),
+            "the exact shape a lane sat 24 minutes in must still be refused"
+        );
+        assert!(!RedirectRule::SleepPoll.survives_the_marker());
+    }
+
     /// The reason recovers its redirect tools and names the route out rather than only the fault.
-    /// The marker no longer escapes this rule (#915) — a pasted comment cannot shorten a wait.
+    /// An UNMARKED long sleep is refused; the marker escapes this one-shot rule (#915), because a
+    /// foreground command the caller intends to interrupt has to be allowed to block.
     #[test]
     fn the_long_sleep_rule_survives_the_marker_and_recovers_its_tools() {
         assert_eq!(
-            refused_rule("sleep 590  # jack:allow-shell"),
+            refused_rule("sleep 590"),
             Some(RedirectRule::BareSleepWait),
-            "a pasted comment must not switch off the wait floor"
+            "an unmarked long sleep must not hold the turn"
         );
-        assert!(!RedirectRule::BareSleepWait.survives_the_marker());
+        assert_eq!(
+            refused_rule("echo $$ > pid; sleep 300  # jack:allow-shell"),
+            None,
+            "the marker keeps a one-shot sleep the caller wants to interrupt — the tui_pty shape"
+        );
+        assert!(RedirectRule::BareSleepWait.survives_the_marker());
         assert_eq!(
             redirect_tools_for_reason(BARE_SLEEP_REDIRECT_REASON),
             Some(BARE_SLEEP_REDIRECT_TOOLS)
@@ -1319,11 +1357,14 @@ mod tests {
         );
         // A short payload is still short.
         assert_eq!(refused_rule("bash -c 'sleep 5'"), None);
-        // The marker is still READ here (raw text), but it no longer escapes the wait rule: the
-        // payload really does sleep ten minutes, so the comment cannot make it shorter.
+        // The marker is still READ here (raw text) and still escapes the one-shot sleep rule, so a
+        // tagged quoted payload is admitted — the escape is a statement about wanting to block, not
+        // about the payload being short.
+        assert_eq!(refused_rule("bash -c 'sleep 600' # jack:allow-shell"), None);
+        // A tagged quoted LOOP is still refused: the poll rule is judged first.
         assert_eq!(
-            refused_rule("bash -c 'sleep 600' # jack:allow-shell"),
-            Some(RedirectRule::BareSleepWait)
+            refused_rule("bash -c 'while pgrep -f x; do sleep 15; done' # jack:allow-shell"),
+            Some(RedirectRule::SleepPoll)
         );
     }
 

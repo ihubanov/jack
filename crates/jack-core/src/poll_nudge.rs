@@ -16,8 +16,9 @@
 //! The nudge does not re-derive what a poll loop is: it asks [`jack_perm::refused_rule`], the same
 //! pure function the floor uses. Two matchers would be two answers to one question, and the arms
 //! would drift — a shape the floor refuses but the nudge stays silent about is the model being told
-//! off with no route out. Reusing it also inherits the `# jack:allow-shell` marker for free: a
-//! command the operator exempted is not nudged either.
+//! off with no route out. Reusing it also inherits its `# jack:allow-shell` decision for free, so
+//! the two agree there too: a tagged LOOP is still refused (and so still nudged), while a tagged
+//! bare one-shot sleep is admitted by the floor — and therefore not converted or nudged either.
 //!
 //! ## The bound: once per run, and only on a call that actually ran
 //!
@@ -454,10 +455,24 @@ mod tests {
     }
 
     #[test]
-    fn a_short_sleep_is_not_a_wait_and_a_wait_survives_the_marker() {
+    fn a_short_sleep_is_not_a_wait_and_the_marker_now_excuses_a_long_one() {
         assert!(WaitConversion::for_command("sleep 5").is_none());
-        // #915: a pasted comment cannot shorten a wait, so a marked long sleep is still converted.
-        assert!(WaitConversion::for_command("sleep 590 # jack:allow-shell").is_some());
+        assert!(WaitConversion::for_command("sleep 590").is_some());
+        // #915: the marker still escapes the one-shot sleep rule, so the floor ADMITS a tagged
+        // sleep — there is nothing left to convert, because the caller chose to hold the turn.
+        assert!(WaitConversion::for_command("sleep 590 # jack:allow-shell").is_none());
+    }
+
+    /// The marker does NOT excuse a LOOP, so the exact shape a lane sat 24 minutes in is still
+    /// converted (and still nudged). This is the line the split draws.
+    #[test]
+    fn the_marker_does_not_excuse_a_loop() {
+        let command = format!("{LOOP} # jack:allow-shell");
+        let conversion =
+            WaitConversion::for_command(&command).expect("a tagged loop is still a wait");
+        // A loop is armed as written — its own pauses are its own clock — so the converted command
+        // is the model's own loop, tag included, not a rewritten nap.
+        assert_eq!(conversion.command, command.trim());
     }
 
     #[test]
@@ -619,8 +634,9 @@ mod tests {
 
     #[test]
     fn the_marker_no_longer_suppresses_it() {
-        // `refused_rule` is reused, so this detector inherits the rule's marker decision. #915 made
-        // the wait rules survive the tag: a `# jack:allow-shell` loop still holds the turn open.
+        // `refused_rule` is reused, so this detector inherits the rule's marker decision. #915 kept
+        // the tag off the POLL rule: a `# jack:allow-shell` loop still holds the turn open, so it is
+        // still refused and still nudged.
         let command = format!("{LOOP} # jack:allow-shell");
         assert!(armed()
             .observe("Bash", &json!({"command": command}), false)
