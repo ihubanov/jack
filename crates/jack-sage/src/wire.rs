@@ -78,6 +78,13 @@ pub const MEMORY_PATH: &str = "/v1/memory";
 /// The challenge RPC (`POST /v1/memory/{memory_id}/challenge`). On a personal node one strike is
 /// decisive: the challenge tx deprecates the record as soon as it is included in a block.
 pub const CHALLENGE_SUFFIX: &str = "/challenge";
+/// How many stranded records a **session-start** drain will attempt (#125). Bounded because the
+/// drain is a background thread: a huge backlog must not turn startup into a long walk, and the
+/// per-write drain keeps whittling at the rest.
+pub const STARTUP_DRAIN_MAX: usize = 32;
+/// How many records the **clean-exit** drain attempts. Smaller than the startup cap: this one runs
+/// on the exiting thread with a human waiting, and the next session's startup drain gets the rest.
+pub const EXIT_DRAIN_MAX: usize = 8;
 /// The recall **outcome feedback** RPC (#695): `POST /v1/memory/{memory_id}/outcome` with
 /// `{"outcome":"helped"|"hurt"|"unused"}` (node v11.25.11+; `api/rest/memory_outcome.go`).
 ///
@@ -3497,12 +3504,15 @@ impl HttpSageTransport {
     /// (the fence is checked before signing, so a re-send cannot double-write), and every failure
     /// — held, transport, refusal — keeps it. A record that never stops failing is bounded by
     /// nothing but the operator's attention, which is visible as a non-zero `outbox` count in
-    /// `jack vitals`.
-    fn drain_outbox(&self) {
+    /// `jack vitals`. `max` caps one drain so a backlog cannot become a long walk.
+    ///
+    /// Callers: the per-write drain (cap 1), [`Self::spawn_startup_drain`] and
+    /// [`Self::drain_outbox_now`].
+    fn drain_outbox(&self, max: usize) {
         let Some(dir) = self.config.outbox_path.as_deref() else {
             return;
         };
-        for record in crate::outbox::pending(dir) {
+        for record in crate::outbox::pending(dir).into_iter().take(max) {
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
             // already built, and re-entering would drain recursively.
@@ -3521,6 +3531,30 @@ impl HttpSageTransport {
         }
     }
 
+    /// Drain what an earlier session left, **spawned** so the turn never waits on it (#125).
+    ///
+    /// A spooled record otherwise drains only on the next write, so a session that never writes
+    /// again strands it. This runs at session start instead. Bounded and off the turn path: a
+    /// spawned thread, [`STARTUP_DRAIN_MAX`] records, one attempt each, and anything still held
+    /// stays for the per-write drain. No path armed means no thread at all.
+    pub fn spawn_startup_drain(&self) {
+        if self.config.outbox_path.is_none() {
+            return;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || this.drain_outbox(STARTUP_DRAIN_MAX));
+    }
+
+    /// The **clean-exit** drain (#125): the same walk, synchronously and more tightly capped.
+    ///
+    /// A spawned thread dies with the process, so the startup spawn cannot serve an exit — this
+    /// runs on the exiting thread instead. It is capped smaller than [`STARTUP_DRAIN_MAX`] because
+    /// a human is waiting on it, and one attempt per record means the cost is bounded either way.
+    /// Callers use it only on a clean exit, never on a fatal one.
+    pub fn drain_outbox_now(&self) {
+        self.drain_outbox(EXIT_DRAIN_MAX);
+    }
+
     /// The retry/classification loop shared by every submit, returning the node's final parsed
     /// response. The `remember` callers ignore the value; it is returned so a test can grade the
     /// exact node answer.
@@ -3537,7 +3571,7 @@ impl HttpSageTransport {
         // #125: before contending for the fence ourselves, try to drain what is already spooled —
         // one attempt each, no sleeps, so a turn never waits on it. The lock is not held yet, so
         // a drain can never deadlock against the write below.
-        self.drain_outbox();
+        self.drain_outbox(1);
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -7188,6 +7222,69 @@ mod egress_tests {
         let replayed = request_body(&seen[4]);
         assert_eq!(replayed["content"], "a", "the drain resends A, not B");
         assert_eq!(request_body(&seen[5])["content"], "b");
+    }
+
+    /// #125 supervisor: a spooled record must not wait for a write that may never come. A session
+    /// start drains what the last session left, spawned, so startup is not held open for it.
+    #[test]
+    fn the_startup_drain_delivers_what_an_earlier_session_left() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok]);
+        let dir = outbox_scratch("startup-drain");
+        crate::outbox::spool(&dir, "sage_remember", b"{\"content\":\"stranded\" }")
+            .expect("the record spools");
+
+        let t = transport_with_outbox(&endpoint, &dir);
+        t.spawn_startup_drain();
+
+        // The drain is a spawned thread, so the assertion waits for it rather than racing it.
+        let mut waited = 0;
+        while crate::outbox::count(&dir) != 0 && waited < 400 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert_eq!(crate::outbox::count(&dir), 0, "the stranded record landed");
+        assert_eq!(seen.lock().unwrap().len(), 1, "exactly one submit");
+    }
+
+    /// The clean-exit drain is synchronous (a spawned thread dies with the process) and removes a
+    /// delivered record just as the per-write drain does.
+    #[test]
+    fn the_exit_drain_delivers_synchronously() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok]);
+        let dir = outbox_scratch("exit-drain");
+        crate::outbox::spool(&dir, "sage_remember", b"{\"content\":\"stranded\" }")
+            .expect("the record spools");
+
+        let t = transport_with_outbox(&endpoint, &dir);
+        t.drain_outbox_now(); // no sleep: this must be done when it returns
+        assert_eq!(crate::outbox::count(&dir), 0, "delivered before return");
+        assert_eq!(seen.lock().unwrap().len(), 1, "exactly one submit");
+    }
+
+    /// Neither drain may invent work: with an empty outbox neither submits anything, and without a
+    /// path neither even touches the disk.
+    #[test]
+    fn both_drains_are_no_ops_with_nothing_to_send() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        // `serve_scripted` consumes each element, so all but the last are clones.
+        let (endpoint, seen) = serve_scripted(vec![ok.clone(), ok.clone(), ok]);
+        let dir = outbox_scratch("drain-noop");
+        let armed = transport_with_outbox(&endpoint, &dir);
+        armed.drain_outbox_now();
+        armed.spawn_startup_drain();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            0,
+            "an empty outbox sends nothing"
+        );
+
+        let bare = transport(&endpoint); // `outbox_path: None`
+        bare.drain_outbox_now();
+        bare.spawn_startup_drain();
+        assert_eq!(seen.lock().unwrap().len(), 0, "no path, no I/O");
     }
 
     /// Without a path the outbox does no I/O at all: the give-up is the pre-#125 error, and nothing
