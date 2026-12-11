@@ -17,6 +17,15 @@ Observation-backed provenance for the **session** area (spec: `docs/spec/session
 | 2026-10-04 | Session **resume preserves context** (feeds #71): a codeword planted in t1 (`--session-id`) is **recalled in t2** (`--resume <id>`, new process) -> `ZEBRA-42`. Observable pass condition for #69: a resumed turn answers about a fact only the earlier turn established | reference entrypoint; plant-then-resume | `docs/spec/session/resume.md` §1 | `session/resume.json` |
 | 2026-10-04 | Hidden surface `jack --dump-session [--json]` (#70): resolves `{session_id,project_slug,transcript_path,cwd}` — slug = cwd with `/`→`-` (§1), session id = newest `*.jsonl` in `projects/<slug>/` (the §5 continue-by-mtime rule), `null` when none exists | Surface exercised against a scratch store; the exact "newest" tie-break / no-session representation is not yet reference-pinned | `docs/spec/session/session-store.md` §1, §5 | — (fixture pending #70) |
 
+# Provenance — session
+
+Observation-backed provenance for the **session** area. Append-only; part of the split index at
+`docs/provenance.md`.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | A resume reclaims dead subtask leases **before** the restored-note idempotency guard, so a SECOND resume still returns a killed worker's `running` row to `Open` instead of reporting it live and CAS-refusing it | Observed shape: `restore_todos_from_graph` (`crates/jack-cli/src/turn.rs`) computed `already` from `RESTORED_TODOS_HEADER` and returned early, leaving `reclaim_dead_leases(path)` below it — so the graph-side reclaim was skipped exactly whenever the transcript already carried the note. Fix: the call moved above the guard, because the reclaim is about the GRAPH (needed by every resume) and the note is about the TRANSCRIPT (only the first). Witness: the pty test `a_second_resume_still_reclaims_a_stale_subtask` (`crates/jack-cli/tests/graph_resume_610.rs`) writes an EXPIRED lease with a LIVE pid, so the reclaim is proven expiry-driven rather than a lazy liveness check, and asserts the row replays back to `Open` | `docs/spec/session/graph-resume.md` | `session/graph-resume-kill.jsonl` |
+
 # Provenance — session — #232 session rewind on-disk format (H-07S)
 
 The persisted format that backs `/rewind` (register row **H-07S**, "transcript/session on-disk

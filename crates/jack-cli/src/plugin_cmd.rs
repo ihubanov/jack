@@ -408,6 +408,68 @@ pub fn dedupe_roots(roots: &mut Vec<std::path::PathBuf>) {
     *roots = kept.into_iter().map(|(_, spelling)| spelling).collect();
 }
 
+/// Collapse two roots that carry the SAME plugin name onto one (#122).
+///
+/// `dedupe_roots` above collapses the same DIRECTORY reached two ways. This collapses the same
+/// PLUGIN reached two ways — the project `.jack/plugin` and the installed cache copy of it. Both
+/// manifests say `"name": "<n>"`, so listing or firing per root doubles every hook, agent and
+/// skill: an append-a-note hook runs twice and the SessionStart context is injected twice.
+///
+/// **One plugin name = one root.** The key is the manifest `name`; a root with no readable
+/// manifest keeps its own place and never collapses another (there is no name to match on).
+///
+/// **The closer scope wins**, and `roots` arrives in exactly the order [`order_by_scope`] built:
+/// an explicit `--plugin-dir` first, then the project `.jack/plugin`, then the installed cache.
+/// So first sighting wins and argument order is otherwise untouched — the same first-wins rule
+/// `dedupe_roots` already applies, which keeps this consistent with it.
+///
+/// A dropped root is never silent: one buffered line names it and the root that won, alongside the
+/// version each carries. The line goes through [`note`]/[`flush_dedupe_notes`] for the same reason
+/// `dedupe_roots` does — the debug sink does not exist yet this early in `run`.
+pub fn dedupe_by_name(roots: &mut Vec<std::path::PathBuf>) {
+    let mut kept: Vec<(String, std::path::PathBuf)> = Vec::with_capacity(roots.len());
+    let mut losers: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for root in roots.drain(..) {
+        let Some(name) = plugin_name(&root) else {
+            // No readable manifest: nothing to collide on, so it always survives.
+            kept.push((String::new(), root));
+            continue;
+        };
+        // `!kept_name.is_empty()` keeps two manifest-less roots distinct: they both key `""`,
+        // and matching on that alone would drop the second one although there is no name
+        // collision between them.
+        if let Some((_, seen)) = kept
+            .iter()
+            .find(|(kept_name, _)| !kept_name.is_empty() && *kept_name == name)
+        {
+            losers.push((name, root, seen.clone()));
+            continue;
+        }
+        kept.push((name, root));
+    }
+    *roots = kept.into_iter().map(|(_, root)| root).collect();
+    for (name, dropped, winner) in losers {
+        note(&format!(
+            "plugins: dropped duplicate plugin `{name}` at {} (kept {}, version {} over {})",
+            dropped.display(),
+            winner.display(),
+            version_at(&winner).unwrap_or_else(|| "unversioned".to_string()),
+            version_at(&dropped).unwrap_or_else(|| "unversioned".to_string()),
+        ));
+    }
+}
+
+/// The manifest `version` of a root, or `None` when it carries no readable one.
+fn version_at(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    manifest.get("version")?.as_str().map(str::to_string)
+}
+
 /// The buffered `#912` duplicate lines, written by the first caller that has a debug sink.
 static DEDUPE_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
