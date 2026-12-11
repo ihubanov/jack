@@ -20,6 +20,7 @@ JACK_BUILD_COMMIT	never		unset	none		baked at build time
 JACK_BUILD_DATE	never		unset	none		baked at build time
 JACK_BUILD_DIRTY	never		unset	none		baked at build time
 JACK_BUILD_VERSION	never		unset	none		baked at build time
+JACK_CAP_ESCAPE	experimental	1	on	none	trials ending on an empty max_tokens round, escape on vs the shipped two-round end	a budget never stops the job (#153): an unattended run escalates the reasoning overflow (effort, thinking OFF, fresh context) instead of ending it
 JACK_CHILD_MAX_MODEL_REQUESTS	never		unset	none		value knob: unset means no override
 JACK_CHILD_MAX_TOOL_CALLS	never		unset	none		value knob: unset means no override
 JACK_CHILD_MAX_WALL_SECS	never		unset	none		value knob: unset means no override
