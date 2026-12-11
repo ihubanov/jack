@@ -4480,11 +4480,6 @@ async fn prepare(
         agent_config,
     )
     .with_tools(tools, runner)
-    // #170: this session was RESUMED, so the first request carries the working-set block — the
-    // objective, the in-use skills/agents and the operative files/commands, rebuilt from the
-    // restored history. Keyed on the plan, not on `history` being non-empty: only a resume means a
-    // process boundary dropped the session's own memory of its work.
-    .with_resumed_history(plan.resume_from.is_some())
     // #868 slice 2: the armer a refused wait is converted through. Both gates are required, as
     // with every arm here — this call and the `JACK_WAIT_CONVERT` switch — so an agent built by an
     // embedder keeps its pre-#868 behaviour.

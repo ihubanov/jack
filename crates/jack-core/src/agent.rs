@@ -3581,10 +3581,6 @@ pub struct Agent {
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
     /// still queued), never to a restart.
     first_run: AtomicBool,
-    /// #170: true until the working-set block has been emitted. Emitted on the FIRST request that
-    /// folds a resumed history and then never again — a later turn's own ledgers already cover its
-    /// work, and repeating the block would push live context down for nothing.
-    working_set_pending: AtomicBool,
     /// #295 gap 5: how many messages the **last request** folded away — on disk, off the wire.
     /// `0` means the request carried the full history. The fold runs in [`Self::shape_request`],
     /// which has no observer in scope, so its count is stored here and published by the caller of
@@ -3914,7 +3910,6 @@ impl Agent {
             verification_window_left: AtomicUsize::new(crate::read_budget::VERIFICATION_BUDGET),
             verification_renewed: AtomicUsize::new(0),
             first_run: AtomicBool::new(true),
-            working_set_pending: AtomicBool::new(false),
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
@@ -4590,20 +4585,6 @@ impl Agent {
         // `recall` is checked at the call site instead of here, because builder order must not
         // matter — `with_dynmem` may legitimately be called after this one.
         self.prefetch_armed = true;
-        self
-    }
-
-    /// #170: mark that this agent started on a **restored** history, so the first request it
-    /// assembles carries the working-set block ([`crate::working_set`]).
-    ///
-    /// Armed by the CALLER rather than inferred here: whether a session was resumed is the
-    /// launcher's fact ([`jack_core::session::SessionPlan::resume_from`]), and an agent that read a
-    /// history from somewhere else — a test fixture, an embedded caller — must not be told a
-    /// process restart dropped its memory.
-    pub fn with_resumed_history(self, resumed: bool) -> Self {
-        if resumed {
-            self.working_set_pending.store(true, Ordering::Relaxed);
-        }
         self
     }
 
@@ -11729,17 +11710,6 @@ impl Agent {
         // sub-agent thread folds too (#346), so the ledgers are not main-thread-only.
         if folded {
             append_turn_ledgers(messages, thread.session_id(), &mut out);
-        }
-        // #170: a resumed session's first request must CONTINUE the folded work rather than
-        // re-derive it. The two ledgers above are turn-scoped — on this request `live_ask_index`
-        // IS the restored transcript's last ask, so both are empty and the request would otherwise
-        // state nothing about what the session was doing. Emitted once per process, after the
-        // fold (so the fold can never elide it) and main-thread-only (a child's history is short
-        // and its parent's working-set is not its own).
-        if thread.is_main() && self.working_set_pending.swap(false, Ordering::Relaxed) {
-            if let Some(block) = crate::working_set::message(messages) {
-                out.push(block);
-            }
         }
         let mut out = self.append_read_budget(messages, out);
         // #434 (note 23337): a synthesized block must never be the newest user text while the live
@@ -34657,87 +34627,6 @@ mod tests {
         );
     }
 
-    /// #170: a resumed agent's FIRST request carries the working-set block — rebuilt from the
-    /// folded-out history — and the SECOND does not. The lead dropped this block on the live
-    /// 6,420-message resume: the turn-scoped ledgers are empty on that request (`live_ask_index`
-    /// IS the restored ask), so nothing else in the request said what the session was doing.
-    #[tokio::test]
-    async fn the_working_set_rides_the_first_post_resume_request_only() {
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-170".into()),
-                context_window: Some(32_000),
-                ..Default::default()
-            },
-        )
-        .with_resumed_history(true);
-
-        // A restored history past the fold budget, whose tool traffic names the working-set.
-        let mut history = Vec::new();
-        for i in 0..40u32 {
-            history.push(s4_assistant(&format!("assistant {i} {}", "a".repeat(1000))));
-            history.push(s4_user(&format!("user {i} {}", "u".repeat(1000))));
-        }
-        history.push(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: "t1".into(),
-                name: "Skill".into(),
-                input: serde_json::json!({ "name": "jack-fleet-ops" }),
-            }],
-            is_meta: false,
-        });
-        history.push(s4_user("restart the wedged lane"));
-
-        let first = agent.request_messages(&history);
-        let block = s4_attachment_text(&s4_find_attachment(&first, "<working-set>"));
-        assert!(
-            block.contains("jack-fleet-ops"),
-            "the skill the session was using must survive the resume: {block}"
-        );
-        assert!(
-            block.contains("restart the wedged lane"),
-            "the objective must survive the resume: {block}"
-        );
-
-        // Second turn of the same process: the latch is spent, so the block is gone.
-        let second = agent.request_messages(&history);
-        assert!(
-            second
-                .iter()
-                .all(|m| s4_text(m).is_none_or(|t| !t.contains("<working-set>"))),
-            "the working-set is a resume-time block, not a per-turn one"
-        );
-    }
-
-    /// #170 non-vacuity: an agent that was NOT resumed never carries the block, even over the same
-    /// history — so the assertion above cannot pass on the history alone.
-    #[tokio::test]
-    async fn a_fresh_session_carries_no_working_set() {
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-170b".into()),
-                context_window: Some(32_000),
-                ..Default::default()
-            },
-        );
-        let mut history = Vec::new();
-        for i in 0..40u32 {
-            history.push(s4_assistant(&format!("assistant {i} {}", "a".repeat(1000))));
-            history.push(s4_user(&format!("user {i} {}", "u".repeat(1000))));
-        }
-        let out = agent.request_messages(&history);
-        assert!(
-            out.iter()
-                .all(|m| s4_text(m).is_none_or(|t| !t.contains("<working-set>"))),
-            "a fresh session has no folded-out work to restore"
-        );
-    }
-
     /// #222: `request_messages` anchors transcript recall on the tier's **pins**, not just the live
     /// cue. A store that answers ONLY the pinned objective's text must still contribute a hit to the
     /// attachment for an ambiguous cue — proving the caller passes the resolved pins as expansion
@@ -40054,6 +39943,521 @@ mod tests {
         assert!(
             !matches!(run.outcome, TurnOutcome::Waiting { .. }),
             "the turn kept the wait"
+        );
+    }
+}
+
+/// #170: a **resumed** session's request must be the request a **hot** process would have sent.
+///
+/// The defect #170 recorded was measured on a `jack --resume` of a live ~9 MB / ~6,420-message
+/// session: the resumed lead re-derived its own state from scratch and got it wrong. Everything
+/// built for that turn — the fold, the two ledgers, the recall attachment — is only worth anything
+/// if the resumed request actually lands on the same bytes the same session would have sent without
+/// a restart. So this gate pins the equivalence itself rather than any one block's wording, and it
+/// does it at the measured size: the fixture is the 6,420-message shape, not a toy transcript.
+///
+/// ## The two arms
+///
+/// A **hot** session is one process that has lived through the whole history: its latches are
+/// armed, its fold cache is warm, and the request it sends next is the turn-opening one. A
+/// **resumed** one is a brand-new agent — cold latches, cold cache — handed the restored transcript
+/// and sending its very first request. Both are given the *same* session id and the *same* history,
+/// because a resume continues one session rather than starting another.
+///
+/// The request under test is the turn-opening request in both arms: the first request each run
+/// makes, compared block for block.
+///
+/// ## What is excluded, and why (the complete list)
+///
+/// A process boundary is real, so a handful of facts legitimately cannot survive it. Each exclusion
+/// below is a **deliberate** difference, carries the issue that introduced it, and is removed from
+/// both sides before comparing — so the assertion is "identical except these", and nothing may be
+/// quietly added to that set without editing this list:
+///
+/// 1. **`[teams-ended]`** (#253, gated by `first_run`). A resumed lead must be told its in-process
+///    teammates died with the restart. A hot process's later turn cannot know that: its own spawns'
+///    reports are still in flight. So the note is resume-only by design, emitted once on the
+///    process's first run.
+/// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). The lead read reminder fires
+///    once per edit streak per **process**. The hot arm already fired it earlier and is latched at
+///    that streak; the resumed arm's latch is new and still at its `usize::MAX` sentinel, so it
+///    fires again. The reminder is the same
+///    text either way — only its *presence* differs, and only once.
+///
+/// Everything else must match, including the parts a naive fixture would get for free and a real
+/// resume would not: the recalled-memory attachment the fold put in place of the dropped history,
+/// the pinned live ask, both surviving ledgers, and the text tail.
+///
+/// ## Scope this does NOT cover (named so the gate is not read as wider than it is)
+///
+/// * **Mid-turn** requests. A memo (`<mid-turn-recall>`) is built from tool results that only exist
+///   after the opening request, so both arms would be mid-turn at different rounds. This gate pins
+///   the turn-opening request, which is the shape the resume defect was measured on.
+/// * **Sub-agent threads.** The teams note and the ledgers are main-thread-only, and a child's fold
+///   is keyed separately (#346); equivalence is a lead property.
+/// * **The SAGE decision tier and session pins.** They are live-node state, absent when the node is
+///   absent, so a tier-off fixture (#697) can compare without them — arm them and a resume with a
+///   cold tier would differ for a reason that is not the request assembler's.
+/// * **The `#515` spill path.** Tail items are kept small enough here that a single item never
+///   overtakes the cap, so no elide file (and its directory) can appear on one side only.
+/// * **Blocking similarity.** The recall stub is deterministic, so equal input gives equal hits; a
+///   live embedder's ranking is not asserted to be stable across processes.
+///
+/// ## Non-vacuity
+///
+/// Four things are asserted besides equality, because each alone would make a green run worthless:
+/// the fixture must be **over the fold budget** (otherwise nothing was dropped and "identical" is
+/// trivial); both requests must actually be **folded** and still carry the paused subject and the
+/// live ask; the restored history must contain a **spawn that never reported**, without which
+/// `fold_teams_ended` bails and the first exclusion is untested while the equality stays green; and
+/// the arms must differ **before** canonicalization (otherwise the exclusion machinery is never
+/// exercised and the list above is decoration).
+#[cfg(test)]
+mod request_equivalence_170 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Agent, AgentConfig, TurnOutcome};
+    use crate::testing::StubToolRunner;
+    use jack_provider::{
+        ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
+        StopReason, ToolDefinition, TranscriptEvent,
+    };
+    use serde_json::{json, Value};
+
+    /// The transcript size #170 was measured at (live, ~9 MB). Kept as the fixture's own size so
+    /// the gate is exercised on the shape the defect occurred in, not a convenient one.
+    const HISTORY_MESSAGES: usize = 6_420;
+
+    /// A window far below the fixture's tokens, so the fold engages in both arms and only a bounded
+    /// tail plus the recalled attachment reaches the wire — as on the real resume.
+    const WINDOW: usize = 200_000;
+
+    /// The hot process's turn-1 ask. `ASK_2` — the live ask both arms answer — is deliberately a
+    /// different string, so neither arm's cue is inherited from the other.
+    const ASK_1: &str = "audit the resumer: which lane fields does a restart lose?";
+    const ASK_2: &str = "now write the loss report and name every field you found";
+
+    /// A token only recall can carry: it lives in the folded-out region, so if an arm lost its
+    /// attachment the comparison could still pass while the session's own subject was gone.
+    const SUBJECT: &str = "lane-field-audit-170";
+
+    /// The two documented, process-scoped exclusions (see the module docs) — a block whose text
+    /// holds either marker is removed from both sides before the comparison.
+    const TEAMS_ENDED: &str = "[teams-ended]";
+    const READ_BUDGET: &str = "<read-budget>";
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            is_meta: false,
+        }
+    }
+
+    fn result(id: &str, body: String) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: Value::String(body),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// Every text byte on the wire, in order — what the model would actually read.
+    fn text_of(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// How many blocks carry `marker` — the shape each exclusion must keep, so it cannot be removed
+    /// wholesale by a change that also eats neighbouring content.
+    fn count_marker(messages: &[Message], marker: &str) -> usize {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| match block {
+                ContentBlock::Text { text } => text.contains(marker),
+                _ => false,
+            })
+            .count()
+    }
+
+    /// Drop the documented exclusions. Both halves go: the note's **text** and the typed
+    /// `TeamsEnded` record beside it (`#328`), which is equally process-scoped — leaving the record
+    /// in would differ by one block on the resumed arm while the readable note was stripped. A
+    /// message left with no blocks at all goes too, since the note can be alone on its own row.
+    fn canonical(messages: &[Message]) -> Vec<Message> {
+        messages
+            .iter()
+            .filter_map(|message| {
+                let content: Vec<ContentBlock> = message
+                    .content
+                    .iter()
+                    .filter(|block| match block {
+                        ContentBlock::Text { text } => {
+                            ![TEAMS_ENDED, READ_BUDGET].iter().any(|m| text.contains(m))
+                        }
+                        ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => false,
+                        _ => true,
+                    })
+                    .cloned()
+                    .collect();
+                (!content.is_empty()).then(|| Message {
+                    role: message.role,
+                    content,
+                    is_meta: message.is_meta,
+                })
+            })
+            .collect()
+    }
+
+    /// The same ruler the fold measures with (`history_tokens`), applied message by message.
+    fn history_tokens(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| super::history_tokens(std::slice::from_ref(message)))
+            .sum()
+    }
+
+    /// The restored transcript, at the measured scale.
+    ///
+    /// Shape: the subject, a long run of read-only tool rounds (so the #385 reminder has a streak
+    /// to fire on), the `ASK_1` turn with its reply, and then — on the operator's next message —
+    /// `ASK_2` as the live ask. Every round body carries filler so the transcript is genuinely over
+    /// the fold budget; the newest round stays small so nothing overtakes the tail cap and spills
+    /// (#515).
+    fn restored_history() -> Vec<Message> {
+        let filler = "filler line standing in for a large file read\n".repeat(30);
+        let mut history = vec![user(&format!(
+            "Stay on the {SUBJECT} subject: audit the resumer for lost lane fields."
+        ))];
+        // A spawn that never reported. This is what makes the note fire at all: `fold_teams_ended`
+        // bails when no spawn is unreported. It is also the asymmetry itself — only the *first*
+        // run after a restore can be looking at it, so only the resumed arm still owes the note.
+        history[0]
+            .content
+            .push(ContentBlock::Event(TranscriptEvent::Spawned {
+                id: "spawn-170".into(),
+                description: "lane-field auditor".into(),
+            }));
+        let rounds = HISTORY_MESSAGES.saturating_sub(6) / 2;
+        for i in 0..rounds {
+            let id = format!("read-{i}");
+            // Read-only for the whole run: a write would break the streak and the #385 reminder
+            // would stop being a fact about the process boundary.
+            history.push(call(
+                &id,
+                "Read",
+                json!({ "file_path": format!("crates/jack-cli/src/turn.rs:{}", i % 40 + 1) }),
+            ));
+            history.push(result(&id, filler.clone()));
+        }
+        history.push(user(ASK_1));
+        history.push(assistant(
+            "ten lane fields are dropped by the restore path; writing them up next.",
+        ));
+        history.push(user(ASK_2));
+        history
+    }
+
+    /// Makes one tool call, then answers — so the opening request (the one under test) is followed
+    /// by a real request rather than an empty tail.
+    #[derive(Clone)]
+    struct RoundThenAnswer {
+        calls: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+
+    impl RoundThenAnswer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// The request this process sent on its `index`th turn (0 is its very first).
+        fn request_at(&self, index: usize) -> Request {
+            self.requests.lock().unwrap()[index].clone()
+        }
+
+        /// The request on the turn under test in the resumed arm.
+        fn opening(&self) -> Request {
+            self.request_at(0)
+        }
+    }
+
+    impl Provider for RoundThenAnswer {
+        fn name(&self) -> &str {
+            "round-then-answer"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.requests.lock().unwrap().push(request);
+            let events: Vec<Result<Event, ProviderError>> = if n == 0 {
+                vec![
+                    Ok(Event::ToolCallDelta {
+                        id: "w-0".into(),
+                        name: Some("Read".into()),
+                        arguments_json: json!({ "file_path": "crates/jack-cli/src/turn.rs" })
+                            .to_string(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(Event::TextDelta { text: "done".into() }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    /// A deterministic recall hit naming the folded-out subject, so the fold has the replacement
+    /// invariant 3 requires and the paused work survives the drop. Without a hit neither arm folds
+    /// and the comparison would be "the whole history equals itself".
+    struct SubjectRecall;
+
+    impl jack_dynmem::RecallDeps for SubjectRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:subject".into(),
+                text: format!("the session's subject is {SUBJECT}: lane fields lost by the resumer"),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    fn read_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "Read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    /// One agent. The session id is shared by both arms: a resume continues a session, it does not
+    /// start a new one, and the id keys the fold cache, the ledgers and the note.
+    fn agent(provider: RoundThenAnswer) -> Agent {
+        Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-170-equivalence".into()),
+                context_window: Some(WINDOW),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(SubjectRecall))
+        .with_tools(
+            vec![read_tool()],
+            Box::new(StubToolRunner::returning("turn.rs contents")),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_resumed_request_matches_the_hot_request_it_continues() {
+        let history = restored_history();
+        let tokens = history_tokens(&history);
+        let limits = jack_dynmem::FoldLimits::for_window(WINDOW);
+        // Fail closed: a fixture that no longer reaches the fold is not the shape under test.
+        assert!(
+            tokens > limits.budget,
+            "the fixture must be over the fold budget ({tokens} <= {}), or no fold is under test",
+            limits.budget
+        );
+
+        // ---- The HOT arm: one process lives the first turn, then sends the next. ----
+        let hot_provider = RoundThenAnswer::new();
+        let hot = agent(hot_provider.clone());
+        // Turn 1, over the history as it stood before the operator's next message — this is what
+        // arms the process-scoped latches and warms the fold cache, i.e. what makes it hot.
+        let first = hot
+            .run(history[..history.len() - 1].to_vec())
+            .await
+            .expect("the first turn completes");
+        assert_eq!(first.outcome, TurnOutcome::EndTurn);
+        // The turn under test in the hot arm is its **next** — the request it sends for the same
+        // history the resumed arm is handed cold. The mark is taken at that boundary rather than
+        // assumed: the first turn makes a tool round before it answers, so it occupies more than
+        // one request and a fixed index would land back inside the turn just finished. `calls`
+        // counts the requests already sent, so the value taken here IS the index of the next one.
+        let hot_mark = hot_provider.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let second = hot
+            .run(history.clone())
+            .await
+            .expect("the second turn completes");
+        assert!(second.turns >= 1, "the hot arm sent no request");
+        let hot_opening = hot_provider.request_at(hot_mark);
+
+        // ---- The RESUMED arm: a new process, cold latches and cache, the restored transcript. ----
+        let resumed_provider = RoundThenAnswer::new();
+        let resumed = agent(resumed_provider.clone());
+        resumed
+            .run(history.clone())
+            .await
+            .expect("the resumed turn completes");
+        let resumed_opening = resumed_provider.opening();
+
+        // ---- Non-vacuity 1: both requests are FOLDED, not the history on the wire. ----
+        for (arm, request) in [("hot", &hot_opening), ("resumed", &resumed_opening)] {
+            assert!(
+                request.messages.len() < 400,
+                "the {arm} arm sent {} messages against a {HISTORY_MESSAGES}-message history: the \
+                 fold did not engage, so equality would prove nothing",
+                request.messages.len()
+            );
+            let sent = text_of(&request.messages);
+            assert!(
+                sent.contains("recalled-memory"),
+                "the {arm} arm folded with no recalled attachment, which the fold's invariant 3 \
+                 forbids — the fixture's recall stub stopped answering"
+            );
+            // The paused subject and the live ask must both still be there: equality over requests
+            // that had lost either would be equality over the wrong bytes.
+            assert!(
+                sent.contains(SUBJECT),
+                "the {arm} arm lost the session's folded-out subject"
+            );
+            assert!(
+                sent.contains(ASK_2),
+                "the {arm} arm does not carry the live ask"
+            );
+        }
+
+        // ---- Non-vacuity 2: the arms DO differ before canonicalization, on those facts. ----
+        // If they were identical raw, the exclusion list above would be untested decoration.
+        let hot_teams = count_marker(&hot_opening.messages, TEAMS_ENDED);
+        let resumed_teams = count_marker(&resumed_opening.messages, TEAMS_ENDED);
+        let hot_budget = count_marker(&hot_opening.messages, READ_BUDGET);
+        let resumed_budget = count_marker(&resumed_opening.messages, READ_BUDGET);
+        assert_eq!(
+            hot_teams, 0,
+            "a hot process's later turn must not re-fold the teams-ended note (#393)"
+        );
+        assert_eq!(
+            resumed_teams, 1,
+            "the resumed arm owes exactly one [teams-ended] note (#253); the fixture's unreported \
+             spawn must still be in the history"
+        );
+        assert_eq!(
+            resumed_budget, 1,
+            "the resumed arm's fresh latch owes exactly one <read-budget> reminder (#385)"
+        );
+        assert_eq!(
+            hot_budget, 0,
+            "the hot arm fired that reminder on its first turn and is latched at the streak, so \
+             its later turn must be silent"
+        );
+
+        // ---- The equivalence itself, over everything that is NOT process-scoped. ----
+        let hot_canon = canonical(&hot_opening.messages);
+        let resumed_canon = canonical(&resumed_opening.messages);
+        assert_eq!(
+            serde_json::to_value(&hot_canon).unwrap(),
+            serde_json::to_value(&resumed_canon).unwrap(),
+            "a resumed request diverged from the hot request it continues, beyond the two \
+             documented process-scoped exclusions.\nhot:     {}\nresumed: {}",
+            serde_json::to_string(&hot_canon).unwrap(),
+            serde_json::to_string(&resumed_canon).unwrap(),
+        );
+
+        // The envelope, not just the conversation: a resume may not reshape the call either.
+        assert_eq!(hot_opening.model, resumed_opening.model);
+        assert_eq!(hot_opening.system, resumed_opening.system);
+        assert_eq!(
+            hot_opening.tools, resumed_opening.tools,
+            "the advertised tool set must not depend on whether the process restarted"
+        );
+        assert_eq!(hot_opening.max_tokens, resumed_opening.max_tokens);
+        assert_eq!(hot_opening.stream, resumed_opening.stream);
+    }
+
+    /// The other direction of the same contract: a fresh process is deterministic, so two of them
+    /// over one transcript assemble byte-identical requests with no canonicalization at all.
+    /// Without this the exclusions above could hide a real divergence behind a marker that also
+    /// appears in ordinary content.
+    #[tokio::test]
+    async fn two_fresh_processes_over_one_transcript_assemble_identical_requests() {
+        let history = restored_history();
+        let mut openings = Vec::new();
+        for _ in 0..2 {
+            let provider = RoundThenAnswer::new();
+            agent(provider.clone())
+                .run(history.clone())
+                .await
+                .expect("the turn completes");
+            openings.push(provider.opening());
+        }
+        assert_eq!(
+            serde_json::to_value(&openings[0].messages).unwrap(),
+            serde_json::to_value(&openings[1].messages).unwrap(),
+            "two fresh processes over one transcript assembled different requests; the assembler \
+             is not deterministic and the equivalence gate above would be unstable"
         );
     }
 }
