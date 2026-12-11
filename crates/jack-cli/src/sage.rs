@@ -6550,6 +6550,8 @@ mod tests {
             // #475: no embedder key in the fixture.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         }
     }
 
@@ -9076,6 +9078,8 @@ mod tests {
             // #475: the mock endpoint needs no key.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            // #125: no outbox I/O in this fixture.
+            outbox_path: None,
         };
         let live = HttpSageTransport::new(config).unwrap();
         let transport = CliTransport::new(TransportMode::live(live));

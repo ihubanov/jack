@@ -1011,6 +1011,14 @@ pub struct HttpSageConfig {
     /// the node's request context and stops its in-flight rerank; the test seam is this field so
     /// a stub can prove the abort without waiting the production budget.
     pub recall_timeout: Duration,
+    /// Where a write the signing fence never released is spooled (#125), or `None` for no spool.
+    ///
+    /// Every process of a user signs with the same key and the node allows one in-flight
+    /// transaction per signer, so concurrent sessions fence each other out. Without a spool the
+    /// give-up path is a `Rejected` the `sage_remember` caller treats as best-effort — memory
+    /// silently lost. [`outbox::outbox`] resolves `JACK_SAGE_OUTBOX` first and falls back to the
+    /// `--debug` default; a `None` keeps the pre-#125 behaviour exactly.
+    pub outbox_path: Option<std::path::PathBuf>,
 }
 
 impl HttpSageConfig {
@@ -1121,6 +1129,9 @@ impl HttpSageConfig {
             write_audit_path: crate::write_audit::audit_path(false),
             embed_api_key: jack_config::Secret::from_env(jack_config::EMBED_API_KEY_KEYS),
             recall_timeout: recall_post_timeout(),
+            // The env path only; the `--debug` default is filled by
+            // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
+            outbox_path: crate::outbox::outbox(false),
         }))
     }
 
@@ -1653,6 +1664,15 @@ fn held_retry_log(attempt: usize, max: usize) -> String {
     format!("sage-submit: held, retry {attempt}/{max}")
 }
 
+/// The spool line (#125): said when a write the fence never released is kept instead of dropped.
+/// A pure function, like [`held_retry_log`], so the wording is asserted directly.
+fn outbox_spool_log(path: &Option<std::path::PathBuf>) -> String {
+    match path {
+        Some(path) => format!("sage-submit: still held, spooled to {}", path.display()),
+        None => "sage-submit: still held, spool FAILED".to_string(),
+    }
+}
+
 /// The node's verdict on one would-be write (`POST /v1/memory/pre-validate`, #461).
 ///
 /// `accepted` alone is not enough to act on: a **duplicate** is realised as a rejection (the dedup
@@ -1747,6 +1767,11 @@ impl HttpSageTransport {
                 Some(&path),
                 &crate::write_audit::arm_record(self.config.replaces),
             );
+        }
+        // #125: the same rule for the held-write outbox — an explicit `JACK_SAGE_OUTBOX` already
+        // resolved in the config wins, and `--debug` otherwise selects the session's debug dir.
+        if self.config.outbox_path.is_none() {
+            self.config.outbox_path = crate::outbox::outbox(debug);
         }
         self
     }
@@ -3462,6 +3487,40 @@ impl HttpSageTransport {
         self.submit_capturing("sage_remember", request, schedule)
     }
 
+    /// Resubmit every spooled write once (#125), oldest first, and drop each that commits.
+    ///
+    /// One attempt per record: no sleeps and no retry schedule, so this cannot hold a turn longer
+    /// than the node takes to answer. A record the fence still holds simply stays spooled for the
+    /// next drain — that is the backlog shrinking as the fence frees, which is the whole design.
+    ///
+    /// Only `Ok` removes a record. `Indeterminate` also returns `Ok` from `submit_capturing`
+    /// (the fence is checked before signing, so a re-send cannot double-write), and every failure
+    /// — held, transport, refusal — keeps it. A record that never stops failing is bounded by
+    /// nothing but the operator's attention, which is visible as a non-zero `outbox` count in
+    /// `jack vitals`.
+    fn drain_outbox(&self) {
+        let Some(dir) = self.config.outbox_path.as_deref() else {
+            return;
+        };
+        for record in crate::outbox::pending(dir) {
+            let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
+            // Straight to the wire, not back through `submit_capturing`: the spooled body is
+            // already built, and re-entering would drain recursively.
+            let Ok((status, parsed)) = self.submit_once(&url, &record.body) else {
+                continue;
+            };
+            if matches!(
+                classify_submit(status, &parsed),
+                SubmitClass::Ok | SubmitClass::Indeterminate
+            ) {
+                crate::outbox::delivered(&record.path);
+            }
+            // Anything else — still held, a refusal, a bad answer — stays spooled for the next
+            // drain. One attempt per write is deliberate: the record is safe on disk, so the
+            // fence has to free anyway, and a turn must not sleep through a backlog.
+        }
+    }
+
     /// The retry/classification loop shared by every submit, returning the node's final parsed
     /// response. The `remember` callers ignore the value; it is returned so a test can grade the
     /// exact node answer.
@@ -3475,6 +3534,10 @@ impl HttpSageTransport {
         // #909: the domain this body carries, kept here as well so a refusal can NAME it. Same
         // function `submit_body` uses, so the two cannot disagree about what was asked for.
         let domain = self.write_domain(request);
+        // #125: before contending for the fence ourselves, try to drain what is already spooled —
+        // one attempt each, no sleeps, so a turn never waits on it. The lock is not held yet, so
+        // a drain can never deadlock against the write below.
+        self.drain_outbox();
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
         // One write in flight per process: every clone shares this `Arc`, so a second session in
         // this process serializes behind the first. Held across the retries on purpose.
@@ -3516,6 +3579,17 @@ impl HttpSageTransport {
                         );
                         std::thread::sleep(delay);
                         continue;
+                    }
+                    // #125: giving up here used to be a silent loss — the caller treats a
+                    // commit as best-effort, so with enough concurrent sessions every write
+                    // eventually vanished. Spool it instead: a held write is safe to resend
+                    // because the fence is checked before anything is signed or sent.
+                    if let Some(dir) = self.config.outbox_path.as_deref() {
+                        let path = crate::outbox::spool(dir, tool, &body);
+                        if path.is_some() {
+                            eprintln!("{}", outbox_spool_log(&path));
+                        }
+                        return Err(crate::outbox::refusal(tool, dir, path.as_deref(), retries));
                     }
                     return Err(SageError::Rejected {
                         tool: tool.into(),
@@ -5567,8 +5641,30 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            outbox_path: None,
         };
         HttpSageTransport::new(config).unwrap()
+    }
+
+    /// A fresh outbox directory for one test.
+    fn outbox_scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-125-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The ordinary transport with the #125 outbox armed at `dir`.
+    fn transport_with_outbox(endpoint: &str, dir: &std::path::Path) -> HttpSageTransport {
+        let mut t = transport(endpoint);
+        t.config.outbox_path = Some(dir.to_path_buf());
+        t
     }
 
     /// The **dedicated-embedder** path (`JACK_EMBED_URL`): the full OpenAI `/v1/embeddings`.
@@ -5592,6 +5688,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            outbox_path: None,
         };
         HttpSageTransport::new(config).unwrap()
     }
@@ -7045,6 +7142,72 @@ mod egress_tests {
             seen.lock().unwrap().len(),
             4,
             "1 attempt + exactly 3 retries, then stop (the 5th response must stay unconsumed)"
+        );
+    }
+
+    /// #125: the loss. A fence that never releases used to end in a bare `Rejected`, which the
+    /// `sage_remember` caller treats as best-effort — the memory was gone. With the outbox armed
+    /// the write is KEPT, and the next write drains it, so nothing is lost and the queue empties.
+    #[test]
+    fn a_write_the_fence_never_releases_is_spooled_and_drained_by_the_next_write() {
+        let held = || http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let ok = || http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        // 1 attempt + 3 retries all held (the give-up), then the drain's success, then write B.
+        let (endpoint, seen) = serve_scripted(vec![held(), held(), held(), held(), ok(), ok()]);
+        let dir = outbox_scratch("spool-drain");
+        let t = transport_with_outbox(&endpoint, &dir);
+
+        let err = t
+            .submit_with_schedule(&RememberRequest::new("a"), &[Duration::ZERO; 3])
+            .unwrap_err();
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        let detail = err.to_string();
+        assert!(
+            detail.contains("spooled"),
+            "the write is kept, not lost: {detail}"
+        );
+        assert_eq!(
+            crate::outbox::count(&dir),
+            1,
+            "exactly one record is queued"
+        );
+
+        // The next write drains the backlog before contending itself.
+        t.submit_with_schedule(&RememberRequest::new("b"), &[Duration::ZERO])
+            .unwrap();
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "the drained record is delivered"
+        );
+
+        // The replayed body is write A's, byte for byte — the drain resends the spooled write and
+        // does not smuggle in the new one.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "4 held attempts + 1 drain + 1 new write");
+        let replayed = request_body(&seen[4]);
+        assert_eq!(replayed["content"], "a", "the drain resends A, not B");
+        assert_eq!(request_body(&seen[5])["content"], "b");
+    }
+
+    /// Without a path the outbox does no I/O at all: the give-up is the pre-#125 error, and nothing
+    /// is written beside the caller's home.
+    #[test]
+    fn without_an_outbox_the_give_up_is_unchanged() {
+        let held = || http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let (endpoint, _seen) = serve_scripted(vec![held(), held()]);
+        let t = transport(&endpoint); // `outbox_path: None`
+        let err = t
+            .submit_with_schedule(&RememberRequest::new("x"), &[Duration::ZERO])
+            .unwrap_err();
+        let detail = err.to_string();
+        assert!(
+            detail.contains("still held after 1 held-retries"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("spooled"),
+            "no spool without a path: {detail}"
         );
     }
 
