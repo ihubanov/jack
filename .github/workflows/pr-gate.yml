@@ -403,7 +403,6 @@ jobs:
     name: feature-gates (live-transport, mcp-remote, linux-sandbox, webfetch, grep-tool, herdr)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    needs: [changes]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -431,6 +430,7 @@ jobs:
             fi
           done
       - name: live-transport (skipped when the feature is not declared)
+        id: gate_live_transport
         if: env.REQ_LIVE_TRANSPORT == '1'
         run: |
           set -eu
@@ -456,6 +456,7 @@ jobs:
             echo "live-transport feature not declared yet — skipping"
           fi
       - name: remote-transport (skipped when the feature is not declared)
+        id: gate_mcp_remote
         if: env.REQ_MCP_REMOTE == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
@@ -465,6 +466,7 @@ jobs:
             echo "remote-transport feature not declared yet — skipping"
           fi
       - name: linux-sandbox (skipped when the feature is not declared)
+        id: gate_linux_sandbox
         if: env.REQ_LINUX_SANDBOX == '1'
         run: |
           set -eu
@@ -485,6 +487,7 @@ jobs:
             echo "linux-sandbox feature not declared yet — skipping"
           fi
       - name: webfetch (skipped when the feature is not declared)
+        id: gate_webfetch
         if: env.REQ_WEBFETCH == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
@@ -494,6 +497,7 @@ jobs:
             echo "webfetch feature not declared yet — skipping"
           fi
       - name: grep-tool (skipped when the feature is not declared)
+        id: gate_grep_tool
         if: env.REQ_GREP_TOOL == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
@@ -503,6 +507,7 @@ jobs:
             echo "grep-tool feature not declared yet — skipping"
           fi
       - name: herdr (skipped when the feature is not declared)
+        id: gate_herdr
         if: env.REQ_HERDR == '1'
         run: |
           set -uo pipefail
@@ -530,6 +535,7 @@ jobs:
           echo "herdr: $ran test(s) ran (floor $FLOOR)"
           rm -f "$log"
       - name: the required fold — every gate that RAN must have passed
+        id: fold
         if: always()
         run: |
           set -eu
@@ -538,18 +544,27 @@ jobs:
           # so a fold that grows a gate cannot forget to include it.
           map="${{ toJSON(steps) }}"
           bad=0
-          for row in $(printf '%s' "$map" | python3 -c '
+          # `steps` only lists steps that declare an id, and while this step runs its OWN
+          # `outcome` is still unset — so grade the `gate_*` rows only and skip `fold`.
+          rows=$(printf '%s' "$map" | python3 -c '
             import json,sys
             for s in json.load(sys.stdin):
-                print(s.get("outcome","") + "|" + s.get("name",""))'); do
-            outcome=${row%%|*}; name=${row#*|}
+                i=s.get("id","")
+                if i.startswith("gate_"):
+                    print(s.get("outcome","missing") + "|" + i)') || exit 1
+          # `grep -c` exits 1 on empty input; under `set -e` that killed the guard before it
+          # could report, so the vacuous case reddened with no explanation.
+          n=$(printf '%s\n' "$rows" | grep -c . || true)
+          [ "$n" -gt 0 ] || { echo "feature-gates: NO gate step reported — the fold measured nothing"; exit 1; }
+          for row in $rows; do
+            outcome=${row%%|*}; id=${row#*|}
             case "$outcome" in
               success|skipped) ;;
-              *) echo "FAIL  $outcome  $name"; bad=1 ;;
+              *) echo "FAIL  $outcome  $id"; bad=1 ;;
             esac
           done
           [ "$bad" -eq 0 ] || { echo "feature-gates: at least one gate did not pass"; exit 1; }
-          echo "feature-gates: every gate that ran passed"
+          echo "feature-gates: all $n gate step(s) accounted for, every one that ran passed"
 
 
   feature-tui:
@@ -990,10 +1005,9 @@ jobs:
     # rather than being silently skipped — a skipped job is indistinguishable from a pass.
     if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: build-macos (arm64)
-    needs: [changes]
     runs-on: macos-15
     timeout-minutes: 60
-    needs: [sage-node-darwin]
+    needs: [sage-node-darwin, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -1031,10 +1045,9 @@ jobs:
     # rather than being silently skipped — a skipped job is indistinguishable from a pass.
     if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: bundle-smoke-macos
-    needs: [changes]
     runs-on: macos-15
     timeout-minutes: 25
-    needs: [build-macos]
+    needs: [build-macos, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -1055,10 +1068,9 @@ jobs:
     # rather than being silently skipped — a skipped job is indistinguishable from a pass.
     if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: bundle-session-smoke-macos
-    needs: [changes]
     runs-on: macos-15
     timeout-minutes: 35
-    needs: [build-macos]
+    needs: [build-macos, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
