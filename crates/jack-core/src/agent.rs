@@ -39978,11 +39978,13 @@ mod tests {
 ///    teammates died with the restart. A hot process's later turn cannot know that: its own spawns'
 ///    reports are still in flight. So the note is resume-only by design, emitted once on the
 ///    process's first run.
-/// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). The lead read reminder fires
-///    once per edit streak per **process**. The hot arm already fired it earlier and is latched at
-///    that streak; the resumed arm's latch is new and still at its `usize::MAX` sentinel, so it
-///    fires again. The reminder is the same
-///    text either way — only its *presence* differs, and only once.
+/// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). A `#385` reminder is latched per
+///    **process**, against the edit streak it fired at. Kept as an exclusion because that latch is
+///    process state by construction, even though neither arm owes one at a *turn-opening* request:
+///    both are armed here, and the armed window (`reads_this_turn`) starts at the ask, so it holds
+///    zero reads until the turn has actually read something. The reminder belongs to mid-turn
+///    requests. On an unarmed turn-open the lead branch reads the whole transcript instead and the
+///    latch difference would show — hence the exclusion.
 ///
 /// Everything else must match, including the parts a naive fixture would get for free and a real
 /// resume would not: the recalled-memory attachment the fold put in place of the dropped history,
@@ -40405,13 +40407,12 @@ mod request_equivalence_170 {
              spawn must still be in the history"
         );
         assert_eq!(
-            resumed_budget, 1,
-            "the resumed arm's fresh latch owes exactly one <read-budget> reminder (#385)"
-        );
-        assert_eq!(
-            hot_budget, 0,
-            "the hot arm fired that reminder on its first turn and is latched at the streak, so \
-             its later turn must be silent"
+            (hot_budget, resumed_budget),
+            (0, 0),
+            "both arms are armed, and the armed read window starts at the ask, so a turn-opening \
+             request has read nothing yet and neither arm owes a <read-budget> reminder (#385). \
+             A resumed arm that still owed one would not be armed — i.e. the turn_request_text fix \
+             regressed"
         );
 
         // ---- The equivalence itself, over everything that is NOT process-scoped. ----
