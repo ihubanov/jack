@@ -10,12 +10,12 @@ art=crates/jack-cli/src/generated/self-map.json
 echo "=== copy tree (HEAD $(git rev-parse --short HEAD))"
 git ls-files -z --cached --others --exclude-standard \
   | tar --null -T - -czf /tmp/t169sm-$run.tgz --exclude='.jack' --exclude='.worktrees' --exclude='.tmp-*' 2>/dev/null
-timeout 1800 ssh -o BatchMode=yes -o ConnectTimeout=8 jetson-agx-orin \
+timeout 1800 ssh -o BatchMode=yes -o ConnectTimeout=8 example-host \
   "mkdir -p ~/jack-check/in-$run && tar -xzf - -C ~/jack-check/in-$run" < /tmp/t169sm-$run.tgz \
   || { echo "copy failed"; exit 2; }
 rm -f /tmp/t169sm-$run.tgz
 
-timeout 9000 ssh -o BatchMode=yes jetson-agx-orin bash -s "$slot" "$run" <<'REMOTE'
+timeout 9000 ssh -o BatchMode=yes example-host bash -s "$slot" "$run" <<'REMOTE'
 set -u
 slot="$1"; run="$2"
 mkdir -p ~/jack-check
@@ -47,5 +47,5 @@ echo "remote rc=$rc"
 [ $rc -ne 0 ] && exit $rc
 
 echo "########## pull the artifact back"
-ssh -o BatchMode=yes jetson-agx-orin "cat ~/jack-check/src-$slot/$art" > "$art" || { echo "pull failed"; exit 2; }
+ssh -o BatchMode=yes example-host "cat ~/jack-check/src-$slot/$art" > "$art" || { echo "pull failed"; exit 2; }
 git diff --stat -- "$art"

@@ -9,12 +9,12 @@ run="$slot.$$.$(date +%s)"
 echo "=== copy tree (HEAD $(git rev-parse --short HEAD))"
 git ls-files -z --cached --others --exclude-standard \
   | tar --null -T - -czf /tmp/t169r-$run.tgz --exclude='.jack' --exclude='.worktrees' --exclude='.tmp-*' 2>/dev/null
-timeout 1800 ssh -o BatchMode=yes -o ConnectTimeout=8 jetson-agx-orin \
+timeout 1800 ssh -o BatchMode=yes -o ConnectTimeout=8 example-host \
   "mkdir -p ~/jack-check/in-$run && tar -xzf - -C ~/jack-check/in-$run" < /tmp/t169r-$run.tgz \
   || { echo "copy failed"; exit 2; }
 rm -f /tmp/t169r-$run.tgz
 
-timeout 9000 ssh -o BatchMode=yes jetson-agx-orin bash -s "$slot" "$run" <<'REMOTE'
+timeout 9000 ssh -o BatchMode=yes example-host bash -s "$slot" "$run" <<'REMOTE'
 set -u
 slot="$1"; run="$2"
 mkdir -p ~/jack-check
