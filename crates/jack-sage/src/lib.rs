@@ -122,11 +122,6 @@ pub mod outcome;
 // replacements, and read-back observations. Data only — no verdicts or thresholds.
 pub mod write_audit;
 
-// The held-write outbox (#125): a write the one-per-user signing fence never released is spooled
-// to disk and resubmitted later, so concurrent sessions cannot silently lose a memory. Default
-// OFF behind `JACK_SAGE_OUTBOX`.
-pub mod outbox;
-
 pub use client::{SageClient, SageError, SageTransport, StagedCommit};
 pub use hooks::{
     HookedSage, StopReport, RECENT_MEMORIES_DEGRADED, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE,

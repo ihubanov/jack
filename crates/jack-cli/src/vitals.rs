@@ -196,19 +196,6 @@ pub enum Expectation {
     /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
     /// backend because an install that has not switched has nothing to have built.
     IndexFresh,
-    /// No memory write is sitting in the held-write outbox — #125.
-    ///
-    /// Every process of a user signs with one key and the node allows one in-flight transaction
-    /// per signer, so concurrent sessions fence each other out. Before #125 the give-up path was a
-    /// `Rejected` the `sage_remember` caller treats as best-effort, and the memory was silently
-    /// lost — a loss rate that grew with the session count. A held write is now spooled and drained
-    /// by the next write instead.
-    ///
-    /// So a NON-ZERO count is memory that is safe but not yet in the store: not a failure, and not
-    /// a success either. It is a number that must be visible, because an outbox that only ever
-    /// grows is the same loss happening quietly. It reads one local directory, so a fresh
-    /// `jack vitals` can answer it.
-    HeldWriteOutbox,
     /// The OpenMP runtime the bundled reranker links is installed — #859.
     ///
     /// The requirement was documented (`docs/install-windows.md` names `libgomp1` twice) and nothing
@@ -258,7 +245,6 @@ impl Expectation {
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
             Self::IndexFresh => "dynmem-index",
-            Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
         }
@@ -324,7 +310,6 @@ impl Expectation {
                 "on the sqlite backend the index exists and is not behind the store it is built \
                  from (#861)"
             }
-            Self::HeldWriteOutbox => "no memory write is waiting in the held-write outbox (#125)",
             Self::LibgompPresent => {
                 "the OpenMP runtime the bundled reranker links is installed (#859)"
             }
@@ -418,12 +403,6 @@ impl Expectation {
             Self::IndexFresh => Some(
                 "run `jack dynmem reindex` — the index is derived and is rebuilt from \
                  chunks.jsonl, which the rebuild never touches",
-            ),
-            Self::HeldWriteOutbox => Some(
-                "a non-zero count is memory kept but not stored: the next write drains one record \
-                 each, so a backlog that does not shrink means the signing fence is starved — \
-                 check for a session holding the signer, and that JACK_SAGE_OUTBOX is on a \
-                 writable path",
             ),
             // #859: the package name is the fix on every distro family; the check overrides this
             // with the distro's own install command, which is the part a reader cannot derive.
@@ -591,7 +570,6 @@ pub fn run_all() -> Vec<Check> {
         check_judge(),
         check_managed_judge(config_home.as_deref()),
         check_held_backlog(config_home.as_deref()),
-        check_held_outbox(),
         check_gate_verdict_source(config_home.as_deref()),
         check_gate_verdict_rate(config_home.as_deref()),
         check_binary(config_home.as_deref()),
@@ -2002,40 +1980,6 @@ fn held_backlog_row(read: Result<HeldBacklog, String>) -> Check {
             "{} memories are held awaiting review, oldest {age} — inside the {}d expectation",
             read.pending,
             (HELD_BACKLOG_MAX_AGE_SECS / 86_400.0) as u64
-        ),
-    )
-}
-
-/// Is a write the signing fence never released still recoverable — and is the count visible
-/// (#125)?
-///
-/// The outbox is the fallback that replaced a silent loss: a held write is spooled to disk and the
-/// next write drains one record. So the number is not a pass/fail on its own — a non-zero count is
-/// memory that is safe but not yet stored — and what matters is that it can be SEEN. A count that
-/// only grows is the same loss happening quietly.
-///
-/// It reads a local directory, so a fresh `jack vitals` answers it, and SKIPs when the outbox is
-/// off because an install that never armed it has nothing spooled.
-fn check_held_outbox() -> Check {
-    let expectation = Expectation::HeldWriteOutbox;
-    // The same resolution the transport uses: `JACK_SAGE_OUTBOX` wins, else the debug dir. `true`
-    // because a `jack vitals` run carries no session flag, and the operator running vitals is
-    // exactly who this row is for.
-    let Some(dir) = jack_sage::outbox::outbox(true) else {
-        return Check::skip(expectation, "no config home, so the outbox path is unknown");
-    };
-    let pending = jack_sage::outbox::count(&dir);
-    if pending == 0 {
-        return Check::pass(
-            expectation,
-            format!("no held write is waiting in {}", dir.display()),
-        );
-    }
-    Check::warn(
-        expectation,
-        format!(
-            "{pending} held writes are spooled in {} and not yet in the store — nothing is lost,              and the next memory write drains one record each",
-            dir.display()
         ),
     )
 }
