@@ -157,6 +157,7 @@ JACK_SAGE_MEMORY_TIER	experimental		on	#697
 JACK_SAGE_NODE_MEMORY_MAX	never		8G	none		a memory ceiling with a code default
 JACK_SAGE_NODE_NO_SCOPE	never		unset	none		opts out of the scope; the pre-#603 behaviour
 JACK_SAGE_NODE_OOM_POLICY	never		continue	none		an OOM policy string
+JACK_SAGE_OUTBOX	experimental		on	none	writes dropped after the held-retries ran out, outbox on vs off	the held-write outbox (#125): a write still fenced after the retries is spooled here and drained by the next write instead of being lost
 JACK_SAGE_OUTCOME_CREDIT	never		attempt	none		selects the credit granularity
 JACK_SAGE_OUTCOME_RANKING	experimental	1	off	none	ranking quality judged blind, ranking on vs off	
 JACK_SAGE_RECALL_DEDUPE	experimental	1	off	conformance/ab/recall-690/RESULTS.md	duplicate memories surfaced per recall	
