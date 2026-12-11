@@ -22,6 +22,55 @@ Observation-backed provenance for the **tui** area (spec: `docs/spec/tui/`). App
 |---|---|---|---|---|
 | 2026-10-12 | Interactive launch resolves the provider **before** the terminal is taken (#128): `run_interactive` calls `AnthropicWire::live_from_env` first and only then enters the alternate screen (`\e[?1049h`, via a `Screen` guard) and constructs `TuiUi`. A session with no endpoint fails on the ordinary screen — no frame is painted, the message is not mangled — and the first-run text names **`JACK_BASE_URL`** with the expected form (`JACK_BASE_URL=http://127.0.0.1:8100`) rather than the vendor variable the user never set. Which endpoint is *resolved* is the config issue's (#127); this only orders the failure ahead of the screen grab | Design/liveness fix — reproduces **no** reference behavior (the ordering is Jack's own; a real TUI must not take the screen for a session that cannot run). Graded by the integration tests `crates/jack-cli/tests/interactive_startup.rs`: the no-terminal-init assertion was shown **failing** on the un-fixed tree (painted-frame escapes in stdout) and under the negative control (provider resolution swapped back after the alt-screen enter); it passes after the fix, and a positive control shows the alt-screen marker is emitted once the provider resolves | `docs/spec/tui/interactive.md` (#72) | — |
 
+# 129 — a queued operator message survives a turn that ends on an empty reply
+
+**Provenance class: `observed` — Jack's own tree, no reference behaviour claimed.**
+
+## Observation
+
+#379 gave the pane its "queued" line and #332 gave the queue a delivery *mark* so a settled turn
+drops what it carried instead of running a duplicate follow-up turn. Both are right for a turn that
+answers. Neither covers the turn that does not: `PromptQueue::peek` never removes anything, so the
+prompt is still in the queue and the MARK alone decides its fate — and the interactive turn arm
+decided that fate on `Some(Ok(result))`, i.e. "the turn returned", not "the turn said something".
+
+The reported sequence is the gap:
+
+```
+-!- queued — the model sees it at the next tool call
+-!- the model replied with no content: … stop_reason=none …
+```
+
+The transport failed, no tool call came, so the second line contradicts the first: the prompt was
+folded into a turn that produced nothing, `discard_delivered` dropped it on the way out, and the
+operator had to type it again. Jack's own text for the case — "a transport failure, not an empty
+answer: the turn can be continued" — was the strongest argument that the turn's context, and with it
+the queued message, should have survived.
+
+## The fix
+
+`TurnVerdict::Empty` is the existing, already-computed predicate for "this reply carried no text and
+no tool call", and `result.verdict(&model)` is consulted a few lines below for the notice. The arm
+now reads it once: on an empty verdict with anything marked delivered, it calls `clear_delivered`
+(keep the prompt, forget the mark) instead of `discard_delivered`. The outer loop's
+`take_queued_turn` then makes that prompt the very next turn, which is what the pane's promise
+literally said would happen.
+
+`PromptQueue::has_delivered` is new and small on purpose: `clear_delivered` is a no-op on an empty
+set, but calling it unconditionally would be a lie in the code — the branch exists *because*
+something was delivered. Every other settled turn keeps today's behaviour exactly.
+
+Defect 2 of the issue (retry the transport failure instead of ending) stays #94's; this is the
+data-loss half only, as the issue scopes it.
+
+## Evidence
+
+| Date | What was observed | Where | Files | How verified |
+|---|---|---|---|---|
+| 2026-12-10 | The delivery mark, not the queue, decides whether a queued prompt survives: `peek` is documented non-destructive and `discard_delivered` is the only remover on a settled turn | `crates/jack-core/src/agent.rs` `PromptQueue::peek` / `::discard_delivered` | `crates/jack-core/src/agent.rs` | read of both, beside the #332 contract on `QueuedPrompt` ("every unsafe teardown clears the marks") |
+| 2026-12-10 | The settled arm discarded before ever asking whether the turn produced anything — it was reached for an empty reply, so the reported loss was structural, not a race | `crates/jack-cli/src/interactive.rs`, `Some(Ok(result))` arm | `crates/jack-cli/src/interactive.rs` | the empty-reply notice fires 60 lines later off `result.verdict(&model)`, proving the same arm serves both outcomes |
+| 2026-12-10 | An empty verdict already has a name, so the new branch needs no new detection | `LastTurnFacts::empty_reply_error` / `TurnVerdict::Empty` | `crates/jack-core/src/agent.rs` | read of the verdict match used by the notice below the edit |
+
 # Provenance — tui — #132 alternate screen, composer echo, stop-reason display
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
@@ -883,6 +932,28 @@ Design seam (no reference behavior): the asset/rendition split and the three wid
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
 | 2026-12-05 | **A session with text paints NO banner mark, so a default-theme capture at 160x40 loses the ` ░ jack ░ ` row and every row below it sits one higher; the strict slice arm re-records its operand as `006-main-g7971d38e/`.** The move is the intended consequence of the same push's fix, not a defect. `005-` kept the one-row collapsed mark, and that row cost a row wherever it drew: a tail view's header was pushed off row 0 (`gate149` reads row 0), a question dialog's explanation lost its last row (`gate154`), a selection could not settle in its pane (`gate66`/`gate72`/`gate73`), and the trust dialog never painted (`gate53`). `Full` therefore GIVES WAY ENTIRELY once the session has history — the pre-#809 geometry — and only an explicit `ui.splash: compact` keeps the mark, for the whole session. The `paint` and `type hello world` steps still MATCH: a fresh session's opening frames are unchanged, and only the frames that follow a submitted turn move. Job `337330`'s own trace, `submit` and `ctrl-c` alike: `row 0 before: ' ░ jack ░'` / `row 0 after: '<BANNER>'`, `row 1 before: '<BANNER>'` / `row 1 after: '────…'`, `row 2 before: '────…'` / `row 2 after: '[00:00] <operator> hello world'` — a one-row shift with no row added, removed or rewritten. Two further causes were fixed in the same push and are named on their gates: the collapsed mark had also suppressed the `irc` `-!- session` row on `toxic`, where the header was deliberately quiet because that row carried the name, so the header now names the session whenever the banner is blank (`gate132`, `gate141`); and `crossterm_quiet` attaches blank with every `draw()` no-oping until `first_frame`, while the untrusted launch asked the trust question ~1400 lines before that first frame — painting into a cleared screen and blocking on a key read — so the question now owns the first frame (`gate53`). File-for-file from that job's `artifacts/tui-capture-160x40/capture`: its `capture-b` matched on all four normalised grids byte-for-byte, the manifest differing only by the documented `(re-record)` label, and all four raw sidecars measure 6439 **characters**, the 160×40 geometry the job asserts. The nine committed files are the `005-` set; the `<step>.attrs.json` sidecars are not committed, as in every other entry. | Trace of job `337330` read by id at `7971d38e` (`SLICE CAPTURE DIFF: DIFFERENT`, `rc=1`); artifact `artifacts/tui-capture-160x40/capture` downloaded from that job and diffed locally against `005-main-g32d6786b` with `conformance/tools/tui_parity_gate.py --diff` (plain `python3`; `--diff` needs no pyte); the same job's `capture` vs `capture-b` compared per file — the four normalised grids byte-identical, the manifest differing only by the `(re-record)` label | `conformance/fixtures/tui/capture-160x40/README.md` | `tui/capture-160x40/006-main-g7971d38e/` |
+
+# Provenance — tui — #835 the footer notice marquees instead of being cut
+
+**Provenance class: `operator-specified` — the behaviour is the operator's own request in the
+issue, so nothing here was read off a reference.** The issue names the animation, its holds and
+its pace; what is Jack's is the carrier (the row's dim-detail token, the ping-pong arithmetic).
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-07 | **A footer notice wider than the bar scrolls as a PING-PONG marquee — hold, scroll left, hold, scroll back, repeat — so the whole sentence becomes readable, where a bare edge clip left the tail unreachable.** The example is the issue's own: `the model's reply was unusable (the model repeated itself without answering) and its retry was unusable too; th…`. Ordered by the issue: hold ~1.5 s at each end, scroll at ~8–10 cols/s. Encoded as `MARQUEE_HOLD_FRAMES = 45` and `MARQUEE_FRAMES_PER_COLUMN = 3` at the splash timer's own `ANIM_FPS = 30`, giving 1.5 s and ~9 cols/s. The window cuts on BOTH edges and spends its `…` marks out of the same budget, so a scrolled slice can never overflow the row the way a bare `skip(offset)` would. | `docs`-less: the issue text (`projects/13/issues/835`) plus unit tests `tui::tests::an_over_long_notice_scrolls_to_its_tail_and_back` (tail arrives through a real frame, then the head returns) and `a_fitting_notice_never_moves`. | — | — |
+| 2026-12-07 | **Only the MESSAGE scrolls; the row's leading context — spinner, verb, elapsed — is held fixed**, so a long notice does not trade away the operator's only sign the turn is alive. The leading spans' width (each plus its ` ` separator) is reserved out of the bar before the window is sized, and the trailing spans are re-appended after it. With nothing trailing there is nothing to reserve. | `tui::tests::the_leading_context_stays_fixed_while_the_notice_scrolls` — 400 ticks, asserting the row still starts with the verb it started with. | — | — |
+| 2026-12-07 | **Typing pauses it, and a fitting notice never ticks.** The driver's condition is `overflowing AND composer empty`, so the row is never redrawn under the caret mid-edit and an idle session with a short message runs no frames. The frame counter is reset by `set_live_notice`, so a NEW message starts at its head; the offset is derived, never stored, so a clear needs no cleanup. | `tui::tests::typing_pauses_the_marquee_at_80_and_160_columns` (both widths the issue names) and `a_fitting_notice_never_moves`. | — | — |
+
+**The gate found while implementing this: `animate` is about the STARTUP ART** (no resume, a
+primary rendition, `ui.splash = full`). The marquee spawn was first nested inside it, which left an
+over-long notice permanently cut at its head in a resumed session, under `ui.splash = compact`/`off`,
+and under a NO_COLOR/irc rendition — three cases the issue's behaviour plainly covers. It is now
+ungated; the tick only advances a counter and the draw still decides for itself whether to paint.
+
+**Non-coverage:** the animation is frame-indexed, not wall-clock, so a slow render slows the scroll
+rather than dropping columns; and the pace is asserted by the constants' derivation, not by a
+timed screen capture.
 
 # Provenance — tui — #913 background shells are hard to find
 

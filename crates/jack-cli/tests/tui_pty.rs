@@ -21227,6 +21227,24 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
                 cont_col > 0,
                 "the composer label produced a zero text column"
             );
+            // The rows are a SECOND snapshot taken after the await above, and by then the row can
+            // be gone again: the await matches the whole grid, so a frame that still carries the
+            // reply further up can satisfy it while the nick row has already scrolled out of view.
+            // Wait on the row itself and re-take the snapshot, rather than unwrapping a stale one
+            // (the shape of the #136 CI panic — 'no `[hh:mm] <jack>` row on screen').
+            let rows = {
+                let mut taken = rows;
+                let mut tries = 0u32;
+                while !taken.iter().any(|r| r.contains("] <jack>")) {
+                    if tries >= 400 {
+                        break;
+                    }
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(25));
+                    taken = sess.grid_rows();
+                }
+                taken
+            };
             let nick = rows
                 .iter()
                 .position(|r| r.contains("] <jack>"))

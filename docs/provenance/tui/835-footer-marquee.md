@@ -1,0 +1,21 @@
+# Provenance — tui — #835 the footer notice marquees instead of being cut
+
+**Provenance class: `operator-specified` — the behaviour is the operator's own request in the
+issue, so nothing here was read off a reference.** The issue names the animation, its holds and
+its pace; what is Jack's is the carrier (the row's dim-detail token, the ping-pong arithmetic).
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-07 | **A footer notice wider than the bar scrolls as a PING-PONG marquee — hold, scroll left, hold, scroll back, repeat — so the whole sentence becomes readable, where a bare edge clip left the tail unreachable.** The example is the issue's own: `the model's reply was unusable (the model repeated itself without answering) and its retry was unusable too; th…`. Ordered by the issue: hold ~1.5 s at each end, scroll at ~8–10 cols/s. Encoded as `MARQUEE_HOLD_FRAMES = 45` and `MARQUEE_FRAMES_PER_COLUMN = 3` at the splash timer's own `ANIM_FPS = 30`, giving 1.5 s and ~9 cols/s. The window cuts on BOTH edges and spends its `…` marks out of the same budget, so a scrolled slice can never overflow the row the way a bare `skip(offset)` would. | `docs`-less: the issue text (`projects/13/issues/835`) plus unit tests `tui::tests::an_over_long_notice_scrolls_to_its_tail_and_back` (tail arrives through a real frame, then the head returns) and `a_fitting_notice_never_moves`. | — | — |
+| 2026-12-07 | **Only the MESSAGE scrolls; the row's leading context — spinner, verb, elapsed — is held fixed**, so a long notice does not trade away the operator's only sign the turn is alive. The leading spans' width (each plus its ` ` separator) is reserved out of the bar before the window is sized, and the trailing spans are re-appended after it. With nothing trailing there is nothing to reserve. | `tui::tests::the_leading_context_stays_fixed_while_the_notice_scrolls` — 400 ticks, asserting the row still starts with the verb it started with. | — | — |
+| 2026-12-07 | **Typing pauses it, and a fitting notice never ticks.** The driver's condition is `overflowing AND composer empty`, so the row is never redrawn under the caret mid-edit and an idle session with a short message runs no frames. The frame counter is reset by `set_live_notice`, so a NEW message starts at its head; the offset is derived, never stored, so a clear needs no cleanup. | `tui::tests::typing_pauses_the_marquee_at_80_and_160_columns` (both widths the issue names) and `a_fitting_notice_never_moves`. | — | — |
+
+**The gate found while implementing this: `animate` is about the STARTUP ART** (no resume, a
+primary rendition, `ui.splash = full`). The marquee spawn was first nested inside it, which left an
+over-long notice permanently cut at its head in a resumed session, under `ui.splash = compact`/`off`,
+and under a NO_COLOR/irc rendition — three cases the issue's behaviour plainly covers. It is now
+ungated; the tick only advances a counter and the draw still decides for itself whether to paint.
+
+**Non-coverage:** the animation is frame-indexed, not wall-clock, so a slow render slows the scroll
+rather than dropping columns; and the pace is asserted by the constants' derivation, not by a
+timed screen capture.

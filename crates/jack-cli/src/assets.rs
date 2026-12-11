@@ -576,7 +576,10 @@ pub(crate) fn hooks_rows(
         }
     }
     for (plugin, hooks) in crate::plugin_cmd::plugin_payloads(plugin_dirs).hooks {
-        if let Some(events) = hooks.get("hooks").and_then(Value::as_object) {
+        // #121: `hooks` is ALREADY the inner object — the shared loader unwraps the file's
+        // `"hooks"` wrapper. The second `get("hooks")` here was always `None`, so every plugin hook
+        // was skipped and `jack hooks` reported nothing while the same hooks fired normally.
+        if let Some(events) = hooks.as_object() {
             let path = plugin_root(plugin_dirs, Some(&plugin))
                 .map(|root| root.join("hooks").join("hooks.json"))
                 .unwrap_or_else(|| PathBuf::from("<plugin>").join("hooks").join("hooks.json"));
@@ -1202,21 +1205,21 @@ mod tests {
     fn the_agents_listing_matches_the_golden_text() {
         let mk = |name: &str, description: &str| Row {
             name: name.to_string(),
-            source: "plugin:ops".to_string(),
+            source: "plugin:kai".to_string(),
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: description.to_string(),
         };
         let rows = vec![
-            mk("ops-ops", "runs the deploys"),
-            mk("ops-review", "reviews a change"),
+            mk("kai-ops", "runs the deploys"),
+            mk("kai-review", "reviews a change"),
         ];
         let expected = [
-            "agents: 2 (plugin:ops 2)",
+            "agents: 2 (plugin:kai 2)",
             "",
-            "plugin:ops (2):",
-            "  ops-ops     runs the deploys",
-            "  ops-review  reviews a change",
+            "plugin:kai (2):",
+            "  kai-ops     runs the deploys",
+            "  kai-review  reviews a change",
             "",
         ]
         .join("\n");
