@@ -90,12 +90,38 @@ bytes_of() { # bytes_of <size> -> integer bytes, or `infinity`; fails on anythin
 # top-level scalars, so a targeted grep is exact for this shape. It is not a general json parser and
 # does not claim to be: `--self-test` pins all four outcomes so the discrimination is proven, not
 # assumed.
+#
+# THE INNER CONTAINERS ARE STRIPPED FIRST (#916). A bare grep takes the FIRST match anywhere, and
+# the sentinel carries `"pid"` keys inside its own arrays and objects — `attachers` (one `{pid,
+# starttime}` per attached session, and #920 makes every attach add one) comes BEFORE the
+# top-level `pid`. So the first match was an ATTACHER's pid, an ordinary `jack` in its terminal
+# scope, and the placement check reported the node in a `vte-spawn…scope` while the node itself sat
+# correctly in its own: a false red on every healthy node that has ever had an attacher. Innermost
+# `[…]`/`{…}` are removed until none are left, which leaves the top-level scalars in order.
 json_field() { # json_field <file> <key>
-    local f="$1" key="$2" raw
+    local f="$1" key="$2" raw toplevel prev
     [ -r "$f" ] || return 3
+    # `|| true` AROUND the read for the same `set -e` reason as the grep below.
+    toplevel="$(cat "$f" 2>/dev/null)" || true
+    [ -n "$toplevel" ] || return 3
+    # Strip innermost containers until the document stops changing. The bound is the document's own
+    # length: every pass that changes something removes at least one bracket pair.
+    #
+    # The ENCLOSING braces come off FIRST. Without that the pattern eventually matches the top-level
+    # object itself (it has no inner braces left by then) and deletes the whole document, so every
+    # key reads as absent — which is what the first run of this change did to all ten fixtures.
+    toplevel="$(printf '%s' "$toplevel" | sed -E -e 's/^\{//' -e 's/\}$//')"
+    local guard=0
+    while :; do
+        prev="$toplevel"
+        toplevel="$(printf '%s' "$toplevel" | sed -E -e 's/\[[^][]*\]//g' -e 's/\{[^{}]*\}//g')"
+        [ "$toplevel" = "$prev" ] && break
+        guard=$((guard + 1))
+        [ "$guard" -gt 200 ] && break
+    done
     # `|| true` INSIDE the substitution: a no-match grep exits 1, and under `set -e` that would kill
     # the gate on the very case (a missing key) it is supposed to report as outcome 4.
-    raw="$(grep -oE "\"${key}\":(\"[^\"]*\"|null|true|false|-?[0-9]+)" "$f" 2>/dev/null | head -1)" || true
+    raw="$(printf '%s' "$toplevel" | grep -oE "\"${key}\":(\"[^\"]*\"|null|true|false|-?[0-9]+)" 2>/dev/null | head -1)" || true
     [ -n "$raw" ] || return 4
     # The key never contains a colon and the value never does for these two fields, so the first
     # colon is the separator. A colon-bearing value would need a real parser; that is why the field
@@ -383,6 +409,32 @@ MemoryHigh=8589934592"
 MemoryHigh=max"
     expect_red highmax "NO MemoryHigh"
 
+    # 8e) #916/#920: the sentinel serializes an `attachers` array BEFORE its top-level `pid`, and
+    #     #920 adds an entry on every attach. A bare first-match grep returns an ATTACHER's pid — an
+    #     ordinary `jack` in its terminal scope — so the placement check read a HEALTHY node as being
+    #     in a `vte-spawn…scope`: a false red on every node that has ever had an attacher. This
+    #     fixture is that healthy node and must PASS; the container strip is what makes it.
+    write_fixture withattachers "\"$good_unit\"" "$uni_ok" "MemoryMax=8589934592
+MemoryHigh=6442450944
+OOMPolicy=continue"
+    printf '{"attachers":[{"pid":9991,"starttime":111},{"pid":9992,"starttime":222}],"addr":"127.0.0.1:1","pid":4242,"scope":%s}' "\"$good_unit\"" \
+        > "$tmp/withattachers/jack-node.json"
+    run withattachers
+    if [ "$RC" -ne 0 ]; then
+        bad "withattachers: expected PASS, got FAIL: $(cat "$OUT")"
+    else
+        ok "withattachers PASSES — an attacher's pid is not read as the node's"
+    fi
+
+    # 8f) …and the strip must not PAPER OVER a real one: same shape, but the TOP-LEVEL pid is the
+    #     process sitting in the attacher scope, so the node really is misplaced and must go red.
+    write_fixture attacherlist "\"$good_unit\"" \
+        "0::/user.slice/user-1000.slice/user@1000.service/run-r9f2c1e4b7a6d4c3e.scope" \
+        "MemoryMax=8589934592"
+    printf '{"attachers":[{"pid":9991,"starttime":111}],"addr":"127.0.0.1:1","pid":4242,"scope":%s}' "\"$good_unit\"" \
+        > "$tmp/attacherlist/jack-node.json"
+    expect_red attacherlist "ATTACHER scope"
+
     # 9) the size parser itself, both directions — a floor check that cannot parse is a floor check
     #    that never fires.
     local got
@@ -395,7 +447,7 @@ MemoryHigh=max"
         say "SELF-TEST FAILED: $fails case(s) wrong"
         return 1
     fi
-    say "SELF-TEST PASSED: the positive fixture passes and 10 seeded violations are RED for their own reasons, with no systemd involved"
+    say "SELF-TEST PASSED: both positive fixtures pass and 11 seeded violations are RED for their own reasons, with no systemd involved"
     return 0
 }
 
