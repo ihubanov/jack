@@ -1268,6 +1268,12 @@ pub struct TuiUi<B: Backend> {
     /// `background_rows` because the two are pushed by different producers and must not overwrite
     /// each other's list.
     monitor_rows: Mutex<Vec<crate::BackgroundTaskRow>>,
+    /// #133: when the chip's dots last (re)started, for the idle case — the main spinner reads the
+    /// TURN's clock, but there is no turn in flight then. Re-armed after a frame with nothing
+    /// animating, so a session that goes quiet for an hour and then starts a shell does not resume
+    /// mid-fade. A cell rather than a counter, so the mark is a pure function of elapsed time
+    /// exactly as the main spinner's is.
+    chip_anim_since: Mutex<Option<Instant>>,
     /// Whether the background-task list is open (#295 gap 2b). It replaces the frame, like the
     /// task list and the card pager, rather than overlaying a chat row.
     background_list_open: Mutex<bool>,
@@ -1759,6 +1765,7 @@ impl<B: Backend> TuiUi<B> {
             memory_health: Mutex::new(None),
             background_rows: Mutex::new(Vec::new()),
             monitor_rows: Mutex::new(Vec::new()),
+            chip_anim_since: Mutex::new(None),
             background_list_open: Mutex::new(false),
             background_selected: Mutex::new(0),
             folded_history: Mutex::new(0),
@@ -2354,6 +2361,27 @@ impl<B: Backend> TuiUi<B> {
         self.stream_pending.load(Ordering::Relaxed)
     }
 
+    /// #133: is anything the chip animates running — a background shell or a live sub-agent?
+    ///
+    /// The idle loop asks this to decide whether it owes a fast tick. A waiting monitor is
+    /// deliberately not counted: a watch can live for hours, and a chip that never stops moving says
+    /// nothing about whether anything is happening. Read from the same two lists the chip counts, so
+    /// the predicate and the drawn chip cannot disagree.
+    #[must_use]
+    pub fn chip_animating(&self) -> bool {
+        self.background_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| row.kind == crate::KIND_SHELL)
+            || self
+                .agent_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.finished.is_none() && !a.settled)
+    }
+
     /// #478: set how often a *streamed* delta may paint a frame; `None` paints every event.
     pub fn set_frame_budget(&self, budget: Option<Duration>) {
         *self.frame_budget.lock().unwrap() = budget;
@@ -2499,6 +2527,21 @@ impl<B: Backend> TuiUi<B> {
         self.turn_started.lock().unwrap().map_or(0, |started| {
             pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
         })
+    }
+
+    /// #133: the clock the chip's dots step on. While a turn runs this is the turn's own elapsed
+    /// figure — the very value the main spinner steps on — so the two marks advance in lockstep
+    /// instead of against each other. With no turn (the operator is idle and only background work
+    /// continues, the case the issue is about) it is the time since the first frame that had
+    /// something to animate, so the dots still move without borrowing a clock that is not running.
+    fn chip_anim_ms(&self, turn_running: bool) -> u64 {
+        if turn_running {
+            return self.turn_elapsed_ms();
+        }
+        let pinned = self.elapsed_now();
+        let mut cell = self.chip_anim_since.lock().unwrap();
+        let started = cell.get_or_insert_with(Instant::now);
+        pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
     }
 
     /// The elapsed figure this renderer should draw (#437): the per-instance test pin when one is
@@ -4371,9 +4414,29 @@ impl<B: Backend> TuiUi<B> {
             .unwrap()
             .composer_binding(crate::keymap::ComposerKey::ToggleBackgroundTasks)
             .map(|key| key.label());
-        if let Some(text) =
-            crate::irc::act_field(acts.0, acts.1, acts.2, acts.3, acts.4, open_key.as_deref())
-        {
+        // #133: dots inside the chip while a shell or a sub-agent actually runs — including while
+        // the main turn is idle, which is when a static bar reads as "nothing is happening". A
+        // waiting monitor alone does not animate: a watch can live for hours, so a chip that never
+        // stops says nothing. The clock is the TURN's when one runs, so the two spinners step
+        // together, and the chip's own since the submit when no turn does. `None` with nothing
+        // animating leaves the chip byte-identical to #913's, so an idle bar costs no frames.
+        let anim = if acts.1 > 0 || acts.2 > 0 {
+            Some(self.chip_anim_ms(working.is_some()))
+        } else {
+            // Nothing animating: drop the clock, so when a shell starts later the dots begin at
+            // frame one instead of picking up wherever an earlier, unrelated burst left off.
+            *self.chip_anim_since.lock().unwrap() = None;
+            None
+        };
+        if let Some(text) = crate::irc::act_field(
+            acts.0,
+            acts.1,
+            acts.2,
+            acts.3,
+            acts.4,
+            open_key.as_deref(),
+            anim,
+        ) {
             fields.push(field_group(&text, field_style));
         }
         // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
@@ -7836,16 +7899,19 @@ impl<B: Backend> TuiUi<B> {
             // be painted rather than recomputed from the inputs, so the click target cannot drift
             // from the row — a chip the `…` fit shed leaves `None` and swallows nothing.
             *self.background_chip_rect.lock().unwrap() = {
-                // The chip is drawn as `[` + `run: …` + `]` — three spans, the brackets coming
-                // from `field_group` — so the cell is found on the text span and backed up over
-                // its opening bracket. Keyed on the `run: ` prefix, which #772 fixes and no other
-                // field on this bar uses.
+                // The chip is drawn as `[` + text + `]` — three spans, the brackets coming from
+                // `field_group` — so the cell is found on the text span and backed up over its
+                // opening bracket. Keyed on the `run: ` prefix, which #772 fixes and no other field
+                // on this bar uses. #133 makes it a `contains`, not a `starts_with`: while the
+                // background dots animate they are drawn INSIDE this cell, ahead of `run: `, and the
+                // operator should be able to click the whole chip — dots included — exactly as
+                // before.
                 let mut col = 0u16;
                 let mut hit = None;
                 for span in &spans {
                     let text = span.content.as_ref();
                     let width = text.chars().count() as u16;
-                    if text.starts_with("run: ") {
+                    if text.contains("run: ") {
                         // `col` sits on the text because the `[` was its own span; back up one for
                         // it and count both brackets into the width.
                         hit = Some((col.saturating_sub(1), width + 2));
@@ -17760,6 +17826,117 @@ mod tests {
         assert!(
             !ui2.background_list_open(),
             "a press well past the chip must not open the panel"
+        );
+    }
+
+    /// #133: with the turn idle but a shell still running, the footer chip's dots must MOVE — a
+    /// static bar is exactly what the issue is about. Pinned to `elapsed_pin`, so the same clock
+    /// reading must give the same mark and 120 ms on must give the next one; nothing else on the
+    /// chip changes, so the count, the key and the click target all survive the added dot.
+    #[tokio::test]
+    async fn an_idle_chip_steps_its_dots_while_a_shell_runs() {
+        let ui = TuiUi::new(TestBackend::new(140, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("bob");
+        // No `TurnStarted`: the operator is idle and only the shell continues, the case the issue
+        // names. Only background work may animate this bar.
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![shell_row("s1", "SHELL_DOTS")],
+        })
+        .await;
+        assert!(ui.chip_animating(), "a live shell must arm the dots");
+
+        let bar_at = |ms: u64| {
+            *ui.elapsed_pin.lock().unwrap() = Some(ms);
+            let screen = frame(&ui);
+            // `bob(+jack)`, not `bob`: the composer row opens `[bob] >` and is drawn ABOVE the
+            // status bar, so a bare `bob` matches that row first and never reaches the chip.
+            screen
+                .lines()
+                .find(|line| line.contains("bob(+jack)"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"))
+        };
+        let first = bar_at(1_000);
+        assert!(
+            first.contains("run: 1 sh"),
+            "the chip must still read as a running shell:\n{first:?}"
+        );
+        assert!(
+            first.contains(&format!("{} run: 1 sh", crate::status::spinner_mark(1_000))),
+            "the dot must ride inside the chip:\n{first:?}"
+        );
+        // One 120 ms glyph step later the mark has advanced — the dots are moving, not frozen.
+        // Guarded on the marks themselves: a parallel test may hold `JACK_SPINNER=static`, which
+        // pins one glyph and legitimately steps nothing.
+        let next = bar_at(1_120);
+        if crate::status::spinner_mark(1_000) == crate::status::spinner_mark(1_120) {
+            assert_eq!(first, next, "a static spinner must not step");
+        } else {
+            assert_ne!(
+                first, next,
+                "the chip's dots must step with the clock, not stand still"
+            );
+        }
+        assert!(
+            next.contains(&format!("{} run: 1 sh", crate::status::spinner_mark(1_120))),
+            "the mark must advance within the chip:\n{next:?}"
+        );
+
+        // The click target still covers the chip even though the mark now precedes `run: `.
+        let chip = ui
+            .background_chip_rect
+            .lock()
+            .unwrap()
+            .expect("the drawn chip has no click cell");
+        ui.on_mouse(MouseHint::Down(chip.x, chip.y));
+        assert!(
+            ui.background_list_open(),
+            "a click on the first cell of an animating chip must still open the panel"
+        );
+    }
+
+    /// #133: the dots are for WORK — a waiting monitor alone must leave the chip exactly as #913
+    /// drew it, and must not arm the idle loop's fast tick, because a watch can live for hours and
+    /// a chip that never stops says nothing.
+    #[tokio::test]
+    async fn a_waiting_monitor_alone_animates_no_dots() {
+        let ui = TuiUi::new(TestBackend::new(140, 12));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("bob");
+        *ui.elapsed_pin.lock().unwrap() = Some(1_000);
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 0,
+            rows: Vec::new(),
+        })
+        .await;
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![monitor_row("m1", "CI", 30)],
+        })
+        .await;
+        assert!(
+            !ui.chip_animating(),
+            "a waiting monitor must not arm the dots"
+        );
+
+        let screen = frame(&ui);
+        // Same `bob(+jack)` discriminator: `bob` alone matches the composer row above the bar.
+        let bar = screen
+            .lines()
+            .find(|line| line.contains("bob(+jack)"))
+            .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"));
+        assert!(
+            bar.contains("run: 1 mon"),
+            "the monitor still draws:\n{bar:?}"
+        );
+        assert!(
+            !bar.contains(&format!(
+                "{} run: 1 mon",
+                crate::status::spinner_mark(1_000)
+            )),
+            "a monitor alone must draw no mark:\n{bar:?}"
         );
     }
 
