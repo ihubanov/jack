@@ -77,6 +77,45 @@ fn git_describe() -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// The `VERSION` file at the repository root (#138), the build's VERSION INPUT.
+///
+/// Walk up rather than assume a cwd: `scripts/release.sh` runs with cwd at the root, but a
+/// `cargo build` runs this script from `crates/jack-tui`, and the file is a ROOT file (that is
+/// where the publish export puts it, beside `Cargo.toml`). Bounded at the repo — no infinite walk.
+fn version_file_path() -> std::path::PathBuf {
+    let mut dir = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    loop {
+        let candidate = dir.join("VERSION");
+        if candidate.is_file() {
+            return candidate;
+        }
+        // The root is the directory carrying `Cargo.toml` AND the workspace `[workspace]` manifest
+        // is the same file; stop rather than climbing out of the checkout.
+        if dir.join("Cargo.toml").is_file() && dir.join(".git").exists() {
+            return candidate;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => return candidate,
+        }
+    }
+}
+
+/// The version from the `VERSION` file, or `None` when it is absent or malformed (#138).
+///
+/// The published tree is a fresh single-root export with no history and no tags, so `git describe`
+/// can only answer nothing there. The sync writes the internal derived number into this file, so
+/// the public build's numbering CONTINUES the internal one (`0.2.30xx`) instead of restarting at
+/// `0.2.0` and comparing as a downgrade.
+///
+/// `is_derived` is the gate, not a hand-written test: only the exact shape a compiled version may
+/// have gets through, so a stray line or a comment cannot become a version.
+fn version_from_file() -> Option<String> {
+    let raw = std::fs::read_to_string(version_file_path()).ok()?;
+    let first = raw.lines().next()?.split_whitespace().next()?;
+    version_from_tag::is_derived(first).then(|| first.to_string())
+}
+
 fn main() {
     // A newly-fetched tag on the SAME commit changes the derived version without changing any
     // tracked file, so name git's OWN ref files — resolved through git, because `.git` may be a
@@ -89,6 +128,9 @@ fn main() {
         println!("cargo:rerun-if-changed={git_dir}/refs/tags");
     }
     println!("cargo:rerun-if-env-changed=JACK_BUILD_VERSION");
+    // #138: the VERSION file is a build INPUT exactly as a tag is, so name it and re-run when it
+    // appears or changes — otherwise a cached `target/` keeps the previous tree's number.
+    println!("cargo:rerun-if-changed={}", version_file_path().display());
 
     // A well-formed `JACK_BUILD_VERSION` in the environment wins: that is how `scripts/release.sh`
     // hands over the number it already derived and validated. Otherwise derive it here. If neither
@@ -98,9 +140,15 @@ fn main() {
         .map(|v| v.trim().to_string())
         .filter(|v| version_from_tag::is_derived(v));
     let derived = from_env.or_else(|| {
-        git_describe()
-            .as_deref()
-            .and_then(version_from_tag::derive_version)
+        // The VERSION FILE before `git describe` (#138). The published tree is a fresh single-root
+        // export with no history and therefore no tags, so describe can only answer nothing there;
+        // the sync writes the internal number into this file so the public numbering CONTINUES
+        // instead of restarting at 0.2.0 and reading as a downgrade.
+        version_from_file().or_else(|| {
+            git_describe()
+                .as_deref()
+                .and_then(version_from_tag::derive_version)
+        })
     });
     match derived {
         Some(version) => println!("cargo:rustc-env=JACK_BUILD_VERSION={version}"),

@@ -38,8 +38,11 @@
 #
 # Environment:
 #   PREFIX            install prefix (default: ~/.local)     -> binary at $PREFIX/bin/jack
-#   JACK_VERSION      release version/tag, e.g. v0.1.0       (needed for the network path)
-#   JACK_BASE_URL     generic-package base URL               (override for mirrors)
+#   JACK_VERSION      release version/tag, e.g. v0.2.3000  (default: latest)
+#   JACK_RELEASE_REPO GitHub owner/name to fetch releases from (#138; see DEFAULT_RELEASE_REPO)
+#   JACK_RELEASE_SOURCE github|registry which source to fetch from (#138). `github` needs no
+#                     credential and is the default; `registry` uses JACK_BASE_URL.
+#   JACK_BASE_URL     generic-package base URL               (needed only for =registry)
 #   JACK_EMBED_LOCAL  fetch|skip the pinned llama.cpp + GGUF (#226). Default: fetch on the
 #                     network install path, skip on an offline/tarball install (so CI's
 #                     install-smoke never pulls a multi-GB artifact).
@@ -61,6 +64,12 @@ set -eu
 
 PROG=jack
 DEFAULT_BASE_URL="https://<gitlab-host>/api/v4/projects/13/packages/generic/jack"
+# #138: the PUBLIC release source. GitHub Releases is where an operator without a credential can
+# fetch from, and it is now the primary source; the generic registry stays a working fallback (see
+# release_url). The repo is fixed, not derived from a hostname, so a mirror is a --release-repo.
+DEFAULT_RELEASE_REPO="ihubanov/jack"   # github.com/ihubanov/jack
+RELEASE_REPO="${JACK_RELEASE_REPO:-$DEFAULT_RELEASE_REPO}"
+RELEASE_SOURCE="${JACK_RELEASE_SOURCE:-github}"
 
 PREFIX="${PREFIX:-${HOME:-/root}/.local}"
 VERSION="${JACK_VERSION:-}"
@@ -69,6 +78,8 @@ BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
 TMP=""
 BINARY=""
 PRINT_SLUG=0
+# #88: the settings profile to install after the binary. Empty = none.
+PROFILE=""
 NETWORK_INSTALL=0
 # #510: a LOCAL source — `--from <path>` or running the installer from inside an unpacked
 # tarball — may carry the pinned model tiers. OFFLINE_SOURCE is its root; OFFLINE_TIERS makes
@@ -125,16 +136,107 @@ require_base_url() {
     esac
 }
 
+# release_url <version> <artifact-name> — where to fetch from (#138). GitHub Releases is the
+# primary source: it needs no credential, which the generic registry does (#115 measured the
+# registry GET answering 401 unauthenticated). JACK_RELEASE_SOURCE=registry keeps the old site
+# working for an internal mirror.
+#
+# A TAG arm and a `main` arm both exist on the release: `main` is the rolling pre-release and is
+# what a plain upgrade follows; a `--version` names either.
+release_url() {
+    _ru_version=${1#v}
+    _ru_out=$2
+    case "$RELEASE_SOURCE" in
+      github)
+        printf 'https://github.com/%s/releases/download/%s/%s' "$RELEASE_REPO" "$1" "$_ru_out" ;;
+      registry)
+        printf '%s/%s/%s' "${BASE_URL%/}" "$1" "$_ru_out" ;;
+      *) die "unknown JACK_RELEASE_SOURCE '$RELEASE_SOURCE' (github|registry)" ;;
+    esac
+}
+
+# version_gt <a> <b> — true when dotted numeric version <a> is strictly greater than <b>. Both are
+# normalised to their numeric fields first, so `v0.2.30` and `0.2.30-gabc123` compare equal, and a
+# field count difference is padded rather than crashing `sort`. This is what decides an upgrade
+# (#138): the public build must never look OLDER than the installed one.
+version_gt() {
+    _vg_a=$(printf '%s' "${1#v}" | sed 's/[^0-9.].*//; s/^\.//; s/\.$//')
+    _vg_b=$(printf '%s' "${2#v}" | sed 's/[^0-9.].*//; s/^\.//; s/\.$//')
+    _vg_pad() { # pad to three fields so a short version never sorts below a long one
+        _p=$1; _n=$(printf '%s' "$_p" | tr -cd '.' | wc -c)
+        while [ "$_n" -lt 2 ]; do _p="$_p.0"; _n=$((_n + 1)); done
+        printf '%s' "$_p"
+    }
+    _vg_a=$(_vg_pad "${_vg_a:-0}"); _vg_b=$(_vg_pad "${_vg_b:-0}")
+    [ "$_vg_a" = "$_vg_b" ] && return 1
+    [ "$(printf '%s\n%s\n' "$_vg_a" "$_vg_b" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$_vg_a" ]
+}
+
+# installed_version <prefix> — the version of the binary already at <prefix>, or empty. Read from
+# `--version`, whose first token is `jack <ver>`; best-effort, so an unreadable binary is "absent".
+installed_version() {
+    _iv="$1/bin/$PROG"
+    [ -x "$_iv" ] || return 0
+    # The first token after the program name, cut at the `+` build stamp (`jack 0.2.30+a1b2c3`) and
+    # at any parenthesis, so the comparison and the message see the version alone.
+    "$_iv" --version 2>/dev/null | sed -n '1s/^[^ ]* *\([^ +(]*\).*/\1/p'
+}
+
+# resolve_latest — set VERSION (the asset's version) and RELEASE_TAG when the caller named none
+# (#138).
+#
+# Read from the release API, never guessed from a redirect. The redirect arm (`/releases/latest`)
+# resolves to the newest NON-prerelease, and the rolling `main` release IS a prerelease, so it would
+# be skipped exactly when it is all that exists.
+#
+# TAG AND VERSION ARE DIFFERENT STRINGS on the rolling release: the asset is attached under the
+# tag `main`, while its FILE NAME carries the version (`jack-v0.2.3012-g<sha>-linux-x64.tar.gz`,
+# because the name follows the build, not the tag). So the tag is fixed to `main` and the version
+# is recovered from the asset name — the only place it is actually written.
+#
+# Only the GitHub source can answer this; the registry has no listing endpoint.
+#
+# Sets VERSION/RELEASE_TAG rather than printing, so the caller must invoke it WITHOUT `$(...)`
+# (a command substitution would discard the assignments).
+resolve_latest() {
+    _rl_api="https://api.github.com/repos/$RELEASE_REPO/releases?per_page=20"
+    say "$PROG install: resolving the latest release of $RELEASE_REPO"
+    if command -v curl >/dev/null 2>&1; then
+        _rl_json=$(curl -fsSL -H 'Accept: application/vnd.github+json' "$_rl_api" 2>/dev/null) || _rl_json=""
+    elif command -v wget >/dev/null 2>&1; then
+        _rl_json=$(wget -qO- "$_rl_api" 2>/dev/null) || _rl_json=""
+    else
+        _rl_json=""
+    fi
+    [ -n "$_rl_json" ] || die "cannot reach $_rl_api — pass --version explicitly, or set JACK_RELEASE_SOURCE=registry"
+    # Every `jack-<version>-<slug>.tar.gz` asset name, cut down to the version. The version starts
+    # with `v` (`jack-v0.2.3012-g…`), so the class is `[v0-9]`, not `[0-9]`.
+    _rl_vers=$(printf '%s\n' "$_rl_json" | grep -o 'jack-[v0-9][^"]*\.tar\.gz' | sed 's/^jack-//; s/\.tar\.gz$//' \
+        | sed 's/-\(linux\|macos\)-\(x64\|arm64\)$//' | sort -u)
+    [ -n "$_rl_vers" ] || die "the release of $RELEASE_REPO carries no jack tarballs — nothing to install"
+    # `sort -V` orders the dotted fields numerically (a `-t. -n` key would not: it is one field).
+    if command -v sort >/dev/null 2>&1; then
+        VERSION=$(printf '%s\n' "$_rl_vers" | sort -V | tail -1)
+    else
+        VERSION=$(printf '%s\n' "$_rl_vers" | head -1)
+    fi
+    RELEASE_TAG=main
+    say "$PROG install: latest is $VERSION"
+}
+
 usage() {
     cat >&2 <<EOF
 Jack installer — install the static $PROG binary from one release artifact.
 
 Usage: install.sh [options]
   --prefix DIR     install prefix (default: $HOME/.local; binary -> DIR/bin/$PROG)
-  --version V      release version/tag to download (or set JACK_VERSION)
+  --version V      release version/tag to download (or set JACK_VERSION); default: latest
   --from PATH|URL  install from a local artifact/tarball or a URL
   --base-url URL   generic-package base URL (or set JACK_BASE_URL)
+  --release-repo R owner/name of the GitHub release repo (or set JACK_RELEASE_REPO)
+  --release-source S github|registry release source (or set JACK_RELEASE_SOURCE; default github)
   --print-slug     print the artifact slug this host maps to, then exit (no install)
+  --profile NAME   also install a bundled settings profile (full) into your env file
   -h, --help       show this help
 
 Inside an unpacked release tarball the sibling $PROG binary is used with no network. The
@@ -484,41 +586,6 @@ cuda_runtime_resolvable() {
     command -v ldconfig >/dev/null 2>&1 || return 1
     ldconfig -p 2>/dev/null | grep -q 'libcudart\.so\.12' || return 1
     ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
-}
-
-# libgomp_resolvable — can the dynamic loader find the OpenMP runtime the reranker links? — #859
-# The pinned llama.cpp prebuilt links `libgomp.so.1` (GCC's OpenMP runtime); a minimal image does
-# not ship it, and the only symptom is the engine dying at launch with "libgomp.so.1: cannot open
-# shared object file" in rerankd.log — a log nobody opens. `ldconfig -p` is a cache lookup, which
-# is why it is only a WARNING here: the tier is optional, so a miss must never abort an install.
-libgomp_resolvable() {
-    command -v ldconfig >/dev/null 2>&1 || return 1
-    ldconfig -p 2>/dev/null | grep -q 'libgomp\.so'
-}
-
-# libgomp_package_line — the install command for THIS host's package manager, else the generic
-# name. Detected from a manager actually on PATH so the printed line is copy-pasteable.
-libgomp_package_line() {
-    if command -v apt >/dev/null 2>&1; then
-        printf '%s' 'sudo apt install libgomp1'
-    elif command -v dnf >/dev/null 2>&1; then
-        printf '%s' 'sudo dnf install libgomp'
-    elif command -v pacman >/dev/null 2>&1; then
-        printf '%s' 'sudo pacman -S libgomp'
-    else
-        printf '%s' "install your distro's OpenMP runtime (package libgomp1 / libgomp)"
-    fi
-}
-
-# libgomp_note — warn up front when the local reranker would fail to start. Called only when the
-# reranker is actually being installed, and only where the runtime is a separate package (Linux;
-# macOS carries its own OpenMP path). Never fatal.
-libgomp_note() {
-    [ "$(uname -s)" = "Linux" ] || return 0
-    libgomp_resolvable && return 0
-    say "$PROG install: WARNING: the OpenMP runtime (libgomp.so.1) is missing."
-    say "$PROG install: the local reranker links it and will fail to start without it."
-    say "$PROG install: install it with: $(libgomp_package_line)"
 }
 
 # rerank_cuda_wanted — is the pinned CUDA reranker engine enabled? JACK_RERANK_CUDA=skip (also
@@ -1175,6 +1242,15 @@ while [ $# -gt 0 ]; do
         --from=*)    FROM=${1#*=}; shift ;;
         --base-url)  [ $# -ge 2 ] || die "--base-url needs a URL"; BASE_URL=$2; shift 2 ;;
         --base-url=*) BASE_URL=${1#*=}; shift ;;
+        --release-repo)   [ $# -ge 2 ] || die "--release-repo needs owner/name"; RELEASE_REPO=$2; shift 2 ;;
+        --release-repo=*) RELEASE_REPO=${1#*=}; shift ;;
+        --release-repo)   [ $# -ge 2 ] || die "--release-repo needs owner/name"; RELEASE_REPO=$2; shift 2 ;;
+        --release-repo=*) RELEASE_REPO=${1#*=}; shift ;;
+        --release-source)   [ $# -ge 2 ] || die "--release-source needs github|registry"; RELEASE_SOURCE=$2; shift 2 ;;
+        --release-source=*) RELEASE_SOURCE=${1#*=}; shift ;;
+        --force)     FORCE=1; shift ;;
+        --profile)   [ $# -ge 2 ] || die "--profile needs a name (full)"; PROFILE=$2; shift 2 ;;
+        --profile=*) PROFILE=${1#*=}; shift ;;
         --print-slug) PRINT_SLUG=1; shift ;;
         -h|--help)   usage 0 ;;
         *)           die "unknown argument '$1' (try --help)" ;;
@@ -1240,13 +1316,42 @@ elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/$PROG" ] && [ ! -d "$SRCDIR/$PROG" ]; the
     BINARY="$SRCDIR/$PROG"
     LOCAL_SOURCE=1
     OFFLINE_SOURCE="$SRCDIR"
-elif [ -n "$VERSION" ]; then
-    require_base_url
+elif [ -n "$VERSION" ] || [ "$RELEASE_SOURCE" = github ]; then
+    # #138: a plain run with no --version follows the release's LATEST (the rolling pre-release
+    # `main`). The registry cannot enumerate, so it still needs an explicit --version.
+    if [ "$RELEASE_SOURCE" = github ]; then
+        : "${VERSION:=latest}"
+    else
+        require_base_url
+    fi
     NETWORK_INSTALL=1
     TMP=$(mktemp -d)
     HOST_SLUG=$(host_slug)
+    if [ "$VERSION" = latest ]; then
+        # NO `$(...)`: resolve_latest ASSIGNS VERSION and RELEASE_TAG, and a command substitution
+        # would run it in a subshell and discard both.
+        resolve_latest
+    fi
+    # RELEASE_TAG is where the release is addressed (the tag), VERSION is what the asset is NAMED
+    # and what the guard compares. They are the same for a --version; for the rolling release the
+    # tag is `main` and the name carries the version.
     ART="jack-${VERSION}-${HOST_SLUG}.tar.gz"
-    URL="${BASE_URL%/}/${VERSION}/${ART}"
+    URL=$(release_url "${RELEASE_TAG:-$VERSION}" "$ART")
+    # The UPGRADE GUARD (#138). A public build used to restart its numbering at 0.2.0, so a newer
+    # public build compared as OLDER than what was installed and either refused or looped. Refuse a
+    # genuine step BACK now, and name the flag that overrides it; equal versions still reinstall
+    # (that is how a repair run works).
+    _have=$(installed_version "$PREFIX")
+    if [ -n "$_have" ] && ! version_gt "$VERSION" "$_have"; then
+        if version_gt "$_have" "$VERSION"; then
+            if [ "${FORCE:-0}" != 1 ]; then
+                die "installed jack is NEWER ($_have) than $VERSION — re-run with --force to downgrade"
+            fi
+            say "$PROG install: DEGRADING $_have -> $VERSION (--force)"
+        else
+            say "$PROG install: $_have is already installed; reinstalling"
+        fi
+    fi
     say "$PROG install: downloading $URL"
     fetch "$URL" "$TMP/$ART" || die "download failed: $URL"
     fetch "$URL.sha256" "$TMP/$ART.sha256" 2>/dev/null || true
@@ -1449,9 +1554,6 @@ if [ "$LOCAL_SOURCE" = 1 ] && [ "$NETWORK_INSTALL" = 0 ]; then
 fi
 _do_rerank=0
 if rerank_wanted; then _do_rerank=1; fi
-# #859: say it up front, while the operator is still at the prompt, rather than leaving it to a
-# rerankd.log line after the engine has already failed to start.
-if [ "$_do_rerank" = 1 ]; then libgomp_note; fi
 
 if [ "$_do_local" = 0 ]; then
     say "$PROG install: skipping the local embedder — SAGE uses the remote embedder if configured, else keyword recall."
@@ -1673,6 +1775,19 @@ case ":$PATH:" in
     *":$DESTDIR:"*) ;;
     *) say "$PROG install: add $DESTDIR to your PATH, e.g. export PATH=\"$DESTDIR:\$PATH\"" ;;
 esac
+
+# #88: the profile is installed by the BINARY, not by echoing a file here — the profile is
+# generated into the bundle and the binary already knows where `features.env` lives and refuses a
+# name the bundle does not carry, so a second copy of that rule in shell would be a third list to
+# drift. A failure is reported and named but does NOT undo a working install: an unprofiled jack
+# runs on its own defaults.
+if [ -n "$PROFILE" ]; then
+    if "$DESTDIR/$PROG" config profile "$PROFILE" >/dev/null; then
+        say "$PROG install: installed the '$PROFILE' settings profile into your env file"
+    else
+        say "$PROG install: could not install the '$PROFILE' profile - retry: $DESTDIR/$PROG config profile $PROFILE"
+    fi
+fi
 
 # #518: a fresh HOME starts with an EMPTY trust list, so the first jack turn in any directory
 # REFUSES until that directory is trusted. Without this note the person who just installed reads
