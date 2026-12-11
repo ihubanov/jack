@@ -3366,6 +3366,11 @@ pub async fn run_interactive(
     // Cloned, not moved: the turn boundary re-advertises into this same binding when a node comes
     // up (#885), and `with_tools` takes ownership.
     .with_tools(tools.clone(), runner)
+    // #170: this session was RESUMED, so the first request carries the working-set block — the
+    // objective, the in-use skills/agents and the operative files/commands, rebuilt from the
+    // restored history. Keyed on the plan, not on `history` being non-empty: only a resume means a
+    // process boundary dropped the session's own memory of its work.
+    .with_resumed_history(plan.resume_from.is_some())
     // #868 slice 2: the armer a refused wait is converted through — this call AND the
     // `JACK_WAIT_CONVERT` switch, as with every arm on this chain.
     .with_wait_armer(wait_armer)

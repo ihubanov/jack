@@ -241,6 +241,10 @@ pub mod route;
 mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
 mod read_ledger;
+// #170: the resumed working-set — the objective, the skills/agents in use and the operative
+// files/commands, rebuilt from a restored transcript for the first post-resume turn so it CONTINUES
+// the folded work instead of re-deriving it.
+mod working_set;
 // #434 cause 2: the per-turn progress ledger — the commands and writes this turn already ran,
 // surviving the same fold. #606's stagnation detector folds the same `ActionEvidence` the ledger
 // renders, so the detector and the ledger can never disagree about what "the same action" means.

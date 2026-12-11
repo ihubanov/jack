@@ -3581,6 +3581,10 @@ pub struct Agent {
     /// later run's unreported spawn belongs to a child that is still live (or whose report is
     /// still queued), never to a restart.
     first_run: AtomicBool,
+    /// #170: true until the working-set block has been emitted. Emitted on the FIRST request that
+    /// folds a resumed history and then never again — a later turn's own ledgers already cover its
+    /// work, and repeating the block would push live context down for nothing.
+    working_set_pending: AtomicBool,
     /// #295 gap 5: how many messages the **last request** folded away — on disk, off the wire.
     /// `0` means the request carried the full history. The fold runs in [`Self::shape_request`],
     /// which has no observer in scope, so its count is stored here and published by the caller of
@@ -3910,6 +3914,7 @@ impl Agent {
             verification_window_left: AtomicUsize::new(crate::read_budget::VERIFICATION_BUDGET),
             verification_renewed: AtomicUsize::new(0),
             first_run: AtomicBool::new(true),
+            working_set_pending: AtomicBool::new(false),
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
@@ -4585,6 +4590,20 @@ impl Agent {
         // `recall` is checked at the call site instead of here, because builder order must not
         // matter — `with_dynmem` may legitimately be called after this one.
         self.prefetch_armed = true;
+        self
+    }
+
+    /// #170: mark that this agent started on a **restored** history, so the first request it
+    /// assembles carries the working-set block ([`crate::working_set`]).
+    ///
+    /// Armed by the CALLER rather than inferred here: whether a session was resumed is the
+    /// launcher's fact ([`jack_core::session::SessionPlan::resume_from`]), and an agent that read a
+    /// history from somewhere else — a test fixture, an embedded caller — must not be told a
+    /// process restart dropped its memory.
+    pub fn with_resumed_history(self, resumed: bool) -> Self {
+        if resumed {
+            self.working_set_pending.store(true, Ordering::Relaxed);
+        }
         self
     }
 
@@ -11710,6 +11729,17 @@ impl Agent {
         // sub-agent thread folds too (#346), so the ledgers are not main-thread-only.
         if folded {
             append_turn_ledgers(messages, thread.session_id(), &mut out);
+        }
+        // #170: a resumed session's first request must CONTINUE the folded work rather than
+        // re-derive it. The two ledgers above are turn-scoped — on this request `live_ask_index`
+        // IS the restored transcript's last ask, so both are empty and the request would otherwise
+        // state nothing about what the session was doing. Emitted once per process, after the
+        // fold (so the fold can never elide it) and main-thread-only (a child's history is short
+        // and its parent's working-set is not its own).
+        if thread.is_main() && self.working_set_pending.swap(false, Ordering::Relaxed) {
+            if let Some(block) = crate::working_set::message(messages) {
+                out.push(block);
+            }
         }
         let mut out = self.append_read_budget(messages, out);
         // #434 (note 23337): a synthesized block must never be the newest user text while the live
@@ -34624,6 +34654,87 @@ mod tests {
         assert!(
             pin_at < recall_at,
             "pins must be injected FIRST, ahead of recall (pin@{pin_at}, recall@{recall_at})"
+        );
+    }
+
+    /// #170: a resumed agent's FIRST request carries the working-set block — rebuilt from the
+    /// folded-out history — and the SECOND does not. The lead dropped this block on the live
+    /// 6,420-message resume: the turn-scoped ledgers are empty on that request (`live_ask_index`
+    /// IS the restored ask), so nothing else in the request said what the session was doing.
+    #[tokio::test]
+    async fn the_working_set_rides_the_first_post_resume_request_only() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-170".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_resumed_history(true);
+
+        // A restored history past the fold budget, whose tool traffic names the working-set.
+        let mut history = Vec::new();
+        for i in 0..40u32 {
+            history.push(s4_assistant(&format!("assistant {i} {}", "a".repeat(1000))));
+            history.push(s4_user(&format!("user {i} {}", "u".repeat(1000))));
+        }
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "Skill".into(),
+                input: serde_json::json!({ "name": "jack-fleet-ops" }),
+            }],
+            is_meta: false,
+        });
+        history.push(s4_user("restart the wedged lane"));
+
+        let first = agent.request_messages(&history);
+        let block = s4_attachment_text(&s4_find_attachment(&first, "<working-set>"));
+        assert!(
+            block.contains("jack-fleet-ops"),
+            "the skill the session was using must survive the resume: {block}"
+        );
+        assert!(
+            block.contains("restart the wedged lane"),
+            "the objective must survive the resume: {block}"
+        );
+
+        // Second turn of the same process: the latch is spent, so the block is gone.
+        let second = agent.request_messages(&history);
+        assert!(
+            second
+                .iter()
+                .all(|m| s4_text(m).is_none_or(|t| !t.contains("<working-set>"))),
+            "the working-set is a resume-time block, not a per-turn one"
+        );
+    }
+
+    /// #170 non-vacuity: an agent that was NOT resumed never carries the block, even over the same
+    /// history — so the assertion above cannot pass on the history alone.
+    #[tokio::test]
+    async fn a_fresh_session_carries_no_working_set() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-170b".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        );
+        let mut history = Vec::new();
+        for i in 0..40u32 {
+            history.push(s4_assistant(&format!("assistant {i} {}", "a".repeat(1000))));
+            history.push(s4_user(&format!("user {i} {}", "u".repeat(1000))));
+        }
+        let out = agent.request_messages(&history);
+        assert!(
+            out.iter()
+                .all(|m| s4_text(m).is_none_or(|t| !t.contains("<working-set>"))),
+            "a fresh session has no folded-out work to restore"
         );
     }
 
