@@ -17,7 +17,6 @@ rm -f /tmp/t169r-$run.tgz
 
 timeout 9000 ssh -o BatchMode=yes "${JACK_CHECK_HOST:?set JACK_CHECK_HOST}" bash -s "$slot" "$run" <<'REMOTE'
 set -u
-: "${JACK_CHECK_HOST:?set JACK_CHECK_HOST to the build host}"
 slot="$1"; run="$2"
 mkdir -p ~/jack-check
 exec 9>~/jack-check/lock-$slot
