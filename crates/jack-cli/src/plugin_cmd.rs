@@ -601,7 +601,8 @@ pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
         for entry in unconsumed_entries(root) {
             out.unconsumed.push((plugin.clone(), entry));
         }
-        if let Some(hooks) = plugin_hooks(root) {
+        // #121: the SAME reader the session path uses, so a listing cannot desync from what fires.
+        if let Some(hooks) = jack_core::hooks::plugin_hooks_object(root) {
             out.hooks.push((plugin, hooks));
         }
     }
@@ -779,15 +780,6 @@ fn unconsumed_entries(root: &std::path::Path) -> Vec<String> {
         .collect();
     names.sort();
     names
-}
-
-/// The `hooks` object of `<root>/hooks/hooks.json` (the plugin's standard hook location, §2.8).
-/// A root without the file, or with an unreadable/malformed one, contributes nothing — the same
-/// fail-open posture the hook bus takes for a layer that will not parse.
-fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(root.join("hooks").join("hooks.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("hooks").cloned()
 }
 
 /// `(plugin, its declared servers)` for every root that declares any (#572).
