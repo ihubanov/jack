@@ -114,9 +114,23 @@ case "${1:-}" in
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     # Faithful model of the CI job: HEAD holds the committed rollups; the working tree is REGENERATED
     # from the fragments; CI diffs the regenerated working rollups against HEAD's.
+    #
+    # #123: the rollups are no longer COMMITTED, so a checkout has only the fragments. `$tmp/head`
+    # models the state CI used to find in the tree — the rollups as regeneration produces them — by
+    # regenerating it here. The arms below then still compare "generated once" against "generated
+    # after a perturbation", which is the staleness this gate has always been about.
     cp -a docs/provenance "$tmp/head"
-    cp -a docs/provenance "$tmp/wt"
+    regen "$tmp/head"        # head models the regenerated (previously committed) rollups
+    cp -a "$tmp/head" "$tmp/wt"
     regen "$tmp/wt"          # the 0-dir guard is exercised here: a starved tree cannot pass
+
+    # seed <dest>: a pristine area tree WITH rollups, modelled from the regenerated head. #123 made
+    # this necessary — the real docs/provenance now holds only fragments, so a plain `cp -a` of it
+    # yields a tree with no rollups and every arm below that expects one breaks.
+    seed() {
+      rm -rf "$1"
+      cp -a "$tmp/head" "$1"
+    }
 
     # ARM 1 — MEMBERSHIP (HEAD↔HEAD): every area dir has a committed rollup and vice versa.
     set_eq "$tmp/head" || exit 1
@@ -139,7 +153,7 @@ case "${1:-}" in
     # that difference IS the CI failure. Because the drift is regenerated away (not merely
     # compared), an INERT regen makes the working rollup stay drifted == HEAD, so the diff is empty
     # and this check FAILS — i.e. this negative control catches a regen that does nothing.
-    rm -rf "$tmp/wt"; cp -a docs/provenance "$tmp/wt"
+    rm -rf "$tmp/wt"; seed "$tmp/wt"
     r="$(LC_ALL=C ls "$tmp/wt"/*.md | head -1)"; a="$(basename "$r")"
     printf '\n| 9999-99-99 | SELF-TEST DRIFT ROW (#118) | n/a | — | — |\n' >> "$r"
     cp "$r" "$tmp/head_drifted"          # HEAD's drifted rollup

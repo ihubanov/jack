@@ -5769,7 +5769,23 @@ pub async fn run_interactive(
                         // reached the model inside it — the observer already echoed each as a
                         // mid-turn user row and the persist below carries it once. Drop the marked
                         // entries so the outer loop does NOT run a duplicate follow-up turn.
-                        queued_prompts.discard_delivered();
+                        //
+                        // #129: EXCEPT when the reply carried nothing. The pane promises "queued —
+                        // the model sees it at the next tool call", and that promise assumed a tool
+                        // call would come. On an empty reply (stop_reason=none, no content, no tool
+                        // call) the turn ends instead: the prompt was folded in, but no answer came
+                        // back for the operator to read, so discarding it is a silent loss and they
+                        // have to type it again. Clearing the MARKS (not the prompt) keeps it queued,
+                        // and the outer loop's `take_queued_turn` gives it the very next turn — which
+                        // is what makes the promise true. The empty-reply NOTICE below still reports
+                        // the transport fault, so the retry is explained rather than silent.
+                        let empty_reply =
+                            matches!(result.verdict(&model), jack_core::TurnVerdict::Empty(_));
+                        if empty_reply && queued_prompts.has_delivered() {
+                            queued_prompts.clear_delivered();
+                        } else {
+                            queued_prompts.discard_delivered();
+                        }
                         // #290: the specific cause of a non-normal end, in plain English. It is
                         // drawn in the status row AND written to the transcript; the generic
                         // `failed` label is only the fallback when no cause is known.
