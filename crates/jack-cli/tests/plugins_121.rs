@@ -92,7 +92,10 @@ impl Drop for Scratch {
 }
 
 fn count(items: &serde_json::Value) -> u64 {
-    items.as_array().map_or(0, |a| a.len() as u64)
+    if let Some(array) = items.as_array() {
+        return array.len() as u64;
+    }
+    items.as_object().map_or(0, |object| object.len() as u64)
 }
 
 /// The whole defect in one test: N plugin hooks are listed by BOTH surfaces, with the same count.
@@ -108,13 +111,14 @@ fn listing_a_plugin_root_reports_the_hooks_the_session_would_fire() {
     assert_eq!(code, Some(0), "stderr: {err}");
     let fired: serde_json::Value = serde_json::from_str(&spoken).expect("dump JSON");
     assert_eq!(
-        count(&fired["probe"]),
+        count(&fired["plugins"]["probe"]),
         3,
         "--dump-hooks must keep seeing every plugin hook: {spoken}"
     );
 
-    // The LISTING side must agree, event for event.
-    let (code, listed, err) = s.jack(&["hooks", "--json", "--plugin-dir", &dir]);
+    // The LISTING side must agree, event for event. `--plugin-dir` is a GLOBAL flag, so it comes
+    // BEFORE the subcommand — `hooks` reads the resolved roots, it does not take its own.
+    let (code, listed, err) = s.jack(&["--plugin-dir", &dir, "hooks", "--json"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     let listed: serde_json::Value = serde_json::from_str(&listed).expect("hooks JSON");
     assert_eq!(
@@ -128,14 +132,12 @@ fn listing_a_plugin_root_reports_the_hooks_the_session_would_fire() {
         "listed items must match the count: {listed}"
     );
     for event in ["PreToolUse", "PostToolUse", "SessionStart"] {
+        // Each row renders as `<event> [<matcher>] <command>` in `name`.
         assert!(
-            listed["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["event"] == event
-                    || row["matcher"] == event
-                    || row["command"] == format!("echo {event}")),
+            listed["items"].as_array().unwrap().iter().any(|row| {
+                row["name"].as_str().is_some_and(|name| name.starts_with(event))
+                    && row["source"] == "plugin:probe"
+            }),
             "{event} is fired but missing from the listing: {listed}"
         );
     }
@@ -151,14 +153,14 @@ fn counts_agree_at_two_different_plugin_sizes() {
         let dir = s.plugin().to_string_lossy().into_owned();
         let (_, spoken, err) = s.jack(&["--dump-hooks", "--json", "--plugin-dir", &dir]);
         assert_eq!(err, "", "n={n}");
-        let (_, listed, _) = s.jack(&["hooks", "--json", "--plugin-dir", &dir]);
+        let (_, listed, _) = s.jack(&["--plugin-dir", &dir, "hooks", "--json"]);
         let fired: serde_json::Value = serde_json::from_str(&spoken).expect("dump JSON");
         let listed: serde_json::Value = serde_json::from_str(&listed).expect("hooks JSON");
         assert_eq!(
-            count(&fired["probe"]),
+            count(&fired["plugins"]["probe"]),
             listed["total"],
-            "n={n}: listing and firing disagree — fired {}${{}} listed {}",
-            count(&fired["probe"]),
+            "n={n}: listing and firing disagree — fired {}, listed {}",
+            count(&fired["plugins"]["probe"]),
             listed["total"]
         );
     }
@@ -174,7 +176,7 @@ fn a_root_without_hooks_lists_nothing_and_still_succeeds() {
         r#"{"name":"probe","version":"1.0.0"}"#,
     );
     let dir = s.plugin().to_string_lossy().into_owned();
-    let (code, listed, err) = s.jack(&["hooks", "--json", "--plugin-dir", &dir]);
+    let (code, listed, err) = s.jack(&["--plugin-dir", &dir, "hooks", "--json"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     let listed: serde_json::Value = serde_json::from_str(&listed).expect("hooks JSON");
     assert_eq!(listed["total"], 0);
