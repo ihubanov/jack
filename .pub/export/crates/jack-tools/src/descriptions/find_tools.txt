@@ -1,0 +1,1 @@
+Load additional tools on demand. The <deferred-tools> block lists tools whose full schemas are not yet loaded. Call find_tools with keywords describing the capability you need; the matching tools become available on your next step (then call them by name). Prefer this over guessing a tool's arguments.

@@ -1,0 +1,18 @@
+2026-11-22T10:10:00.000Z [DEBUG] [#1] jack-turn: start messages=1 pid=5151 session=s-b sink=/tmp/trial-b/debug.log
+2026-11-22T10:10:00.010Z [DEBUG] [#2] request final_user chars=30 user_blocks=1 messages=1 preview="make the build pass"
+2026-11-22T10:10:03.010Z [DEBUG] [#3] model request status=200 attempt=1
+2026-11-22T10:10:03.020Z [DEBUG] [#4] tool-call name=Bash call_id=c1 outcome=ok duration_ms=500 agent=main
+2026-11-22T10:10:03.530Z [DEBUG] [#5] tool-call name=Bash call_id=c2 outcome=error duration_ms=700 agent=main
+2026-11-22T10:10:04.240Z [DEBUG] [#6] tool-call name=Bash call_id=c3 outcome=error duration_ms=700 agent=main
+2026-11-22T10:10:04.950Z [DEBUG] [#7] tool-call name=Bash call_id=c4 outcome=error duration_ms=700 agent=main
+2026-11-22T10:10:05.280Z [DEBUG] [#8] tool-call name=Grep call_id=c5 outcome=error duration_ms=100 agent=main
+2026-11-22T10:10:05.390Z [DEBUG] [#9] tool-call name=Read call_id=c6 outcome=error duration_ms=100 agent=main
+2026-11-22T10:10:05.500Z [DEBUG] [#10] tool-call name=Bash call_id=c7 outcome=error duration_ms=100 agent=main
+2026-11-22T10:10:05.510Z [DEBUG] [#11] jack-planner: inference trigger=blocked ready=2 stalled=1
+2026-11-22T10:10:05.520Z [DEBUG] [#12] request final_user chars=10 user_blocks=2 messages=4 preview="continue"
+2026-11-22T10:10:06.520Z [DEBUG] [#13] model request status=200 attempt=1
+2026-11-22T10:10:06.530Z [DEBUG] [#14] stop-gate: axis=A decision=block score=0.31 reason=not done
+2026-11-22T10:10:06.540Z [DEBUG] [#15] jack-turn: start messages=9 pid=5151 session=s-b sink=/tmp/trial-b/debug.log
+2026-11-22T10:10:06.550Z [DEBUG] [#16] request final_user chars=8 user_blocks=3 messages=9 preview="still not done"
+2026-11-22T10:10:08.550Z [DEBUG] [#17] model request status=200 attempt=1
+2026-11-22T10:10:08.560Z [DEBUG] [#18] stop-gate: axis=A decision=ok score=0.55 reason=pass

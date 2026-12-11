@@ -1,0 +1,30 @@
+# jack-peer — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically. Builds standalone until then.
+
+[package]
+name = "jack-peer"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+description = "Jack's peer transport: wire-compatible unix-socket messaging (plan §5; spec docs/spec/peer/peer-message-frame.md)."
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# #749: the official runtime's envelope carries a v4 uuid in `msg_id` (observed in
+# `peer/official-outbound-frame.jsonl`). Already in the tree via `jack-core`.
+uuid = { workspace = true }
+# #340: `SO_PEERCRED` is a getsockopt(2) call with no std wrapper — it is what authenticates a
+# connecting process as this session's uid. Already in the tree via `jack-cli`.
+libc = "0.2"
+
+# Windows pid liveness for peer discovery (#365): `kill(pid, 0)` has no Windows spelling, so the
+# same question is asked with `OpenProcess` + `GetExitCodeProcess`. Target-scoped.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }

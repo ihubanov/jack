@@ -1,0 +1,32 @@
+[package]
+name = "jack-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's model-provider seam: the Provider trait, wire-neutral streaming types, and per-adapter Quirks."
+
+[features]
+# The live HTTP transport (#27). Off by default so the core stays dependency-light; enable
+# it to stream against a real gateway through `JACK_BASE_URL`.
+live-transport = ["dep:reqwest", "dep:tokio"]
+
+[dependencies]
+# Jack's env names for the base URL / API key (`JACK_*` only — the legacy fallbacks were removed,
+# #153 class 2). A dep-light leaf (serde only); adds no transport.
+jack-config.workspace = true
+futures-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# The client-level egress guard (#95), wired onto the provider HTTP path by #102. Always on:
+# it is a pure, dep-light decision (serde only), so it does not gate with `live-transport`.
+jack-sandbox.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
+
+[dev-dependencies]
+# Drive the adapter's EventStream in the offline replay tests; the lib stays runtime-agnostic.
+futures-util.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }
