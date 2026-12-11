@@ -5171,40 +5171,50 @@ mod tests {
             }
 
             fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-                // #441 §3: the write-up turn is the request carrying the `<child-bound>` meta
+                // #441 §3.1: the write-up turn is the request carrying the `<child-bound>` meta
                 // instruction. Both properties matter and both are asserted: it carries the tag,
                 // and it offers NO tools — which is what proves the bound cleared the advertised
                 // set rather than merely relaxing a counter.
-                if let Some(bound) = request.messages.iter().find_map(|message| {
+                // #106: the tag alone is no longer enough — a CONTINUATION carries it too, but
+                // hands the tools back. So the discriminator is the empty tool list, and a
+                // continuation round falls through to the ordinary read below and keeps working.
+                // The LAST tag wins: an earlier continuation stays in the transcript, so a
+                // first-match lookup would hand the write-up turn the continuation's text.
+                if let Some(bound) = request.messages.iter().rev().find_map(|message| {
                     message
                         .is_meta
                         .then(|| text_of(message))
                         .filter(|t| t.contains("<child-bound>"))
                 }) {
-                    assert!(
-                        request.tools.is_empty(),
-                        "the write-up request must offer no tools; got {}",
-                        request.tools.len()
-                    );
-                    // §3's `<reason>`: the axis tag (asserted here) followed by its human sentence
-                    // (also asserted — §3.1 lists both, and the instruction carries both).
-                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
-                    assert!(
-                        bound.contains("tool-call limit reached: 5 tool calls"),
-                        "{bound}"
-                    );
-                    let frames = text_turn(
-                        "PARTIAL FINDINGS: agent.rs runs the loop; agents.rs assembles the \
-                         report; did not reach the tests.",
-                    );
-                    return Ok(Box::pin(futures_util::stream::iter(
-                        frames.into_iter().map(Ok::<_, ProviderError>),
-                    )));
+                    if request.tools.is_empty() {
+                        // §3's `<reason>`: the axis tag (asserted here) followed by its human
+                        // sentence (also asserted — §3.1 lists both, and the instruction carries
+                        // both). Only the write-up is held to a sentence: a continuation quotes the
+                        // counters as they stood at ITS trip, a different number.
+                        //
+                        // #106: the count in it is the RENEWED cap (5 → 10 → 20), because the
+                        // caps grow as the child is continued, so this pins the axis and the
+                        // shape of the sentence rather than the original 5.
+                        assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                        assert!(
+                            bound.contains("tool-call limit reached:"),
+                            "the reason must name the counter it hit: {bound}"
+                        );
+                        let frames = text_turn(
+                            "PARTIAL FINDINGS: agent.rs runs the loop; agents.rs assembles the \
+                             report; did not reach the tests.",
+                        );
+                        return Ok(Box::pin(futures_util::stream::iter(
+                            frames.into_iter().map(Ok::<_, ProviderError>),
+                        )));
+                    }
                 }
                 let calls = crate::read_budget::tool_uses(&request.messages);
-                // Safety valve: with no bound, end after 12 calls so the test goes RED, not hung.
+                // Safety valve: with no bound, end after 24 calls so the test goes RED, not hung.
                 // The bound must trip before this, and its note must be what the lead receives.
-                let frames = if calls >= 12 {
+                // #106: 24, not 12 — the window doubles at each of the two renewals (5 → 10 → 20),
+                // so the final trip lands at call 20 and a 12-call valve would fire mid-walk.
+                let frames = if calls >= 24 {
                     vec![
                         Event::TextDelta {
                             text: "SAFETY VALVE: still surveying, nothing produced".into(),
@@ -5279,29 +5289,32 @@ mod tests {
                 // The one tool-free request is the bound's write-up turn (spec §3, item 2). Detected
                 // by the meta tag, not by "no tools": that is the property the bound establishes,
                 // and it must hold here too or this child never gets stopped.
-                if let Some(bound) = request.messages.iter().find_map(|message| {
+                // #106: the LAST tag wins — an earlier continuation stays in the transcript.
+                if let Some(bound) = request.messages.iter().rev().find_map(|message| {
                     message
                         .is_meta
                         .then(|| text_of(message))
                         .filter(|t| t.contains("<child-bound>"))
                 }) {
-                    assert!(
-                        request.tools.is_empty(),
-                        "the write-up request must offer no tools; got {}",
-                        request.tools.len()
-                    );
-                    assert!(bound.contains("child-bound:tool-calls"), "{bound}");
-                    assert!(
-                        bound.contains("tool-call limit reached: 5 tool calls"),
-                        "{bound}"
-                    );
-                    let frames = text_turn(
-                        "PARTIAL FINDINGS FROM THE SHELL: child_bound.rs holds the caps; \
-                         read_budget.rs counts tool uses; never got as far as the tests.",
-                    );
-                    return Ok(Box::pin(futures_util::stream::iter(
-                        frames.into_iter().map(Ok::<_, ProviderError>),
-                    )));
+                    // #106: the tag alone is no longer enough — a CONTINUATION carries it too, but
+                    // hands the tools back. The empty tool list is the discriminator; a
+                    // continuation round falls through to the shell read below and keeps working.
+                    if request.tools.is_empty() {
+                        assert!(bound.contains("child-bound:tool-calls"), "{bound}");
+                        // #106: like the read test above, the count is the RENEWED cap, so the
+                        // axis and the sentence shape are what is pinned, not the original 5.
+                        assert!(
+                            bound.contains("tool-call limit reached:"),
+                            "the reason must name the counter it hit: {bound}"
+                        );
+                        let frames = text_turn(
+                            "PARTIAL FINDINGS FROM THE SHELL: child_bound.rs holds the caps; \
+                             read_budget.rs counts tool uses; never got as far as the tests.",
+                        );
+                        return Ok(Box::pin(futures_util::stream::iter(
+                            frames.into_iter().map(Ok::<_, ProviderError>),
+                        )));
+                    }
                 }
                 let calls = crate::read_budget::tool_uses(&request.messages);
                 const COMMANDS: [&str; 4] = [
@@ -5310,7 +5323,9 @@ mod tests {
                     "grep -n \"child_bound\" src/agents.rs",
                     "rg -n \"tool_uses\" src/",
                 ];
-                let frames = if calls >= 12 {
+                // #106: 24, not 12 — the capped window doubles at each renewal (5 → 10 → 20), so
+                // the bound's final trip lands at call 20 and a 12-call valve fires mid-walk.
+                let frames = if calls >= 24 {
                     vec![
                         Event::TextDelta {
                             text: "SAFETY VALVE: still reading through the shell".into(),

@@ -5756,6 +5756,13 @@ impl Agent {
         // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
         let mut child_bound: Option<crate::child_bound::Trip> = None;
         let mut bound_write_up_asked = false;
+        // #106: how many times this child has been continued past its bound, and the caps in force
+        // once one has (`None` until then). The standing rule is that a budget never stops the job,
+        // so a trip with the child still changing the workspace re-arms the window instead of
+        // ending the run; `MAX_RENEWALS` bounds that, and only a trip inside a renewal that shows
+        // the child is looping ends it.
+        let mut bound_renewals: u32 = 0;
+        let mut renewed_caps: Option<crate::child_bound::Caps> = None;
         // #577 (spec §4/§6.2): the `Brief` correction budget for THIS run. `brief_rejected` is the
         // first rejection the model was shown, kept only so the second one can quote it; the latch
         // is spent the moment a second rejection arrives, and `brief_failed` carries the sentence
@@ -8058,7 +8065,10 @@ impl Agent {
                 // round's results are in the transcript and before the next model request. The
                 // first boundary at which either cap holds wins, and its counters are recorded
                 // once (a later boundary must not move the numbers the lead is shown).
-                if let Some(caps) = bound_caps {
+                // #106: the caps are the renewed ones once a continuation has raised them. The
+                // floor stays the run's own spawn instant, so the raised wall clock bounds the
+                // child's TOTAL lifetime rather than granting a fresh one from here.
+                if let Some(caps) = renewed_caps.or(bound_caps) {
                     if child_bound.is_none() {
                         // `turns` is the request axis: it is incremented once per completed model
                         // request and by nothing else, which is exactly what #782 axis C counts.
@@ -8069,6 +8079,54 @@ impl Agent {
                             bound_started,
                             Instant::now(),
                         ) {
+                            // #106: the standing rule is that a budget never stops the job, so the
+                            // trip is first read as a checkpoint: while the child is still
+                            // changing the workspace it is continued with a raised window instead
+                            // of being stopped mid-task. A stalled child is not continued — the
+                            // stall arm owns that verdict, and continuing a loop only spends more
+                            // windows on it. `MAX_RENEWALS` bounds the raising.
+                            if bound_renewals < crate::child_bound::MAX_RENEWALS
+                                && stall_ruler.consecutive_no_progress() == 0
+                            {
+                                bound_renewals += 1;
+                                renewed_caps = Some(caps.renewed());
+                                bound_write_up_asked = false;
+                                child_bound = None;
+                                // The write-up turn emptied these and the child needs them back to
+                                // do the work. Rebuilt here rather than left to the step above,
+                                // because that one only fires for a selector — a child without one
+                                // would otherwise be continued with no tools at all and trip again
+                                // the moment it asked for one.
+                                advertised = match &selection {
+                                    Some(sel) => self
+                                        .tools()
+                                        .iter()
+                                        .filter(|def| sel.is_loaded(&def.name))
+                                        .cloned()
+                                        .collect(),
+                                    None => self.tools().clone(),
+                                };
+                                messages.push(trip.continue_instruction(bound_renewals));
+                                if let Some(obs) = observer {
+                                    obs.notice(&format!(
+                                        "child bound reached — {}; continued instead of stopped \
+                                         (renewal {}/{})",
+                                        trip.reason(),
+                                        bound_renewals,
+                                        crate::child_bound::MAX_RENEWALS,
+                                    ));
+                                }
+                                jack_provider::debug::log(&format!(
+                                    "jack-child-bound: renewed agent={} tag={} renewals={} \
+                                     calls={} elapsed={}s",
+                                    self.config.agent_id.as_deref().unwrap_or_default(),
+                                    trip.tag(),
+                                    bound_renewals,
+                                    trip.calls,
+                                    trip.elapsed.as_secs(),
+                                ));
+                                continue;
+                            }
                             if let Some(obs) = observer {
                                 obs.notice(&format!(
                                     "child bound reached — {}; asked for the write-up",
@@ -8076,7 +8134,8 @@ impl Agent {
                                 ));
                             }
                             jack_provider::debug::log(&format!(
-                                "jack-child-bound: tripped agent={} tag={} calls={} elapsed={}s",
+                                "jack-child-bound: tripped agent={} tag={} calls={} elapsed={}s \
+                                 renewals={bound_renewals}",
                                 self.config.agent_id.as_deref().unwrap_or_default(),
                                 trip.tag(),
                                 trip.calls,
@@ -8939,25 +8998,34 @@ impl Agent {
                     // different things — `waiting_end` governs the interactive waiver, this one the
                     // headless continuation — so a harness that drops the first must not silence
                     // the second. Everything else here is unchanged.
+                    // #147: bounded by the task's OWN WALL CLOCK, not by a count. The standing
+                    // rule is that a budget never stops the job, and the count was ending these
+                    // runs anyway: a TB4 trial used its two continuations and then ended on the
+                    // third question with 89% of the budget unspent. `budget_remains` reads the
+                    // `-p` caller's `--timeout`; with none declared it is true, and the run's own
+                    // ordinary budget check is what ends it.
                     if self.config.dispatch.headless
                         && self.config.verify.waiting_headless
                         && decision.waiting_on_user
                         && !decision.waiting
                         && !decision.repeat
-                        && waiting_continues < crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                        && self
+                            .plan_gate
+                            .lock_ok()
+                            .budget_remains(std::time::Instant::now())
                     {
                         waiting_continues += 1;
                         jack_provider::debug::log(&format!(
                             "waiting-end-headless: round={turns} continues={waiting_continues} \
-                             operator=none action=continue assumption=best-stated-reading \
-                             reason={}",
+                             bound=wall-clock operator=none action=continue \
+                             assumption=best-stated-reading reason={}",
                             decision.reason
                         ));
                         if let Some(obs) = observer {
                             obs.notice(&format!(
-                                "the reply ended by asking the operator, but this run is headless — \
-                                 continuing on the best stated assumption ({waiting_continues}/{})",
-                                crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS
+                                "the reply ended by asking the operator, but this run is headless \
+                                 — choosing the recommended option instead (question {})",
+                                waiting_continues
                             ));
                         }
                         messages.push(Message {
@@ -22648,6 +22716,134 @@ mod tests {
         assert!(
             text.contains("starting point, not a verdict"),
             "the renewal must hand the allowance back in words: {text}"
+        );
+    }
+
+    /// #106, the operator rule end to end: **a budget never stops the job.**
+    ///
+    /// The incident's child tripped `child-bound:model-requests` mid-task, wrote up nothing useful,
+    /// and stopped — the work then sat undone until the supervisor noticed 18 minutes later. Here
+    /// the CAPS are tiny but the child keeps doing real work past them, so on the old tree it ends
+    /// `ChildBound` at the first cap; now each trip re-arms the window, the child regains its tools,
+    /// and the run reaches its own finishing edit and ends `EndTurn` with the work done.
+    // The same deliberate hold as the tests above: the env window must span the await.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_child_continued_past_its_bound_finishes_the_job_instead_of_stopping() {
+        // The child edits the file, i.e. asks for Edit, from call 7 on. Measured in CALLS rather
+        // than in `Edit`s so the trip genuinely lands before the edit is reached: at 3 calls per
+        // renewal window, call 7 is inside the second window.
+        const TARGET: usize = 7;
+
+        struct WorksLate;
+
+        impl Provider for WorksLate {
+            fn name(&self) -> &str {
+                "works-late"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                let calls = crate::read_budget::tool_uses(&request.messages);
+                // Already edited? Then the job is done and the run ends on its own report. Keyed on
+                // the EDIT rather than on a count, so the exit cannot fall on the same boundary as
+                // the trip: a first draft ended the run at call 3, exactly where a 3-call cap
+                // trips, and so tested the old stop instead of the continuation.
+                let edited = request.messages.iter().any(|message| {
+                    message.content.iter().any(
+                        |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "Edit"),
+                    )
+                });
+                let frames = if edited {
+                    vec![
+                        Event::TextDelta {
+                            text: format!("wrote the change after {calls} calls"),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else if calls >= TARGET {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("edit-{calls}"),
+                            name: Some("Edit".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                } else {
+                    vec![
+                        Event::ToolCallDelta {
+                            id: format!("call-{calls}"),
+                            name: Some("Bash".into()),
+                            arguments_json: "{}".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ]
+                };
+                Ok(Box::pin(futures_util::stream::iter(
+                    frames.into_iter().map(Ok::<_, ProviderError>),
+                )))
+            }
+        }
+
+        // A three-call window trips almost at once; the shipped request cap would never hold, so it
+        // is raised out of the way rather than the tool cap being lowered.
+        let env = crate::child_bound::test_env::open();
+        std::env::set_var(crate::child_bound::MAX_TOOL_CALLS_ENV, "3");
+        std::env::set_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV, "99");
+        let executed = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            Box::new(WorksLate),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-late-worker".into()),
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Bash"), budget_tool("Edit")],
+            Box::new(AnyCountingRunner(executed.clone())),
+        );
+        let result = agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the continued run completes");
+        std::env::remove_var(crate::child_bound::MAX_TOOL_CALLS_ENV);
+        std::env::remove_var(crate::child_bound::MAX_MODEL_REQUESTS_ENV);
+        crate::child_bound::test_env::close();
+        drop(env);
+
+        // The job finished: an edit past the first window ran, and the run is a clean end rather
+        // than a bound stop — a continued child must never be reported as stopped.
+        let edits = result
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "Edit"))
+            .count();
+        assert!(edits >= 1, "the edit past the first window must have run");
+        assert!(
+            matches!(result.outcome, TurnOutcome::EndTurn),
+            "a continued child finishes; it is not a bound stop: {:?}",
+            result.outcome,
+        );
+        // Continued at least once, and every continuation was numbered for the child.
+        let text = request_text(&result.messages);
+        let continuations = mentions(&result.messages, "being CONTINUED");
+        assert!(continuations >= 1, "the child must be continued: {text}");
+        assert!(
+            text.contains(&format!("continuation {continuations} of")),
+            "the continuation must be numbered so the child knows what is left: {text}"
         );
     }
 
