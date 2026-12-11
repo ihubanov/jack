@@ -46,9 +46,7 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Seek as _, Stdout};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1232,6 +1230,10 @@ pub struct TuiUi<B: Backend> {
     /// monitor that finished during a long turn looked silent. The turn loop pushes the newest
     /// queued report here from its own tick, and `TurnFinished` clears it.
     live_notice: Mutex<Option<String>>,
+    /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
+    /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
+    /// animation deterministically; the offset is derived from it by [`marquee_window`].
+    marquee_frame: AtomicU64,
     /// #782: the pool the main thread is blocked on, as `(subtasks still open, their tool calls,
     /// when the wait started)`. Set when the turn loop is about to block on the round and cleared
     /// when it returns, so it is present for exactly the wait it describes — a wait with no arm
@@ -1759,6 +1761,7 @@ impl<B: Backend> TuiUi<B> {
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
+            marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
             memory_hold: Mutex::new(None),
@@ -3725,7 +3728,30 @@ impl<B: Backend> TuiUi<B> {
             }
             *slot = shortened;
         }
+        // #835: a NEW message starts at its head, not at the offset the old one had reached.
+        self.marquee_frame.store(0, Ordering::Relaxed);
         self.draw();
+    }
+
+    /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
+    /// so the caller can keep one timer and never measure the bar itself.
+    ///
+    /// The notice is measured at its OWN length against the caller's `width`; an over-long one
+    /// always overflows at any width worth animating, so the launch's timer is the only thing that
+    /// has to know the difference.
+    pub fn marquee_tick(&self) {
+        self.marquee_frame.fetch_add(1, Ordering::Relaxed);
+        self.draw();
+    }
+
+    /// #835: is the live notice wider than `width` — i.e. would a marquee scroll at all?
+    #[must_use]
+    pub fn marquee_overflows(&self, width: usize) -> bool {
+        self.live_notice
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > width)
     }
 
     /// #798 item 3: the session-start memory verdict, shown in the banner facts.
@@ -4222,7 +4248,69 @@ impl<B: Backend> TuiUi<B> {
             // spinner. Folded in HERE rather than prepended by the caller afterwards, so the single
             // `…` budget below covers it too — done outside, it was clipped to `width - 1` first and
             // the spans after it were then trimmed again, spending the width twice.
+            // #835: an overflowing notice SCROLLS rather than being cut at the edge. It owns the
+            // row for as long as it is up — the marquee only runs while a turn is live and the
+            // notice is cleared by `TurnFinished` — because a window over the notice alone is the
+            // only slice that is guaranteed to reach the tail the operator cannot currently read.
             if let Some(note) = live_notice {
+                // #835 issue point 3: only the MESSAGE scrolls. The row's own leading context —
+                // the spinner, verb and elapsed, which `theme.resolve(Token::DimDetail)` does not
+                // own — is held FIXED by reserving its width, so an operator watching a long
+                // notice still sees the turn is alive and how long it has run. With nothing
+                // trailing there is nothing to reserve and the notice takes the whole row.
+                // The message is never starved: on a narrow bar a working row's lead is nearly
+                // the whole width, and reserving all of it leaves a window too small to scroll (so
+                // the plain clip below wins and the tail is lost again). Half the bar is the
+                // message's floor; the lead keeps the rest only up to that point, and whatever is
+                // left of it is clipped off the END by ratatui, which is the least useful end.
+                let lead: usize = if note.chars().count() > bar_width as usize {
+                    spans.iter().map(|s| s.content.chars().count() + 3).sum()
+                } else {
+                    0
+                };
+                let floor = (bar_width as usize / 2).max(MARQUEE_MIN_COLUMNS);
+                // The window is narrowed by the two `…` marks as well as by the lead: the marks are
+                // spent out of the slice's own budget below (they are appended, never fitted), so a
+                // window that did not pay for them overshot the row and ratatui then truncated its
+                // END — cutting the lead the previous version reserved, and the tail word with it.
+                let width = (bar_width as usize).min(floor.max(MARQUEE_MIN_COLUMNS + 2));
+                let trailing = lead.min((bar_width as usize).saturating_sub(width + 3));
+                let slice_width = width.saturating_sub(2);
+                if note.chars().count() > slice_width && slice_width > 2 {
+                    let (slice, head, tail) = marquee_window(
+                        &note,
+                        slice_width,
+                        self.marquee_frame.load(Ordering::Relaxed),
+                    );
+                    let mut cut: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 4);
+                    if head {
+                        cut.push(Span::styled(
+                            "\u{2026}".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                    }
+                    cut.push(Span::styled(
+                        slice
+                            .trim_start_matches('\u{2026}')
+                            .trim_end_matches('\u{2026}')
+                            .to_string(),
+                        Style::default().fg(theme.resolve(Token::DimDetail)),
+                    ));
+                    if tail {
+                        cut.push(Span::styled(
+                            "\u{2026}".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                    }
+                    if trailing > 0 && !spans.is_empty() {
+                        cut.push(Span::styled(
+                            " \u{b7} ".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                        cut.extend(spans);
+                    }
+                    return cut;
+                }
                 let mut merged = vec![Span::styled(
                     format!("{note} \u{b7} "),
                     Style::default().fg(theme.resolve(Token::DimDetail)),
@@ -8626,6 +8714,78 @@ fn fit_chars(text: &str, room: usize) -> String {
     format!("{}\u{2026}", head.trim_end())
 }
 
+/// #835: how many frames the marquee holds still at each end — `45/ANIM_FPS` at the load
+/// animation's own 30 fps, the ~1.5 s the issue asks a reader be given to read the start or the end.
+pub(crate) const MARQUEE_HOLD_FRAMES: u8 = 45;
+
+/// #835: the narrowest window the message is ever squeezed to. Below this a slice is too short to
+/// read a word of, and the row is better spent on the lead than on three rolling characters.
+pub(crate) const MARQUEE_MIN_COLUMNS: usize = 12;
+
+/// #835: frames per scrolled column. At 30 fps this is ~9 columns a second, the issue's "readable
+/// pace (~8-10 cols/s)". Three rather than ten: at ten the earlier value scrolled at 3 cols/s.
+pub(crate) const MARQUEE_FRAMES_PER_COLUMN: u8 = 3;
+
+/// #835: the visible slice of an overflowing notice at marquee `frame`, as a ping-pong over the
+/// text: hold [`MARQUEE_HOLD_FRAMES`] at the start, advance one column every
+/// [`MARQUEE_FRAMES_PER_COLUMN`], hold the same at the end, then scroll back and repeat.
+///
+/// Pure and frame-indexed rather than elapsed-time-indexed, so a render test can step it with
+/// [`TuiUi::marquee_tick`] and assert the tail arrives and the head returns. The offset is derived,
+/// never stored, so a message change (which resets the counter) and a clear need no cleanup here.
+///
+/// The span is cut on HEAD and TAIL: a bare `skip(offset)` would let a long notice overflow the
+/// row again the moment the tail is reached, which is the cut this issue exists to remove.
+#[must_use]
+fn marquee_window(text: &str, width: usize, frame: u64) -> (String, bool, bool) {
+    let len = text.chars().count();
+    if width == 0 {
+        return (String::new(), false, false);
+    }
+    if len <= width {
+        return (text.to_string(), false, false);
+    }
+    // `travel` is measured against the BODY room, not `width`: the two `…` marks are spent out of
+    // the same budget below, so travelling to `len - width` left the final `marks` characters
+    // permanently unreachable — the window stopped two short of the end it exists to show.
+    let room = width.saturating_sub(2).max(1);
+    let travel = len.saturating_sub(room) as u64;
+    let leg = MARQUEE_HOLD_FRAMES as u64 + travel * MARQUEE_FRAMES_PER_COLUMN as u64;
+    let at = frame % (leg * 2);
+    let offset = if at < MARQUEE_HOLD_FRAMES as u64 {
+        0
+    } else if at < leg {
+        (at - MARQUEE_HOLD_FRAMES as u64) / MARQUEE_FRAMES_PER_COLUMN as u64
+    } else {
+        let back = at - leg;
+        if back < MARQUEE_HOLD_FRAMES as u64 {
+            travel
+        } else {
+            travel.saturating_sub(
+                (back - MARQUEE_HOLD_FRAMES as u64) / MARQUEE_FRAMES_PER_COLUMN as u64,
+            )
+        }
+    };
+    let offset = offset.min(travel);
+    let head = offset > 0;
+    let tail = offset < travel;
+    let start = offset as usize;
+    // The `…` markers are taken OUT of the window budget, so the slice plus its marks fits `width`.
+    let room = width
+        .saturating_sub(usize::from(head) + usize::from(tail))
+        .max(1);
+    let body: String = text.chars().skip(start).take(room).collect();
+    let mut out = String::with_capacity(room + 2);
+    if head {
+        out.push('\u{2026}');
+    }
+    out.push_str(&body);
+    if tail {
+        out.push('\u{2026}');
+    }
+    (out, head, tail)
+}
+
 /// Replace the last span's tail with a `…` (#771) — the idle row's marker when a field was shed.
 ///
 /// Nothing is popped: the mark stands where the missing field would have been, so a row that lost
@@ -11425,6 +11585,17 @@ mod tests {
         ui.draw();
         let term = ui.terminal.lock().unwrap();
         buffer_text(term.backend().buffer())
+    }
+
+    /// The STATUS ROW of a fresh frame (#835). The footer is the last drawn row, so this reads it
+    /// there rather than searching the whole frame — a notice's words can also appear in the
+    /// transcript, and a whole-frame `contains` would pass on that copy alone.
+    fn status_of(ui: &TuiUi<TestBackend>) -> String {
+        let text = frame(ui);
+        text.lines()
+            .last()
+            .map(|l| l.trim_end().to_string())
+            .unwrap_or_default()
     }
 
     /// The BUBBLE STRIP of a frame — the cells bubbles rise through, which is the art's right edge
@@ -16052,6 +16223,165 @@ mod tests {
             2,
             "one row per source, however many reports each makes"
         );
+    }
+
+    /// #835: an over-long status message SCROLLS, so the tail the edge used to cut is reachable,
+    /// and then returns to its head. The example in the issue is exactly this shape: the sentence
+    /// whose last words were lost to a bare clip.
+    ///
+    /// The window is asserted through a real frame, not the helper, so a regression in the row
+    /// assembly (which is where the clip lived) fails here rather than only in the pure function.
+    #[tokio::test]
+    async fn an_over_long_notice_scrolls_to_its_tail_and_back() {
+        // 40 columns: `notice::shorten` keeps the text well past the bar, so it must overflow.
+        let ui = TuiUi::new(TestBackend::new(40, 20));
+        let message = "the model's reply was unusable and its retry was unusable too; TAILWORD";
+        ui.set_live_notice(Some(message));
+        let width = ui.pane_width() as usize;
+        assert!(
+            ui.marquee_overflows(width),
+            "the notice must overflow a {width}-column bar for this test to mean anything"
+        );
+
+        let head_line = status_of(&ui);
+        assert!(
+            head_line.contains("the model's reply"),
+            "the marquee must START at the head; line=\n{head_line}"
+        );
+        assert!(
+            !head_line.contains("TAILWORD"),
+            "the tail cannot already be visible at frame 0; line=\n{head_line}"
+        );
+
+        // Walk until the tail arrives. Scanned rather than counted off `pane_width`, because the
+        // window is narrowed by the reserved leading context and a count from the bar width would
+        // stop short of the end it is meant to reach.
+        let len = message.chars().count();
+        let leg = MARQUEE_HOLD_FRAMES as usize + len * MARQUEE_FRAMES_PER_COLUMN as usize;
+        let mut tail_line = String::new();
+        let mut reached = false;
+        for _ in 0..leg {
+            ui.marquee_tick();
+            tail_line = status_of(&ui);
+            if tail_line.contains("TAILWORD") {
+                reached = true;
+                break;
+            }
+        }
+        assert!(
+            reached,
+            "after the scroll the tail must be readable; line=\n{tail_line}"
+        );
+
+        // The further hold plus the whole return leg brings it back — the ping-pong, not a one-way
+        // slide. Also scanned: the frame count depends on the same narrowed window.
+        let mut back_line = String::new();
+        let mut returned = false;
+        for _ in 0..leg * 2 {
+            ui.marquee_tick();
+            back_line = status_of(&ui);
+            if back_line.contains("the model's reply") {
+                returned = true;
+                break;
+            }
+        }
+        assert!(
+            returned,
+            "the marquee must return to the head, so a reader is never stranded at the tail; \
+             line=\n{back_line}"
+        );
+        assert!(
+            back_line.contains("the model's reply"),
+            "the marquee must return to the head, so a reader is never stranded at the tail; \
+             line=\n{back_line}"
+        );
+    }
+
+    /// #835: a message that FITS never moves — no tick, no drift. Tested on the row the window
+    /// would be applied to, since the overflow branch is chosen there.
+    #[tokio::test]
+    async fn a_fitting_notice_never_moves() {
+        let ui = TuiUi::new(TestBackend::new(120, 20));
+        ui.set_live_notice(Some("short status"));
+        let first = status_of(&ui);
+        assert!(first.contains("short status"), "line=\n{first}");
+        assert!(
+            !ui.marquee_overflows(ui.pane_width() as usize),
+            "a fitting notice must report no overflow, so the driver draws no frames"
+        );
+        for _ in 0..200 {
+            ui.marquee_tick();
+        }
+        assert_eq!(
+            status_of(&ui),
+            first,
+            "a fitting message must render identically however many frames pass"
+        );
+    }
+
+    /// #835 issue point 3: the row's LEADING CONTEXT stays put — only the message scrolls. The
+    /// spinner and verb are how an operator knows the turn is still alive, so a scrolling notice
+    /// that displaced them would trade one unreadable thing for another.
+    #[tokio::test]
+    async fn the_leading_context_stays_fixed_while_the_notice_scrolls() {
+        let ui = TuiUi::new(TestBackend::new(40, 20));
+        ui.set_working(Some((0, TurnMetrics::default())));
+        let message = "the model's reply was unusable and its retry was unusable too; TAILWORD";
+        ui.set_live_notice(Some(message));
+        // An overflowing notice is drawn as `…slice… · <lead>`, so the fixed lead sits AFTER the
+        // scrolling part and `split('·').next()` would read the message instead. The lead is
+        // asserted whole: the verb, and a ` · ` between it and the slice. The spinner glyph rides
+        // the lead's front and cycles every frame by design, so it is not pinned.
+        let first = status_of(&ui);
+        let verb = crate::status::SPINNER_VERBS
+            .iter()
+            .find(|v| first.contains(**v))
+            .copied()
+            .unwrap_or_else(|| panic!("the live verb must be on the row; line=\n{first}"));
+        assert!(
+            first.contains('\u{b7}'),
+            "the notice and the lead must both be on the row; line=\n{first}"
+        );
+        for _ in 0..400 {
+            ui.marquee_tick();
+            let line = status_of(&ui);
+            assert!(
+                line.contains(verb),
+                "the leading context must not scroll away; line=\n{line}"
+            );
+        }
+    }
+
+    /// #835 issue point 5: typing PAUSES the marquee, so the footer is never redrawn under the
+    /// caret mid-edit. The driver's gate is `overflowing AND the composer is empty`; this holds the
+    /// half of it that lives in the UI, at both widths the issue names.
+    #[tokio::test]
+    async fn typing_pauses_the_marquee_at_80_and_160_columns() {
+        for cols in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(cols, 20));
+            // Deliberately longer than 160 columns: the bar at that width is a real case, and a
+            // message that only overflows 80 would pass the narrow case and skip the wide one.
+            let message = "the model's reply was unusable because it repeated itself without \
+                           answering, and its retry was unusable in the same way, and the retry \
+                           after that one was unusable too, so nothing usable ever came back";
+            ui.set_live_notice(Some(message));
+            let width = ui.pane_width() as usize;
+            assert!(
+                ui.marquee_overflows(width),
+                "the notice must overflow {cols} columns for this case to mean anything"
+            );
+            let driving = |ui: &TuiUi<TestBackend>| {
+                ui.marquee_overflows(ui.pane_width() as usize) && ui.composer_text().is_empty()
+            };
+            assert!(driving(&ui), "an idle composer lets the marquee run");
+            ui.set_composer("half-typed");
+            assert!(
+                !driving(&ui),
+                "typing must hold the marquee still at {cols} columns"
+            );
+            ui.set_composer("");
+            assert!(driving(&ui), "clearing the line hands the row back");
+        }
     }
 
     /// The issue's "show once each" for a child: its progress windows group, but the finish line

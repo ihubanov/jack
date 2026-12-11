@@ -195,6 +195,12 @@ jobs:
           else
             base="${{ github.event.before }}"
           fi
+          # `workflow_dispatch` carries NO `before`, so a manual run of this gate would refuse on an
+          # empty base. Fall back to the merge-base with `main` — the same diff a PR against `main`
+          # would gate — instead of failing on the event shape rather than on the tree.
+          case "$base" in
+            ''|*[!0-9a-f]*) base="$(git merge-base HEAD origin/main || true)" ;;
+          esac
           case "$base" in
             ''|*[!0-9a-f]*) echo "pr-gate: no usable diff base (got '$base')" >&2; exit 1 ;;
           esac
