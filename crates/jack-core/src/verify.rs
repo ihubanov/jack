@@ -306,10 +306,11 @@ pub struct VerificationSettings {
     /// turns and wrote it.
     ///
     /// With this on the waiting exit takes the best stated reading and continues, recording the
-    /// assumption, bounded by [`crate::narration::HEADLESS_WAITING_MAX_CONTINUATIONS`]. Interactive
-    /// runs are untouched — this is a separate switch rather than a change to `waiting_end`'s
-    /// meaning precisely so the operator's benchmark harness can drop this without also throwing
-    /// away #906.
+    /// assumption. Bounded by the **task's own wall clock** since #147 — the count it used to be
+    /// bounded by ended runs with budget to spare, against the standing rule that a budget never
+    /// stops the job. Interactive runs are untouched — this is a separate switch rather than a
+    /// change to `waiting_end`'s meaning precisely so the operator's benchmark harness can drop
+    /// this without also throwing away #906.
     ///
     /// **This switch is NOT downstream of `waiting_end`** (#918 part 2). The first cut read the
     /// reply only when `waiting_end` was set, so `waiting_on_user` stayed false under

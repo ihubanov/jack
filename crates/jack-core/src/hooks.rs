@@ -393,14 +393,29 @@ pub fn session_hooks(
         }
     }
     for root in plugin_dirs {
-        let parsed = std::fs::read_to_string(root.join("hooks").join("hooks.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        if let Some(hooks) = parsed.as_ref().and_then(|value| value.get("hooks")) {
-            merge_plugin_hooks(&mut config, hooks, root);
+        if let Some(hooks) = plugin_hooks_object(root) {
+            merge_plugin_hooks(&mut config, &hooks, root);
         }
     }
     config
+}
+
+/// The `"hooks"` object of a plugin root's `hooks/hooks.json` (the plugin's standard hook location,
+/// §2.8) — the INNER object, keyed by event, not the file's outer wrapper.
+///
+/// **THE one reader (#121).** The session path above and the `jack hooks` listing both come through
+/// here, so a listing cannot desync from what actually fires. Before this the session path did its
+/// own `get("hooks")` here while `assets.rs` did a SECOND `get("hooks")` on the value the CLI loader
+/// had already unwrapped — always `None` — so every plugin hook listed as nothing while firing
+/// normally. One unwrap, one place.
+///
+/// `None` for a root with no file, or with an unreadable or malformed one: the same fail-open
+/// posture the bus takes for a layer that will not parse.
+#[must_use]
+pub fn plugin_hooks_object(root: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(root.join("hooks").join("hooks.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.get("hooks").cloned()
 }
 
 /// The plugin-root environment variable names a hook command may use. The plugin manifest fixes
