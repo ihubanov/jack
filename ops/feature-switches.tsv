@@ -223,3 +223,4 @@ JACK_VERIFY_WAITING_HEADLESS	experimental		on	none	turns ended on a question in 
 JACK_WATCH_MAX	never		unset	none		the watcher cap
 JACK_WEBSEARCH_HUNCH_PICK	experimental	1	off	none	search picks judged correct, picker on vs off	
 JACK_WORKTREE_ROOT	never		unset	none		operator chooses where the managed worktrees live
+JACK_VERIFY_DECLARED_UNMET	experimental		on	none	unattended runs continued past their own "still unmet" vs ended, on vs off	

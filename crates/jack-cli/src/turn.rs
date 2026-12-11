@@ -2934,6 +2934,12 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     let Some(path) = graph_path else {
         return;
     };
+    // #120: BEFORE the idempotency guard, not after. A session resumed a second time already
+    // carries the note from the first resume, so the guard would skip the reclaim — and the row
+    // the second kill left `running` would stay live in the graph: reported to the model as work
+    // in flight, and CAS-refused for the rest of its lease. Reclaiming is about the GRAPH, which
+    // every resume needs; the note is about the TRANSCRIPT, which only the first resume needs.
+    reclaim_dead_leases(path);
     let already = messages.iter().any(|message| {
         message.is_meta
             && message.content.iter().any(|block| match block {
@@ -2944,7 +2950,6 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     if already {
         return;
     }
-    reclaim_dead_leases(path);
     // A journal that cannot be read is not a failure of the resume: the transcript is still the
     // record of what happened, and refusing the run over a hand-edited graph would make the
     // recovery path less available than the thing it recovers. An unreadable graph therefore

@@ -576,7 +576,10 @@ pub(crate) fn hooks_rows(
         }
     }
     for (plugin, hooks) in crate::plugin_cmd::plugin_payloads(plugin_dirs).hooks {
-        if let Some(events) = hooks.get("hooks").and_then(Value::as_object) {
+        // #121: `hooks` is ALREADY the inner object — the shared loader unwraps the file's
+        // `"hooks"` wrapper. The second `get("hooks")` here was always `None`, so every plugin hook
+        // was skipped and `jack hooks` reported nothing while the same hooks fired normally.
+        if let Some(events) = hooks.as_object() {
             let path = plugin_root(plugin_dirs, Some(&plugin))
                 .map(|root| root.join("hooks").join("hooks.json"))
                 .unwrap_or_else(|| PathBuf::from("<plugin>").join("hooks").join("hooks.json"));
