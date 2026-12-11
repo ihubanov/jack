@@ -15,23 +15,7 @@ Those two are the published artifacts. **Windows is not one of them.**
 Take the tarball *and* its `.sha256` from the same release — either a `vX.Y.Z`
 tag, or the rolling pre-release named `main`, rebuilt from the tip of `main` and
 so newer than the last tag. The `<version>` in the filename is derived from
-`git describe --tags` by `scripts/release.sh`; in a published tree, which carries
-no tags, it comes from the `VERSION` file the export writes beside `Cargo.toml`.
-
-## Upgrading, and what happens to an older install
-
-```bash
-./install.sh                       # follows the latest release, no --version needed
-```
-
-The installer reads the version already at the prefix and refuses to step
-*backwards*: a download older than what is installed stops with the installed
-version named, and `--force` performs the downgrade. Equal versions reinstall,
-which is how a repair run works.
-
-From a source checkout the same command works: `install.sh` prefers the release
-named by `JACK_RELEASE_REPO` (default `github.com/ihubanov/jack`) and needs no
-token.
+`git describe --tags` by `scripts/release.sh`.
 
 ## 2. Verify the checksum
 
