@@ -72,7 +72,7 @@ pub const TIMINGS_FIELD: &str = "timings";
 /// #701: the marker this decoder puts on the [`ProviderError::Protocol`] it raises when a body
 /// arrived under a **success status** but carries a provider **error object** instead of a reply.
 ///
-/// The gateway wraps a backend rejection as `HTTP 200` + a JSON error body (observed: the
+/// The :8080 gateway wraps a backend rejection as `HTTP 200` + a JSON error body (observed: the
 /// backend answered `400`, "Unexpected reasoning effort high. Supported: xhigh/medium/low", and the
 /// gateway re-labelled it `200`). Every layer above the status line therefore believed the call had
 /// succeeded — the transport hands over the body, the decoder found no `choices`, and the run was
@@ -1725,7 +1725,7 @@ mod tests {
 
     // ---- #701: a provider error wrapped in a success (200) body -------------------------------
     //
-    // The gateway returns the backend's rejection as `HTTP 200` + a JSON error body. Every
+    // The :8080 gateway returns the backend's rejection as `HTTP 200` + a JSON error body. Every
     // layer above the status line believed the call had succeeded, so the turn ended as "the stream
     // ended with zero content blocks" and the real cause — the backend's own sentence — was hidden
     // entirely. These tests pin the cure at the decoder and through a real loopback socket.
@@ -2032,7 +2032,7 @@ mod tests {
         let base_url = serve_200(WRAPPED_BACKEND_REJECTION);
         let adapter = OpenAiCompat::with_transport(base_url, Box::new(LoopbackTransport));
         let request = Request {
-            model: "org/Qwen3.8-Flash-Next".into(),
+            model: "Qwen3.8-Flash-Next".into(),
             system: None,
             messages: vec![Message {
                 role: Role::User,

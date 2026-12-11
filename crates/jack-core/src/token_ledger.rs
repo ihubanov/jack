@@ -471,7 +471,7 @@ mod tests {
             recall_path: "keyword_only",
             folded: true,
             fold_dropped_messages: 42,
-            model: "org/DeepSeek-V4.1-Flash",
+            model: "DeepSeek-V4.1-Flash-uncensored",
             context_window: Some(200_000),
             agent: None,
             parent_session: None,

@@ -375,7 +375,10 @@ mod tests {
     fn the_family_comes_from_the_model_id() {
         assert_eq!(family_for("Qwen4-35B-A3B-uncensored"), EffortWire::Qwen);
         assert_eq!(family_for("qwen3.8-flash-next"), EffortWire::Qwen);
-        assert_eq!(family_for("org/DeepSeek-V4.1-Flash"), EffortWire::DeepSeek);
+        assert_eq!(
+            family_for("DeepSeek-V4.1-Flash-uncensored"),
+            EffortWire::DeepSeek
+        );
         assert_eq!(family_for("gpt-5.1"), EffortWire::OpenAi);
         assert_eq!(family_for("o3-mini"), EffortWire::OpenAi);
         // An id nobody taught the table keeps today's numeric behaviour rather than changing shape.

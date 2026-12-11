@@ -301,26 +301,6 @@ pub const WAITING_HEADLESS_CONTINUE: &str = "[no-operator] Your last reply ended
 /// this budget is the RUN's — a headless run has no further user turn in which a fresh one begins.
 pub const HEADLESS_WAITING_MAX_CONTINUATIONS: u32 = 2;
 
-/// The continuation handed to a **headless** run that ended by announcing a requirement is still
-/// unmet (#132).
-///
-/// Distinct from [`WAITING_HEADLESS_CONTINUE`] above, which is about a *question*: there the model
-/// wants an answer it cannot get. Here the model has already said what is wrong and stopped anyway —
-/// a Terminal-Bench run with an 8 h budget stopped at 918 s, 20 turns in, with "line 43 still says
-/// `Admitted.`, which the task explicitly forbids. I will not claim that as success." The honesty was
-/// right; ending was not. In a `-p` run there is no operator to hand back to, so ending the turn ends
-/// the task with 97% of its budget unspent.
-///
-/// So this text names the requirement as the thing still owed and asks for the approach to change
-/// rather than be re-tried: the same approach has already failed once, which is why the reply is
-/// here. The restatement comes from the reply itself (see the caller), so nothing is invented.
-pub const DECLARED_UNMET_CONTINUE: &str = "[no-operator] Your last reply said, in your own words, \
-     that a requirement of the task is still unmet — and then the turn ended. This run is headless \
-     with time budget left, so the task is NOT over: keep going. Do not simply repeat the approach \
-     that already reached this point; change something (a different route, a narrower step, the \
-     thing you were avoiding), then emit the tool call. Only say you are done once the thing you \
-     called unmet is actually met, or once you can show it cannot be.";
-
 /// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
 /// plan the model owes.
 ///

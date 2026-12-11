@@ -1581,6 +1581,17 @@ impl PromptQueue {
         delivered.clear();
     }
 
+    /// #129: is any prompt marked delivered but still queued?
+    ///
+    /// The REPL needs this to tell a turn that CARRIED the prompt from one that merely touched it.
+    /// A settled turn normally discards the mark (the prompt reached the model inside it), but a
+    /// turn whose reply carried no content produced nothing for the operator to read — the prompt
+    /// went in and no answer came back, so dropping it is the silent loss #129 reports.
+    #[must_use]
+    pub fn has_delivered(&self) -> bool {
+        !self.delivered.lock_ok().is_empty()
+    }
+
     /// #332: the turn ended unsafely — cancelled, errored, aborted. Anything marked may not have
     /// reached the model, so forget the marks and leave the prompts queued for their own turn.
     pub fn clear_delivered(&self) {
@@ -5764,11 +5775,6 @@ impl Agent {
         // question — so the two bounded arms cannot add up to a spin. The run's, not the user
         // turn's: a headless run has no later prompt in which a fresh budget could start.
         let mut waiting_continues: u32 = 0;
-        // **#132**: how many times this unattended run has refused a stop because the reply itself
-        // said a requirement was still unmet. The RUN's, and deliberately NOT bounded by a fixed
-        // count alone: the arm re-arms itself on every round while wall-clock budget remains, and
-        // this counter exists so the trace says which refusal it was.
-        let mut declared_unmet_continues: u32 = 0;
         // #767: how many forward-intent re-prompts THIS user turn has already been given. A separate
         // budget from `narration_continues` above, and deliberately not reset by a tool call: that
         // counter is the RUN's and is spent by any work at all, while this one bounds how often one
@@ -8535,57 +8541,6 @@ impl Agent {
                 // failure, is in the same position — the correction turn would re-run a login that
                 // is blocked on the operator, or retry a tool that has already errored. Deferred for
                 // the identical reason.
-                // **#132: a reply that says the task is still not met does not end an unattended
-                // run that still has time.** Placed AHEAD of the refusal-budget arm below and
-                // deliberately not drawing on it: our own budgets must never end a job early, so a
-                // fixed `max_refusals` of 3 cannot be what stops this. What stops it is the task's
-                // own wall clock — `budget_remains` reads the `-p` caller's `--timeout`, and the
-                // run's ordinary budget check ends it once that is gone. Interactive runs never
-                // reach here: a reader is attached and the remainder is already theirs to answer.
-                if decision.axis == crate::verify::AXIS_DECLARED_UNMET
-                    && self.config.verify.declared_unmet
-                    && self.config.dispatch.headless
-                    && self
-                        .plan_gate
-                        .lock_ok()
-                        .budget_remains(std::time::Instant::now())
-                {
-                    declared_unmet_continues += 1;
-                    // #659/#661: counted like every other refusal the model is TOLD about, so the
-                    // run's tally and the terminal frame report it instead of the arm staying
-                    // invisible in the trace.
-                    self.stop_gate.lock_ok().count_refusal();
-                    jack_provider::debug::log(&format!(
-                        "stop-gate-refusal: axis={} declared-unmet={} of=wall-clock budget=time \
-                         action=continue reason={}",
-                        decision.axis, declared_unmet_continues, decision.reason
-                    ));
-                    if let Some(obs) = observer {
-                        obs.notice(&format!(
-                            "the reply says a requirement is still unmet and this run is headless \
-                             with time left — continuing instead of ending (declared-unmet {})",
-                            declared_unmet_continues
-                        ));
-                    }
-                    // The reason first: it is the model's own finding, restated for it. The
-                    // narration says what to do differently about it.
-                    messages.push(Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::Text {
-                            text: format!(
-                                "{}\n\n{}",
-                                decision.reason,
-                                crate::narration::DECLARED_UNMET_CONTINUE
-                            ),
-                        }],
-                        // Harness feedback, not the user's words: never a cue or a pin (#228).
-                        is_meta: true,
-                    });
-                    // Same reason as every sibling arm: a streamed retry can drop the very tool
-                    // call the continuation is asking the model to make.
-                    force_non_stream = true;
-                    continue;
-                }
                 if decision.waiting || decision.repeat || decision.waiting_on_user {
                     jack_provider::debug::log(&format!(
                         "stop-gate-refusal: axis={} refusal={} of={budget} \
@@ -14662,29 +14617,9 @@ impl Agent {
         };
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
-        //
-        // **#132**: axis (D) is asked only where a continuation is worth having — an UNATTENDED run
-        // with wall-clock budget left. An interactive run already hands the remainder to a reader,
-        // so continuing past the model's own admission is a different decision there; and a run with
-        // no budget left has nothing to continue INTO. `run_budget` is the `-p` caller's `--timeout`,
-        // and `budget_remains` reads "no declared ceiling" as remaining, so an unattended run that
-        // set none keeps the arm rather than silently losing it.
-        let declared_unmet_armed = settings.declared_unmet
-            && self.config.dispatch.headless
-            && self
-                .plan_gate
-                .lock_ok()
-                .budget_remains(std::time::Instant::now());
         let proposed = std::thread::scope(|scope| {
             match scope
-                .spawn(|| {
-                    crate::verify::evaluate(
-                        judge.as_ref(),
-                        &context,
-                        refusals == 0,
-                        declared_unmet_armed,
-                    )
-                })
+                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, refusals == 0))
                 .join()
             {
                 Ok(evaluation) => evaluation,
@@ -23204,8 +23139,8 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.inbox.record(
-                        "ops",
-                        "/tmp/ops.sock",
+                        "kai",
+                        "/tmp/kai.sock",
                         "do not merge MR 115\nwait for my sign-off",
                     );
                 }
@@ -23272,7 +23207,7 @@ mod tests {
             "the item text is there"
         );
         assert!(
-            after.contains("NEW — differs from the previous message from ops"),
+            after.contains("NEW — differs from the previous message from kai"),
             "the item is marked NEW, not left to be re-judged: {after}"
         );
         assert!(
@@ -27854,6 +27789,93 @@ mod tests {
         );
     }
 
+    /// #871: a stream that ends with NO content and NO stop reason also ended the turn silently.
+    /// The #686/#813 empty-reply arm already covers it — this pins that, so the second half of the
+    /// issue cannot regress unnoticed.
+    ///
+    /// The name says *retried*, not *exhausted* (review, low): this pins the first retry only. The
+    /// ending on the last of [`EMPTY_REPLY_RETRY_MAX`] is #686/#813's own path — the verify-steer
+    /// arm ends "cannot verify" (`:6410-:6430`) — so a second test would re-pin that, not this.
+    #[tokio::test]
+    async fn a_stream_cut_before_any_content_is_retried_not_silently_ended() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // An empty stream: no frames at all, so no stop reason and no content.
+                .with_frames(vec![])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent
+            .run(vec![])
+            .await
+            .expect("the empty stream must be retried");
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "an empty stream with no stop reason must be retried, not ended"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #871 review: a mid-stream reset AFTER a tool call began must still stop the retry.
+    ///
+    /// The idle arm has always guarded this (`tool_started` at :9365); the transient arm did not,
+    /// so a cut after the first `ToolCallDelta` re-sent the whole request, the model re-emitted the
+    /// call, and the tool RAN TWICE — the issue's own "edits in flight". The retry is not merely
+    /// wasteful here, it is a duplicate effect.
+    #[tokio::test]
+    async fn a_reset_after_a_tool_call_began_is_not_retried() {
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // A call starts streaming, and only THEN the socket cuts.
+                .with_frames(vec![
+                    Ok(Event::TextDelta {
+                        text: "checking".into(),
+                    }),
+                    Ok(Event::ToolCallDelta {
+                        id: "call-1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: r#"{"command":"cargo test"}"#.into(),
+                    }),
+                    Err(ProviderError::Transport("connection reset by peer".into())),
+                ])
+                // The retry that must NOT be taken: a second, different answer.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "second try".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent
+            .run(vec![])
+            .await
+            .expect_err("an action boundary ends the turn instead of replaying it");
+
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "a tool call had begun, so the request must not be re-sent"
+        );
+        assert!(
+            err.to_string().contains("connection reset by peer"),
+            "the cause still reaches the operator: {err}"
+        );
+    }
+
     /// #871 control: a real 4xx is deterministic and must NOT be retried — the fix widens the
     /// transport arm only, and a widened classifier that retried a 400 would fail here.
     #[tokio::test]
@@ -29429,7 +29451,6 @@ mod tests {
                     waiting_end: false,
                     // #918: off, likewise — and these rows are not headless anyway.
                     waiting_headless: false,
-                    declared_unmet: false,
                 },
                 ..Default::default()
             },
@@ -30938,6 +30959,138 @@ mod tests {
         assert_eq!(
             queue.take_one().map(|p| p.text),
             Some("stop — change of plan".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_survives_a_turn_that_ends_on_an_empty_reply() {
+        // #129, the data-loss half. The prompt IS folded into the first request (non-vacuous), but
+        // every stream comes back empty and with no stop reason, so the turn ends with nothing to
+        // show. #332's settled arm dropped the prompt anyway and the operator had to type it again.
+        // The REPL now keeps it: an empty verdict clears the marks instead of discarding, so the
+        // prompt keeps its own follow-up turn — which is what the pane's promise says will happen.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        // `stop_reason` on `Event::MessageStop` is not an `Option`, so "the stream ended before a
+        // stop reason" (the exact reported cell) is a stream with NO stop frame at all. The core
+        // retries such a stream once (#725), so it needs two.
+        let empty_turn = Vec::<Event>::new;
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(empty_turn())
+                .with_script(empty_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("an empty reply is a settled turn, not an error");
+
+        // Non-vacuity (i): the injection really happened — the request body carries the prompt.
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("stop — change of plan"),
+            "the prompt must have been folded before the empty turn, else this arm is vacuous"
+        );
+        // Non-vacuity (ii): the turn is genuinely the reported defect, not a normal end.
+        assert_eq!(
+            result.verdict("stub-model"),
+            TurnVerdict::Empty(EmptyTurn::NoContent),
+            "the turn must end on an empty reply for this to be #129's case"
+        );
+        assert!(
+            queue.has_delivered(),
+            "the prompt must be marked delivered — that mark is what the branch keys on"
+        );
+
+        // The REPL's settled arm, as #129 now writes it: the old unconditional discard loses it.
+        queue.clear_delivered();
+        assert_eq!(
+            queue.len(),
+            1,
+            "an empty reply must not consume the prompt — it gets its own turn"
+        );
+        assert_eq!(
+            queue.take_one().map(|p| p.text),
+            Some("stop — change of plan".to_string())
+        );
+
+        // The positive twin: on a turn that DOES answer, the same mark is discarded exactly as
+        // before — the new branch must not turn every settled turn into a re-run.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: "ok".into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(result.verdict("stub-model"), TurnVerdict::Empty(_)),
+            "twin precondition: the turn carries an answer"
+        );
+        queue.discard_delivered();
+        assert!(
+            queue.is_empty(),
+            "an answering turn still consumes the prompt — no duplicate follow-up turn"
         );
     }
 
@@ -33950,7 +34103,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        inbox.record("ops", "/tmp/ops.sock", "do not merge !115");
+        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages);
         assert!(
             messages[1]

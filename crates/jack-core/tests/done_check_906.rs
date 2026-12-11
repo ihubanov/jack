@@ -322,7 +322,6 @@ fn done_check_settings() -> VerificationSettings {
         // #918: the headless half of the same pair, on as an install ships it — row 6 then proves
         // that arming it costs an interactive turn nothing.
         waiting_headless: true,
-        declared_unmet: false,
     }
 }
 

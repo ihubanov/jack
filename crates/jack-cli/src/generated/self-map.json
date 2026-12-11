@@ -85,59 +85,6 @@
           "name": "session-takeover",
           "own_prompt": true,
           "when_to_use": "imports another tool's project configuration into Jack"
-        },
-        {
-          "allowlist": {
-            "all_except": [
-              "Agent",
-              "ExitPlanMode",
-              "Edit",
-              "Write",
-              "NotebookEdit",
-              "Monitor"
-            ]
-          },
-          "model": "inherit",
-          "name": "jack-guide",
-          "own_prompt": true,
-          "when_to_use": "answers \"how do I … in Jack\" from Jack's own docs — use it for a question about Jack's features, flags, commands or switches instead of guessing"
-        },
-        {
-          "allowlist": "all",
-          "model": "inherit",
-          "name": "test-writer",
-          "own_prompt": true,
-          "when_to_use": "writes the failing test for a described behaviour first, proves it fails for the right reason, and hands back without fixing"
-        },
-        {
-          "allowlist": {
-            "all_except": [
-              "Agent",
-              "ExitPlanMode",
-              "Edit",
-              "Write",
-              "NotebookEdit",
-              "Monitor"
-            ]
-          },
-          "model": "inherit",
-          "name": "incident-debug",
-          "own_prompt": true,
-          "when_to_use": "debugs an incident from the logs one hypothesis at a time, with an evidence line per claim — read-mostly; reports the cause, not the symptom"
-        },
-        {
-          "allowlist": "all",
-          "model": "inherit",
-          "name": "runbook-deploy",
-          "own_prompt": true,
-          "when_to_use": "executes a project runbook step by step, verifying each step against the live system and stopping to ask before any outward-facing or irreversible one"
-        },
-        {
-          "allowlist": "all",
-          "model": "inherit",
-          "name": "magic-docs",
-          "own_prompt": true,
-          "when_to_use": "after a change merges, updates the docs that describe it and only those, as a reviewable diff"
         }
       ]
     },
@@ -1085,10 +1032,6 @@
           "path": "crates/jack-tools/src/gate_scope.rs"
         },
         {
-          "name": "JACK_VERIFY_DECLARED_UNMET",
-          "path": "crates/jack-core/src/verify.rs"
-        },
-        {
           "name": "JACK_VERIFY_DONE_CHECK",
           "path": "crates/jack-core/src/verify.rs"
         },
@@ -1410,19 +1353,10 @@
       "bundled": [
         "board",
         "ci-watch",
-        "fewer-permission-prompts",
-        "init",
-        "keybindings",
-        "orchestrate",
         "peers",
-        "remember",
         "review",
-        "run",
         "security-review",
-        "simplify",
-        "skillify",
-        "team",
-        "update-config"
+        "team"
       ],
       "file": "SKILL.md",
       "sources": [

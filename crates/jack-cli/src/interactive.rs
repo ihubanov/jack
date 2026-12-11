@@ -248,15 +248,6 @@ const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(5
 /// message reaches the idle lead promptly, long enough that an idle REPL is not busy-looping.
 const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// #133: how often the idle loop repaints while the footer chip has background dots to animate.
-///
-/// The idle poll is 500 ms, which is four glyph steps of the 120 ms spinner — dots repainted only
-/// there would visibly stutter. This is the same cadence the in-turn ticker runs at (#766), so the
-/// chip's dots and the main spinner step together rather than against each other. It is ARMED only
-/// while a shell or sub-agent runs, so an idle session with nothing in the background still wakes
-/// on the 500 ms poll alone.
-const CHIP_ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(16_667);
-
 /// #551: how long a question dialog may sit unanswered in an UNATTENDED session before it is
 /// resolved as declined. This is defence in depth, not the fix — the fix is that an unattended
 /// session is never given an asker at all, so no dialog opens for one. It covers the path this
@@ -3912,10 +3903,6 @@ pub async fn run_interactive(
     let team_inbox = jack_core::TeamInbox::new(config_home.clone());
     let mut inbox_tick = tokio::time::interval(TEAM_INBOX_POLL);
     inbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // #133: the footer chip's dot tick, while a background shell or sub-agent runs. Created lazily
-    // on the first idle frame that has something to animate and dropped again when the last one
-    // ends, so a session with nothing in the background keeps exactly its old wakeups.
-    let mut chip_tick: Option<tokio::time::Interval> = None;
     // #693: `jack --resume` with no id asks for the picker, and the picker needs a screen. The
     // same rows and the same overlay the `/resume` command raises, so the two entry points are one
     // behaviour rather than two that could drift. An empty folder is reported here and the session
@@ -4097,22 +4084,6 @@ pub async fn run_interactive(
                 }
             }
         } else {
-            // #133: arm the chip's dot tick on the first idle pass that has a shell or sub-agent to
-            // animate, and drop it again once the last one ends. Re-evaluated here, on every idle
-            // pass, so the tick follows the work rather than a snapshot taken once. Two constants
-            // and one Option: a session with nothing in the background wakes exactly as before.
-            if ui.chip_animating() {
-                if chip_tick.is_none() {
-                    let mut iv = tokio::time::interval(CHIP_ANIM_TICK);
-                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    // The first tick of a fresh interval is immediate; consume it so the idle pass
-                    // below is not also the frame that draws it twice over.
-                    iv.reset();
-                    chip_tick = Some(iv);
-                }
-            } else {
-                chip_tick = None;
-            }
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
@@ -4128,20 +4099,6 @@ pub async fn run_interactive(
                 // Render it and stay idle — this is the listing the stop key acts on.
                 Some(tree_event) = tree_rx.recv() => {
                     ui.emit(tree_event).await;
-                    continue;
-                }
-                // #133: step the footer chip's dots while background work runs. Armed only while a
-                // shell or sub-agent is live (the `chip_tick` arm above re-evaluates on every idle
-                // pass), so a quiet session keeps its old wakeups. Steps the chip alone — no event,
-                // no turn — and the renderer diffs, so only the dots' cells repaint.
-                _ = async {
-                    match chip_tick.as_mut() {
-                        Some(iv) => iv.tick().await,
-                        // Never fed: parks forever so the arm simply never fires.
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    ui.tick();
                     continue;
                 }
                 // #468: a worker wrote this session's inbox from ANOTHER process. Drain it into
@@ -5769,7 +5726,23 @@ pub async fn run_interactive(
                         // reached the model inside it — the observer already echoed each as a
                         // mid-turn user row and the persist below carries it once. Drop the marked
                         // entries so the outer loop does NOT run a duplicate follow-up turn.
-                        queued_prompts.discard_delivered();
+                        //
+                        // #129: EXCEPT when the reply carried nothing. The pane promises "queued —
+                        // the model sees it at the next tool call", and that promise assumed a tool
+                        // call would come. On an empty reply (stop_reason=none, no content, no tool
+                        // call) the turn ends instead: the prompt was folded in, but no answer came
+                        // back for the operator to read, so discarding it is a silent loss and they
+                        // have to type it again. Clearing the MARKS (not the prompt) keeps it queued,
+                        // and the outer loop's `take_queued_turn` gives it the very next turn — which
+                        // is what makes the promise true. The empty-reply NOTICE below still reports
+                        // the transport fault, so the retry is explained rather than silent.
+                        let empty_reply =
+                            matches!(result.verdict(&model), jack_core::TurnVerdict::Empty(_));
+                        if empty_reply && queued_prompts.has_delivered() {
+                            queued_prompts.clear_delivered();
+                        } else {
+                            queued_prompts.discard_delivered();
+                        }
                         // #290: the specific cause of a non-normal end, in plain English. It is
                         // drawn in the status row AND written to the transcript; the generic
                         // `failed` label is only the fallback when no cause is known.

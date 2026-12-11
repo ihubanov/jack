@@ -46,9 +46,7 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Seek as _, Stdout};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1232,6 +1230,10 @@ pub struct TuiUi<B: Backend> {
     /// monitor that finished during a long turn looked silent. The turn loop pushes the newest
     /// queued report here from its own tick, and `TurnFinished` clears it.
     live_notice: Mutex<Option<String>>,
+    /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
+    /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
+    /// animation deterministically; the offset is derived from it by [`marquee_window`].
+    marquee_frame: AtomicU64,
     /// #782: the pool the main thread is blocked on, as `(subtasks still open, their tool calls,
     /// when the wait started)`. Set when the turn loop is about to block on the round and cleared
     /// when it returns, so it is present for exactly the wait it describes — a wait with no arm
@@ -1268,12 +1270,6 @@ pub struct TuiUi<B: Backend> {
     /// `background_rows` because the two are pushed by different producers and must not overwrite
     /// each other's list.
     monitor_rows: Mutex<Vec<crate::BackgroundTaskRow>>,
-    /// #133: when the chip's dots last (re)started, for the idle case — the main spinner reads the
-    /// TURN's clock, but there is no turn in flight then. Re-armed after a frame with nothing
-    /// animating, so a session that goes quiet for an hour and then starts a shell does not resume
-    /// mid-fade. A cell rather than a counter, so the mark is a pure function of elapsed time
-    /// exactly as the main spinner's is.
-    chip_anim_since: Mutex<Option<Instant>>,
     /// Whether the background-task list is open (#295 gap 2b). It replaces the frame, like the
     /// task list and the card pager, rather than overlaying a chat row.
     background_list_open: Mutex<bool>,
@@ -1759,13 +1755,13 @@ impl<B: Backend> TuiUi<B> {
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
+            marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
             memory_hold: Mutex::new(None),
             memory_health: Mutex::new(None),
             background_rows: Mutex::new(Vec::new()),
             monitor_rows: Mutex::new(Vec::new()),
-            chip_anim_since: Mutex::new(None),
             background_list_open: Mutex::new(false),
             background_selected: Mutex::new(0),
             folded_history: Mutex::new(0),
@@ -2361,27 +2357,6 @@ impl<B: Backend> TuiUi<B> {
         self.stream_pending.load(Ordering::Relaxed)
     }
 
-    /// #133: is anything the chip animates running — a background shell or a live sub-agent?
-    ///
-    /// The idle loop asks this to decide whether it owes a fast tick. A waiting monitor is
-    /// deliberately not counted: a watch can live for hours, and a chip that never stops moving says
-    /// nothing about whether anything is happening. Read from the same two lists the chip counts, so
-    /// the predicate and the drawn chip cannot disagree.
-    #[must_use]
-    pub fn chip_animating(&self) -> bool {
-        self.background_rows
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|row| row.kind == crate::KIND_SHELL)
-            || self
-                .agent_rows
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|a| a.finished.is_none() && !a.settled)
-    }
-
     /// #478: set how often a *streamed* delta may paint a frame; `None` paints every event.
     pub fn set_frame_budget(&self, budget: Option<Duration>) {
         *self.frame_budget.lock().unwrap() = budget;
@@ -2527,21 +2502,6 @@ impl<B: Backend> TuiUi<B> {
         self.turn_started.lock().unwrap().map_or(0, |started| {
             pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
         })
-    }
-
-    /// #133: the clock the chip's dots step on. While a turn runs this is the turn's own elapsed
-    /// figure — the very value the main spinner steps on — so the two marks advance in lockstep
-    /// instead of against each other. With no turn (the operator is idle and only background work
-    /// continues, the case the issue is about) it is the time since the first frame that had
-    /// something to animate, so the dots still move without borrowing a clock that is not running.
-    fn chip_anim_ms(&self, turn_running: bool) -> u64 {
-        if turn_running {
-            return self.turn_elapsed_ms();
-        }
-        let pinned = self.elapsed_now();
-        let mut cell = self.chip_anim_since.lock().unwrap();
-        let started = cell.get_or_insert_with(Instant::now);
-        pinned.unwrap_or_else(|| started.elapsed().as_millis() as u64)
     }
 
     /// The elapsed figure this renderer should draw (#437): the per-instance test pin when one is
@@ -3725,7 +3685,30 @@ impl<B: Backend> TuiUi<B> {
             }
             *slot = shortened;
         }
+        // #835: a NEW message starts at its head, not at the offset the old one had reached.
+        self.marquee_frame.store(0, Ordering::Relaxed);
         self.draw();
+    }
+
+    /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
+    /// so the caller can keep one timer and never measure the bar itself.
+    ///
+    /// The notice is measured at its OWN length against the caller's `width`; an over-long one
+    /// always overflows at any width worth animating, so the launch's timer is the only thing that
+    /// has to know the difference.
+    pub fn marquee_tick(&self) {
+        self.marquee_frame.fetch_add(1, Ordering::Relaxed);
+        self.draw();
+    }
+
+    /// #835: is the live notice wider than `width` — i.e. would a marquee scroll at all?
+    #[must_use]
+    pub fn marquee_overflows(&self, width: usize) -> bool {
+        self.live_notice
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > width)
     }
 
     /// #798 item 3: the session-start memory verdict, shown in the banner facts.
@@ -4222,7 +4205,69 @@ impl<B: Backend> TuiUi<B> {
             // spinner. Folded in HERE rather than prepended by the caller afterwards, so the single
             // `…` budget below covers it too — done outside, it was clipped to `width - 1` first and
             // the spans after it were then trimmed again, spending the width twice.
+            // #835: an overflowing notice SCROLLS rather than being cut at the edge. It owns the
+            // row for as long as it is up — the marquee only runs while a turn is live and the
+            // notice is cleared by `TurnFinished` — because a window over the notice alone is the
+            // only slice that is guaranteed to reach the tail the operator cannot currently read.
             if let Some(note) = live_notice {
+                // #835 issue point 3: only the MESSAGE scrolls. The row's own leading context —
+                // the spinner, verb and elapsed, which `theme.resolve(Token::DimDetail)` does not
+                // own — is held FIXED by reserving its width, so an operator watching a long
+                // notice still sees the turn is alive and how long it has run. With nothing
+                // trailing there is nothing to reserve and the notice takes the whole row.
+                // The message is never starved: on a narrow bar a working row's lead is nearly
+                // the whole width, and reserving all of it leaves a window too small to scroll (so
+                // the plain clip below wins and the tail is lost again). Half the bar is the
+                // message's floor; the lead keeps the rest only up to that point, and whatever is
+                // left of it is clipped off the END by ratatui, which is the least useful end.
+                let lead: usize = if note.chars().count() > bar_width as usize {
+                    spans.iter().map(|s| s.content.chars().count() + 3).sum()
+                } else {
+                    0
+                };
+                let floor = (bar_width as usize / 2).max(MARQUEE_MIN_COLUMNS);
+                // The window is narrowed by the two `…` marks as well as by the lead: the marks are
+                // spent out of the slice's own budget below (they are appended, never fitted), so a
+                // window that did not pay for them overshot the row and ratatui then truncated its
+                // END — cutting the lead the previous version reserved, and the tail word with it.
+                let width = (bar_width as usize).min(floor.max(MARQUEE_MIN_COLUMNS + 2));
+                let trailing = lead.min((bar_width as usize).saturating_sub(width + 3));
+                let slice_width = width.saturating_sub(2);
+                if note.chars().count() > slice_width && slice_width > 2 {
+                    let (slice, head, tail) = marquee_window(
+                        &note,
+                        slice_width,
+                        self.marquee_frame.load(Ordering::Relaxed),
+                    );
+                    let mut cut: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 4);
+                    if head {
+                        cut.push(Span::styled(
+                            "\u{2026}".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                    }
+                    cut.push(Span::styled(
+                        slice
+                            .trim_start_matches('\u{2026}')
+                            .trim_end_matches('\u{2026}')
+                            .to_string(),
+                        Style::default().fg(theme.resolve(Token::DimDetail)),
+                    ));
+                    if tail {
+                        cut.push(Span::styled(
+                            "\u{2026}".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                    }
+                    if trailing > 0 && !spans.is_empty() {
+                        cut.push(Span::styled(
+                            " \u{b7} ".to_string(),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        ));
+                        cut.extend(spans);
+                    }
+                    return cut;
+                }
                 let mut merged = vec![Span::styled(
                     format!("{note} \u{b7} "),
                     Style::default().fg(theme.resolve(Token::DimDetail)),
@@ -4414,29 +4459,9 @@ impl<B: Backend> TuiUi<B> {
             .unwrap()
             .composer_binding(crate::keymap::ComposerKey::ToggleBackgroundTasks)
             .map(|key| key.label());
-        // #133: dots inside the chip while a shell or a sub-agent actually runs — including while
-        // the main turn is idle, which is when a static bar reads as "nothing is happening". A
-        // waiting monitor alone does not animate: a watch can live for hours, so a chip that never
-        // stops says nothing. The clock is the TURN's when one runs, so the two spinners step
-        // together, and the chip's own since the submit when no turn does. `None` with nothing
-        // animating leaves the chip byte-identical to #913's, so an idle bar costs no frames.
-        let anim = if acts.1 > 0 || acts.2 > 0 {
-            Some(self.chip_anim_ms(working.is_some()))
-        } else {
-            // Nothing animating: drop the clock, so when a shell starts later the dots begin at
-            // frame one instead of picking up wherever an earlier, unrelated burst left off.
-            *self.chip_anim_since.lock().unwrap() = None;
-            None
-        };
-        if let Some(text) = crate::irc::act_field(
-            acts.0,
-            acts.1,
-            acts.2,
-            acts.3,
-            acts.4,
-            open_key.as_deref(),
-            anim,
-        ) {
+        if let Some(text) =
+            crate::irc::act_field(acts.0, acts.1, acts.2, acts.3, acts.4, open_key.as_deref())
+        {
             fields.push(field_group(&text, field_style));
         }
         // #754: how to stop the turn, drawn only WHILE one runs — advertising an interrupt key on an
@@ -7899,19 +7924,16 @@ impl<B: Backend> TuiUi<B> {
             // be painted rather than recomputed from the inputs, so the click target cannot drift
             // from the row — a chip the `…` fit shed leaves `None` and swallows nothing.
             *self.background_chip_rect.lock().unwrap() = {
-                // The chip is drawn as `[` + text + `]` — three spans, the brackets coming from
-                // `field_group` — so the cell is found on the text span and backed up over its
-                // opening bracket. Keyed on the `run: ` prefix, which #772 fixes and no other field
-                // on this bar uses. #133 makes it a `contains`, not a `starts_with`: while the
-                // background dots animate they are drawn INSIDE this cell, ahead of `run: `, and the
-                // operator should be able to click the whole chip — dots included — exactly as
-                // before.
+                // The chip is drawn as `[` + `run: …` + `]` — three spans, the brackets coming
+                // from `field_group` — so the cell is found on the text span and backed up over
+                // its opening bracket. Keyed on the `run: ` prefix, which #772 fixes and no other
+                // field on this bar uses.
                 let mut col = 0u16;
                 let mut hit = None;
                 for span in &spans {
                     let text = span.content.as_ref();
                     let width = text.chars().count() as u16;
-                    if text.contains("run: ") {
+                    if text.starts_with("run: ") {
                         // `col` sits on the text because the `[` was its own span; back up one for
                         // it and count both brackets into the width.
                         hit = Some((col.saturating_sub(1), width + 2));
@@ -8624,6 +8646,78 @@ fn fit_chars(text: &str, room: usize) -> String {
     }
     let head: String = text.chars().take(room - 1).collect();
     format!("{}\u{2026}", head.trim_end())
+}
+
+/// #835: how many frames the marquee holds still at each end — `45/ANIM_FPS` at the load
+/// animation's own 30 fps, the ~1.5 s the issue asks a reader be given to read the start or the end.
+pub(crate) const MARQUEE_HOLD_FRAMES: u8 = 45;
+
+/// #835: the narrowest window the message is ever squeezed to. Below this a slice is too short to
+/// read a word of, and the row is better spent on the lead than on three rolling characters.
+pub(crate) const MARQUEE_MIN_COLUMNS: usize = 12;
+
+/// #835: frames per scrolled column. At 30 fps this is ~9 columns a second, the issue's "readable
+/// pace (~8-10 cols/s)". Three rather than ten: at ten the earlier value scrolled at 3 cols/s.
+pub(crate) const MARQUEE_FRAMES_PER_COLUMN: u8 = 3;
+
+/// #835: the visible slice of an overflowing notice at marquee `frame`, as a ping-pong over the
+/// text: hold [`MARQUEE_HOLD_FRAMES`] at the start, advance one column every
+/// [`MARQUEE_FRAMES_PER_COLUMN`], hold the same at the end, then scroll back and repeat.
+///
+/// Pure and frame-indexed rather than elapsed-time-indexed, so a render test can step it with
+/// [`TuiUi::marquee_tick`] and assert the tail arrives and the head returns. The offset is derived,
+/// never stored, so a message change (which resets the counter) and a clear need no cleanup here.
+///
+/// The span is cut on HEAD and TAIL: a bare `skip(offset)` would let a long notice overflow the
+/// row again the moment the tail is reached, which is the cut this issue exists to remove.
+#[must_use]
+fn marquee_window(text: &str, width: usize, frame: u64) -> (String, bool, bool) {
+    let len = text.chars().count();
+    if width == 0 {
+        return (String::new(), false, false);
+    }
+    if len <= width {
+        return (text.to_string(), false, false);
+    }
+    // `travel` is measured against the BODY room, not `width`: the two `…` marks are spent out of
+    // the same budget below, so travelling to `len - width` left the final `marks` characters
+    // permanently unreachable — the window stopped two short of the end it exists to show.
+    let room = width.saturating_sub(2).max(1);
+    let travel = len.saturating_sub(room) as u64;
+    let leg = MARQUEE_HOLD_FRAMES as u64 + travel * MARQUEE_FRAMES_PER_COLUMN as u64;
+    let at = frame % (leg * 2);
+    let offset = if at < MARQUEE_HOLD_FRAMES as u64 {
+        0
+    } else if at < leg {
+        (at - MARQUEE_HOLD_FRAMES as u64) / MARQUEE_FRAMES_PER_COLUMN as u64
+    } else {
+        let back = at - leg;
+        if back < MARQUEE_HOLD_FRAMES as u64 {
+            travel
+        } else {
+            travel.saturating_sub(
+                (back - MARQUEE_HOLD_FRAMES as u64) / MARQUEE_FRAMES_PER_COLUMN as u64,
+            )
+        }
+    };
+    let offset = offset.min(travel);
+    let head = offset > 0;
+    let tail = offset < travel;
+    let start = offset as usize;
+    // The `…` markers are taken OUT of the window budget, so the slice plus its marks fits `width`.
+    let room = width
+        .saturating_sub(usize::from(head) + usize::from(tail))
+        .max(1);
+    let body: String = text.chars().skip(start).take(room).collect();
+    let mut out = String::with_capacity(room + 2);
+    if head {
+        out.push('\u{2026}');
+    }
+    out.push_str(&body);
+    if tail {
+        out.push('\u{2026}');
+    }
+    (out, head, tail)
 }
 
 /// Replace the last span's tail with a `…` (#771) — the idle row's marker when a field was shed.
@@ -11425,6 +11519,17 @@ mod tests {
         ui.draw();
         let term = ui.terminal.lock().unwrap();
         buffer_text(term.backend().buffer())
+    }
+
+    /// The STATUS ROW of a fresh frame (#835). The footer is the last drawn row, so this reads it
+    /// there rather than searching the whole frame — a notice's words can also appear in the
+    /// transcript, and a whole-frame `contains` would pass on that copy alone.
+    fn status_of(ui: &TuiUi<TestBackend>) -> String {
+        let text = frame(ui);
+        text.lines()
+            .last()
+            .map(|l| l.trim_end().to_string())
+            .unwrap_or_default()
     }
 
     /// The BUBBLE STRIP of a frame — the cells bubbles rise through, which is the art's right edge
@@ -16054,6 +16159,165 @@ mod tests {
         );
     }
 
+    /// #835: an over-long status message SCROLLS, so the tail the edge used to cut is reachable,
+    /// and then returns to its head. The example in the issue is exactly this shape: the sentence
+    /// whose last words were lost to a bare clip.
+    ///
+    /// The window is asserted through a real frame, not the helper, so a regression in the row
+    /// assembly (which is where the clip lived) fails here rather than only in the pure function.
+    #[tokio::test]
+    async fn an_over_long_notice_scrolls_to_its_tail_and_back() {
+        // 40 columns: `notice::shorten` keeps the text well past the bar, so it must overflow.
+        let ui = TuiUi::new(TestBackend::new(40, 20));
+        let message = "the model's reply was unusable and its retry was unusable too; TAILWORD";
+        ui.set_live_notice(Some(message));
+        let width = ui.pane_width() as usize;
+        assert!(
+            ui.marquee_overflows(width),
+            "the notice must overflow a {width}-column bar for this test to mean anything"
+        );
+
+        let head_line = status_of(&ui);
+        assert!(
+            head_line.contains("the model's reply"),
+            "the marquee must START at the head; line=\n{head_line}"
+        );
+        assert!(
+            !head_line.contains("TAILWORD"),
+            "the tail cannot already be visible at frame 0; line=\n{head_line}"
+        );
+
+        // Walk until the tail arrives. Scanned rather than counted off `pane_width`, because the
+        // window is narrowed by the reserved leading context and a count from the bar width would
+        // stop short of the end it is meant to reach.
+        let len = message.chars().count();
+        let leg = MARQUEE_HOLD_FRAMES as usize + len * MARQUEE_FRAMES_PER_COLUMN as usize;
+        let mut tail_line = String::new();
+        let mut reached = false;
+        for _ in 0..leg {
+            ui.marquee_tick();
+            tail_line = status_of(&ui);
+            if tail_line.contains("TAILWORD") {
+                reached = true;
+                break;
+            }
+        }
+        assert!(
+            reached,
+            "after the scroll the tail must be readable; line=\n{tail_line}"
+        );
+
+        // The further hold plus the whole return leg brings it back — the ping-pong, not a one-way
+        // slide. Also scanned: the frame count depends on the same narrowed window.
+        let mut back_line = String::new();
+        let mut returned = false;
+        for _ in 0..leg * 2 {
+            ui.marquee_tick();
+            back_line = status_of(&ui);
+            if back_line.contains("the model's reply") {
+                returned = true;
+                break;
+            }
+        }
+        assert!(
+            returned,
+            "the marquee must return to the head, so a reader is never stranded at the tail; \
+             line=\n{back_line}"
+        );
+        assert!(
+            back_line.contains("the model's reply"),
+            "the marquee must return to the head, so a reader is never stranded at the tail; \
+             line=\n{back_line}"
+        );
+    }
+
+    /// #835: a message that FITS never moves — no tick, no drift. Tested on the row the window
+    /// would be applied to, since the overflow branch is chosen there.
+    #[tokio::test]
+    async fn a_fitting_notice_never_moves() {
+        let ui = TuiUi::new(TestBackend::new(120, 20));
+        ui.set_live_notice(Some("short status"));
+        let first = status_of(&ui);
+        assert!(first.contains("short status"), "line=\n{first}");
+        assert!(
+            !ui.marquee_overflows(ui.pane_width() as usize),
+            "a fitting notice must report no overflow, so the driver draws no frames"
+        );
+        for _ in 0..200 {
+            ui.marquee_tick();
+        }
+        assert_eq!(
+            status_of(&ui),
+            first,
+            "a fitting message must render identically however many frames pass"
+        );
+    }
+
+    /// #835 issue point 3: the row's LEADING CONTEXT stays put — only the message scrolls. The
+    /// spinner and verb are how an operator knows the turn is still alive, so a scrolling notice
+    /// that displaced them would trade one unreadable thing for another.
+    #[tokio::test]
+    async fn the_leading_context_stays_fixed_while_the_notice_scrolls() {
+        let ui = TuiUi::new(TestBackend::new(40, 20));
+        ui.set_working(Some((0, TurnMetrics::default())));
+        let message = "the model's reply was unusable and its retry was unusable too; TAILWORD";
+        ui.set_live_notice(Some(message));
+        // An overflowing notice is drawn as `…slice… · <lead>`, so the fixed lead sits AFTER the
+        // scrolling part and `split('·').next()` would read the message instead. The lead is
+        // asserted whole: the verb, and a ` · ` between it and the slice. The spinner glyph rides
+        // the lead's front and cycles every frame by design, so it is not pinned.
+        let first = status_of(&ui);
+        let verb = crate::status::SPINNER_VERBS
+            .iter()
+            .find(|v| first.contains(**v))
+            .copied()
+            .unwrap_or_else(|| panic!("the live verb must be on the row; line=\n{first}"));
+        assert!(
+            first.contains('\u{b7}'),
+            "the notice and the lead must both be on the row; line=\n{first}"
+        );
+        for _ in 0..400 {
+            ui.marquee_tick();
+            let line = status_of(&ui);
+            assert!(
+                line.contains(verb),
+                "the leading context must not scroll away; line=\n{line}"
+            );
+        }
+    }
+
+    /// #835 issue point 5: typing PAUSES the marquee, so the footer is never redrawn under the
+    /// caret mid-edit. The driver's gate is `overflowing AND the composer is empty`; this holds the
+    /// half of it that lives in the UI, at both widths the issue names.
+    #[tokio::test]
+    async fn typing_pauses_the_marquee_at_80_and_160_columns() {
+        for cols in [80u16, 160] {
+            let ui = TuiUi::new(TestBackend::new(cols, 20));
+            // Deliberately longer than 160 columns: the bar at that width is a real case, and a
+            // message that only overflows 80 would pass the narrow case and skip the wide one.
+            let message = "the model's reply was unusable because it repeated itself without \
+                           answering, and its retry was unusable in the same way, and the retry \
+                           after that one was unusable too, so nothing usable ever came back";
+            ui.set_live_notice(Some(message));
+            let width = ui.pane_width() as usize;
+            assert!(
+                ui.marquee_overflows(width),
+                "the notice must overflow {cols} columns for this case to mean anything"
+            );
+            let driving = |ui: &TuiUi<TestBackend>| {
+                ui.marquee_overflows(ui.pane_width() as usize) && ui.composer_text().is_empty()
+            };
+            assert!(driving(&ui), "an idle composer lets the marquee run");
+            ui.set_composer("half-typed");
+            assert!(
+                !driving(&ui),
+                "typing must hold the marquee still at {cols} columns"
+            );
+            ui.set_composer("");
+            assert!(driving(&ui), "clearing the line hands the row back");
+        }
+    }
+
     /// The issue's "show once each" for a child: its progress windows group, but the finish line
     /// is its own row, so the outcome cannot be absorbed into a count.
     #[tokio::test]
@@ -17826,117 +18090,6 @@ mod tests {
         assert!(
             !ui2.background_list_open(),
             "a press well past the chip must not open the panel"
-        );
-    }
-
-    /// #133: with the turn idle but a shell still running, the footer chip's dots must MOVE — a
-    /// static bar is exactly what the issue is about. Pinned to `elapsed_pin`, so the same clock
-    /// reading must give the same mark and 120 ms on must give the next one; nothing else on the
-    /// chip changes, so the count, the key and the click target all survive the added dot.
-    #[tokio::test]
-    async fn an_idle_chip_steps_its_dots_while_a_shell_runs() {
-        let ui = TuiUi::new(TestBackend::new(140, 12));
-        ui.set_theme(Theme::irc());
-        ui.set_nick("bob");
-        // No `TurnStarted`: the operator is idle and only the shell continues, the case the issue
-        // names. Only background work may animate this bar.
-        ui.emit(UiEvent::BackgroundTasksChanged {
-            count: 1,
-            rows: vec![shell_row("s1", "SHELL_DOTS")],
-        })
-        .await;
-        assert!(ui.chip_animating(), "a live shell must arm the dots");
-
-        let bar_at = |ms: u64| {
-            *ui.elapsed_pin.lock().unwrap() = Some(ms);
-            let screen = frame(&ui);
-            // `bob(+jack)`, not `bob`: the composer row opens `[bob] >` and is drawn ABOVE the
-            // status bar, so a bare `bob` matches that row first and never reaches the chip.
-            screen
-                .lines()
-                .find(|line| line.contains("bob(+jack)"))
-                .map(ToString::to_string)
-                .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"))
-        };
-        let first = bar_at(1_000);
-        assert!(
-            first.contains("run: 1 sh"),
-            "the chip must still read as a running shell:\n{first:?}"
-        );
-        assert!(
-            first.contains(&format!("{} run: 1 sh", crate::status::spinner_mark(1_000))),
-            "the dot must ride inside the chip:\n{first:?}"
-        );
-        // One 120 ms glyph step later the mark has advanced — the dots are moving, not frozen.
-        // Guarded on the marks themselves: a parallel test may hold `JACK_SPINNER=static`, which
-        // pins one glyph and legitimately steps nothing.
-        let next = bar_at(1_120);
-        if crate::status::spinner_mark(1_000) == crate::status::spinner_mark(1_120) {
-            assert_eq!(first, next, "a static spinner must not step");
-        } else {
-            assert_ne!(
-                first, next,
-                "the chip's dots must step with the clock, not stand still"
-            );
-        }
-        assert!(
-            next.contains(&format!("{} run: 1 sh", crate::status::spinner_mark(1_120))),
-            "the mark must advance within the chip:\n{next:?}"
-        );
-
-        // The click target still covers the chip even though the mark now precedes `run: `.
-        let chip = ui
-            .background_chip_rect
-            .lock()
-            .unwrap()
-            .expect("the drawn chip has no click cell");
-        ui.on_mouse(MouseHint::Down(chip.x, chip.y));
-        assert!(
-            ui.background_list_open(),
-            "a click on the first cell of an animating chip must still open the panel"
-        );
-    }
-
-    /// #133: the dots are for WORK — a waiting monitor alone must leave the chip exactly as #913
-    /// drew it, and must not arm the idle loop's fast tick, because a watch can live for hours and
-    /// a chip that never stops says nothing.
-    #[tokio::test]
-    async fn a_waiting_monitor_alone_animates_no_dots() {
-        let ui = TuiUi::new(TestBackend::new(140, 12));
-        ui.set_theme(Theme::irc());
-        ui.set_nick("bob");
-        *ui.elapsed_pin.lock().unwrap() = Some(1_000);
-        ui.emit(UiEvent::BackgroundTasksChanged {
-            count: 0,
-            rows: Vec::new(),
-        })
-        .await;
-        ui.emit(UiEvent::MonitorsChanged {
-            count: 1,
-            rows: vec![monitor_row("m1", "CI", 30)],
-        })
-        .await;
-        assert!(
-            !ui.chip_animating(),
-            "a waiting monitor must not arm the dots"
-        );
-
-        let screen = frame(&ui);
-        // Same `bob(+jack)` discriminator: `bob` alone matches the composer row above the bar.
-        let bar = screen
-            .lines()
-            .find(|line| line.contains("bob(+jack)"))
-            .unwrap_or_else(|| panic!("irc bar missing:\n{screen}"));
-        assert!(
-            bar.contains("run: 1 mon"),
-            "the monitor still draws:\n{bar:?}"
-        );
-        assert!(
-            !bar.contains(&format!(
-                "{} run: 1 mon",
-                crate::status::spinner_mark(1_000)
-            )),
-            "a monitor alone must draw no mark:\n{bar:?}"
         );
     }
 

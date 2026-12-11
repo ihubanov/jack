@@ -30,7 +30,7 @@ use jack_provider::{
 const EMPTY_NOREASON: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-empty-725\",\"type\":\"message\",\
-     \"role\":\"assistant\",\"content\":[],\"model\":\"org/DeepSeek-V4.1-Flash\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"DeepSeek-V4.1-Flash-uncensored\",\
      \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":26850,\
      \"output_tokens\":0}}}\n",
     "\n",
@@ -42,7 +42,7 @@ const EMPTY_NOREASON: &str = concat!(
 const TEXT_TURN: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-text-725\",\"type\":\"message\",\
-     \"role\":\"assistant\",\"content\":[],\"model\":\"org/DeepSeek-V4.1-Flash\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"DeepSeek-V4.1-Flash-uncensored\",\
      \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":24290,\
      \"output_tokens\":0}}}\n",
     "\n",
@@ -118,7 +118,7 @@ fn agent_over_with_ids(
     let agent = Agent::new(
         provider,
         AgentConfig {
-            model: "org/DeepSeek-V4.1-Flash".into(),
+            model: "DeepSeek-V4.1-Flash-uncensored".into(),
             ..Default::default()
         },
     );
@@ -162,7 +162,7 @@ async fn an_empty_stream_is_retried_and_recovers() {
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(
-        result.verdict("org/DeepSeek-V4.1-Flash"),
+        result.verdict("DeepSeek-V4.1-Flash-uncensored"),
         TurnVerdict::Success,
         "the retry answered, so the turn is a real success"
     );
@@ -210,7 +210,7 @@ async fn a_second_empty_stream_ends_with_the_named_cause() {
          ask — and the turn then ends rather than re-asking forever"
     );
     assert_eq!(
-        result.verdict("org/DeepSeek-V4.1-Flash"),
+        result.verdict("DeepSeek-V4.1-Flash-uncensored"),
         TurnVerdict::Empty(EmptyTurn::NoContent),
         "an empty final reply is never a success"
     );
@@ -222,7 +222,7 @@ async fn a_second_empty_stream_ends_with_the_named_cause() {
     // shape: the provider never said why the stream ended.
     let named = result
         .last_turn
-        .empty_reply_error(Some("org/DeepSeek-V4.1-Flash"));
+        .empty_reply_error(Some("DeepSeek-V4.1-Flash-uncensored"));
     assert!(
         named.contains("stop_reason=none"),
         "the error must carry the wire's stop word: {named}"
@@ -323,7 +323,7 @@ async fn an_exhausted_ladder_reports_a_transport_failure() {
 
     let named = result
         .last_turn
-        .empty_reply_error(Some("org/DeepSeek-V4.1-Flash"));
+        .empty_reply_error(Some("DeepSeek-V4.1-Flash-uncensored"));
     assert!(
         named.contains("transport failure"),
         "the ending must name the transport, not the model's answer: {named}"

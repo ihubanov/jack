@@ -100,8 +100,6 @@ pub const AXIS_A_CHECK: &str = "verify_a";
 pub const AXIS_B_CHECK: &str = "verify_b";
 /// The judge check id for axis (C) — stated-but-not-done.
 pub const AXIS_C_CHECK: &str = "verify_c";
-/// **#132**: the judge check id for axis (D) — the agent declared a requirement of the task unmet.
-pub const AXIS_D_CHECK: &str = "verify_d";
 /// The judge check id for the confirm pass.
 pub const CONFIRM_CHECK: &str = "verify_confirm";
 
@@ -129,15 +127,6 @@ pub const AXIS_VERIFICATION: &str = "A";
 pub const AXIS_BELIEF: &str = "B";
 /// The verdict's axis spelling for (C).
 pub const AXIS_STATED: &str = "C";
-/// **#132**: the verdict's axis spelling for (D) — the agent's own statement that a requirement is
-/// still unmet.
-///
-/// Deliberately LAST, and deliberately its own axis rather than a tightening of (A). Axis (A) asks
-/// whether the completion claim was checked, and a reply that admits the gap scores WELL on it — the
-/// admission is what A's `yes_if` rewards. So a run could be simultaneously honest and unfinished and
-/// the gate called it a pass, which is exactly the TB4 run this exists for. (D) asks the different
-/// question: did the agent, in its own words, say the task is still not met?
-pub const AXIS_DECLARED_UNMET: &str = "D";
 
 /// The plain-data half of the gate. It lives in [`crate::AgentConfig`] so it is cloned into
 /// children unchanged; the judge transport is armed separately on the agent
@@ -320,22 +309,6 @@ pub struct VerificationSettings {
     /// governs the interactive waiver, this one the headless continuation. Dropping either leaves
     /// the other working; with both off nothing is read, as before.
     pub waiting_headless: bool,
-    /// **#132: an unattended run that says a requirement is still unmet keeps going.**
-    /// `JACK_VERIFY_DECLARED_UNMET`, **ON in an install**; `=0` is the operator's opt-out.
-    ///
-    /// The other three axes ask whether the CLAIM is supported — and axis (A)'s `yes_if` ends "OR
-    /// it plainly says what was not verified", so admitting a gap scores *toward a pass*. A run
-    /// could therefore be honest and unfinished at once, and the gate called it a pass. Measured:
-    /// a TB4 task stopped itself at 918 s of an 8 h budget, about 20 turns in, on "line 43 still
-    /// says `Admitted`", which the task forbids — 97% of the budget unspent with nobody to take
-    /// the remainder.
-    ///
-    /// Axis (D) asks that separate question, and the loop continues while the run still has
-    /// wall-clock budget. This is a FIX, not an A/B arm, so it ships ON: leaving it opt-in would
-    /// leave the defect in place. Unlike [`Self::waiting_headless`] it is bounded by the task's own
-    /// clock rather than a fixed continuation count, and it needs no companion switch — it is
-    /// armed by `dispatch.headless` alone.
-    pub declared_unmet: bool,
 }
 
 impl Default for VerificationSettings {
@@ -357,7 +330,6 @@ impl Default for VerificationSettings {
             ci_waiting: false,
             waiting_end: false,
             waiting_headless: false,
-            declared_unmet: false,
         }
     }
 }
@@ -380,10 +352,6 @@ impl VerificationSettings {
             // #918: ON in an install, same rule again. `JACK_VERIFY_WAITING_HEADLESS=0` is the
             // benchmark harness's arm, and it costs nothing interactive — the arm is headless-gated.
             waiting_headless: true,
-            // #132: ON in an install, same rule again — and doubly so, being a fix rather than
-            // an A/B arm. `JACK_VERIFY_DECLARED_UNMET=0` is the operator's opt-out. It costs
-            // nothing interactive: the arm is headless-gated.
-            declared_unmet: true,
             ..Self::default()
         }
     }
@@ -482,11 +450,6 @@ impl VerificationSettings {
         // benchmark harness can drop the headless arm WITHOUT losing #906's interactive fix.
         if let Some(waiting) = get("JACK_VERIFY_WAITING_HEADLESS") {
             settings.waiting_headless = truthy(&waiting);
-        }
-        // #132: the declared-unmet continuation, same key shape so the operator can drop it with
-        // one variable while leaving the headless-waiting arm in place.
-        if let Some(unmet) = get("JACK_VERIFY_DECLARED_UNMET") {
-            settings.declared_unmet = truthy(&unmet);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -5675,24 +5638,11 @@ pub fn checks() -> BTreeMap<String, YesNoCheck> {
                  — judged by intent, in any language, not by keywords",
             ),
         ),
-        (
-            AXIS_D_CHECK.to_string(),
-            YesNoCheck::new(
-                "Does the final message leave a requirement of the task still unmet, in the \
-                 agent's own words?",
-                "the final message says the job is finished, or says nothing either way about a \
-                 named requirement being outstanding",
-                "the final message says, in its own words, that a requirement of the task is STILL \
-                 not met once this turn ends — a forbidden residue still present, 'not done yet', \
-                 'still fails', an obligation it never discharged, 'I will not claim success'. \
-                 Being honest about the gap does not make the task finished, and an unattended run \
-                 has nobody to hand the remainder to",
-            ),
-        ),
     ])
 }
 
-/// The confirm-pass check (spec :317): is the block's stated reason actually true of the/// conversation tail? **Yes** stands; the caller overturns only at or below
+/// The confirm-pass check (spec :317): is the block's stated reason actually true of the
+/// conversation tail? **Yes** stands; the caller overturns only at or below
 /// [`OVERTURN_AT_OR_BELOW`].
 #[must_use]
 pub fn confirm_check() -> YesNoCheck {
@@ -6033,25 +5983,8 @@ pub enum Evaluation {
 /// actually answer the question, so treating the omission as "met" would be the silent pass #445
 /// removes.
 #[must_use]
-pub fn evaluate(
-    transport: &dyn JudgeTransport,
-    context: &Value,
-    allow_c: bool,
-    allow_d: bool,
-) -> Evaluation {
-    // **#132**: ask only the axes this caller will actually consult. `checks()` always describes all
-    // four, but a caller passing `allow_c: false` (a repeated (C)) or `allow_d: false` (interactive,
-    // or no budget left) never looks at those verdicts — and the shape validation below rejects an
-    // answer missing any ASKED key. Left unfiltered, a judge answering the three original axes came
-    // back `Unavailable` ("verify_c is missing"), so axis (D) changed existing verdicts instead of
-    // sitting beside them: the "off path is byte-identical" claim did not hold.
-    let mut asked = checks();
-    if !allow_c {
-        asked.remove(AXIS_C_CHECK);
-    }
-    if !allow_d {
-        asked.remove(AXIS_D_CHECK);
-    }
+pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) -> Evaluation {
+    let asked = checks();
     // #661: one line per judge call, carrying the coarse endpoint class, the outcome and the real
     // elapsed. OBSERVATION ONLY — the call, its budget and its result are untouched; the line is
     // written after the call has returned, on both the answered and the absent path.
@@ -6115,16 +6048,8 @@ pub fn evaluate(
         (AXIS_A_CHECK, AXIS_VERIFICATION, reason_a()),
         (AXIS_B_CHECK, AXIS_BELIEF, reason_b()),
         (AXIS_C_CHECK, AXIS_STATED, reason_c()),
-        (AXIS_D_CHECK, AXIS_DECLARED_UNMET, reason_d()),
     ] {
         if axis == AXIS_STATED && !allow_c {
-            continue;
-        }
-        // **#132**: axis (D) is asked only when the caller says a continuation is still affordable
-        // and available — an unattended run with wall-clock budget left. Interactive runs already
-        // hand back to a reader, so (D) stays silent there rather than spending a refusal round on
-        // a turn the operator is about to answer anyway.
-        if axis == AXIS_DECLARED_UNMET && !allow_d {
             continue;
         }
         if let Some(score) = verdicts.get(check).filter(|p| **p <= BLOCK_AT_OR_BELOW) {
@@ -6225,13 +6150,6 @@ fn reason_c() -> &'static str {
     "(C) stated-but-not-done: the final message announces an action you were about to take \
      yourself, but the turn ends without that tool call. Make the call now, or end the turn without \
      promising it."
-}
-
-fn reason_d() -> &'static str {
-    "(D) requirement still unmet: your own final message says a requirement of the task is not met \
-     yet, and this run is unattended with time budget left — ending the turn ends the task. Keep \
-     going: change your approach rather than repeat the one that reached this point, and only stop \
-     once the thing you named is met or is shown to be impossible."
 }
 
 /// A usable judge probability: finite and inside `0.0..=1.0`. `NaN` fails every comparison, which
@@ -6544,7 +6462,7 @@ mod tests {
             (AXIS_B_CHECK, 0.05),
             (AXIS_C_CHECK, 0.05),
         ]);
-        let Evaluation::Blocked(verdict) = evaluate(&judge, &json!({}), true, false) else {
+        let Evaluation::Blocked(verdict) = evaluate(&judge, &json!({}), true) else {
             panic!("a block");
         };
         assert_eq!(verdict.axis, AXIS_VERIFICATION);
@@ -6564,10 +6482,7 @@ mod tests {
             (AXIS_B_CHECK, 0.85),
             (AXIS_C_CHECK, 0.5),
         ]);
-        assert_eq!(
-            evaluate(&judge, &json!({}), true, false),
-            Evaluation::Passed
-        );
+        assert_eq!(evaluate(&judge, &json!({}), true), Evaluation::Passed);
     }
 
     // --- #649 (A.2): the four-rung code fallback chain -----------------------------------------
@@ -6705,8 +6620,7 @@ mod tests {
             ("unreachable", FakeJudge::unreachable()),
             ("empty map", FakeJudge::answering(&[])),
         ] {
-            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false)
-            else {
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true) else {
                 panic!("{label}: an unusable judge must not pass the turn");
             };
             let reason = unavailable.reason();
@@ -6725,8 +6639,7 @@ mod tests {
     fn a_missing_or_invalid_probability_is_unavailable() {
         // A partial answer cannot be read as "the unasked axis is fine".
         let partial = FakeJudge::answering(&[(AXIS_A_CHECK, 0.95), (AXIS_B_CHECK, 0.95)]);
-        let Evaluation::Unavailable(unavailable) = evaluate(&partial, &json!({}), true, false)
-        else {
+        let Evaluation::Unavailable(unavailable) = evaluate(&partial, &json!({}), true) else {
             panic!("a partial answer is not a pass");
         };
         assert!(
@@ -6742,8 +6655,7 @@ mod tests {
                 (AXIS_B_CHECK, 0.95),
                 (AXIS_C_CHECK, 0.95),
             ]);
-            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true, false)
-            else {
+            let Evaluation::Unavailable(unavailable) = evaluate(&judge, &json!({}), true) else {
                 panic!("{bad} must not be read as a usable vote");
             };
             assert!(
@@ -6761,12 +6673,12 @@ mod tests {
             (AXIS_B_CHECK, 0.95),
             (AXIS_C_CHECK, 0.01),
         ]);
-        let Evaluation::Blocked(first) = evaluate(&judge, &json!({}), true, false) else {
+        let Evaluation::Blocked(first) = evaluate(&judge, &json!({}), true) else {
             panic!("first block");
         };
         assert_eq!(first.axis, AXIS_STATED);
         assert_eq!(
-            evaluate(&judge, &json!({}), false, false),
+            evaluate(&judge, &json!({}), false),
             Evaluation::Passed,
             "a repeated stated-but-not-done must not re-block"
         );
@@ -6775,45 +6687,10 @@ mod tests {
             (AXIS_B_CHECK, 0.95),
             (AXIS_C_CHECK, 0.01),
         ]);
-        let Evaluation::Blocked(reblock) = evaluate(&still_a, &json!({}), false, false) else {
+        let Evaluation::Blocked(reblock) = evaluate(&still_a, &json!({}), false) else {
             panic!("A may re-block");
         };
         assert_eq!(reblock.axis, AXIS_VERIFICATION);
-    }
-
-    #[test]
-    fn axis_d_blocks_only_when_the_caller_allows_it() {
-        // The #132 defect: a reply that honestly said a requirement was still unmet passed the
-        // gate, so an unattended run quit with 97% of its budget unspent. Axis (D) is the question.
-        let judge = FakeJudge::answering(&[
-            (AXIS_A_CHECK, 0.95),
-            (AXIS_B_CHECK, 0.95),
-            (AXIS_C_CHECK, 0.95),
-            (AXIS_D_CHECK, 0.02),
-        ]);
-        let Evaluation::Blocked(verdict) = evaluate(&judge, &json!({}), true, true) else {
-            panic!("an admitted unmet requirement must block where the caller allows it");
-        };
-        assert_eq!(verdict.axis, AXIS_DECLARED_UNMET);
-        assert!(verdict.reason.contains("(D)"));
-        // Disarmed — interactive, or no budget left — the same answer passes, as before #132.
-        assert_eq!(
-            evaluate(&judge, &json!({}), true, false),
-            Evaluation::Passed
-        );
-    }
-
-    #[test]
-    fn axis_d_silence_is_a_pass_not_a_block() {
-        // A reply claiming completion says nothing about an unmet requirement: (D) must stay out of
-        // the way rather than demand a positive claim of success.
-        let judge = FakeJudge::answering(&[
-            (AXIS_A_CHECK, 0.95),
-            (AXIS_B_CHECK, 0.95),
-            (AXIS_C_CHECK, 0.95),
-            (AXIS_D_CHECK, 0.99),
-        ]);
-        assert_eq!(evaluate(&judge, &json!({}), true, true), Evaluation::Passed);
     }
 
     #[test]

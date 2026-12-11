@@ -1504,11 +1504,11 @@ mod tests {
             0,
             None,
             None,
-            Some(&owner("x-downloads", "/work/abcd")),
+            Some(&owner("x-downloads", "/work/downloads")),
         )
         .expect("add");
         assert_eq!(added.owner_session.as_deref(), Some("x-downloads"));
-        assert_eq!(added.owner_cwd.as_deref(), Some("/work/abcd"));
+        assert_eq!(added.owner_cwd.as_deref(), Some("/work/downloads"));
         // And it survives the round trip through the file, which is the whole point of storing it.
         let stored = &load(&home).expect("load").schedules[0];
         assert_eq!(stored.owner_session.as_deref(), Some("x-downloads"));
@@ -1629,13 +1629,13 @@ mod tests {
             0,
             None,
             None,
-            Some(&owner("x-downloads", "/work/abcd")),
+            Some(&owner("x-downloads", "/work/downloads")),
         )
         .expect("add");
         let fired = fire_owned(&home, 60_000, Some("x-downloads")).expect("fire");
         let text = &fired.due[0].text;
         assert!(
-            text.starts_with("[schedule s1: once, owner abcd]"),
+            text.starts_with("[schedule s1: once, owner downloads]"),
             "{text}"
         );
         assert!(text.contains("check the download"), "{text}");
@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn an_owner_label_falls_back_to_the_session_when_the_cwd_has_no_name() {
-        assert_eq!(owner("abcdefghij", "/work/abcd").label(), "abcd");
+        assert_eq!(owner("abcdefghij", "/work/downloads").label(), "downloads");
         assert_eq!(owner("abcdefghij", "/").label(), "abcdefgh");
     }
 

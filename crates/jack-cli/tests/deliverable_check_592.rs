@@ -41,7 +41,7 @@ use std::time::Duration;
 const TEXT_TURN: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-text-592\",\"type\":\"message\",\
-     \"role\":\"assistant\",\"content\":[],\"model\":\"org/DeepSeek-V4.1-Flash\",\
+     \"role\":\"assistant\",\"content\":[],\"model\":\"DeepSeek-V4.1-Flash-uncensored\",\
      \"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":24290,\
      \"output_tokens\":0}}}\n",
     "\n",
