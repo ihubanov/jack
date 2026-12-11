@@ -1,6 +1,6 @@
 #!/bin/bash
-# #169 RED PROOF: revert ONLY the source fix, keep the new test, and show it FAILS on main.
-# Same transport as .169-jetson.sh; runs on the Jetson.
+# #169 RED PROOF: disable ONLY the escape gate (so the tree behaves as main does) and show the
+# new row FAILS. The copied tree has no .git, so the gate is patched rather than reverted.
 set -u
 top="$(git rev-parse --show-toplevel)" || exit 2
 cd "$top" || exit 2
@@ -30,15 +30,17 @@ mkdir -p "$CARGO_TARGET_DIR"
 cargo=~/.cargo/bin/cargo
 low() { nice -n 10 ionice -c3 "$@"; }
 
-echo "########## revert ONLY crates/jack-core/src/agent.rs to main (keep lib.rs + the test)"
-git checkout origin/main -- crates/jack-core/src/agent.rs
-# lib.rs exports EMPTY_ESCAPE_ROUNDS, which main's agent.rs does not define — re-export may fail.
-# Keep the export only if it is absent from main's agent.rs, else revert lib.rs too.
-if ! grep -q 'EMPTY_ESCAPE_ROUNDS' crates/jack-core/src/agent.rs; then
-  echo "main lacks EMPTY_ESCAPE_ROUNDS — reverting lib.rs too (the test then cannot size itself from it)"
-  git checkout origin/main -- crates/jack-core/src/lib.rs
-fi
-echo "FIX PRESENT? $(grep -c 'action=escape-empty' crates/jack-core/src/agent.rs) escape-empty line(s)"
+echo "########## disable the escape gate — the tree now behaves as main does"
+python3 - <<'PY'
+import re
+p = 'crates/jack-core/src/agent.rs'
+s = open(p).read()
+old = "&& would_end\n                    && empty_escapes < EMPTY_ESCAPE_ROUNDS"
+assert old in s, "escape gate anchor moved"
+s = s.replace(old, "&& would_end\n                    && false // RED PROOF: escape disabled\n                    && empty_escapes < EMPTY_ESCAPE_ROUNDS", 1)
+open(p, 'w').write(s)
+print("escape gate disabled")
+PY
 
 echo "########## the row that must FAIL without the fix"
 low "$cargo" test -p jack-core --test empty_reply_686 -- \
@@ -46,6 +48,6 @@ low "$cargo" test -p jack-core --test empty_reply_686 -- \
   >/tmp/t169red.log 2>&1
 rc=$?
 echo "RED PROOF rc=$rc (expect NON-ZERO)"
-grep -E "^test result|^failures:|panicked|^    [a-z_]+$" -A6 /tmp/t169red.log | head -30
+grep -E "^test result|^failures:|panicked|^error(\[|:)" -A8 /tmp/t169red.log | head -30
 REMOTE
 echo "remote rc=$?"

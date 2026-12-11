@@ -6831,9 +6831,8 @@ impl Agent {
                 // * the ladder-spent unarmed case ends later, at the `note_stranded` fall-through.
                 let gate_silence_spent = silence_spent
                     || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
-                let unarmed_spent = !steer
-                    && !self.config.verify.gate
-                    && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let unarmed_spent =
+                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
                 let would_end = gate_silence_spent || unarmed_spent;
                 // #169: the arms below would end the turn and this run has NO READER, so ending
                 // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
