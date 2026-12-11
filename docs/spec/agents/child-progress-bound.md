@@ -66,7 +66,7 @@ semantic judgement of "progress"** in the mandatory bound.
 - `tool_uses` is `crate::read_budget::tool_uses` — every `ToolUse` block in the child's transcript,
   whatever the tool (the same unit as the #390 verification budget).
 - **Which trips first.** The two caps are co-equal and checked at the same point, so the **first
-  boundary at which either holds** stops the child. On the #441 numbers (9408 s / 1094 calls ≈
+  boundary at which either holds** is a trip. On the #441 numbers (9408 s / 1094 calls ≈
   8.6 s per call) the **wall-clock cap trips first**, at ~2700 s ≈ call 314. The call cap alone
   would trip at 600 calls ≈ 5160 s, i.e. ~41 min later. The wall-clock axis is load-bearing
   precisely because a slow model can spend hours in few calls; the call cap is load-bearing for a
@@ -76,6 +76,12 @@ semantic judgement of "progress"** in the mandatory bound.
   `JACK_CHILD_MAX_TOOL_CALLS` / `JACK_CHILD_MAX_WALL_SECS` to a positive integer to change one cap
   for a run. Unset, unparseable, or zero keep the default — a bad override must never disarm the
   bound. The gate (§7) uses the call override so it can trip in milliseconds.
+- **A trip is a checkpoint, not the end (#106).** The operator's standing rule is *a budget must
+  never stop the job*: on the incident, a child tripped the request cap mid-task, wrote up nothing
+  usable, and stopped, so the work sat undone until the supervisor spotted it 18 minutes later. A
+  trip therefore **renews** the window and the child continues; only once the renewals are spent
+  does it settle into the §3 write-up and stop. The caps above bound a single window; §3.2 pins the
+  whole-run ceiling so continuation cannot become unbounded.
 
 ### 2.1 Scope — which children
 
@@ -100,7 +106,39 @@ are the outer wall for all children.
 
 ## 3. Child behaviour on trip (exact)
 
-When a cap holds, at the tool-round boundary:
+A trip has **two outcomes, in this order**. The first is the normal one; the second is the
+fallthrough once it is unavailable.
+
+### 3.0 Outcome 1 — continue (the default, #106)
+
+A trip is read as a **checkpoint**, not an end. At the tripping boundary the child is continued with
+its budget raised, and the work carries on:
+
+1. **The window doubles on every axis**, and the counters are not reset — a raised cap is compared
+   against the same run-long totals, so the next boundary is a real distance away. `MAX_RENEWALS`
+   (2) bounds the raising, which is what keeps the run finite (§3.2).
+2. **The advertised tools are handed back.** The trip's write-up turn had cleared them (§3.1), so
+   they are rebuilt — from the selector's live loaded set when one exists, otherwise from the full
+   catalogue. A child continued with no tools would trip again the moment it asked for one.
+3. **The child is told, in one meta message**, which cap it hit, that it is being continued rather
+   than stopped, and how many continuations remain:
+
+   ```
+   <child-bound>
+   The <axis> was reached (<reason> at the trip) but the task is NOT finished, so you are being
+   CONTINUED rather than stopped — the budget has been raised and your tools are back
+   (continuation <n> of <MAX_RENEWALS>). Carry on with the work now. Spend the new window
+   differently from the old one: a budget that expires twice the same way stops the run.
+   </child-bound>
+   ```
+
+4. **The run does not end.** No `ChildBound` outcome is produced and no note is appended — the child
+   keeps going and, if it finishes, ends `EndTurn` like any other. The lead sees the continuation as
+   an `observer` notice and a debug line, not as a result.
+
+### 3.1 Outcome 2 — stop and report (when the renewals are spent)
+
+When a trip arrives with no renewals left, `child-bound` is entered and these steps run.
 
 1. **No further tool runs.** The loop stops dispatching tools immediately. A tool call the model
    already emitted in the tripping round is answered (pairing is preserved), then no new round is
@@ -116,7 +154,7 @@ When a cap holds, at the tool-round boundary:
    </child-bound>
    ```
 
-   `<reason>` is one of the two exact machine tags in §3.1.
+   `<reason>` is one of the two exact machine tags in §3.3.
 3. **Partial output is preserved, never replaced.** The write-up is the child's report. If the
    write-up turn fails, or returns no text, the **last substantive assistant text** the child wrote
    is returned instead (the existing `final_report` salvage path). Either way the bound note (§4) is
@@ -129,7 +167,24 @@ When a cap holds, at the tool-round boundary:
    locally from a counter and an `Instant`, so in practice they cannot fail. A write-up-turn failure
    still returns the salvaged partial report.
 
-### 3.1 The exact reason strings
+### 3.2 The whole-run ceiling (why continuing is still finite, #106)
+
+Continuation must not mean "unbounded". Three limits pin it, and the third is the one that matters:
+
+- `MAX_RENEWALS` (2) caps continuations, so the caps in force double at most twice: the whole-run
+  ceiling is `2^MAX_RENEWALS ×` the cap the run started with (a 600-call window ends by 2400 calls,
+  a 45-min clock by 3 h). Proportional to the cap the caller chose, not to a fixed default — an
+  operator override or a tightened subtask budget sets both the window and the ceiling.
+- The renewals are only spent by trips, so a child that trips rarely never reaches the ceiling early.
+- **A stalled child is not continued at all.** If the no-progress stall ruler has fired
+  (`consecutive_no_progress() > 0`), continuing would just spend another window on a child going
+  nowhere, so the trip goes straight to the §3.1 stop. The stall arm owns that verdict; the bound
+  only records it.
+
+The child is also told to *spend each window differently*, and a continued child ends `EndTurn` with
+its work done rather than reporting it as finished — that is the whole point of the rule.
+
+### 3.3 The exact reason strings
 
 | Axis | `child-bound:` tag | Human reason (child-facing and lead-facing) |
 |---|---|---|
@@ -137,7 +192,9 @@ When a cap holds, at the tool-round boundary:
 | Tool calls | `child-bound:tool-calls` | `tool-call limit reached: <calls> tool calls (limit <limit>)` |
 
 The tag is stable and greppable; the counters are the values **at the boundary that tripped**, not
-the final transcript totals.
+the final transcript totals. A continuation quotes them at its own trip, so on a renewed cap the
+number is the renewed one (a second trip at a 1200 window reads `1200 tool calls (limit 1200)`).
+
 
 ---
 
