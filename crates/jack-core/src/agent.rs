@@ -17725,20 +17725,20 @@ fn source_mix(items: &[jack_dynmem::RecalledItem]) -> String {
 /// resumed run it is the restored prompt; a folded teammate report is appended as a user message
 /// with `is_meta`, and every machine frame keeps its envelope at the start. A turn with no text
 /// (a restored history ending on a tool result) yields `None`: nothing to classify.
+///
+/// #170: the request is the ask's **FIRST** text block, not every block joined. Harness notes glue
+/// themselves onto that same user message (the `[teams-ended]` resume note and the #385
+/// `<read-budget>` reminder both `push` onto it), so joining hands their wording to the
+/// classifier: `[teams-ended]` says "teammates", `dispatch::asks_for_team` reads that as the
+/// operator asking for a team, and a RESUMED turn then stands its own auto-dispatch directive down
+/// while the hot turn keeps it — same transcript, different request. The glue is only ever
+/// appended AFTER the ask, so the first block is exactly the user's own words.
 fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     let last = messages.iter().rev().find(|m| m.role == Role::User)?;
-    let text = last
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.trim().is_empty() {
-        return None;
-    }
+    let text = last.content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })?;
     let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
     Some((text, machine_delivered))
 }
