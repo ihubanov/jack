@@ -1865,7 +1865,7 @@ fn active_waits_check(waits: Option<Vec<(String, u64)>>, warn_after: u64) -> Che
     let oldest = waits.iter().map(|(_, secs)| *secs).max().unwrap_or(0);
     // Oldest first: the row exists to point at the wait most likely to be the stall.
     let mut ordered = waits.clone();
-    ordered.sort_by(|a, b| b.1.cmp(&a.1));
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
     let shown: Vec<String> = ordered
         .iter()
         .take(4)
@@ -3649,7 +3649,7 @@ mod tests {
     #[test]
     fn waits_beyond_the_cap_are_counted_in_the_line() {
         let waits: Vec<(String, u64)> = (0..6)
-            .map(|i| (format!("watch {i}"), u64::from(i) * 60))
+            .map(|i: u64| (format!("watch {i}"), i * 60))
             .collect();
         let check = active_waits_check(Some(waits), ACTIVE_WAIT_WARN_SECS);
         assert!(check.evidence.contains("+2 more"), "{}", check.evidence);
