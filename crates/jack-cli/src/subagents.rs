@@ -1554,7 +1554,7 @@ pub fn agent_tool_runner(
                   declared: Option<Vec<String>>,
                   isolation: Option<jack_core::Isolation>| {
                 let spec = jack_core::SubagentSpec {
-                    description: format!("graph subtask {id}"),
+                    description: format!("{}{id}", jack_tui::GRAPH_SUBTASK_LABEL),
                     prompt: prompt.to_string(),
                     subagent_type: None,
                     model: None,
