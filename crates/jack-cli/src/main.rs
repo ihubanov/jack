@@ -1707,12 +1707,36 @@ async fn run(mut cli: Cli) -> ExitCode {
     // list here so a path the lockfile also pins as an installed root collapses onto the flag's
     // first sighting rather than loading twice. Installed roots are appended, so the flag's
     // ordering and spelling survive.
+    //
+    // #122: the SAME PLUGIN reached from two roots must also collapse — the project `.jack/plugin`
+    // and the installed cache copy of it share a manifest name, and loading both fires every hook
+    // twice. That needs a precedence, so the assembly is ORDERED by scope before any dedupe: an
+    // explicit `--plugin-dir` first, then the project `.jack/plugin`, then the installed cache.
+    // The closer scope therefore wins under `dedupe_by_name`'s first-sighting rule, and the flag's
+    // own order is otherwise untouched.
     let roots: Vec<std::path::PathBuf> = {
-        let mut roots = cli.plugin_dir.clone();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
+        // The project root normally arrives through the flag (a launch wrapper passes it), so
+        // split it back out to place it at its own tier rather than the flag's.
+        let (project, explicit): (Vec<_>, Vec<_>) = cli
+            .plugin_dir
+            .clone()
+            .into_iter()
+            .partition(|root| *root == project_root);
+        let mut roots = explicit;
+        if project_root.is_dir() && project.is_empty() {
+            // Not passed by the wrapper, but present in the tree: still the project tier, and
+            // still closer than the cache.
+            roots.push(project_root);
+        } else {
+            roots.extend(project);
+        }
         roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
             &config_home(),
         )));
         plugin_cmd::dedupe_roots(&mut roots);
+        plugin_cmd::dedupe_by_name(&mut roots);
         roots
     };
     // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The
