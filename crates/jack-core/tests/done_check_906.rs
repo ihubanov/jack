@@ -953,3 +953,113 @@ async fn an_interactive_run_still_yields_on_the_same_question() {
         meta_feedback(&result.messages)
     );
 }
+
+/// **#147 acceptance.** The opening report: an unattended run ended on "Which do you want?" after
+/// 501 s of a 5400 s budget, so 89% of the time was thrown away with nobody to collect the answer.
+///
+/// The bound was a COUNT — [`jack_core::narration::HEADLESS_WAITING_MAX_CONTINUATIONS`] = 2 — which
+/// breaks the standing rule that a budget never stops the job. This row asks THREE times, so the
+/// old bound ends the run on the third question and the fixed one, bounded by the task's own clock,
+/// continues it and finishes. A generous `run_budget` is armed for exactly that reason: it is the
+/// new bound, and the row proves the count is no longer the one in charge.
+#[tokio::test]
+async fn a_headless_run_outlives_the_old_question_count_while_budget_remains() {
+    let _gate = headless_gate().await;
+    let sink = line_sink();
+    let before_lines = headless_continuations(&sink).len();
+    // Three questions in a row: the third is the one the old cap of two could not reach.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack probe")))
+            .with_script(text_turn(ASKING_REPLY))
+            .with_script(tool_turn("c1", "Bash", bash("jack step two")))
+            .with_script(text_turn(
+                "Should the second pass cover the sidebar too, or only the table?",
+            ))
+            .with_script(tool_turn("c2", "Bash", bash("jack step three")))
+            .with_script(text_turn(
+                "Do you want the pages rewritten in place, or to new files?",
+            ))
+            .with_script(tool_turn("c3", "Bash", bash("jack finish")))
+            .with_script(text_turn(
+                "Chose in place, table and sidebar both: the rewrite covered every page, so the \
+                 task is done.",
+            )),
+    );
+    // One claim, proved by the first command that really ran — so every continuation turn can pass
+    // and the run can reach its finish, which is what "continues past the count" has to mean.
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "a re-check is dispatched in the background",
+        Some(0),
+    )])]);
+    let recorder = Recorder::default();
+    let result = Agent::new(
+        Box::new(provider),
+        AgentConfig {
+            // Half an hour of declared runway against a few hundred milliseconds of test: the
+            // budget check is the bound, and it must say "time left" for the whole row.
+            run_budget: Some(std::time::Duration::from_secs(1800)),
+            ..config_headless(done_check_settings(), true)
+        },
+    )
+    .with_tools(
+        vec![tool_definition("Bash")],
+        Box::new(ReplayRunner::replaying(vec![
+            ok("probed"),
+            ok("two"),
+            ok("three"),
+            ok("done"),
+        ])),
+    )
+    .with_verify_judge(Some(Arc::new(PermissiveJudge) as Arc<dyn JudgeTransport>))
+    .with_criteria_deriver(Some(
+        Arc::new(SpannedDeriver::new(deriver)) as Arc<dyn CriteriaDeriver>
+    ))
+    .run_with(vec![user(LOGIN_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run completes");
+
+    let feedback: Vec<String> = meta_feedback(&result.messages)
+        .into_iter()
+        .filter(|text| text.starts_with("[no-operator]"))
+        .collect();
+    assert_eq!(
+        feedback.len(),
+        3,
+        "all three questions were continued — the old count stopped at two: {feedback:?}"
+    );
+    assert!(
+        !matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "the run did not end on a question it had budget left for: {:?}",
+        result.outcome
+    );
+    assert!(
+        result.turns > 6,
+        "the run walked past all three question turns: {}",
+        result.turns
+    );
+    // The nudge names the self-sufficient preference the report asked for, so the model is steered
+    // to the route it can take alone rather than to another question.
+    assert!(
+        feedback[0].contains("recommend"),
+        "the continuation says to choose its own recommendation: {:?}",
+        feedback[0]
+    );
+    assert!(
+        feedback[0].contains("SELF-SUFFICIENT"),
+        "and prefers the route it can take without the operator: {:?}",
+        feedback[0]
+    );
+
+    // The bound is named in the log, so a run that keeps asking is legible as clock-bounded rather
+    // than as a count nobody can see.
+    let lines: Vec<String> = headless_continuations(&sink)
+        .into_iter()
+        .skip(before_lines)
+        .collect();
+    assert_eq!(lines.len(), 3, "one line per continued question: {lines:?}");
+    assert!(
+        lines.iter().all(|line| line.contains("bound=wall-clock")),
+        "each line names the wall clock as the bound: {lines:?}"
+    );
+}

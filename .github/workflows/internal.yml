@@ -714,10 +714,24 @@ jobs:
           set -e
           bash ops/provenance-build.sh --self-test
           bash ops/provenance-build.sh
-          if ! git diff --exit-code -- docs/provenance/; then
-            echo "ERROR: docs/provenance rollups are stale — run ops/provenance-build.sh and commit the result"
+          # #123: the rollups are no longer committed, so the old `git diff` staleness check is
+          # inert (an untracked rewrite is always a no-change). What still has to hold is that the
+          # set of rollups is not committed again — one re-added rollup is enough to resurrect the
+          # per-merge conflict this job exists to remove — and that regeneration really produced one
+          # rollup per area dir (MEMBERSHIP). Both are asserted on the real tree, not on a fixture.
+          tracked="$(git ls-files -- docs/provenance/ | grep -E '^docs/provenance/[^/]+\.md$' || true)"
+          if [ -n "$tracked" ]; then
+            echo "ERROR: these provenance rollups are committed again — they are generated, remove them:"
+            printf '  %s\n' $tracked
+            echo "  (ops/provenance-build.sh regenerates them; .gitignore already ignores the shape)"
             exit 1
           fi
+          for d in docs/provenance/*/; do
+            [ -d "$d" ] || continue
+            [ -f "docs/provenance/$(basename "$d").md" ] || {
+              echo "ERROR: area dir ${d} has no regenerated rollup"; exit 1; }
+          done
+          echo "provenance: no rollup committed, and every area dir regenerated"
 
   docs-gate:
     # GitLab stage `lint`. Needs on the host: bash, python3 (PyYAML for several gates), git.
