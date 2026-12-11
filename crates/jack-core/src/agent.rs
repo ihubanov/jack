@@ -7943,6 +7943,7 @@ impl Agent {
                     // result is one sentence twice. The reason's own prefix is the test, because
                     // `is_error` is true for every failure and would also silence the arm on a
                     // loop that merely exited non-zero.
+                    // Taken BEFORE `content` consumes `out.content` below.
                     let refused_here = out
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
@@ -7957,11 +7958,24 @@ impl Agent {
                     // twice reports the watcher it already has. `converted_end` is consumed at the
                     // round boundary below — the round's `tool_result` must reach the transcript
                     // first, or the `tool_use` is left unpaired (#306 S2).
-                    if convert_waits && refused_here && name == "Bash" {
-                        if let Some(command) = input.get("command").and_then(Value::as_str) {
-                            if let Some(conversion) =
-                                crate::poll_nudge::WaitConversion::for_command(command)
-                            {
+                    // #90: a refusal is no longer the only way into this — a repeated
+                    // sub-floor nap is a loop the floor let through, and the second one converts
+                    // on the same terms. Both arrive as `NapAction::Convert`; `to_convert` is what
+                    // separates them from the note-only arm below.
+                    let mut nap_action = poll_nudge.observe(&name, &input, refused_here);
+                    let to_convert = matches!(nap_action, crate::poll_nudge::NapAction::Convert);
+                    // Set when a conversion was wanted and could not be performed, so the soft
+                    // note still fires: a repeat the parses cannot place (a nap not at an edge)
+                    // must not be silently dropped.
+                    let mut convert_failed = false;
+                    if convert_waits && to_convert && name == "Bash" {
+                        let conversion = input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .and_then(crate::poll_nudge::WaitConversion::for_command);
+                        convert_failed = conversion.is_none();
+                        {
+                            if let Some(conversion) = conversion {
                                 // The key in a local and the lookup CLONED: an
                                 // `Option<&String>` would keep `armed_waits` borrowed, and the
                                 // `None` arm inserts into it.
@@ -8021,6 +8035,13 @@ impl Agent {
                             }
                         }
                     }
+                    // Nothing watched it, so fall back to the soft note (once per run) rather than
+                    // leaving a repeat that looked like a wait unanswered.
+                    if convert_failed || !convert_waits {
+                        if let Some(note) = poll_nudge.note_once() {
+                            nap_action = crate::poll_nudge::NapAction::Note(note);
+                        }
+                    }
                     // #680 W1: the repeat nudge. A call whose identity (name + canonical input)
                     // already ran this turn, with no real change since, is ANNOTATED — never
                     // blocked — with what that earlier run answered. `stall_effect` is the loop's
@@ -8047,7 +8068,19 @@ impl Agent {
                             note.chars().count(),
                         ));
                     }
-                    if let Some(note) = poll_nudge.observe(&name, &input, refused_here) {
+                    // The note arm is only the SOFT case now (#90): a wait nobody converted. A
+                    // converted one already reads the redirect in its own result text. With the
+                    // conversion armed but unavailable — the floor turned off, or no armer — the
+                    // wait still earns its note, which is exactly the arm this nudge was written
+                    // for (#764 item 5).
+                    let note_wanted = match nap_action {
+                        crate::poll_nudge::NapAction::Note(note) => Some(note),
+                        crate::poll_nudge::NapAction::Convert if !convert_waits => {
+                            poll_nudge.note_once()
+                        }
+                        _ => None,
+                    };
+                    if let Some(note) = note_wanted {
                         crate::repeat_nudge::append_note(&mut content, note);
                         // The witness: armed, the arm is otherwise invisible in the transcript's
                         // own record of the run.
