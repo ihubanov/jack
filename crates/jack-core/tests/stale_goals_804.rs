@@ -454,3 +454,67 @@ async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
 
     let _ = result;
 }
+
+// --- row 4: an empty reply loop ENDS inside the bound (#94 / gl#892) -------------------------
+
+/// The reported defect: the gate refused, the refusal was fed back, the provider answered with an
+/// empty 200, and the gate refused again. 80 blocks in 16 minutes and the run never ended.
+///
+/// The mechanism was a guard, not a missing counter. The end was gated on the empty reply being a
+/// **steer** (`is_verify_steer` matches a meta turn ending with `VERIFY_STEER_TAIL`), on the theory
+/// that the gate refuses every empty before it, so the last empty in any run is a steer. But the
+/// gate only refuses what it can JUDGE, and a zero-block turn carries nothing to judge. So after
+/// the third empty the gate declined to extend, the extension came back empty as well, no steer was
+/// pushed, and the kick-out condition demanded a state the provider had stopped producing.
+/// `empty_refusals` climbed past the budget with nothing reading it.
+///
+/// This row runs a provider that answers EVERYTHING with nothing, which is the reported shape, and
+/// asserts the run terminates inside the bound rather than spinning. Before the fix it needed a
+/// turn cap to stop; the bounded `turns` assertion is what makes a regression fail loudly instead
+/// of hanging the suite.
+#[tokio::test]
+async fn an_empty_reply_loop_ends_inside_the_bound() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Bash", bash("gpg --decrypt archive.gpg")))
+            .with_script(tool_turn("c2", "Bash", bash("sha256sum archive.tar.bz2")))
+            .with_script(text_turn("Done, the archive is decrypted."))
+            // Then NOTHING, every time — the gateway blip that does not clear.
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn())
+            .with_script(empty_turn()),
+    );
+    let deriver = Arc::new(NamingDeriver::default());
+    let recorder = Recorder::default();
+    let budget = settings().max_refusals.max(1);
+
+    let result = agent(provider.clone(), deriver.clone())
+        .run_with(vec![user(OLD_TASK)], Some(&recorder))
+        .await
+        .expect("the run completes rather than spinning");
+
+    // The bound is the whole point. The claim turn + the commands, then at most `budget` empties,
+    // and a few turns of slack for the gate's own corrections — nowhere near the 80 of the report.
+    let limit = budget + 8;
+    assert!(
+        result.turns <= limit,
+        "the run ends inside the bound ({} turns, limit {limit}) — it does not spin",
+        result.turns
+    );
+
+    // It ends as an unverified run that says why, not as a clean finish.
+    assert!(!result.verified, "nothing closed the goal");
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("the run records why it stopped unverified");
+    assert!(
+        reason.contains("empty reply"),
+        "the ending names the empty replies: {reason}"
+    );
+}
