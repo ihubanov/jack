@@ -56,6 +56,10 @@ const RECALL_ROUNDS: usize = 3;
 /// proves which node served the recall.
 const OLD_CONTENT: &str = "AAA-733-OLD: the node that was killed";
 const NEW_CONTENT: &str = "BBB-733-NEW: the node that came back";
+/// The content the node Jack *starts for itself* answers with (#104). Distinct from both other
+/// markers, so the recalled text says the node this session respawned served the call rather than
+/// either of the two the test started by hand.
+const RESPAWNED_CONTENT: &str = "CCC-733-RESPAWNED: the node jack started";
 
 // ---- the stub node ---------------------------------------------------------------------------
 
@@ -152,6 +156,81 @@ s.listen(16)
 with open(addr_path + ".tmp", "w") as f:
     f.write("%s:%d" % s.getsockname()[:2])
 os.replace(addr_path + ".tmp", addr_path)
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#;
+
+/// A `sage-gui` stand-in shaped for a node **Jack starts itself** (#104).
+///
+/// The stub above takes its port from `argv[1]` because the test spawns it. A respawned node is
+/// spawned by the product, which passes `serve` and puts the port in `REST_ADDR` and the data root
+/// in `SAGE_HOME` — so this one binds from the environment and, like every stand-in here, answers
+/// `sage-gui version` (the product probes it before a start; a stand-in that answered only `serve`
+/// would hang the start path).
+///
+/// It serves the same recall routes with [`RESPAWNED_CONTENT`], which is what proves the recall
+/// after the loss went through the node Jack started rather than through either node the test
+/// started by hand. Requests land in `RESPAWN_RECORD` when that names a file, so the test can show
+/// the node was actually asked rather than inferring it from a returned string.
+const STAND_IN_RESPAWN: &str = r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading
+
+if "version" in sys.argv[1:]:
+    print("sage-gui v11.25.12 (respawn stand-in)")
+    raise SystemExit(0)
+
+record = os.environ.get("RESPAWN_RECORD")
+content = os.environ.get("RESPAWN_CONTENT", "CCC-733-RESPAWNED")
+addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
+
+def handle(c):
+    try:
+        c.settimeout(10)
+        req = b""
+        while b"\r\n\r\n" not in req:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            req += chunk
+        line = req.split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+        if len(line) < 2 or not line[0]:
+            return
+        path = line[1]
+        if record:
+            try:
+                with open(record, "a") as f:
+                    f.write(line[0] + " " + path + "\n")
+            except Exception:
+                pass
+        if path == "/v1/embed":
+            resp = {"embedding": [0.25] * 1536, "len": 1536}
+        elif path == "/v1/agent/register":
+            resp = {"tx_hash": "stub", "nonce": 1, "committed": True, "message": "ok"}
+        elif path in ("/v1/memory/hybrid", "/v1/memory/query"):
+            resp = {"results": [{
+                "memory_id": "stub-733-respawn", "content": content, "memory_type": "fact",
+                "status": "committed", "confidence_score": 0.95,
+            }], "total_count": 1, "filtered": {}}
+        else:
+            resp = {"results": [], "total_count": 0, "filtered": {}}
+        body = json.dumps(resp).encode()
+        head = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)) + "\r\nConnection: close\r\n\r\n")
+        c.sendall(head.encode() + body)
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+host, _, port = addr.rpartition(":")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
 while True:
     conn, _ = s.accept()
     threading.Thread(target=handle, args=(conn,), daemon=True).start()
@@ -486,6 +565,19 @@ struct Run {
 /// the run refuses to start in a scratch directory and the child exits before its first model
 /// request, which reads as "the feature was silent" rather than as a harness that never began.
 fn spawn_session(home: &Path, node_url: &str, gateway: &Gateway, stderr_path: &Path) -> Child {
+    spawn_session_with(home, node_url, gateway, stderr_path, &[])
+}
+
+/// As [`spawn_session`], plus env pairs the caller sets on the SESSION (so a node the session itself
+/// starts inherits them). The respawn arm points `JACK_SAGE_BIN` at its own stand-in this way —
+/// the child, not the test, is what spawns that node.
+fn spawn_session_with(
+    home: &Path,
+    node_url: &str,
+    gateway: &Gateway,
+    stderr_path: &Path,
+    extra_env: &[(&str, &str)],
+) -> Child {
     let trusted = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
         .env("JACK_CONFIG_DIR", home)
@@ -498,37 +590,42 @@ fn spawn_session(home: &Path, node_url: &str, gateway: &Gateway, stderr_path: &P
     assert!(trusted.success(), "recording workspace trust must succeed");
 
     let stderr = std::fs::File::create(stderr_path).expect("open the stderr capture");
-    Command::new(env!("CARGO_BIN_EXE_jack"))
-        .args([
-            "--print",
-            "733 re-attach probe",
-            "--output-format",
-            "stream-json",
-            "--permission-mode",
-            "bypassPermissions",
-            "--max-turns",
-            "20",
-            "--model",
-            "stub-733",
-        ])
-        .env("JACK_BASE_URL", &gateway.base_url)
-        .env("JACK_CONFIG_DIR", home)
-        .env("HOME", home)
-        // The scripted gateway has no judge, so the shipped gate default would fail closed.
-        .env("JACK_VERIFY_GATE", "0")
-        // The node under test IS the memory tier; nothing may start a second one. Jack must READ
-        // the sentinel this test writes, so the tier stays `managed` and its own node is never
-        // provisioned behind the stub's back.
-        .env("JACK_SAGE_URL", node_url)
-        // Remove every knob that would route the embed step somewhere other than the node's own
-        // `/v1/embed` — a dedicated embedder would keep working after the node died, which is the
-        // #733 report's own "the embedder is still alive" state and would mask the loss.
-        .env_remove("JACK_EMBED_URL")
-        .env_remove("JACK_EMBED_MODEL")
-        .env_remove("SAGE_API_URL")
-        .env_remove("JACK_MEMORY")
-        .env_remove("JACK_SAGE_ROLE")
-        .stdout(Stdio::null())
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.args([
+        "--print",
+        "733 re-attach probe",
+        "--output-format",
+        "stream-json",
+        "--permission-mode",
+        "bypassPermissions",
+        "--max-turns",
+        "20",
+        "--model",
+        "stub-733",
+    ])
+    .env("JACK_BASE_URL", &gateway.base_url)
+    .env("JACK_CONFIG_DIR", home)
+    .env("HOME", home)
+    // The scripted gateway has no judge, so the shipped gate default would fail closed.
+    .env("JACK_VERIFY_GATE", "0")
+    // The node under test IS the memory tier; nothing may start a second one. Jack must READ
+    // the sentinel this test writes, so the tier stays `managed` and its own node is never
+    // provisioned behind the stub's back.
+    .env("JACK_SAGE_URL", node_url)
+    // Remove every knob that would route the embed step somewhere other than the node's own
+    // `/v1/embed` — a dedicated embedder would keep working after the node died, which is the
+    // #733 report's own "the embedder is still alive" state and would mask the loss.
+    .env_remove("JACK_EMBED_URL")
+    .env_remove("JACK_EMBED_MODEL")
+    .env_remove("SAGE_API_URL")
+    .env_remove("JACK_MEMORY")
+    .env_remove("JACK_SAGE_ROLE");
+    // Set LAST, so a caller's pair wins over a default above (the respawn arm overrides
+    // `JACK_SAGE_BIN` to make the node Jack starts one the test can observe).
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .current_dir(home)
         .spawn()
@@ -814,6 +911,125 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
             gateway.request(n)
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- arm 3: the respawn (#104) ---------------------------------------------------------------
+
+/// #104: a session that finds the node GONE starts one, instead of only re-probing forever.
+///
+/// The measured failure: the node's spawning session exited, the node's scope was stopped, and
+/// every attached session fell back to `keyword_only` — re-probing an address nobody would ever
+/// answer. Re-probing only re-attaches; no attached session respawns. This is the half of #104 that
+/// `a_restarted_node_is_re_attached_without_restarting_jack` does NOT cover, because there a node
+/// came back on its own and the session merely adopted it.
+///
+/// The node here is one JACK starts: `JACK_SAGE_BIN` points at [`STAND_IN_RESPAWN`], which binds
+/// from `REST_ADDR` the way a real `sage-gui serve` does. The sentinel the killed node leaves
+/// behind keeps its address and a **dead** pid, which is what makes the ownership re-probe answer
+/// `None` and reach the `ensure()` arm rather than adopting anything.
+#[test]
+fn a_lost_node_is_respawned_by_the_session_that_finds_it_gone() {
+    let dir = scratch("respawn");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("sage")).expect("create the config home");
+    // The live transport is built only for a 32-byte seed; without this the session never dials and
+    // the whole test reads as "the recall was silent".
+    std::fs::write(home.join("sage").join("agent.key"), [0u8; 32]).expect("write the agent key");
+
+    // Node A: what this session attaches to at startup. Killed below, and its sentinel is LEFT in
+    // place so the re-probe has a recorded-but-dead claim to read.
+    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    write_sentinel(&home, node_a.pid, &node_a.addr);
+    let old_url = format!("http://{}", node_a.addr);
+
+    let gateway = Gateway::start();
+    let stderr_path = dir.join("stderr.log");
+    let respawn_bin = write_executable(&dir.join("sage-gui-respawn"), STAND_IN_RESPAWN);
+    let respawn_record = dir.join("respawn.record");
+    // Where the node Jack starts is observed in its OWN request log: it binds a port the product
+    // picks, so the test cannot point at it or ask it anything directly.
+    let mut session = spawn_session_with(
+        &home,
+        &old_url,
+        &gateway,
+        &stderr_path,
+        &[
+            ("JACK_SAGE_BIN", respawn_bin.to_str().expect("bin path")),
+            (
+                "RESPAWN_RECORD",
+                respawn_record.to_str().expect("record path"),
+            ),
+            ("RESPAWN_CONTENT", RESPAWNED_CONTENT),
+        ],
+    );
+
+    // Round 0: the attached node serves, so the later silence is a real loss and not a dead start.
+    allow(&gateway, &mut session, &stderr_path, 0);
+    wait_for(
+        &mut session,
+        &stderr_path,
+        "asked the attached node to recall",
+        || node_a.recalls_served() > 0,
+    );
+    wait_for(&mut session, &stderr_path, "sent model request 1", || {
+        gateway.seen() >= 2
+    });
+
+    // Kill the node and wait for the pid to go, so the loss is measured against a genuinely absent
+    // node. The sentinel is deliberately NOT rewritten: a dead recorded pid plus an unanswered
+    // address is exactly the `None` from the ownership re-probe that reaches `ensure()`.
+    let old_pid = node_a.pid;
+    drop(node_a);
+    wait_gone(old_pid);
+
+    // Round 1: the recall cannot reach the node — the loss.
+    allow(&gateway, &mut session, &stderr_path, 1);
+    wait_for(&mut session, &stderr_path, "reported the lost node", || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .contains("memory node LOST")
+    });
+    // Let the first backoff step (REATTACH_BASE = 1 s) pass, so round 2's recall is the probe that
+    // does the work rather than the test racing it.
+    std::thread::sleep(Duration::from_millis(1_300));
+
+    // Round 2: nothing to re-attach to, so the session must START a node and move the wire onto it.
+    allow(&gateway, &mut session, &stderr_path, 2);
+    wait_for(&mut session, &stderr_path, "started a new node", || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_default()
+            .contains("memory node was gone")
+    });
+
+    // Round 3: the text turn that ends the run.
+    allow(&gateway, &mut session, &stderr_path, 3);
+    let run = finish(session, &stderr_path);
+
+    // THE claims, in the order that makes each one mean something:
+    //
+    // 1. the respawn was announced with an address, not merely attempted;
+    assert!(
+        run.stderr
+            .contains("memory node was gone — started a new one at http://"),
+        "the respawn must log the address it moved to; stderr:\n{}",
+        run.stderr
+    );
+    // 2. the node this session started was actually ASKED — its own request log, not a guess from
+    //    the returned text;
+    let record = std::fs::read_to_string(&respawn_record).unwrap_or_default();
+    assert!(
+        record.contains("/v1/memory/hybrid") || record.contains("/v1/memory/query"),
+        "the respawned node was never asked to recall; its request record was:\n{record}"
+    );
+    // 3. and its memory is what the conversation got back, so the wire really moved onto it.
+    let last = gateway.seen().saturating_sub(1);
+    assert!(
+        gateway.request(last).contains(RESPAWNED_CONTENT),
+        "the recall after the loss must return the respawned node's memory; last request:\n{}",
+        gateway.request(last)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
