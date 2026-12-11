@@ -1,5 +1,5 @@
 event: message_start
-data: {"type":"message_start","message":{"id":"chatcmpl-907c4d11e24d5bc4","type":"message","role":"assistant","content":[],"model":"DeepSeek-V4.1-Flash-uncensored","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":865,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"chatcmpl-907c4d11e24d5bc4","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":865,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","content_block":{"type":"thinking","thinking":""},"index":0}

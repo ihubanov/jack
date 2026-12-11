@@ -16,7 +16,7 @@
     "thinking",
     "tools"
   ],
-  "model": "DeepSeek-V4.1-Flash-uncensored",
+  "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
   "stream": true,
   "max_tokens": 32000,
   "system_block_count": 4,

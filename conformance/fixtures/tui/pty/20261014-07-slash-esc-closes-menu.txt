@@ -6,7 +6,7 @@
 │                     ▝▜█████▛▘                    │ No recent activity                                   │             
 │                       ▘▘ ▝▝                      │                                                      │             
 │                                                  │                                                      │             
-│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
 │    <repo>    │                                                      │             
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
   ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        

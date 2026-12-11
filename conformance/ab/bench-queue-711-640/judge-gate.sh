@@ -51,7 +51,7 @@
 #   bash judge-gate.sh --prefix ~/jack592/prefix-<sha256> \
 #       --judge-tree ~/jack592/judge-prefix-661-35A \
 #       --judge-config ~/jack592/judge-config-661-35A \
-#       --base-url http://172.30.40.9:8080 --model DeepSeek-V4.1-Flash-uncensored
+#       --base-url http://172.30.40.9:9510 --model nvidia/DeepSeek-V4.1-Flash-NVFP4
 #
 #   --platform defaults to linux/arm64 (the bench hardware). Override it with linux/amd64 on an x64
 #   host; the container must be able to EXECUTE the mounted binaries or the gate fails for a reason

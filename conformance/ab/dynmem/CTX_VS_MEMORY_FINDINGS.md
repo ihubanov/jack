@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-14
 **Harness:** `run_ctx_vs_mem.py` (3-arm, real sandbox-verified greens over the executable convention stream in `tasks_exec.py`)
-**Model:** `DeepSeek-V4.1-Flash-uncensored` @ :8080 · embedder `gte-Qwen2-1.5B-instruct` @ :9501
+**Model:** `nvidia/DeepSeek-V4.1-Flash-NVFP4` @ :9510 · embedder `gte-Qwen2-1.5B-instruct` @ :9501
 **Question (Ivo):** compare a *normal session that keeps everything in context* vs a *dynamic-memory session*, and make memory win.
 
 ## Arms (same tasks, same bwrap verification, same growing knowledge base = real recipes + N ambient noise notes)
@@ -131,7 +131,7 @@ watchable demo; `run_ctx_vs_mem.py` with the raw model is the clean measurement.
 ## Repro
 ```
 cd /media/data/fun-noSync/tools/claude-local
-set -a; source .env.profile; set +a   # or rely on baked defaults (:8080 chat, :9501 embed)
+set -a; source .env.profile; set +a   # or rely on baked defaults (:9510 chat, :9501 embed)
 python3 scratchpad/dynmem-harness/run_ctx_vs_mem.py --seeds 1,2,3 --noise 0,120,500,1000                 # Run 1
 python3 scratchpad/dynmem-harness/run_ctx_vs_mem.py --seeds 1,2,3 --noise 0,500,1000 --ctx-budget 2000   # Run 2
 # Run 3 — raw cosine vs the REAL Hunch library as the reranker (same main model, deliberate; HUNCH_MODE forced in hunch_select.py):

@@ -5,7 +5,7 @@
 of the full growing transcript) holds quality — the "never /compact" bet — BEFORE touching the live query.ts pipeline.
 **Harness:** `run_session_virtual.py` (session-level needle-in-growing-haystack; convention planted in turn 0, buried
 under M filler turns, then a verifiable apply task; real model + real sandbox greens). Reuses run_ab, run_loop_verified,
-hybrid_recall, hunch_select (the SHARPSHOOTER recall), tasks_exec. Model DeepSeek-V4.1-Flash @ :8080.
+hybrid_recall, hunch_select (the SHARPSHOOTER recall), tasks_exec. Model DeepSeek-V4.1-Flash @ :9510.
 
 ## Result (seeds 1,2,3; tail=6, cand_n=20, k=5)
 

@@ -2,7 +2,7 @@
  ⢸⡇⢈⣉⣙⡦⢀⡾⠉⠉ ⣿⡴⠋        -!- session (unnamed) · 90d687a5                                                                                                         
  ⢸⡇⢻⣥⡴⣏⠈⢷⣤⣤ ⣿⠙⢦⡀       -!- cwd /tmp/tui-parity-fixture                                                                                                          
 ⠠⠞⠁                    -!- type /help for commands                                                                                                              
-jack · DeepSeek-V4.1-Flash-uncensored · /tmp/tui-parity-fixture · main ✱                                                                                        
+jack · nvidia/DeepSeek-V4.1-Flash-NVFP4 · /tmp/tui-parity-fixture · main ✱                                                                                      
                                                                                                                                                                 
                                                                                                                                                                 
                                                                                                                                                                 

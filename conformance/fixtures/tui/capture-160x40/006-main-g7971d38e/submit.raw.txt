@@ -1,4 +1,4 @@
-jack · hello world · 21817c9a · DeepSeek-V4.1-Flash-uncensored · /tmp/tui-parity-fixture · main ✱                                                               
+jack · hello world · 21817c9a · nvidia/DeepSeek-V4.1-Flash-NVFP4 · /tmp/tui-parity-fixture · main ✱                                                             
                                                                                                                                                                 
                                                                                                                                                                 
                                                                                                                                                                 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline retrieval eval: does HYBRID recall (BM25 ∪ cosine, RRF) lift the true note into the top-cand_n
-shortlist more often than plain cosine? Measures in_pool@N only — embeddings + BM25, NO Hunch, NO :8080 chat —
+shortlist more often than plain cosine? Measures in_pool@N only — embeddings + BM25, NO Hunch, NO :9510 chat —
 so it is cheap and does not contend with a running end-to-end job.
 
 Mirrors the harness KB: 1000 ambient noise notes (make_noise seed 0) + the real convention recipes (one per

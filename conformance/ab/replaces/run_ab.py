@@ -144,8 +144,8 @@ def base_env(jack_bin, saga_bin, config_dir, home, embed_key):
         "HOME": home,
         "JACK_CONFIG_DIR": config_dir,
         "JACK_SAGE_BIN": saga_bin,
-        "JACK_BASE_URL": os.environ.get("AB456_BASE_URL", "http://172.30.40.9:8080"),
-        "JACK_MODEL": os.environ.get("AB456_MODEL", "DeepSeek-V4.1-Flash-uncensored"),
+        "JACK_BASE_URL": os.environ.get("AB456_BASE_URL", "http://172.30.40.9:9510"),
+        "JACK_MODEL": os.environ.get("AB456_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4"),
         # Same model, same node, same embedder, same reranker posture in BOTH arms.
         "JACK_EMBED_URL": "http://127.0.0.1:8791/v1/embeddings",
         "JACK_EMBED_MODEL": EMBED_MODEL,

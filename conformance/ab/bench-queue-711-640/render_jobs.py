@@ -71,8 +71,8 @@ CONCURRENT_TRIALS = 2
 
 #: The model and endpoint. Stated here because every arm of every set must use the same one: a
 #: per-arm endpoint would make the arm difference a provider difference.
-MODEL_NAME = "DeepSeek-V4.1-Flash-uncensored"
-MODEL_BASE_URL = "http://172.30.40.9:8080"
+MODEL_NAME = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+MODEL_BASE_URL = "http://172.30.40.9:9510"
 
 #: Where the installed bundle is mounted INSIDE the container. This is the adapter's own
 #: `INSTALL_PREFIX` (bench/tbench2-adapter/jack_agent.py:112) -- the path the bundle's installer

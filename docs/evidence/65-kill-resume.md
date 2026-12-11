@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-04 · **Branch:** `jack-core/65-session-store` · **Binary:** `jack` built with
 `--features live-transport` · **Gateway:** `ANTHROPIC_BASE_URL` (local vLLM), model
-`DeepSeek-V4.1-Flash-uncensored` · **Config home:** controlled `CLAUDE_CONFIG_DIR`.
+`nvidia/DeepSeek-V4.1-Flash-NVFP4` · **Config home:** controlled `CLAUDE_CONFIG_DIR`.
 
 This is the durable raw evidence for the #69 gate: **a real turn writes its transcript to
 disk, the process is `SIGKILL`ed, the session is resumed by id, and the model continues with

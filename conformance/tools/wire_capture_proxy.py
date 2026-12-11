@@ -7,7 +7,7 @@ this proxy, the proxy forwards to the upstream gateway and logs BOTH directions 
 
 Usage:
   python3 wire_capture_proxy.py <listen_port> <upstream_host> <upstream_port> <outdir>
-  e.g. python3 wire_capture_proxy.py 8789 <gateway> 8080 "$TMPDIR/wire"
+  e.g. python3 wire_capture_proxy.py 8789 <gateway> 9510 "$TMPDIR/wire"
 """
 import sys, os, json, tempfile, http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,7 +17,7 @@ UPH = sys.argv[2] if len(sys.argv) > 2 else "<gateway>"
 if UPH.startswith("<"):
     sys.exit("error: no upstream host — pass <upstream_host> as argument 2 (the built-in default "
              "was redacted for publication; set the real gateway host explicitly).")
-UPP = int(sys.argv[3]) if len(sys.argv) > 3 else 8080
+UPP = int(sys.argv[3]) if len(sys.argv) > 3 else 9510
 OUT = sys.argv[4] if len(sys.argv) > 4 else os.path.join(tempfile.gettempdir(), "wire")
 os.makedirs(OUT, exist_ok=True)
 N = [0]

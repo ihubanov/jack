@@ -1,7 +1,7 @@
 {
   "kind": "OpenAI-compatible streaming gateway (vLLM)",
   "endpoint": "OpenAI-compatible chat-completions endpoint (address withheld)",
-  "model": "DeepSeek-V4.1-Flash-uncensored",
+  "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
   "captured": "2026-11-22",
   "why": "#657: the streamed-usage frames. usage-unrequested shows a stream with NO `usage` and NO `timings`; usage-requested shows the single usage-only final chunk that `stream_options: {include_usage: true}` produces."
 }

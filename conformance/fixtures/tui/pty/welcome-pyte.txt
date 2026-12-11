@@ -7,7 +7,7 @@ use the Bash tool to run: echo perm-dialog-probe╭─── claude-local v1.0.0
 │                     ▝▜█████▛▘                    │ No recent activity                                   │             
 │                       ▘▘ ▝▝                      │                                                      │             
 │                                                  │                                                      │             
-│   DeepSeek-V4.1-Flash-uncensored · Local model   │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
 │                  /tmp/jtui4/cwd                  │                                                      │             
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
                                                                                                                         

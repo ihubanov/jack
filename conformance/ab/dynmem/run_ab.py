@@ -29,14 +29,14 @@ Prompt assembly sits BETWEEN the two spans and is deliberately in neither. At en
 of the model call, for contrast). Percentiles are NEAREST-RANK with no interpolation: on a small n the p90
 is one ACTUAL observed call, not an interpolated estimate — read the printed n alongside it.
 
-Endpoints (same as precedent_recall.py): chat 172.30.40.9:8080, embed 172.30.40.9:9501 gte-Qwen2.
+Endpoints (same as precedent_recall.py): chat 172.30.40.9:9510, embed 172.30.40.9:9501 gte-Qwen2.
 Usage: run_ab.py --tasks tasks.json [--threshold T | --calibrate holdout.json] [--k 8] [--trace out.jsonl]
        run_ab.py --self-test   # pure python, NO network: proves the spans stay disjoint before a run
 """
 import argparse, json, math, os, re, sys, time, urllib.request
 
-CHAT_URL = os.environ.get("DYNMEM_CHAT_URL", "http://172.30.40.9:8080/v1/chat/completions")
-CHAT_MODEL = os.environ.get("DYNMEM_CHAT_MODEL", "DeepSeek-V4.1-Flash-uncensored")
+CHAT_URL = os.environ.get("DYNMEM_CHAT_URL", "http://172.30.40.9:9510/v1/chat/completions")
+CHAT_MODEL = os.environ.get("DYNMEM_CHAT_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
 EMB_URL = os.environ.get("DYNMEM_EMB_URL", "http://172.30.40.9:9501/v1/embeddings")
 EMB_MODEL = os.environ.get("DYNMEM_EMB_MODEL", "gte-Qwen2-1.5B-instruct")
 

@@ -24,7 +24,7 @@ and the **Status** tab's fields were captured verbatim:
   cwd: /tmp/tuiparity-cwd
   Auth token: ANTHROPIC_AUTH_TOKEN
   Anthropic base URL: http://127.0.0.1:9
-  Model: DeepSeek-V4.1-Flash-uncensored
+  Model: nvidia/DeepSeek-V4.1-Flash-NVFP4
   MCP servers: 1 connected, 2 pending · /mcp
   Setting sources: User settings
   Esc to cancel

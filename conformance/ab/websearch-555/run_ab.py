@@ -1736,8 +1736,8 @@ OPERATOR_QUESTIONS = [
 
 # §7/§10.5: the gateway the session's own model uses. Answer generation is how "claims carrying a
 # URL" (§10.5 axis 1) is actually counted, so it is a real step, not a decoration.
-DEFAULT_CHAT_URL = "http://172.30.40.9:8080/v1/chat/completions"
-DEFAULT_CHAT_MODEL = "DeepSeek-V4.1-Flash-uncensored"
+DEFAULT_CHAT_URL = "http://172.30.40.9:9510/v1/chat/completions"
+DEFAULT_CHAT_MODEL = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
 
 # §10.5's held-fixed condition includes the BROWSER. A run on Chrome for Testing measures a browser
 # sites treat as automation, so its precision figures describe the wrong machine — and squire's

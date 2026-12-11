@@ -25,7 +25,7 @@ CLAUDE_CONFIG_DIR=… HOME=… <reference>/run.sh --version 2> banner.txt
 node <reference>/dist/cli.mjs -p "Use the remember_fact tool to store …" --permission-mode bypassPermissions
 
 # document bridge (real gateway via forward-proxy)
-python3 conformance/tools/wire_capture_proxy.py 8792 <gateway> 8080 /tmp/wire &
+python3 conformance/tools/wire_capture_proxy.py 8792 <gateway> 9510 /tmp/wire &
 ANTHROPIC_BASE_URL=http://127.0.0.1:8792 node <reference>/dist/cli.mjs -p "Read ./doc.pdf and quote its text" --permission-mode bypassPermissions
 
 # vision bridge (default off vs unset)

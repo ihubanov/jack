@@ -7093,7 +7093,7 @@ def main(argv):
                          delay=mock_delay)
             if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-    model = os.environ.get("ANTHROPIC_MODEL", "DeepSeek-V4.1-Flash-uncensored")
+    model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
     # Jack asks a first-run workspace-trust question the reference does not; pre-record the fixture
     # as trusted in a scratch config home so the comparison is of the MAIN UI, not a modal. The
     # reference ignores JACK_CONFIG_DIR. First-run onboarding is declared non-coverage.

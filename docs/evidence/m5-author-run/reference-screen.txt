@@ -1,5 +1,5 @@
  ▐▛███▜▌ClaudeCodev1.0.0-local+g77c04285d.dirty.20261005
-▝▜█████▛▘DeepSeek-V4.1-Flash-uncensored·Localmodel  
+▝▜█████▛▘nvidia/DeepSeek-V4.1-Flash-NVFP4·Localmodel
  ▘▘▝▝<repo>/tools/jack-wt/jack-tui
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

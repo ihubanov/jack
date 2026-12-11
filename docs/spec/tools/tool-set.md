@@ -24,7 +24,7 @@ Tools are declared to the model in the request body as a top-level **`tools`** a
 "output_config","reasoning_effort","stream","system","thinking","tools"]`. Fixture
 `tools/request-shape.json`.
 
-At the moment of capture the request had **29 tools**, `model = DeepSeek-V4.1-Flash-uncensored`
+At the moment of capture the request had **29 tools**, `model = nvidia/DeepSeek-V4.1-Flash-NVFP4`
 (the local gateway's model), `stream = true`, `max_tokens = 32000`, `system` = a **4-block list**,
 `messages` = 1 user message. Full tool array: `tools/tools.json`.
 
