@@ -3804,18 +3804,34 @@ mod tests {
         if std::env::var("JACK127_INNER").is_ok() {
             let needle =
                 std::env::var("JACK127_TOKEN").expect("the token is set by the outer pass");
+            // The launcher this sweep must spare: the nearest ancestor whose cmdline holds the
+            // token. Recorded BEFORE the sweep, since a killed launcher cannot be asked after.
+            let launcher = self_and_ancestors()
+                .into_iter()
+                .find(|pid| cmdline_contains(*pid, &needle))
+                .expect("some ancestor holds the needle");
             let out = Bash::new()
                 .call(
                     json!({ "command": format!("pkill -f {needle} 2>/dev/null") }),
                     &ctx(),
                 )
                 .await;
-            // Hands the outer pass what to assert, rather than re-running the harness there.
-            let content = match out {
+            // `pgrep`/`pkill` exit 1 when nothing matched, and the exclusion can legitimately
+            // empty the match set — the ancestor was the only hit. So the STATUS is not the
+            // assertion here; liveness is. Take the text from either arm: the #127 note rides a
+            // failure too, since a failed sweep body must still explain itself.
+            let body = match out {
                 Outcome::Ok { content, .. } => content,
+                Outcome::Error { message } => message,
                 other => panic!("the sweep over our launcher failed: {other:?}"),
             };
-            std::fs::write(std::env::var("JACK127_OUT").unwrap(), content).unwrap();
+            let alive = Path::new(&format!("/proc/{launcher}")).exists();
+            std::fs::write(
+                std::env::var("JACK127_OUT").unwrap(),
+                format!("alive={alive}\nlauncher={launcher}\n{body}"),
+            )
+            .unwrap();
+            assert!(alive, "the sweep killed our launcher (pid {launcher})");
             return;
         }
         // `pid-nanos`: unique per run, so a stale process from an earlier run cannot
@@ -3853,9 +3869,15 @@ mod tests {
             status.code().is_some(),
             "the launcher was killed by the sweep (status {status:?})"
         );
-        assert!(status.success(), "the inner pass failed: {status:?}");
+        // NOT `status.success()`: the exclusion can empty the match set and `pkill` then exits 1,
+        // which is a real possible outcome and not a failure. Liveness is the claim; the inner
+        // pass asserts it too, but read it here so a killed launcher reports as such.
         let report = std::fs::read_to_string(&out_path).unwrap_or_default();
         let _ = std::fs::remove_file(&out_path);
+        assert!(
+            report.contains("alive=true"),
+            "the sweep killed our launcher, or never ran: {report:?} (status {status:?})"
+        );
         assert!(
             report.contains("#127"),
             "the result must say the ancestry was excluded: {report:?}"
