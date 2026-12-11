@@ -71,7 +71,7 @@ use jack_perm::{
     WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
-use jack_tools::{schedule_store, Tool as _, ToolContext};
+use jack_tools::{schedule_store, MonitorSink as _, Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
     PointerAction, PointerKind, RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,

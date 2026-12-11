@@ -537,7 +537,7 @@ impl MonitorSink for MonitorRelay {
     }
 
     /// Every live watch — for the panel, and for the #91 waits row.
-    pub fn live(&self) -> Vec<LiveWatch> {
+    fn live(&self) -> Vec<LiveWatch> {
         self.live
             .lock()
             .map(|live| {
