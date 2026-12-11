@@ -1972,6 +1972,31 @@ pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
 /// lets the pool recover instead of spending two more tries inside the same blip (#813).
 const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
 
+/// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
+///
+/// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
+/// refuses, the refusal is fed back as the final user message, the provider answers with an empty
+/// 200 (`input_tokens=0 output_tokens=0`), the gate sees a fresh turn with nothing to judge and
+/// refuses again. `refusals` never moves while the replies stay empty — the judge arm counts at the
+/// HAND-BACK, which an empty turn never reaches — so a budget gated on `refusals >= budget` stayed
+/// false forever. 80 blocks in 16 minutes in the report, and the pane showed "Working" throughout.
+///
+/// It is a count of the model's SILENCE, fed by the fact (an empty reply) rather than by any
+/// decision, so it cannot be starved by the arms it is meant to rescue. The bound is the retry
+/// latch's on purpose: three silent answers in a run is a broken provider, and the report's own
+/// acceptance asks for no more than budget + 1 calls.
+pub const EMPTY_REPLY_SILENCES: u32 = 3;
+
+/// The wait before re-asking after a silent reply, while the gate is still in play. Doubles per
+/// empty.
+///
+/// Same reasoning as [`EMPTY_REPLY_RETRY_BASE_MS`] and the same fault, but the #813 latch's 500 ms
+/// ladder has to reach the third empty (4 s total) and it is spent by the time the interesting
+/// case is live. The reported turns re-fired about every 3 s for the whole 16 minutes, so the
+/// gateway never got a quiet interval in which to recover — which is exactly why the burst came
+/// back empty instead of self-healing as the issue notes it does when left alone.
+const EMPTY_REPLY_SILENCE_BASE_MS: u64 = 2_000;
+
 /// #804: the wording every verify steer carries, whatever arm produced it.
 ///
 /// The two arms (the execution-evidence budget and the judge's) build different tails, but both
@@ -6371,7 +6396,34 @@ impl Agent {
                         Err(other) => return Err(other),
                     }
                 }
-                Err(err) => return Err(err),
+                // #94: a call the TRANSPORT could not complete is not an answer either, and under
+                // an armed gate it has to be counted like a silent one. The check below has not
+                // seen it, so left alone the gate refires on the last refusal message, the call
+                // fails again, and the trace fills with refusals that no budget is watching. Past
+                // the bound the failure is surfaced AS ITSELF rather than blamed on the gate.
+                Err(err) => {
+                    if self.config.verify.gate || is_verify_steer(&messages) {
+                        empty_refusals += 1;
+                        if empty_refusals > EMPTY_REPLY_SILENCES {
+                            return Err(err);
+                        }
+                        let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                            .saturating_add(jitter_ms());
+                        jack_provider::debug::log(&format!(
+                            "transport-failure round={turns} empty_refusals={empty_refusals} \
+                             of={EMPTY_REPLY_SILENCES} action=wait wait={wait}ms error={err}"
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "the model call failed ({err}) — retrying after {wait} ms \
+                                 ({empty_refusals} of {EMPTY_REPLY_SILENCES})"
+                            ));
+                        }
+                        self.backoff_sleep(wait).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
             // #598: this model call is COMPLETE, so whatever the provider reported for it is owed
             // to the run total — accumulated before the cancel check below, because a call that
@@ -6777,27 +6829,33 @@ impl Agent {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
-                // model calls the issue asks for: the claim turn, then `budget` silent ones. The
-                // last of those is always a steer, because the gate refuses the empty before it, so
-                // gating on `steer` cannot end the run on a turn the gate has not judged. #804's
-                // condition below is kept as its own arm (a steer whose refusal budget is spent
-                // ends at once), so nothing that ended before ends later.
-                let silence_spent = steer && empty_refusals >= budget;
+                // model calls the issue asks for: the claim turn, then `budget` silent ones.
+                //
+                // The count is NOT gated on `steer`. /#94: requiring a steer made the bound
+                // unreachable in the case it was written for. The gate only refuses what it can
+                // JUDGE, and a turn with zero blocks carries nothing to judge, so every attempt to
+                // extend on the third empty came back empty too, the gate never refused, and the
+                // kick-out condition could not fire. That is the loop: `empty_refusals` climbed
+                // while the run went nowhere, because the guard demanded a state the provider was
+                // no longer producing. #804's condition below is kept as its own arm (a steer whose
+                // refusal budget is spent ends at once), so nothing that ended before ends later.
+                let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
                 if silence_spent
                     || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget)
                 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget} \
-                         empty_refusals={empty_refusals}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
                     // #892: the operator has to SEE why the turn stopped, not just the trace.
                     if let Some(obs) = observer {
                         obs.notice(&format!(
-                            "the model returned nothing {empty_refusals} time(s) after the gate \
-                             refused; stopping"
+                            "the model returned nothing {empty_refusals} time(s) in a row after \
+                             the check was refused {} time(s); stopping",
+                            refusals
                         ));
                     }
                     let spent = {
@@ -6923,10 +6981,13 @@ impl Agent {
                 // #892: only on an UNSTEERED turn. A steered empty turn that is not yet at the end
                 // of the budget goes back to the gate rather than ending here, so it is logged as
                 // `continue` and is not counted as stranded.
-                if steer || self.config.verify.gate {
+                // #94: gated on the COUNT, not on the kind of turn. An armed gate always counts
+                // (the arm above), so every empty it will see goes back to it; a gate that is not
+                // armed counts only steers and otherwise keeps #725's `action=end`.
+                if empty_refusals > 0 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=continue \
-                         empty_refusals={empty_refusals} of={budget}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -6939,6 +7000,26 @@ impl Agent {
                         last_turn.thinking_chars,
                         last_turn.empty_cause(),
                     ));
+                }
+                // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as
+                // the provider would answer — about 3 s in the report, empirically the length of the
+                // blip itself — so the same burst was re-entered until it ended rather than being
+                // waited out. The single #813 wait further up is not enough here: it is spent at the
+                // first empty and this path then had none at all.
+                //
+                // `backoff_sleep` is the transport's own waiter, so a cancel during the wait still
+                // ends the turn (#433). The wait is a function of the COUNT, so the ladder is the
+                // same on every round and a re-entry cannot reset it by having no steer.
+                if empty_refusals > 0 && empty_refusals <= EMPTY_REPLY_SILENCES {
+                    let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                        .saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=wait \
+                         empty_refusals={empty_refusals} wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    self.backoff_sleep(wait).await;
                 }
             }
 
