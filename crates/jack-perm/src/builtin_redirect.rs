@@ -558,6 +558,26 @@ fn is_bare_sleep_wait(command: &str) -> bool {
     holds_the_turn(command)
 }
 
+/// **#90**: how long `command` naps when the floor did **not** refuse it — the wait shape the floor
+/// lets through.
+///
+/// The floor's bar is a single call of 60 s or more, and the block that motivated this sits below
+/// it: the lanes polled a CI queue with `sleep 45; gh pr view …`. One of those is a pause, so
+/// refusing it outright would churn every caller that pauses; the *second* in a row is a loop, and
+/// that is the caller's business to convert. So this reports the nap rather than a verdict and the
+/// caller applies the repeat threshold.
+///
+/// `None` when the floor already refused the command (its own rules own it), and `None` when there
+/// is no timed nap at all. Measured on [`code_only`] by [`longest_sleep_seconds`], so a `grep` for
+/// the word is not a nap.
+pub fn unrefused_nap(command: &str) -> Option<u64> {
+    if refused_rule(command).is_some() || command.contains(ALLOW_SHELL_MARKER) {
+        return None;
+    }
+    let naps = longest_sleep_seconds(command);
+    (naps > 0).then_some(naps)
+}
+
 /// The tools a refusal wants advertised, keyed by the refusal text this module itself emitted.
 ///
 /// The dispatch seam sees a `Deny { reason }` and nothing else, so un-deferring the redirect target
@@ -905,6 +925,34 @@ fn blank_quotes(line: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **#90**: the sub-floor nap the floor deliberately lets through is REPORTED, not refused.
+    ///
+    /// The threshold lives at the caller because one nap is a pause. What matters here is that the
+    /// length is measured at all, that the marker still wins, and that a refused command is not
+    /// double-counted by the conversion that already owns it.
+    #[test]
+    fn an_unrefused_nap_is_reported_and_a_refused_one_is_not() {
+        assert_eq!(
+            unrefused_nap("sleep 45; gh pr view 9 --json state"),
+            Some(45)
+        );
+        assert_eq!(unrefused_nap("sleep 45 && gh pr view 9"), Some(45));
+        // The floor's own bar: 60 and up is refused, so the conversion seam owns it.
+        assert_eq!(
+            refused_rule("sleep 60; ls"),
+            Some(RedirectRule::BareSleepWait)
+        );
+        assert_eq!(unrefused_nap("sleep 60; ls"), None);
+        // No nap at all, and a nap named only in a message.
+        assert_eq!(unrefused_nap("cargo test -p jack-core"), None);
+        assert_eq!(
+            unrefused_nap("git commit -m 'avoid sleep 300 in loops'"),
+            None
+        );
+        // The operator's exemption outranks both arms.
+        assert_eq!(unrefused_nap("sleep 45; ls # jack:allow-shell"), None);
+    }
 
     /// The 9-case matrix from the issue (#778), plus the redirect-target pairing.
     #[test]
