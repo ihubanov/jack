@@ -3811,7 +3811,14 @@ mod tests {
             std::fs::write(std::env::var("JACK127_OUT").unwrap(), content).unwrap();
             return;
         }
-        let token = format!("{}-{}", std::process::id(), [REDACTED]);
+        // `pid-nanos`: unique per run, so a stale process from an earlier run cannot
+        // answer the sweep, and distinctive enough that `pkill -f` matches only this
+        // wrapper.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let token = format!("jack127-{}-{nanos}", std::process::id());
         let out_path = std::env::temp_dir().join(format!("jack127-{token}.txt"));
         let exe = std::env::current_exe().expect("test exe");
         // The needle goes into the wrapper's `-c` TEXT, so it lands in the launcher's cmdline —
