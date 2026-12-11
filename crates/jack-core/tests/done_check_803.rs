@@ -460,12 +460,12 @@ async fn a_spent_budget_still_reports_rather_than_passing() {
 
 // --- #821 (a): an absent-target result is the PROOF of an absence goal, not a failure ----------
 //
-// The operator's 3T transcript, reduced to the loop's decision. The done-check asked for "Schedule s1
-// is removed" to be re-proven; the model re-ran the removal; the tool answered `no schedule 's1' —
-// the store is empty` *as an error*; and the #600 stop-gate refused the finished task on the ground
-// that "the last tool result was an ERROR". Two separate rules have to hold for that to be a pass,
-// and this row exercises both: the result must not be read as a failure for an ABSENCE goal, and the
-// citation must not be aged out by an unrelated later change.
+// The operator's x-downloads transcript, reduced to the loop's decision. The done-check asked for
+// "Schedule s1 is removed" to be re-proven; the model re-ran the removal; the tool answered `no
+// schedule 's1' — the store is empty` *as an error*; and the #600 stop-gate refused the finished
+// task on the ground that "the last tool result was an ERROR". Two separate rules have to hold for
+// that to be a pass, and this row exercises both: the result must not be read as a failure for an
+// ABSENCE goal, and the citation must not be aged out by an unrelated later change.
 
 fn absence_runner(content: &str) -> StubToolRunner {
     StubToolRunner::failing(content)

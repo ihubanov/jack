@@ -130,9 +130,8 @@ pub(crate) fn live_skill_dirs(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 /// The source install's compatibility `skills/` directories for this session, in probe order (#882).
 ///
 /// Each name is read under `$HOME` and under `cwd` — the user layer and the project layer of the
-/// source install — so the order is home then project, and within each the names are probed in
-/// `ident::SOURCE_CONFIG_DIR_NAMES` order, with the env override FIRST because it is the operator
-/// saying outright which root they mean.
+/// source install — so the order is official-home, renamed-home, official-project, renamed-project,
+/// with the env override FIRST because it is the operator saying outright which root they mean.
 #[must_use]
 pub(crate) fn compat_skill_roots(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = compat_skill_dirs_from_env();
