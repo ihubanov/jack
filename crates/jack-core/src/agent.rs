@@ -824,6 +824,37 @@ const CAP_ESCAPE_EFFORT: &str = "low";
 /// only once, so the pair cannot re-arm itself and the bound is 2 rounds per run, not 2 per rung.
 const CAP_ESCAPE_ROUNDS: u32 = 2;
 
+/// #153: the nudge that rides rung 3 — thinking OFF **and** an instruction to act.
+///
+/// Rungs 1-2 both try to make the thinking fit. This one stops asking for room and asks for
+/// OUTPUT: with the mode disabled there is no hidden-reasoning channel left to overflow, so what
+/// remains is the model's own habit. The nudge names the habit ("stop deliberating") and the move
+/// ("write the file / run the command"), because the observed run produced a beautiful plan and
+/// no artifact — 12 rounds, 250k characters of thinking, final text *"Let me work out the profile
+/// geometry numerically before writing the final script."*
+const CAP_ESCAPE_THINKING_OFF: &str = "[output-cap] Turn hidden reasoning OFF and act. Stop \
+     deliberating: write the file, or run the command, with what you already know. Refine \
+     afterwards from the result.";
+
+/// #153: a fresh context seeded with the ask, when even rung 3 overflowed.
+///
+/// Rung 4 exists because the transcript is what the model keeps re-reading: 250k characters of its
+/// own deliberation, so a smaller budget is immediately spent catching up with itself. A fresh
+/// context carries the ask and a short progress note instead — bounded by the note's own length —
+/// and the thinking has nowhere to go but the remaining work.
+const CAP_ESCAPE_RESEED: &str = "[output-cap] Continuing with a fresh context: the transcript was \
+     cleared because the deliberation outgrew the output budget. The task above still stands, the \
+     work done so far is summarised below. Do not re-plan from scratch — write the file or run the \
+     command now.";
+
+/// #153: the sanity ceiling on the cycles of rungs 3-4, so a wedged model still terminates on a
+/// deployment that declared no wall clock.
+///
+/// The ladder's real bound is the wall clock (`PlanGate::budget_remains`); this only stops a run
+/// that has no ceiling at all from looping forever. Generous on purpose — every cycle spends a real
+/// model call, so reaching 16 means the provider is answering, just badly.
+const CAP_ESCAPE_CYCLES: u32 = 16;
+
 /// #564: how many windows of ONE monitor stay verbatim in the lead's history.
 ///
 /// A monitor deposits a window every sample interval for as long as it runs, and each one is folded
@@ -1971,6 +2002,31 @@ pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
 /// tokens, so nothing was even sent — a gateway/pool hiccup, not a model that declined. Waiting
 /// lets the pool recover instead of spending two more tries inside the same blip (#813).
 const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
+
+/// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
+///
+/// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
+/// refuses, the refusal is fed back as the final user message, the provider answers with an empty
+/// 200 (`input_tokens=0 output_tokens=0`), the gate sees a fresh turn with nothing to judge and
+/// refuses again. `refusals` never moves while the replies stay empty — the judge arm counts at the
+/// HAND-BACK, which an empty turn never reaches — so a budget gated on `refusals >= budget` stayed
+/// false forever. 80 blocks in 16 minutes in the report, and the pane showed "Working" throughout.
+///
+/// It is a count of the model's SILENCE, fed by the fact (an empty reply) rather than by any
+/// decision, so it cannot be starved by the arms it is meant to rescue. The bound is the retry
+/// latch's on purpose: three silent answers in a run is a broken provider, and the report's own
+/// acceptance asks for no more than budget + 1 calls.
+pub const EMPTY_REPLY_SILENCES: u32 = 3;
+
+/// The wait before re-asking after a silent reply, while the gate is still in play. Doubles per
+/// empty.
+///
+/// Same reasoning as [`EMPTY_REPLY_RETRY_BASE_MS`] and the same fault, but the #813 latch's 500 ms
+/// ladder has to reach the third empty (4 s total) and it is spent by the time the interesting
+/// case is live. The reported turns re-fired about every 3 s for the whole 16 minutes, so the
+/// gateway never got a quiet interval in which to recover — which is exactly why the burst came
+/// back empty instead of self-healing as the issue notes it does when left alone.
+const EMPTY_REPLY_SILENCE_BASE_MS: u64 = 2_000;
 
 /// #804: the wording every verify steer carries, whatever arm produced it.
 ///
@@ -5682,6 +5738,32 @@ impl Agent {
         // headless run ever spends these, so an interactive session is byte-identical.
         let mut cap_escapes: u32 = 0;
         let mut cap_escape_effort: Option<&'static str> = None;
+        // #153: the rungs above the caller's own retry.
+        //
+        // `cap_escape` is the switch, read once per run. `cap_escape_thinking_off` silences hidden
+        // reasoning from here on, and its being set is also what moves the ladder past rung 3;
+        // `cap_escape_cycles` counts the rung 3/4 loop so a deployment with no wall clock still
+        // terminates.
+        let cap_escape = jack_config::cap_escape_from_env();
+        let mut cap_escape_thinking_off = false;
+        let mut cap_escape_cycles: u32 = 0;
+        // The original ask, kept aside for the reseed: the first user turn of `messages`, which is
+        // what the fresh context is seeded WITH. Read here, before any harness turn can be pushed.
+        let original_ask: String = messages
+            .iter()
+            .find(|message| message.role == Role::User && !message.is_meta)
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         // #515: a reply in a language the user does not read is discarded and regenerated. Bounded
         // PER TURN, by the operator ruling: "one redo per turn. If the redo also fails, show it with
         // a visible `[language guard]` marker." Cleared whenever a turn is accepted, so a long
@@ -6213,6 +6295,7 @@ impl Agent {
                         streamed,
                         call_max_tokens,
                         cap_escape_effort,
+                        cap_escape_thinking_off,
                         observer,
                         &active_model,
                         cancel,
@@ -6248,6 +6331,7 @@ impl Agent {
                                         streamed,
                                         call_max_tokens,
                                         cap_escape_effort,
+                                        cap_escape_thinking_off,
                                         observer,
                                         fallback,
                                         cancel,
@@ -6329,6 +6413,7 @@ impl Agent {
                                 streamed,
                                 call_max_tokens,
                                 cap_escape_effort,
+                                cap_escape_thinking_off,
                                 observer,
                                 &active_model,
                                 cancel,
@@ -6371,7 +6456,34 @@ impl Agent {
                         Err(other) => return Err(other),
                     }
                 }
-                Err(err) => return Err(err),
+                // #94: a call the TRANSPORT could not complete is not an answer either, and under
+                // an armed gate it has to be counted like a silent one. The check below has not
+                // seen it, so left alone the gate refires on the last refusal message, the call
+                // fails again, and the trace fills with refusals that no budget is watching. Past
+                // the bound the failure is surfaced AS ITSELF rather than blamed on the gate.
+                Err(err) => {
+                    if self.config.verify.gate || is_verify_steer(&messages) {
+                        empty_refusals += 1;
+                        if empty_refusals > EMPTY_REPLY_SILENCES {
+                            return Err(err);
+                        }
+                        let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                            .saturating_add(jitter_ms());
+                        jack_provider::debug::log(&format!(
+                            "transport-failure round={turns} empty_refusals={empty_refusals} \
+                             of={EMPTY_REPLY_SILENCES} action=wait wait={wait}ms error={err}"
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "the model call failed ({err}) — retrying after {wait} ms \
+                                 ({empty_refusals} of {EMPTY_REPLY_SILENCES})"
+                            ));
+                        }
+                        self.backoff_sleep(wait).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
             // #598: this model call is COMPLETE, so whatever the provider reported for it is owed
             // to the run total — accumulated before the cancel check below, because a call that
@@ -6418,6 +6530,7 @@ impl Agent {
                             false,
                             call_max_tokens,
                             cap_escape_effort,
+                            cap_escape_thinking_off,
                             observer,
                             &active_model,
                             cancel,
@@ -6632,9 +6745,27 @@ impl Agent {
             let escape_raise_available = self.config.dispatch.headless
                 && cap_escapes < CAP_ESCAPE_ROUNDS
                 && call_max_tokens < CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
+            // #153: rungs 3-4 are bounded by their own cycle count, not `CAP_ESCAPE_ROUNDS` — that
+            // constant is the two ONCE-per-run rungs above them, and reusing it here is what ended
+            // the run: the third overflow had nothing left to spend.
             let escape_effort_available = self.config.dispatch.headless
                 && cap_escapes < CAP_ESCAPE_ROUNDS
                 && self.provider.accepts_effort();
+            // Rung 3 needs nothing of the wire — a disabled thinking mode is a body field every
+            // adapter already carries — so it is available whenever the ladder is.
+            let escape_silence_available = self.config.dispatch.headless
+                && cap_escape
+                && !cap_escape_thinking_off
+                && cap_escape_cycles < CAP_ESCAPE_CYCLES;
+            // Rung 4 is the LAST resort and is guarded by the wall clock alone: it throws the
+            // transcript away, so it must not fire while a cheaper rung could still work, and it
+            // must not fire once the clock says the run is over anyway.
+            let escape_reseed_available = self.config.dispatch.headless
+                && cap_escape
+                && cap_escape_thinking_off
+                && cap_escape_cycles < CAP_ESCAPE_CYCLES
+                && !original_ask.is_empty()
+                && self.plan_gate.lock_ok().budget_remains(Instant::now());
             if empty_capped && (escape_raise_available || escape_effort_available) {
                 let ceiling = CAP_RETRY_MAX_TOKENS.max(call_max_tokens);
                 let cause = last_turn.empty_cause();
@@ -6687,6 +6818,79 @@ impl Agent {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
                         text: EMPTY_CAP_RETRY.to_string(),
+                    }],
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #153 rung 3: both budget levers are spent, so stop asking for room and ask for
+            // ACTION instead. Hidden reasoning is switched off for the rest of the run, so there is
+            // no reasoning channel left to overflow, and the nudge names the move to make. Still
+            // no ending: the wall clock has not run out.
+            if empty_capped && cap_escape && escape_silence_available {
+                cap_escape_cycles += 1;
+                cap_escape_thinking_off = true;
+                let cause = last_turn.empty_cause();
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} reasoning_tokens={} cause={cause} \
+                     action=escape-thinking-off cycle={cap_escape_cycles}",
+                    last_turn.stop_word(),
+                    last_turn.reasoning_tokens,
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{cause} — unattended run: switching thinking OFF and asking for the \
+                         artifact instead of ending"
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: CAP_ESCAPE_THINKING_OFF.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #153 rung 4: silence did not fit either, so the CONTEXT is the problem — the model
+            // is re-reading its own deliberation every round. Replace the transcript with the ask
+            // and a short progress note: the thinking has nowhere to go but the remaining work.
+            // Last resort, so it is guarded by the wall clock as well as the cycle cap; past this
+            // the run ends, which is the one bound the ruling allows.
+            if empty_capped && cap_escape && escape_reseed_available {
+                cap_escape_cycles += 1;
+                let cause = last_turn.empty_cause();
+                jack_provider::debug::log(&format!(
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={cause} \
+                     action=escape-reseed cycle={cap_escape_cycles} kept={}",
+                    last_turn.stop_word(),
+                    last_turn.thinking_chars,
+                    messages.len(),
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{cause} — unattended run: restarting from a fresh context seeded with \
+                         the task and the progress so far, instead of ending"
+                    ));
+                }
+                // The ask first, exactly as it was handed in, then the note. Nothing of the
+                // deliberation survives, so the next round starts from a small request.
+                messages.clear();
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: original_ask.clone(),
+                    }],
+                    is_meta: false,
+                });
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: format!(
+                            "{CAP_ESCAPE_RESEED} Rounds spent so far: {turns}. Thinking is OFF \
+                             for the rest of this run."
+                        ),
                     }],
                     is_meta: true,
                 });
@@ -6777,27 +6981,33 @@ impl Agent {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
-                // model calls the issue asks for: the claim turn, then `budget` silent ones. The
-                // last of those is always a steer, because the gate refuses the empty before it, so
-                // gating on `steer` cannot end the run on a turn the gate has not judged. #804's
-                // condition below is kept as its own arm (a steer whose refusal budget is spent
-                // ends at once), so nothing that ended before ends later.
-                let silence_spent = steer && empty_refusals >= budget;
+                // model calls the issue asks for: the claim turn, then `budget` silent ones.
+                //
+                // The count is NOT gated on `steer`. /#94: requiring a steer made the bound
+                // unreachable in the case it was written for. The gate only refuses what it can
+                // JUDGE, and a turn with zero blocks carries nothing to judge, so every attempt to
+                // extend on the third empty came back empty too, the gate never refused, and the
+                // kick-out condition could not fire. That is the loop: `empty_refusals` climbed
+                // while the run went nowhere, because the guard demanded a state the provider was
+                // no longer producing. #804's condition below is kept as its own arm (a steer whose
+                // refusal budget is spent ends at once), so nothing that ended before ends later.
+                let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
                 if silence_spent
                     || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget)
                 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget} \
-                         empty_refusals={empty_refusals}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
                     // #892: the operator has to SEE why the turn stopped, not just the trace.
                     if let Some(obs) = observer {
                         obs.notice(&format!(
-                            "the model returned nothing {empty_refusals} time(s) after the gate \
-                             refused; stopping"
+                            "the model returned nothing {empty_refusals} time(s) in a row after \
+                             the check was refused {} time(s); stopping",
+                            refusals
                         ));
                     }
                     let spent = {
@@ -6923,10 +7133,13 @@ impl Agent {
                 // #892: only on an UNSTEERED turn. A steered empty turn that is not yet at the end
                 // of the budget goes back to the gate rather than ending here, so it is logged as
                 // `continue` and is not counted as stranded.
-                if steer || self.config.verify.gate {
+                // #94: gated on the COUNT, not on the kind of turn. An armed gate always counts
+                // (the arm above), so every empty it will see goes back to it; a gate that is not
+                // armed counts only steers and otherwise keeps #725's `action=end`.
+                if empty_refusals > 0 {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=continue \
-                         empty_refusals={empty_refusals} of={budget}",
+                         empty_refusals={empty_refusals} of={EMPTY_REPLY_SILENCES}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -6939,6 +7152,26 @@ impl Agent {
                         last_turn.thinking_chars,
                         last_turn.empty_cause(),
                     ));
+                }
+                // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as
+                // the provider would answer — about 3 s in the report, empirically the length of the
+                // blip itself — so the same burst was re-entered until it ended rather than being
+                // waited out. The single #813 wait further up is not enough here: it is spent at the
+                // first empty and this path then had none at all.
+                //
+                // `backoff_sleep` is the transport's own waiter, so a cancel during the wait still
+                // ends the turn (#433). The wait is a function of the COUNT, so the ladder is the
+                // same on every round and a re-entry cannot reset it by having no steer.
+                if empty_refusals > 0 && empty_refusals <= EMPTY_REPLY_SILENCES {
+                    let wait = (EMPTY_REPLY_SILENCE_BASE_MS << empty_refusals.min(4))
+                        .saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=wait \
+                         empty_refusals={empty_refusals} wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    self.backoff_sleep(wait).await;
                 }
             }
 
@@ -9819,6 +10052,9 @@ impl Agent {
         max_tokens: u32,
         // #815: an escape round's own effort, winning over the session's for that call only.
         escape_effort: Option<&'static str>,
+        // #153: silence hidden reasoning for this call (rung 3+). Wins over the policy below: the
+        // whole point is that the policy was still asking for thinking when the cap was spent.
+        escape_silence: bool,
         // #822: send no effort hint at all for this attempt (the one-shot repair after a 400 that
         // named the value it refused).
         suppress_effort: bool,
@@ -9986,6 +10222,14 @@ impl Agent {
         // round that would otherwise state nothing now states the drop, which is the whole point:
         // the session effort standing unchanged is exactly what overshot the cap.
         let effort = escape_effort.or(effort);
+        // #153: an escape round states `disabled` outright once rung 3 has armed it. On a wire that
+        // could not honour an effort hint rung 3 is unreachable anyway, so no guard is needed here
+        // beyond the flag itself.
+        let think_mode = if escape_silence {
+            Some("disabled")
+        } else {
+            think_mode
+        };
         // #843: a FRESH request id on every attempt. The empty-stream retry used to re-send a
         // byte-identical request, so a gateway that keyed anything on it (dedupe, a cached empty
         // body, a sticky upstream) answered the retry exactly as it had the first try. The id is
@@ -10233,6 +10477,7 @@ impl Agent {
         streamed: bool,
         max_tokens: u32,
         escape_effort: Option<&'static str>,
+        escape_silence: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         cancel: Option<&CancelToken>,
@@ -10267,6 +10512,7 @@ impl Agent {
                     streamed,
                     max_tokens,
                     escape_effort,
+                    escape_silence,
                     effort_suppressed,
                     observer,
                     model,
@@ -19703,6 +19949,141 @@ mod tests {
         assert!(
             options.iter().all(|option| option.effort.is_none()),
             "an interactive run states no escape effort"
+        );
+    }
+
+    /// #153: the ladder does NOT end on the third overflow. Rungs 1-2 (a bigger budget, effort
+    /// `low`) are spent by then, and the run used to close on `action=end` with 0 text — TB4
+    /// freecad-spring-clip, 23 minutes of thinking and no artifact. An unattended run must escalate
+    /// instead: rung 3 turns hidden reasoning OFF with an act-now nudge, and rung 4 restarts from a
+    /// fresh context seeded with the task.
+    ///
+    /// The stub answers nothing but max_tokens-in-reasoning for more rounds than the OLD end
+    /// threshold (two escapes) allowed, then a normal reply. The run must continue and finish.
+    #[tokio::test]
+    async fn repeated_cap_overflow_escalates_instead_of_ending_the_unattended_run() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                // Enough overflows to exhaust both shipped rungs and reach 3 and 4.
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the artifact is written")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // Already at the ceiling, so the raise rung is spent and the ladder must go on to
+                // the two escape rungs under test.
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "build the spring clip".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the ladder carries the run home");
+
+        // The defect: the run ENDED before these rounds. It must now complete with the answer.
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(run.verdict("stub-model").subtype(), "success");
+        assert_eq!(
+            assistant_text(&run.messages),
+            "the artifact is written",
+            "the run reaches the real answer instead of dying on the cap"
+        );
+
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            6,
+            "cap, its #599 retry, both escape rungs, then the ladder cycles — never an early end"
+        );
+        // Rung 3 and beyond silence the reasoning outright: that is what makes the overflow
+        // impossible rather than merely smaller, and it is why these rounds can succeed at all.
+        // Calls 0-3 are the caller's retry and the two rungs that still try to make the thinking
+        // FIT (raise is spent at this cap, so both are effort drops); none of them silences the
+        // reasoning, which is why the model keeps overflowing them.
+        assert!(
+            options[..4].iter().all(|o| o.thinking.is_none()),
+            "the budget levers alone state no thinking mode, got {:?}",
+            options.iter().map(|o| o.thinking).collect::<Vec<_>>()
+        );
+        // From the third overflow on, reasoning is OFF outright: that is what makes the overflow
+        // impossible rather than merely smaller, and it is why these rounds finally succeed.
+        assert!(
+            options[4..].iter().all(|o| o.thinking == Some("disabled")),
+            "every round from rung 3 on turns hidden reasoning OFF, got {:?}",
+            options.iter().map(|o| o.thinking).collect::<Vec<_>>()
+        );
+    }
+
+    /// #153 acceptance, the other half: an INTERACTIVE session must still surface the problem
+    /// rather than silently ending. The escape rungs stay headless-scoped, so a reader keeps the
+    /// shipped two-round shape and is present to say "go on".
+    #[tokio::test]
+    async fn an_interactive_cap_overflow_still_ends_after_the_two_shipped_rounds() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_accepts_effort()
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_tokens: CAP_RETRY_MAX_TOKENS,
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "build the spring clip".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("an interactive run ends and surfaces, it does not escape");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let options = provider.call_options();
+        assert_eq!(
+            options.len(),
+            2,
+            "cap and its retry — no headless escape round is spent"
+        );
+        assert!(
+            options.iter().all(|o| o.thinking.is_none()),
+            "an interactive run states no thinking override"
+        );
+        assert!(
+            run.last_turn.empty_cause().contains("max_tokens"),
+            "the cap is named to the reader: {}",
+            run.last_turn.empty_cause()
         );
     }
 
