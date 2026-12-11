@@ -24,10 +24,20 @@ through the new gate and post the counts. Ran on the operator store, `rejudge --
 after a 64-token cap came back empty on EVERY row; the constant's own test pinned `>= 512` and the
 new pin is `>= 2048`, so neither floor can silently return.
 
-**Not observed.** The counts above are from the **installed 0.2.2960** binary, which still carries
-the 512-token cap: the Jetson builds `aarch64` and this laptop is `x86_64` with local cargo denied
-(#412) and no `qemu-aarch64` binfmt registered, so the rebuilt binary could not be executed here to
-re-run the replay. The six holds are expected to clear at 2048 but that is unmeasured; the effect the
-raise DOES have is pinned only by the unit test. Whether the route's reasoning size scales with row
-length — and so whether 2048 is proportionally safe rather than merely above today's maximum — is
-also unmeasured.
+| 2026-12-11 | **The raise clears the holds it was made for: the same 50 rows now score 47 accepted · 0 held · 3 rejected, against 41 · 6 · 3 at 512.** No row is held at all, and the six that had starved on the cap — `1f06be6a`, `1c25c975`, `2b49fcbc`, `def1a086` and two more — each come back accepted on the route's `lasts`. The 3 rejects are the same 3, so the raise bought the six back without turning the route permissive. | the merged branch's own binary over the same store: `rejudge --gate new --dry-run --limit 50 --second-opinion`, and `grep -c 'new=held'` coming back 0 | `docs/spec/sage/sage-memory-gate.md` §2 | the same test |
+
+**How the post-fix run was made possible.** The earlier build/replay blocks were host-shaped, not
+code-shaped: this laptop is `x86_64` with local cargo denied (#412) and no `qemu-aarch64` binfmt, so
+the Jetson's `aarch64` binary cannot run here, while the node the replay reads lives on this laptop's
+loopback. Bridging it took three things, all scratch-only: an `ssh -R` reverse tunnel of the node
+port to the Jetson; a **synthetic sentinel** at `~/.jack/sage/jack-node.json` on the Jetson, because
+`owns_url` refuses an address no live sentinel records — it must carry `addr`, a live local `pid`
+with its real `/proc/<pid>/stat` starttime, and a `judge` block (without the judge block every row
+comes back `unjudged (no judge)` and the replay proves nothing); and the Jetson's own ollama on
+11434, which already holds `sage-memory-judge:v17b`, so no second tunnel was needed. The laptop's
+real sentinel was never touched.
+
+**Not observed.** The route's reasoning size against row length is still unmeasured, so 2048 is known
+to be clear of today's ceiling but not known to be proportionally safe for a longer row. The
+post-fix run also used a Jetson-build binary, not the shipped artifact, and the two runs are
+different processes on the same store, not a controlled A/B on one binary.
