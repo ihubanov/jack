@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 21] = [
+const CHECK_IDS: [&str; 22] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -64,6 +64,9 @@ const CHECK_IDS: [&str; 21] = [
     // #607: beside the judge rows, because a held backlog is what the gate leaves behind when the
     // judge cannot answer or scores a write under the accept threshold.
     "held-backlog",
+    // #125: the outbox is what a held write becomes, so it sits directly beside the backlog that
+    // feeds it — `run_all` places it here too, and the two are read together.
+    "held-write-outbox",
     // #831: the two rows that explain the backlog above — WHO settled the verdict, and HOW OFTEN
     // it held. They sit beside it because they are the same subject at two distances.
     "gate-verdict-source",
