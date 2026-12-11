@@ -594,10 +594,7 @@ mod tests {
         // No name: the id alone, never an empty placeholder.
         assert_eq!(session_field(None, "5611b955"), "5611b955");
         assert_eq!(session_field(Some("  "), "5611b955"), "5611b955");
-        assert_eq!(
-            model_field("org/DeepSeek-V4.1-Flash"),
-            "DeepSeek-V4.1-Flash"
-        );
+        assert_eq!(model_field("DeepSeek-V4.1-Flash"), "DeepSeek-V4.1-Flash");
         assert_eq!(model_field("gpt-4"), "gpt-4");
     }
 

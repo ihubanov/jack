@@ -1,7 +1,7 @@
 //! #805 acceptance: a final report tags every figure it did not measure, and one quantity stated
 //! two incompatible ways is caught before the run concludes.
 //!
-//! The defect, from a download session review: one closing report gave the same quantity three
+//! The defect, from the x-downloads session review: one closing report gave the same quantity three
 //! ways — "240 GB on disk", a `du -hs` "224G", "371 GB logical" — reconciled none of them, shipped a
 //! count it had itself said was double-counted, and put an unverified table under one blanket
 //! "unverified" footer. The footer is the weaker defect: it disclaims the prose *as a whole*, so a

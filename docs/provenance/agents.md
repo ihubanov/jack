@@ -309,6 +309,20 @@ throwaway repo.
 |---|---|---|---|---|
 | 2026-12-08 | **Six session-automation skills ship as bundled skills (#852, part D of #848):** `remember` (store a fact at project vs user scope, recall before assuming, one fact per call, staged-not-durable), `skillify` (a just-done procedure into `<cwd>/.jack/skills/<name>/SKILL.md` with a description that carries the ask's vocabulary and a verify step), `orchestrate` (fan-out along real seams, cap of three in flight, briefs that stand alone, verify against ground truth not the report), `update-config` (layer choice across `.jack/settings.local.json` → `.jack/settings.json` → user `settings.json`, dump-before-edit, show the diff and confirm on a widening change), `keybindings` (the `composer`/`dialog`/`pointer` contexts, the `null` unbind, stderr-skipped unknown keys, look-before-bind), and `fewer-permission-prompts` (tally repeated read-only calls from transcripts, normalise the shape, prefer a scoped rule over a bare tool name, keep argument-dependent prompts). Each is Jack-authored from the public description; the surface facts were read out of the tree before writing, so `permissions.allow` is described as accepted-but-not-fully-exercised while `deny` is stated as exercised. | `conformance/gates` not needed: the behavioural half is `cargo test -p jack-skills --lib` → `the_session_automation_skills_are_listed_and_trigger` (registration + one axis per ask) and `the_config_and_allowlist_skills_keep_their_safety_rules` (each scope path present, `confirm`, `read-only`, `narrow`, `count`) are added, with both `bundled_skills_are_compiled_in` / `bundled_skills_load_at_lowest_precedence` carrying the twelve-name set and the registration fixture updated to it. No local build — the Jetson gate runs fmt, the skills tests and both clippy legs | `docs/spec/skills/skill-loader.md` §7.2, §7.4; `#848` | `conformance/fixtures/skills/bundled-{remember,skillify,orchestrate,update-config,keybindings,fewer-permission-prompts}.meta.json`; `conformance/fixtures/skills/bundled-skills-registered.meta.json` |
 
+# Provenance — agents — #896 the takeover session picker deletes in place
+
+**Provenance class: `observed` — Jack's own tree, no reference behaviour claimed.** The picker is
+Jack-internal: it lists ANOTHER install's tree, where no `jack-user` process of ours holds a
+transcript, so it removes by PATH rather than through the store's own `delete`.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-10 | **`takeover::session::delete_files` must carry `#[cfg(feature = "tui")]` — a default-feature build otherwise rejects it as dead code.** The function exists FOR the picker and has exactly one caller, `takeover::session_pick`'s interactive arm (`crates/jack-cli/src/takeover/mod.rs`, the `run_with` closure that resolves the row to its path and calls `session::delete_files`). That arm sits under `#[cfg(feature = "tui")]`, so in a build WITHOUT the feature the definition is compiled and the call is not — and `clippy -D warnings` reds the default lane on `function delete_files is never used`. The gate, not an inline, is the fix: keeping it a free function keeps the transcript-plus-sidecars removal rule separately testable, where folding it into the arm would lose that. | `cargo clippy -p jack-cli --all-targets -- -D warnings`: red at `crates/jack-cli/src/takeover/session.rs:124:8: error: function `delete_files` is never used` with the gate absent, and the same lane green with it. Caller under `#[cfg(feature = "tui")]` at `mod.rs:1041`; the only call site, `mod.rs:1075`. | `docs/spec/cli-surface.md` (§3, `takeover session`) | n/a — the lane is the proof: a default-feature `clippy -D warnings` is the failing build |
+
+**Non-coverage:** the feature pair is not covered by a test that BUILDS both lanes — only the gate
+itself is observed. A future caller outside the feature gate would make the gate unnecessary, and
+nothing fails when it becomes so.
+
 # Provenance — agents / a bound is a checkpoint, not a stop (#923)
 
 Observation-backed provenance for the lead-side handling of a child that stopped at the progress

@@ -11,6 +11,62 @@ of the split index at `docs/provenance.md`.
 
 | 2026-10-05 | Operator-facing install path (#113): `bootstrap.sh` fetches the published `jack-<tag>-linux-x64.tar.gz` (+ `.sha256`) from the generic-package URL pinned in `pipeline.md`, verifies the digest, unpacks it, and runs the `install.sh` **inside** the tarball (the offline sibling path the #97 gate uses). It adds only the fetch step — no second registry layout, no re-implementation of the installer. Base URL is `JACK_BASE_URL`/`--base-url` (the built-in default is redacted, #106); `--from <tarball|dir|url>` installs with no network and no base URL | Ran `bootstrap.sh` against a local HTTP server serving `dist/` in the registry's `<tag>/` layout (URL composition + `sha256sum -c` + unpack + install) and via `--from` on a local artifact, all under `env -i PATH=/usr/bin:/bin HOME=/tmp`; CI `install-smoke` executes the local-registry path on the built musl artifact | `docs/release/packaging.md` §3; `docs/release/pipeline.md` "Operator install path" | `.gitlab-ci.yml` job `install-smoke` |
 
+# 114 — lane scratch files are fleet tooling, so they leave the publish export
+
+## Observation
+
+The pre-push leak guard refused this branch: five untracked-by-main scratch files were being added
+to the public export, and every one of them carries an internal value. `.b2-note.md` names the
+build host, `.b2run.sh` says "on the Jetson", and each of `.jes835.sh` / `.jesclip.sh` /
+`.jesmerge.sh` hard-codes `ssh -o BatchMode=yes jetson-agx-orin` plus the `~/jack-check/in-$run`
+staging root in three places.
+
+They are not product. They are a lane's own batch-and-verify helpers, of the same class as the
+already-tracked `.907-flake.sh` and `.914-prepush.sh`, and `ops/publish-exclude.txt` already has a
+section for exactly this material — "The dev fleet's own tooling ... operator-decided EXCLUDE
+(#106)". Leaving them on the export surface would mean either neutering host paths that are
+useful precisely because they name this fleet's host, or maintaining a second list.
+
+The first fix was the exclusion, not a rewrite: the scripts keep their real values, and the words
+they carry (`jetson`, `/tmp/jack-fleet`) are the same ones the leak guard's own pattern already
+lists.
+
+## Superseded: they were then REMOVED, so the exclusion went stale
+
+The supervisor's instruction was to get the scratch files out of the branch entirely, which is the
+stronger fix — an excluded file is still tracked and still diffs. So all five were `git rm --cached`
+and added to `.git/info/exclude` (local, so the dev loop cannot re-add them), and their three voice
+pins in `ops/publish-voice-allow.txt` went with them: every one of the five names carries `jetson`,
+so those pins had nothing left to excuse.
+
+That turned the five `ops/publish-exclude.txt` entries into stale entries. `ops/publish-gate.sh`
+has an arm for exactly this and refused the export with one line per file — `FAIL: stale exclusion
+entry (no such file in source)` ×5, gate RED — because the exclusion list is judged against the
+tracked set and an entry naming a file that is no longer there is dead weight the next reader would
+trust. All five entries are gone; the section comment stays, saying the material is now untracked.
+
+## The sibling case is NOT the same
+
+`crates/jack-perm/src/no_local_build.rs` DID leak by the guard's rules and could not be excluded —
+it is product source, so its assertion literals ship. Main had already solved it: the array is
+written as `concat!("jet", "son")` / `concat!("Jet", "son")`, which breaks the substring so the
+exported test asserts an ABSENCE while the pattern it is hiding from never matches. That file's own
+doc comment states the intent — "An assertion naming `jetson-check.sh` would pin this checkout, not
+the product".
+
+This branch had regressed both halves: the plain `["jetson", "Jetson", ...]` array (which the
+guard matches, and so does any future scan) and the doc line back to `jetson-check.sh`. Restoring
+main's spelling resolves it with no behavioural change to the assertion.
+
+## Evidence
+
+| Date | What was observed | Where | Files | How verified |
+|---|---|---|---|---|
+| 2026-12-11 | The leak guard refused a force-push, listing exactly five added files, all lane scratch, plus one product source file | `pre-push` leak guard, `.git/hooks/pre-push` (hooksPath → the operator's main checkout) | `.b2-note.md`, `.b2run.sh`, `.jes835.sh`, `.jesclip.sh`, `.jesmerge.sh` | `git push --force-with-lease` → `error: failed to push`, guard exit 1 |
+| 2026-12-11 | `.907-flake.sh` and `.914-prepush.sh` are already tracked on main, so scratch helpers in the tree root are the established shape for this content | `git ls-tree origin/main --name-only` | — | listed beside `.gitattributes`, `.gitignore` |
+| 2026-12-11 | `ops/publish-exclude.txt` already excludes fleet tooling by its own #106 ruling, which is the section this content belongs to | `ops/publish-exclude.txt` lines 26-27 | `ops/publish-exclude.txt` | read of the section header |
+| 2026-12-11 | Main writes the perm assertion host-free; the branch had regressed it to the plain literals that the guard matches | `git diff origin/main -- crates/jack-perm/src/no_local_build.rs` | `crates/jack-perm/src/no_local_build.rs` | diff shows the branch rewriting `concat!` → `"jetson"` and `remote-check.sh` → `jetson-check.sh` |
+
 | 2026-10-05 | **Mechanical, checked licence pick (#114):** `licensing/apply.sh dual` / `apache` now sets the root `[workspace.package].license` to the chosen expression AND all 15 member crates inherit it (`license.workspace = true`; the 10 crates that hard-coded `MIT OR Apache-2.0` are normalised, so the pick propagates from ONE place, not a 10-way sed). A new `conformance/gates/licence-coherence/` gate resolves each member's effective licence the way Cargo does (`cargo metadata --no-deps`) and FAILS when any manifest disagrees with the root. Watched RED before the manifest normalisation (`apply.sh apache` set root to `Apache-2.0` while 10 manifests still declared `MIT OR Apache-2.0`; gate exit 1) and GREEN after (gate exit 0). Both picks recorded end to end: `dual` → `MIT OR Apache-2.0`, `apache` → `Apache-2.0`, each exactly one line from the sorted-unique licence list | ran the gate on this tree before and after normalising the manifests and after each `apply.sh` pick, observing exit 1 then exit 0, and read the one-line sorted-unique licence output for each pick; `--self-test` reproduces the #114 disagreement in a temp workspace and accepts the inherited shape | `licensing/apply.sh`; `conformance/gates/licence-coherence/scan.py`; `conformance/gates/licence-coherence/run.sh` | — (CI job block proposed to jack-architect; `.gitlab-ci.yml` is architect-owned) |
 | 2026-10-05 | **Shipped-files half of the same hole (#114 follow-up):** the gate only compared manifests against `[workspace.package].license` and never read the `LICENSE` files, so Apache-only `LICENSE` text shipped with `MIT OR Apache-2.0` metadata — #114's original shape — passed GREEN. The gate now also asserts the shipped files against the declared expression: `MIT OR Apache-2.0` requires BOTH `LICENSE-MIT` and `LICENSE-APACHE`; `Apache-2.0` requires the Apache text in `LICENSE` present AND `LICENSE-MIT` absent; no file at all means the pick is not applied yet and only the manifest check governs. Watched RED by shipping the Apache-only `LICENSE` with no `LICENSE-MIT` under the dual workspace field (gate exit 1: "LICENSE-MIT absent ... the dual grant needs BOTH texts") and GREEN after removing it (exit 0). `--self-test` now covers the file assertion including that exact hole | constructed the hole on this tree, ran the gate (exit 1), removed the stray `LICENSE`, ran again (exit 0); extended `--self-test` with pure file-check cases and re-ran it green | `conformance/gates/licence-coherence/scan.py`; `conformance/gates/licence-coherence/README.md` | — (CI job block proposed to jack-architect; `.gitlab-ci.yml` is architect-owned) |
 

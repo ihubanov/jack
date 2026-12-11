@@ -5,7 +5,7 @@
 //!
 //! ## The failure this exists for
 //!
-//! #805's review of a download session: one final report stated the same quantity three ways
+//! #805's review of the x-downloads session: one final report stated the same quantity three ways
 //! — "240 GB on disk", `` `du -hs` 224G ``, "371 GB logical" — without reconciling any of them,
 //! shipped a completion count it had itself said was double-counted, and carried an unverified
 //! table under one blanket "unverified" footer. Two distinct defects in one paragraph. The footer

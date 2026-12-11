@@ -25,6 +25,8 @@
 # ---------------------------------------------------------------------------------------------
 # The dev fleet's own tooling (roles, hooks, board skills) — operator-decided EXCLUDE (#106).
 .claude-local/
+# Lane scratch (the `.<tag>*.sh` batch/verify helpers beside the tracked `.907-`/`.914-`) is now
+# UNTRACKED, so it never reaches the export and needs no entry here.
 
 # The publishing TOOLCHAIN and every internal gate/shift-log. Not product (#201, #242): these
 # scripts hold internal values BY CONSTRUCTION (a redactor holds its find/replace pairs, the
