@@ -605,6 +605,60 @@ mod tests {
         assert_eq!(entry.get("env").unwrap()["API_KEY"], "abc");
     }
 
+    /// #917 acceptance (a)/(b): a server added at USER scope must be DISCOVERED back, not merely
+    /// written — the issue was a settings-layer server that `mcp list` showed while the session
+    /// never connected it. The assertion is made on `discover_server_configs`, the builder all three
+    /// paths share, so a user-layer row that stops being discovered fails here rather than in a
+    /// session. `discovered` resolves from `layers`, the same set `add_to` wrote, which is exactly
+    /// the "list and session agree for this cwd/layer set" requirement.
+    #[test]
+    fn a_user_scoped_server_is_discovered_back_not_merely_written() {
+        let dir = temp("user-scope-discovered");
+        let layers = layers(&dir);
+        assert_eq!(
+            add_to(&tokens(&["-s", "user", "global", "npx", "srv"]), &layers),
+            ExitCode::SUCCESS
+        );
+        assert!(layers.user.exists());
+        assert!(!layers.local.exists(), "user scope must not touch local");
+
+        let servers = discovered(&layers);
+        let (name, entry) = servers
+            .iter()
+            .find(|(name, _)| name == "global")
+            .expect("a user-layer server must be discovered by the shared builder");
+        assert_eq!(name, "global");
+        assert_eq!(entry.get("command").unwrap(), "npx");
+        assert_eq!(entry.get("args").unwrap(), &json!(["srv"]));
+
+        // The `squire` filter lives in `discover_session_servers`, not here, so a plain user-layer
+        // row keeps its own name and cannot be shadowed by the built-in.
+        assert_ne!(name, "squire");
+    }
+
+    /// #917: a name in a HIGHER-precedence layer wins over the user layer, so adding user-wide does
+    /// not override a project's own server — the same first-wins order `mcp list` reports.
+    #[test]
+    fn a_project_entry_beats_a_user_entry_of_the_same_name() {
+        let dir = temp("user-precedence");
+        let layers = layers(&dir);
+        assert_eq!(
+            add_to(&tokens(&["-s", "user", "shared", "user-cmd"]), &layers),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            add_to(&tokens(&["-s", "project", "shared", "proj-cmd"]), &layers),
+            ExitCode::SUCCESS
+        );
+        let servers = discovered(&layers);
+        let matches: Vec<&(String, Value)> = servers
+            .iter()
+            .filter(|(name, _)| name == "shared")
+            .collect();
+        assert_eq!(matches.len(), 1, "first-wins must not yield two rows");
+        assert_eq!(matches[0].1.get("command").unwrap(), "proj-cmd");
+    }
+
     #[test]
     fn unrelated_keys_and_a_second_server_both_survive() {
         let dir = temp("merge");
