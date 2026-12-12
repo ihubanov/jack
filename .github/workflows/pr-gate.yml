@@ -53,6 +53,72 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+
+  # ---------------------------------------------------------------------------------------------
+  # `changes` — the MR-only path classifier (#93).
+  #
+  # The platform jobs below can only be broken by a narrow set of files, and the runner pool is
+  # the fleet's bottleneck: ~20 open MRs against 4 docker slots. Running a 10-minute mac build for
+  # a docs typo delays every other MR. So on a `pull_request` run they are gated on this job.
+  #
+  # A PUSH TO MAIN IS NOT GATED — `should == 'true'` is short-circuited for every non-PR event, so
+  # the shipped branch keeps running the whole matrix. Neither is `workflow_dispatch`.
+  #
+  # THE TRAP THIS AVOIDS: a workflow-level `paths:` filter makes a skipped job's check land as
+  # "skipped", and a REQUIRED check that never runs reads as green forever. Here the skipped
+  # machine is a `needs` edge, so nothing can go green without a decision having been made: either
+  # `changes` ran and judged, or the job ran anyway on main.
+  #
+  # The filter is deliberately GENEROUS — everything that can move a build: the manifests and
+  # lockfile, the build/release/bundle/install scripts (`scripts/`), the toolchain files
+  # (`rust-toolchain*`), a build script, any `cfg(target_os)`/`cfg(windows)` module, the SAGE
+  # vendor/pin path, the workflow itself, and `.cargo`. A miss costs one wasted mac build; a miss
+  # that stays silent costs a broken release, so the bar is "could this possibly matter", not
+  # "does it certainly".
+  # ---------------------------------------------------------------------------------------------
+  changes:
+    name: changes (which platform jobs the MR can break)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The outputs are only read by the gated jobs; on main/push they are unused but harmless.
+    outputs:
+      should: ${{ steps.filter.outputs.should }}
+      matched: ${{ steps.filter.outputs.matched }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Only the PR path diffs; a push event returns before it reads git.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - name: decide from the changed paths
+        id: filter
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            # main, a tag or a manual run: the whole matrix, exactly as before this job existed.
+            echo "event ${{ github.event_name }} — platform jobs are NOT gated"
+            echo "should=true" >> "$GITHUB_OUTPUT"; echo "matched=<not-a-PR>" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1 || true
+          # A merge-base diff, not two-dot: two-dot compares the TIP against base, so it reports
+          # the BASE's own new commits as changed and would fire on every rebased MR.
+          changed=$(git diff --name-only "$base"...HEAD || true)
+          echo "changed files ($(printf '%s\n' "$changed" | grep -c . )):"
+          printf '%s\n' "$changed" | sed 's/^/  /' | head -200
+          # GENEROUS by design — see the comment above the job.
+          PATTERNS='^(Cargo\.toml|Cargo\.lock|rust-toolchain|rust-toolchain\.toml|\.cargo/|build\.rs|scripts/|vendor/|sage-version\.lock|bundle\.lock|\.github/workflows/)'
+          PATTERNS="$PATTERNS"'|\.(toml|lock|rs|sh|py|go|json)$'
+          matched=$(printf '%s\n' "$changed" | grep -E "$PATTERNS" || true)
+          # A build-script or platform `cfg` change can live in an ordinary .rs file, so any .rs
+          # matches above; a path-less diff (an empty MR) matches nothing and is treated as "no".
+          if [ -n "$matched" ]; then
+            echo "should=true"; echo "should=true" >> "$GITHUB_OUTPUT"
+            echo "platform jobs may be affected by:"; printf '%s\n' "$matched" | sed 's/^/  /' | head -50
+          else
+            echo "should=false"; echo "should=false" >> "$GITHUB_OUTPUT"
+            echo "no build-affecting path changed — the platform jobs are skipped for this MR"
+          fi
+          echo "matched=$(printf '%s' "$matched" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
   # ---------------------------------------------------------------------------------------------
   # fmt — `cargo fmt --all -- --check`.
   #
@@ -315,34 +381,57 @@ jobs:
           echo "        proved by the stable-toolchain jobs on the same tree — no test in this repo"
           echo "        is toolchain-conditional, so a floor run would re-answer the same question."
 
-  # ---------------------------------------------------------------------------------------------
-  # The seven feature-gated builds. One named job each, for the same reason GitLab has one row
-  # each: a red names the FEATURE, not "the features job".
-  #
-  # Every job keeps GitLab's self-guard shape — `cargo metadata` decides whether the crate still
-  # declares the feature, and an undeclared feature SKIPS cleanly instead of reddening. That is
-  # not a loophole: a feature that no longer exists cannot have a regression, and the guard never
-  # masks a real failure. The alternative (assume it exists) turns a legitimate feature removal
-  # into a permanent red.
-  #
-  # Each command COMPILES or EXECUTES the feature. A job that merely passed `--features` to
-  # something that does not build the gated code would be the vacuous-green class this tree keeps
-  # clearing.
-  # ---------------------------------------------------------------------------------------------
 
-  feature-live-transport:
-    name: feature-live-transport
+  # ---------------------------------------------------------------------------------------------
+  # feature-gates (#93) — the six feature build/test gates, folded into ONE job.
+  #
+  # Each keeps its own step, its own PASS/FAIL line and its own `run:` body unchanged; what goes
+  # away is six checkouts, six toolchain installs and six rust-cache restores. The issue measured
+  # the split at ~5 minutes of a pipeline against ~16 minutes of actual gate work, and the job
+  # SLOT costs more than the CPU on a 4-slot pool.
+  #
+  # A step is skipped when its feature is not declared in this Cargo.toml — the same
+  # `cargo metadata` probe the standalone jobs used, decided once so the bodies can stay verbatim.
+  #
+  # EVERY FOLDED GATE IS REQUIRED: none of these carries `allow_failure`, so `req_fold` fails the
+  # combined job on any step that FAILED or was CANCELLED. A step that was SKIPPED (feature not
+  # declared) is not a failure — that is the pre-existing semantics of these jobs, not a new
+  # licence. `feature-tui` stays SEPARATE: at 45 minutes it would dominate this job's wall clock,
+  # and its floor guard deserves its own attributable red.
+  # ---------------------------------------------------------------------------------------------
+  feature-gates:
+    name: feature-gates (live-transport, mcp-remote, linux-sandbox, webfetch, grep-tool, herdr)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-709-p2
-          key: feature-live-transport
+          key: feature-gates
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test the live HTTP transport
+      - name: decide which gates this tree declares
+        id: req
+        run: |
+          set -eu
+          meta=$(cargo metadata --no-deps --format-version 1)
+          for pair in "live-transport:REQ_LIVE_TRANSPORT:mcp_remote" \
+                      "remote-transport:REQ_MCP_REMOTE:" \
+                      "linux-sandbox:REQ_LINUX_SANDBOX:" \
+                      "webfetch:REQ_WEBFETCH:" \
+                      "grep-tool:REQ_GREP_TOOL:" \
+                      "herdr:REQ_HERDR:"; do
+            feat=${pair%%:*}; rest=${pair#*:}; var=${rest%%:*}
+            if printf '%s' "$meta" | grep -q "\"$feat\""; then
+              echo "$var=1" >> "$GITHUB_ENV"; echo "declared: $feat"
+            else
+              echo "$var=0" >> "$GITHUB_ENV"; echo "not declared: $feat (its gate is skipped)"
+            fi
+          done
+      - name: live-transport (skipped when the feature is not declared)
+        id: gate_live_transport
+        if: env.REQ_LIVE_TRANSPORT == '1'
         run: |
           set -eu
           if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
@@ -366,20 +455,9 @@ jobs:
           else
             echo "live-transport feature not declared yet — skipping"
           fi
-
-  feature-mcp-remote:
-    name: feature-mcp-remote
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-709-p2
-          key: feature-mcp-remote
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test the remote MCP transports (SSE + streamable HTTP)
+      - name: remote-transport (skipped when the feature is not declared)
+        id: gate_mcp_remote
+        if: env.REQ_MCP_REMOTE == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
             echo "remote-transport feature present — building + testing it"
@@ -387,20 +465,9 @@ jobs:
           else
             echo "remote-transport feature not declared yet — skipping"
           fi
-
-  feature-linux-sandbox:
-    name: feature-linux-sandbox
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-709-p2
-          key: feature-linux-sandbox
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test the native Linux confinement backend
+      - name: linux-sandbox (skipped when the feature is not declared)
+        id: gate_linux_sandbox
+        if: env.REQ_LINUX_SANDBOX == '1'
         run: |
           set -eu
           if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
@@ -419,20 +486,9 @@ jobs:
           else
             echo "linux-sandbox feature not declared yet — skipping"
           fi
-
-  feature-webfetch:
-    name: feature-webfetch
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-709-p2
-          key: feature-webfetch
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test WebFetch
+      - name: webfetch (skipped when the feature is not declared)
+        id: gate_webfetch
+        if: env.REQ_WEBFETCH == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
             echo "webfetch feature present — building + testing it"
@@ -440,20 +496,9 @@ jobs:
           else
             echo "webfetch feature not declared yet — skipping"
           fi
-
-  feature-grep-tool:
-    name: feature-grep-tool
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-709-p2
-          key: feature-grep-tool
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test the Grep tool
+      - name: grep-tool (skipped when the feature is not declared)
+        id: gate_grep_tool
+        if: env.REQ_GREP_TOOL == '1'
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
             echo "grep-tool feature present — building + testing it"
@@ -461,17 +506,78 @@ jobs:
           else
             echo "grep-tool feature not declared yet — skipping"
           fi
+      - name: herdr (skipped when the feature is not declared)
+        id: gate_herdr
+        if: env.REQ_HERDR == '1'
+        run: |
+          set -uo pipefail
+          if ! cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
+            echo "herdr feature not declared yet — skipping"; exit 0
+          fi
+          echo "herdr feature present — building + testing the pane bridge"
+          FLOOR=1
+          log=$(mktemp)
+          cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          [ "$rc" -eq 0 ] || { echo "herdr: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
+          ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
+          require_min_herdr() {
+            if [ "$1" -lt "$2" ]; then
+              echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
+              return 1
+            fi
+          }
+          # Negative control, proved here rather than asserted.
+          if require_min_herdr 0 "$FLOOR"; then
+            echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
+          fi
+          require_min_herdr "$ran" "$FLOOR" || { rm -f "$log"; exit 1; }
+          echo "herdr: $ran test(s) ran (floor $FLOOR)"
+          rm -f "$log"
+      - name: the required fold — every gate that RAN must have passed
+        id: fold
+        if: always()
+        env:
+          # Carried in the ENVIRONMENT, not spliced into the script body. `toJSON(steps)` is
+          # multi-line JSON, and substituting it inline put its own newlines and indentation into
+          # the shell text; `python3 -c` then received it already re-indented and died with
+          # "JSONDecodeError: Expecting property name enclosed in double quotes" at the very first
+          # property — the fold failed on its own plumbing, not on a gate.
+          STEP_MAP: ${{ toJSON(steps) }}
+        run: |
+          set -eu
+          # Not `success()`: a step skipped by its `if` must not fail the fold, but a step that
+          # was cancelled (`cancelled`) is not a pass either. The list is derived, not written out,
+          # so a fold that grows a gate cannot forget to include it.
+          bad=0
+          # `toJSON(steps)` is an OBJECT keyed by step id, so the rows are read from its VALUES;
+          # iterating the mapping directly yields the bare key strings and every `.get` on them
+          # would fail. A list is accepted too, so the shape GitHub returns is not load-bearing.
+          rows=$(python3 -c '
+          import json, os, sys
+          raw = json.loads(os.environ["STEP_MAP"])
+          steps = raw.values() if isinstance(raw, dict) else raw
+          for s in steps:
+              if not isinstance(s, dict):
+                  continue
+              i = s.get("id", "")
+              if i.startswith("gate_"):
+                  print(s.get("outcome", "missing") + "|" + i)') || exit 1
+          # `grep -c` exits 1 on empty input; under `set -e` that killed the guard before it
+          # could report, so the vacuous case reddened with no explanation.
+          n=$(printf '%s\n' "$rows" | grep -c . || true)
+          [ "$n" -gt 0 ] || { echo "feature-gates: NO gate step reported — the fold measured nothing"; exit 1; }
+          for row in $rows; do
+            outcome=${row%%|*}; id=${row#*|}
+            case "$outcome" in
+              success|skipped) ;;
+              *) echo "FAIL  $outcome  $id"; bad=1 ;;
+            esac
+          done
+          [ "$bad" -eq 0 ] || { echo "feature-gates: at least one gate did not pass"; exit 1; }
+          echo "feature-gates: all $n gate step(s) accounted for, every one that ran passed"
 
-  # The real-PTY TUI gates live in jack-cli's `tests/tui_pty.rs` behind the same `tui` feature.
-  # They drive the SHIPPED binary through forkpty (rendered bytes, arrow-key bytes), which no unit
-  # run can see — so `--features tui` is REQUIRED: the file opens `#![cfg(all(feature = "tui",
-  # unix))]`, so without the feature the target compiles to ZERO tests and passes vacuously.
-  #
-  # The `require_min_gates` floor is kept. It exists because feature/cfg drift silently zeroes the
-  # module while `cargo test` exits 0, and the whole value of the guard is the PARTIAL case: a
-  # floor far below the real count certifies a green that measured almost nothing. The count is
-  # read from the RUN SUMMARY's `N passed`, never from `--list` — `--list` prints an `#[ignore]`d
-  # test exactly like a live one, so it cannot tell "ran" from "skipped".
+
   feature-tui:
     name: feature-tui
     runs-on: ubuntu-24.04
@@ -525,54 +631,6 @@ jobs:
           echo "tui_pty: $n gates PASSED (run summary, not --list; floor $FLOOR)"
           rm -f "$log"
 
-  feature-herdr:
-    name: feature-herdr
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-709-p2
-          key: feature-herdr
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: build + test the herdr pane bridge
-        run: |
-          set -uo pipefail
-          if ! cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
-            echo "herdr feature not declared yet — skipping"; exit 0
-          fi
-          echo "herdr feature present — building + testing the pane bridge"
-          FLOOR=1
-          log=$(mktemp)
-          cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
-          rc=${PIPESTATUS[0]}
-          [ "$rc" -eq 0 ] || { echo "herdr: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
-          ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
-          require_min_herdr() {
-            if [ "$1" -lt "$2" ]; then
-              echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
-              return 1
-            fi
-          }
-          # Negative control, proved here rather than asserted.
-          if require_min_herdr 0 "$FLOOR"; then
-            echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
-          fi
-          require_min_herdr "$ran" "$FLOOR" || { rm -f "$log"; exit 1; }
-          echo "herdr: $ran test(s) ran (floor $FLOOR)"
-          rm -f "$log"
-
-  # ---------------------------------------------------------------------------------------------
-  # The shipped artifacts.
-  #
-  # `sage-node` and `hunch-zipapp` are separate upstream builds because the release artifact is
-  # the WHOLE stack: `scripts/release.sh --require-bundle` refuses a judge-less linux-x64 bundle,
-  # and `--require-sage-bundle` makes a node-less artifact a FAILURE. Both are produced from an
-  # immutable pin read out of the lock files — never from a developer's machine, never from a
-  # floating branch — so what is BUILT and what is CHECKED cannot disagree.
-  # ---------------------------------------------------------------------------------------------
 
   sage-node:
     name: sage-node (linux x64, from the pin)
@@ -718,10 +776,13 @@ jobs:
   # member set) is out of scope for this workflow. What is checked here is the pin machinery that
   # ships, with its own negative-controlled self-tests, plus the member assertion itself.
   sage-bundle:
+    # FAIL-OPEN: if the classifier itself breaks (`result != success`), the platform jobs run
+    # rather than being silently skipped — a skipped job is indistinguishable from a pass.
+    if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: sage-bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build]
+    needs: [build, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -925,7 +986,11 @@ jobs:
   # ---------------------------------------------------------------------------------------------
 
   sage-node-darwin:
+    # FAIL-OPEN: if the classifier itself breaks (`result != success`), the platform jobs run
+    # rather than being silently skipped — a skipped job is indistinguishable from a pass.
+    if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: sage-node-darwin (cross-built from the pin)
+    needs: [changes]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -947,10 +1012,13 @@ jobs:
           retention-days: 7
 
   build-macos:
+    # FAIL-OPEN: if the classifier itself breaks (`result != success`), the platform jobs run
+    # rather than being silently skipped — a skipped job is indistinguishable from a pass.
+    if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: build-macos (arm64)
     runs-on: macos-15
     timeout-minutes: 60
-    needs: [sage-node-darwin]
+    needs: [sage-node-darwin, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -984,10 +1052,13 @@ jobs:
           retention-days: 7
 
   bundle-smoke-macos:
+    # FAIL-OPEN: if the classifier itself breaks (`result != success`), the platform jobs run
+    # rather than being silently skipped — a skipped job is indistinguishable from a pass.
+    if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: bundle-smoke-macos
     runs-on: macos-15
     timeout-minutes: 25
-    needs: [build-macos]
+    needs: [build-macos, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -1004,10 +1075,13 @@ jobs:
           bash scripts/bundle-smoke-darwin.sh "$ART"
 
   bundle-session-smoke-macos:
+    # FAIL-OPEN: if the classifier itself breaks (`result != success`), the platform jobs run
+    # rather than being silently skipped — a skipped job is indistinguishable from a pass.
+    if: needs.changes.result != 'success' || needs.changes.outputs.should == 'true'
     name: bundle-session-smoke-macos
     runs-on: macos-15
     timeout-minutes: 35
-    needs: [build-macos]
+    needs: [build-macos, changes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
