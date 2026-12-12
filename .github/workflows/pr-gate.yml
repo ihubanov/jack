@@ -630,6 +630,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # ---------------------------------------------------------------------------------------------
+  # sage-federation-privacy (#71) — the fences that keep a private SAGE memory from crossing a peer
+  # link, per `docs/spec/sage/federation.md`.
+  #
+  # GUARDED, not absent. GitLab is retired (#195), so `.gitlab-ci.yml` runs nowhere and a gate wired
+  # only there never executes. But `conformance/` is excluded from the public export (this file's own
+  # header) and THIS workflow also runs in the published mirror, where that tree is missing — so a
+  # tree without it SKIPs by name, and the internal tree measures it. A silent `set -e` abort on a
+  # missing dir would read like a pass, which is the vacuity this gate exists to deny.
+  # ---------------------------------------------------------------------------------------------
+  sage-federation-privacy:
+    name: sage-federation-privacy (the #71 fences)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: the fences, and every check proven RED before it is trusted
+        run: |
+          set -eu
+          if [ ! -d conformance/gates/sage-federation-privacy ]; then
+            echo "SKIP: conformance/ is absent (public export tree) — measured in the internal tree"
+            exit 0
+          fi
+          # --self-test FIRST: each check perturbs the thing it grades and requires RED. A check only
+          # ever seen to pass is a claim, not a gate.
+          bash conformance/gates/sage-federation-privacy/run.sh --self-test
+          bash conformance/gates/sage-federation-privacy/run.sh
+
   build:
     name: build (linux-x64 musl)
     runs-on: ubuntu-24.04
