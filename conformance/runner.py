@@ -242,23 +242,6 @@ def validate_meta(meta: dict) -> list[str]:
             errs.append("kind=budget supplies its own argv; drop the `runner` block")
         return errs
 
-    # `budget` also supplies its own invocation (a stub that never produces content) and asserts
-    # the terminal result record, so it validates separately.
-    if meta.get("kind") == "budget":
-        budget = meta.get("budget")
-        if not isinstance(budget, dict):
-            errs.append("kind=budget requires a `budget` object")
-        else:
-            prompt = budget.get("prompt")
-            if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
-                errs.append("`budget.prompt` must be a non-empty string")
-            if budget.get("timeout_s") is not None and (
-                not isinstance(budget.get("timeout_s"), int) or budget["timeout_s"] < 1
-            ):
-                errs.append("`budget.timeout_s` must be a positive int")
-        if "runner" in meta:
-            errs.append("kind=budget supplies its own argv; drop the `runner` block")
-        return errs
 
     if meta.get("status") == "active":
         if meta.get("kind") == "tool":
@@ -1586,10 +1569,6 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
         return evaluate_wire(meta, meta_path, bin_path)
     if meta.get("kind") == "dispatch":
         return evaluate_dispatch(meta, meta_path, bin_path)
-    if meta.get("kind") == "budget":
-        return evaluate_budget(meta, meta_path, bin_path)
-    if meta.get("kind") == "budget":
-        return evaluate_budget(meta, meta_path, bin_path)
     if meta.get("kind") == "budget":
         return evaluate_budget(meta, meta_path, bin_path)
 
