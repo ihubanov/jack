@@ -905,11 +905,16 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
     // that fails a run which genuinely never probed.
     //
     // Driving the rounds is what makes that wait work: a recall is the only thing that can run a
-    // probe, and a probe that is still inside its backoff needs a LATER recall to run on. Releasing
-    // one round every fourth look paces them ~80 ms apart, so the ~1 s first backoff step is covered
-    // with recall rounds to spare rather than by a sleep whose expiry is the assertion.
+    // probe, and a probe that is still inside its backoff needs a LATER recall to run on.
+    //
+    // The pace must clear the backoff STEP, not just the poll interval. `probe_due` admits one probe
+    // and then doubles the wait from `REATTACH_BASE` (1 s), so a round released every few 20 ms
+    // looks burns the whole budget inside the first second: measured on the Jetson, round-per-4th-
+    // look (~80 ms) consumed all 11 rounds in ~880 ms with zero probes and ran to the deadline.
+    // One round per 1.1 s crosses each 1 s step with a round to spare, and 11 rounds cover the
+    // 1/2/4 s steps long past the point a working probe would have dialled.
     let mut next = 2usize;
-    let mut tick = 0usize;
+    let mut last = Instant::now();
     wait_for(
         &mut session,
         &stderr_path,
@@ -918,10 +923,10 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
             if foreign.probes() > 0 {
                 return true;
             }
-            tick += 1;
-            if tick % 4 == 0 && next < FOREIGN_ROUNDS {
+            if last.elapsed() >= Duration::from_millis(1_100) && next < FOREIGN_ROUNDS {
                 gateway.release(next);
                 next += 1;
+                last = Instant::now();
             }
             false
         },
