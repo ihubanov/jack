@@ -103,6 +103,22 @@
           "when_to_use": "answers \"how do I … in Jack\" from Jack's own docs — use it for a question about Jack's features, flags, commands or switches instead of guessing"
         },
         {
+          "allowlist": {
+            "all_except": [
+              "Agent",
+              "ExitPlanMode",
+              "Edit",
+              "Write",
+              "NotebookEdit",
+              "Monitor"
+            ]
+          },
+          "model": "inherit",
+          "name": "sage-federation",
+          "own_prompt": true,
+          "when_to_use": "walks a user through federating their memory node with others — hosting, joining as a guest, or narrowing what peers and agents may read and write — in a temporary browser the user clicks through"
+        },
+        {
           "allowlist": "all",
           "model": "inherit",
           "name": "test-writer",
@@ -180,6 +196,10 @@
     "config": {
       "config_home_dir": ".jack",
       "env_names": [
+        {
+          "name": "JACK_ACTIVE_WAIT_WARN_SECS",
+          "path": "crates/jack-cli/src/vitals.rs"
+        },
         {
           "name": "JACK_AGENTS_INLINE_MAX",
           "path": "crates/jack-cli/src/catalog.rs"
@@ -1227,7 +1247,8 @@
             "../jack-dynmem",
             "../jack-graph",
             "../jack-hooks",
-            "../jack-perm"
+            "../jack-perm",
+            "../jack-skills"
           ]
         },
         {
@@ -1420,6 +1441,7 @@
     },
     "skills": {
       "bundled": [
+        "batch",
         "board",
         "ci-watch",
         "fewer-permission-prompts",
