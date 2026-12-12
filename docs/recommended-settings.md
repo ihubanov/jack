@@ -125,7 +125,6 @@ export JACK_TOOL_DESC_CAP=800             # shorter tool descriptions per reques
 # Model behaviour and cost
 export JACK_THINK_POLICY=budget           # capped thinking on routine steps
 export JACK_MAX_OUTPUT_TOKENS=28672       # stop runaway replies
-export JACK_CAP_ESCAPE=1                  # a budget never ends the job; escalate instead
 export JACK_LANGUAGE_DRIFT_REDO=1         # re-ask once when a reply switches language
 export JACK_DIRECTIVE_NAME_MAP=1
 

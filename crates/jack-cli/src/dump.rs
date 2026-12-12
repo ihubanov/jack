@@ -861,6 +861,9 @@ pub async fn dump_system_prompt(
         // #405: a dump process has not called `ensure`, so it asks the non-starting probe — a
         // prompt dump must never boot a SAGE node just to describe one.
         memory_tier: crate::sage::SageSurface::memory_tier_is_served(),
+        // #168: a dump has no plan, so the newest transcript in this cwd's project dir is the
+        // honest answer — the same rule `--dump-session` resolves.
+        session_id: None,
     });
     let prompt = crate::session_facts::compose(
         system_override,

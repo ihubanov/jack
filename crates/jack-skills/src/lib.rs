@@ -714,7 +714,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "batch",
                 "board",
                 "ci-watch",
                 "fewer-permission-prompts",
@@ -756,7 +755,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "batch",
                 "board",
                 "ci-watch",
                 "fewer-permission-prompts",
@@ -840,9 +838,6 @@ mod tests {
             ("remember", &["fact", "memory", "scope", "recall"]),
             ("skillify", &["procedure", "skill", "session", "verify"]),
             ("orchestrate", &["subagent", "fan", "concurren", "verify"]),
-            // #86 names this item "orchestrate/**batch**": the list-shaped form of the same
-            // fan-out, so its axes are the list and the per-item check, not a second `orchestrate`.
-            ("batch", &["item", "list", "concurren", "verific"]),
             (
                 "update-config",
                 &["settings", "hooks", "permission", "scope"],

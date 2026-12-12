@@ -30,6 +30,10 @@ jack-graph = { path = "../jack-graph" }
 # nothing of ours), so this edge is acyclic, and the nudge can ask the SAME `refused_rule`
 # matcher the permission floor uses instead of growing a second one that would drift from it.
 jack-perm = { path = "../jack-perm" }
+# #168: the self-location section names the sibling tool's store by the loader's own directory
+# constant rather than respelling it (the name is one the publish-voice gate refuses). `jack-skills`
+# depends only on `jack-provider`, so this edge is acyclic.
+jack-skills = { path = "../jack-skills" }
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

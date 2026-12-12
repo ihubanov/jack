@@ -101,6 +101,15 @@ pub struct Facts {
     /// **#391** — the session runs with the memory tier on, so [`memory_discipline`] is appended
     /// below the boundary. `false` → the section is absent (the same emptiness gate as P-14..P-18).
     pub memory_tier: bool,
+    /// **#168** — this session's own id, rendered beside the transcript path by [`self_location`].
+    pub session_id: String,
+    /// **#168** — the absolute path of this session's own transcript
+    /// (`<config-home>/projects/<cwd-slug>/<session-id>.jsonl`, resolved through the session store).
+    /// Empty → the self-location section is absent.
+    pub transcript_path: String,
+    /// **#168** — the token-accounting metrics directory (`<config-home>/ledger`), named by the
+    /// self-location section as the store that is NOT a transcript. Empty → described generically.
+    pub ledger_dir: String,
 }
 
 /// One memory / persistent-instruction file (**P-12**), injected verbatim under a path marker.
@@ -134,6 +143,7 @@ mod output_style;
 mod proportional_answers;
 mod roster_first;
 mod scratchpad;
+mod self_location;
 mod summarize_reminder;
 
 /// A named, ordered section of the assembled prompt.
@@ -245,6 +255,14 @@ pub fn registry() -> Vec<Section> {
             name: "environment",
             side: Side::Dynamic,
             render: environment,
+        },
+        // #168: where this session's OWN record is. It rides immediately after `# Environment`,
+        // whose subject it extends — the environment says where the work happens, this says where
+        // the transcript of it is — so "read your own history" is a path, not a search.
+        Section {
+            name: "self_location",
+            side: Side::Dynamic,
+            render: self_location::render,
         },
         Section {
             name: "language",
@@ -1287,6 +1305,9 @@ mod tests {
             scratchpad: "/u/.jack/scratchpad/s1".into(),
             clearing_kept: Some(5),
             memory_tier: true,
+            session_id: "s1".into(),
+            transcript_path: "/u/.jack/projects/-w/s1.jsonl".into(),
+            ledger_dir: "/u/.jack/ledger".into(),
             ..facts()
         };
         let got = assemble(&facts);
@@ -1294,6 +1315,7 @@ mod tests {
             "Contents of /w/JACK.md:",
             "# Memory-tier discipline",
             "# Environment",
+            "# Your Own Transcript",
             "# Language",
             "# Output Style: Explanatory",
             "# MCP Server Instructions",

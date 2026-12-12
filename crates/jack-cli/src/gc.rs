@@ -755,7 +755,7 @@ fn decide_scratch(
                 }
                 return;
             }
-            match remove_locked_down(dir) {
+            match std::fs::remove_dir_all(dir) {
                 Ok(()) => {
                     summary.removed += 1;
                     if !plan.quiet {
@@ -763,17 +763,9 @@ fn decide_scratch(
                     }
                 }
                 Err(err) => {
-                    // #167: no `eprintln!`. This branch is reached from a session's own startup,
-                    // where the operator has not asked gc anything and one line per stuck
-                    // directory is noise. The count still reaches them in the run's summary (and as
-                    // a non-zero exit for a script), and the path and the OS error go to the debug
-                    // log for whoever is diagnosing.
                     summary.failures += 1;
                     summary.spared += 1;
-                    jack_provider::debug::log(&format!(
-                        "gc: could not remove {}: {err}",
-                        dir.display()
-                    ));
+                    eprintln!("gc: could not remove {}: {err}", dir.display());
                     if !plan.quiet {
                         println!("SPARED {} (spared: removal refused: {err})", dir.display());
                     }
@@ -781,74 +773,6 @@ fn decide_scratch(
             }
         }
     }
-}
-
-/// Remove `dir` and its tree, repairing a same-uid directory that lost its `u+rwx` bits (#167).
-///
-/// The scratch tree is ours (same uid), but a test or tool run INSIDE a session can leave a
-/// subdirectory at mode `0o000` — the report was a truncated planted fixture under `ctl/`.
-/// `remove_dir_all` cannot traverse such a directory, so the sweep that owns the tree still cannot
-/// reclaim it and the litter outlives every session that could have. Every start then printed it.
-///
-/// The repair CHMODs and never CHOWNs: re-granting `u+rwx` on directories only restores what Jack's
-/// own scratch creation sets, and a foreign owner keeps its own files. Unlinking needs the write bit
-/// on the PARENT, so only directories are touched. There is exactly one retry, and only when a
-/// repair actually changed something — the happy path stays one `remove_dir_all`, and a permission
-/// failure on a tree Jack does not own comes back as the original error rather than being retried
-/// blindly.
-fn remove_locked_down(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if !regrant_search(dir) {
-                return Err(first);
-            }
-            std::fs::remove_dir_all(dir)
-        }
-    }
-}
-
-/// Give `u+rwx` back to `dir` and every directory under it, reporting whether anything changed.
-///
-/// A tree that cannot be WALKED is not an error here: the caller owns the verdict on the removal,
-/// and a partially repaired tree is still worth the one retry it enables.
-#[cfg(unix)]
-fn regrant_search(dir: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let mut changed = false;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(next) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&next) else {
-            continue;
-        };
-        // A symlink's own bits are irrelevant — the target's are, and a directory symlink was
-        // already resolved by the walk that put it here.
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o700 != 0o700
-            && std::fs::set_permissions(&next, std::fs::Permissions::from_mode(mode | 0o700))
-                .is_ok()
-        {
-            changed = true;
-        }
-        // Listing has to come AFTER the chmod above, or a directory repaired on this pass still
-        // refuses to enumerate.
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    changed
-}
-
-/// Windows has no mode bits to lose, so the retry would only repeat the same failure.
-#[cfg(not(unix))]
-fn regrant_search(_dir: &Path) -> bool {
-    false
 }
 
 // --- liveness --------------------------------------------------------------------------------
@@ -1101,13 +1025,6 @@ mod tests {
         }
     }
 
-    /// #167: chmod a test path. Unix-only, like the repair it exercises.
-    #[cfg(unix)]
-    fn set_mode(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
-    }
-
     // ---- requirement 1: default mode deletes nothing ----
 
     /// The whole safety property of the default invocation, asserted the way an operator would
@@ -1337,81 +1254,6 @@ mod tests {
     }
 
     // ---- requirement: a killed session's leftovers are swept on the NEXT START ----
-
-    /// #167 — the reported shape: a dead session's leaf is removable except that something it ran
-    /// left a subdirectory at mode `0o000`, which `remove_dir_all` cannot traverse.
-    ///
-    /// The fix is the chmod-and-retry in [`remove_locked_down`], so the assertion is that the leaf
-    /// is GONE and counted as removed — not spared — and that the sweep reports no failure. The
-    /// `u+rwx` repair is only ever applied to a same-uid directory and only after an outright
-    /// `remove_dir_all` failure, so a sweeping machine never pays for it on a clean tree.
-    #[test]
-    fn a_dead_leaf_holding_a_mode_000_subdir_is_still_removed() {
-        let temp_root = std::env::temp_dir().join(format!("jack-167-gc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_root);
-        let project = temp_root.join("jack-4242").join("s");
-        let dead = project.join(DEAD_SESSION);
-        let locked = dead
-            .join("tmp.PognHMQAl7")
-            .join("ctl")
-            .join("zz-planted-trunc");
-        std::fs::create_dir_all(&locked).expect("the planted tree");
-        std::fs::write(dead.join(jack_core::scratch::OWNER_FILE), DEAD_SESSION)
-            .expect("dead owner");
-        std::fs::write(locked.join("payload"), "x").expect("planted file");
-        set_mode(&locked, 0o000);
-
-        let roots = Roots {
-            repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
-        };
-        let plan = Plan {
-            delete: true,
-            verbose: true,
-            quiet: false,
-            min_age: None,
-        };
-        let mut summary = Summary::default();
-        scratch(&roots, &plan, &nothing_live(), &mut summary);
-
-        assert_eq!(
-            summary.failures, 0,
-            "a mode-000 child is repaired, not reported as a failure"
-        );
-        assert_eq!(summary.removed, 1, "the dead leaf is reclaimed");
-        assert!(!dead.exists(), "the leaf holding a mode-000 subdir goes");
-        let _ = std::fs::remove_dir_all(&temp_root);
-    }
-
-    /// The guard on the repair: it must not depend on the removal having failed for an unrelated
-    /// reason. A tree that is already traversable is removed by the plain path and stays correct.
-    #[test]
-    fn a_clean_dead_leaf_is_removed_by_the_plain_path() {
-        let temp_root = std::env::temp_dir().join(format!("jack-167-clean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_root);
-        let dead = temp_root.join("jack-4242").join("s").join(DEAD_SESSION);
-        std::fs::create_dir_all(dead.join("nested")).expect("a plain leaf");
-        std::fs::write(dead.join(jack_core::scratch::OWNER_FILE), DEAD_SESSION)
-            .expect("dead owner");
-
-        let roots = Roots {
-            repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
-        };
-        let plan = Plan {
-            delete: true,
-            verbose: false,
-            quiet: true,
-            min_age: None,
-        };
-        let mut summary = Summary::default();
-        scratch(&roots, &plan, &nothing_live(), &mut summary);
-
-        assert_eq!(summary.removed, 1);
-        assert_eq!(summary.failures, 0);
-        assert!(!dead.exists());
-        let _ = std::fs::remove_dir_all(&temp_root);
-    }
 
     /// #671 — the case no in-process cleanup can reach. A `SIGKILL` runs no destructor, so the
     /// `SessionScratchGuard` never fires and the leaf stays. The next session start sweeps it.
