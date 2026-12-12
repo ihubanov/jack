@@ -82,7 +82,7 @@ impl AsRef<Path> for ScratchDir {
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         if self.keep || keep_scratch() {
-            eprintln!("jack: kept scratch dir {}", self.path.display());
+            jack_provider::diag::emit(&format!("jack: kept scratch dir {}", self.path.display()));
             return;
         }
         let _ = std::fs::remove_dir_all(&self.path);
@@ -148,7 +148,7 @@ impl AsRef<Path> for ScratchFile {
 impl Drop for ScratchFile {
     fn drop(&mut self) {
         if keep_scratch() {
-            eprintln!("jack: kept scratch file {}", self.path.display());
+            jack_provider::diag::emit(&format!("jack: kept scratch file {}", self.path.display()));
             return;
         }
         let _ = std::fs::remove_file(&self.path);

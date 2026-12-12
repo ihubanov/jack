@@ -1591,13 +1591,14 @@ pub async fn run_interactive(
             sink_ui.push_notice(message);
             true
         }));
-        // #791 layer 1: the same window for jack-core's own diagnostics (`diag::emit` — the
-        // reasoning directive lines). Without a sink those fall back to stderr, which while the
-        // renderer owns the tty is the corruption this issue is about; with it they are notices.
+        // #791 layer 1: the same window for the diagnostics of every layer below the renderer
+        // (`diag::emit` — the reasoning directive lines, the scratch/kept-path notes, the SAGE
+        // write outcomes). Without a sink those fall back to stderr, which while the renderer owns
+        // the tty is the corruption this issue is about; with it they are notices.
         //
-        // A separate seam from `notice_sink` because core cannot depend on this crate, and because
-        // `diag::emit` also writes the debug record — the CLI must not double-log a notice it has
-        // just delivered to the pane.
+        // A separate seam from `notice_sink` because no layer below the renderer can depend on this
+        // crate, and because `diag::emit` also writes the debug record — the CLI must not
+        // double-log a notice it has just delivered to the pane.
         let diag_ui = Arc::clone(&ui);
         jack_core::diag::install(Arc::new(move |message: &str| {
             diag_ui.push_notice(message);
