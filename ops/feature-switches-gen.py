@@ -99,6 +99,11 @@ HOST_SPECIFIC = frozenset(
         "JACK_EMBED_MODEL",
         "JACK_EMBED_URL",
         "JACK_MODEL",
+        # The rerank endpoint pair is the same class as the two above — a URL and a model id the
+        # operator's host supplies. `JACK_RERANK_KIND` is NOT here: it is a fixed vocabulary word
+        # (`tei`), the same everywhere, so it ships like a duration would.
+        "JACK_RERANK_MODEL",
+        "JACK_RERANK_URL",
     }
 )
 
@@ -431,6 +436,36 @@ def render(root: pathlib.Path, tsv: pathlib.Path) -> tuple[str, list[str]]:
     return "\n".join(out), fails
 
 
+def doc_drift(rows: dict[str, dict], doc: pathlib.Path) -> list[str]:
+    """Differences between `docs/recommended-settings.md` and the shipped profile (#88).
+
+    The doc promises the two cannot drift apart, and the profile is generated while the doc is
+    written by hand — so this is the check that makes the promise true. Both directions are drift:
+    a switch the profile SHIPS and the doc never mentions is a setting nobody reading the page can
+    find; a switch the doc tells the operator to set and no row tags is a value the profile will
+    silently not carry, so the page and an installed profile disagree about the same setup.
+
+    The only names excused from the profile are `HOST_SPECIFIC` (necessity — the doc's own endpoint
+    section) and rows the doc states but no curation knows about, which stay flagged because "the
+    page mentions a switch nothing reads" is worth seeing.
+    """
+    if not doc.exists():
+        return [f"{doc.name} is missing, so the profile cannot be checked against it"]
+    shipped = {n for n, r in rows.items() if r.get("recommended") and n not in HOST_SPECIFIC}
+    # `export JACK_X=…` is the doc's machine-readable form; prose that names a switch does not opt
+    # it into the profile, which keeps the check about what the page actually TELLS an operator.
+    stated = set(
+        re.findall(r"^\s*(?:export\s+)?(JACK_[A-Z0-9_]+)=", doc.read_text(), re.M)
+    ) - HOST_SPECIFIC
+    fails = []
+    for name in sorted(shipped - stated):
+        fails.append(f"`{name}` is in the full profile but the recommended-settings doc never sets it")
+    for name in sorted(stated - shipped):
+        why = "" if name in rows else " (no curated row either)"
+        fails.append(f"the recommended-settings doc sets `{name}`, which the full profile does not{why}")
+    return fails
+
+
 def main() -> int:
     here = pathlib.Path(__file__).resolve().parent
     parser = argparse.ArgumentParser()
@@ -440,6 +475,8 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="exit 1 when any check fails")
     parser.add_argument("--profile-out", default="",
                         help="path for the generated profile (default: <root>/profiles/full.env)")
+    parser.add_argument("--doc", default="",
+                        help="the recommended-settings page to check the profile against")
     args = parser.parse_args()
     root = pathlib.Path(args.root).resolve()
     out = pathlib.Path(args.out) if args.out else root / "docs" / "feature-switches.md"
@@ -454,6 +491,11 @@ def main() -> int:
     profile.parent.mkdir(parents=True, exist_ok=True)
     profile.write_text(render_profile(rows))
     print(f"feature-switches: wrote {profile} ({len([n for n, r in rows.items() if r.get('recommended')])} switches)")
+    # #88: the doc and the profile are the same setup, so a divergence between them is a FAIL. It
+    # belongs with the other checks (`--check`) rather than the plain run, so the self-test can red
+    # it by handing in a doctored page and a plain regeneration still never fails on prose.
+    if args.check:
+        fails.extend(doc_drift(rows, pathlib.Path(args.doc) if args.doc else root / "docs" / "recommended-settings.md"))
     for f in fails:
         print(f"FAIL: {f}", file=sys.stderr)
     if fails and args.check:

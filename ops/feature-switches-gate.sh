@@ -39,10 +39,12 @@ profile="$root/profiles/full.env"
 # One check of one curation file. `$1` is the tsv to judge; empty means the real one.
 # `$2`, when set, is a profile file to diff instead of the committed one (the self-test's RED).
 # `$3` is "no-doc-diff" to skip the docs/feature-switches.md comparison.
+# `$4`, when set, is a recommended-settings page to judge the profile against (the self-test's RED).
 check() {
     local use_tsv="${1:-$tsv}"
     local use_prof="${2:-$profile}"
     local mode="${3:-}"
+    local use_doc="${4:-}"
     local tmp tmp_prof fail=0 n=0 name
     tmp="$(mktemp)"
     tmp_prof="$(mktemp)"
@@ -90,8 +92,11 @@ check() {
         printf 'the generator itself failed on the profile\n' >&2
         fail=1
     fi
-    # 5. Every curated row must still be honest.
-    if ! python3 "$gen" --root "$root" --tsv "$use_tsv" --out "$tmp" --check >/dev/null; then
+    # 5. Every curated row must still be honest, and the recommended-settings doc must agree with
+    #    what the profile SHIPS: the page promises they cannot drift, and the profile is generated
+    #    while the page is hand-written (#88). Both directions are drift.
+    if ! python3 "$gen" --root "$root" --tsv "$use_tsv" --out "$tmp" --check \
+        ${use_doc:+--doc "$use_doc"} >/dev/null; then
         printf 'the curation does not satisfy the generator checks (see the FAIL lines above)\n' >&2
         fail=1
     fi
@@ -138,7 +143,26 @@ case "${1:-}" in
         check "$tsv" "$work/full.env" "$st" >/dev/null 2>&1 && {
             echo "self-test: a profile missing a tagged switch stayed green" >&2; exit 1; }
 
-        echo "self-test: green baseline; RED on a missing row, a stale row and a stale profile (all in the CI mode)"
+        # RED 4 — the doc never sets a switch the profile ships, so the page and the profile are not
+        # the same setup. Asserted to NAME the switch: a prose-only reference must not count.
+        grep -vE '^[[:space:]]*export JACK_CAP_ESCAPE=' "$doc" > "$work/noset.md"
+        out="$(check "$tsv" "" "$st" "$work/noset.md" 2>&1)" && {
+            echo "self-test: a doc omitting a shipped switch stayed green" >&2; exit 1; }
+        printf '%s\n' "$out" | grep -q 'JACK_CAP_ESCAPE' || {
+            echo "self-test: an omitting doc went RED for the WRONG reason:" >&2
+            printf '%s\n' "$out" >&2; exit 1; }
+
+        # RED 5 — the doc sets a switch the profile does not ship, so following the page gives a
+        # different setup from installing the profile.
+        cp "$doc" "$work/extra.md"
+        printf 'export JACK_NOT_TAGGED_ANYWHERE=1\n' >> "$work/extra.md"
+        out="$(check "$tsv" "" "$st" "$work/extra.md" 2>&1)" && {
+            echo "self-test: a doc setting an unshipped switch stayed green" >&2; exit 1; }
+        printf '%s\n' "$out" | grep -q 'JACK_NOT_TAGGED_ANYWHERE' || {
+            echo "self-test: an over-setting doc went RED for the WRONG reason:" >&2
+            printf '%s\n' "$out" >&2; exit 1; }
+
+        echo "self-test: green baseline; RED on a missing row, a stale row, a stale profile, a doc omitting a shipped switch and a doc setting an unshipped one (all in the CI mode)"
         exit 0
         ;;
 esac
