@@ -440,11 +440,18 @@ fn off_sends_no_payload_and_the_same_bytes_as_never_having_the_feature() {
     let (unset, out_a, a_home) = routed("off-unset", None, Judge::Yes, false, vec![Turn::Text]);
     let (zero, out_b, b_home) = routed("off-zero", Some("0"), Judge::Yes, false, vec![Turn::Text]);
     // Each run has its own scratch path, and the environment block states it, so the raw bodies can
-    // never be equal. Normalise that ONE difference away and compare everything else byte for byte:
-    // the claim under test is "no routing bytes", not "the same temp directory".
+    // never be equal. Normalise that difference away — in BOTH spellings it reaches the body in —
+    // and compare everything else byte for byte: the claim under test is "no routing bytes", not
+    // "the same temp directory". The second spelling is the `#168` transcript section, whose slug
+    // directory is this same path with `/` replaced by `-` (`session::project_slug`), so the home
+    // substitution above leaves it behind intact.
     let normalise = |bodies: &[String], home: &Path| -> Vec<String> {
         let home = home.display().to_string();
-        bodies.iter().map(|b| b.replace(&home, "$HOME")).collect()
+        let slug = home.replace('/', "-");
+        bodies
+            .iter()
+            .map(|b| b.replace(&home, "$HOME").replace(&slug, "$SLUG"))
+            .collect()
     };
     let unset_bodies = normalise(&unset.bodies.lock().unwrap(), &a_home.path);
     let zero_bodies = normalise(&zero.bodies.lock().unwrap(), &b_home.path);

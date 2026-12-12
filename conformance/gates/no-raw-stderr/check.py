@@ -10,19 +10,19 @@ composer.
 
 The fix landed in two layers, and both are already on `main`:
 
-  * `jack_core::diag` — a seam that always writes the debug record and then hands the line to a
+  * `jack_provider::diag` — a seam that always writes the debug record and then hands the line to a
     process-wide sink, or falls back to stderr when no sink is installed. The reasoning, dynmem,
-    scratch, think_policy, mutex and hooks sites call it now.
+    scratch, think_policy, mutex, hooks, SAGE and kept-scratch sites call it now.
   * fd-2 capture while the renderer owns the terminal, so a stray line from ANY crate, dependency
     or leftover `dbg!` still becomes a notice instead of corrupting the frame.
 
 Layer 1 "fixes the sites that exist and reliably goes stale for the next one" — its own words. This
 gate is that half: the seam stops being a convention nobody checks.
 
-THE RULE. In `crates/jack-core/src/**` and `crates/jack-tui/src/**` — the crates below the
-renderer — a raw `eprintln!`/`println!` outside a test module is RED. Two exemptions:
+THE RULE. In every crate BELOW the renderer — the ones in `SCAN_DIRS` — a raw
+`eprintln!`/`println!` outside a test module is RED. Two exemptions:
 
-  * `crates/jack-core/src/diag.rs`, whose whole job is the stderr FALLBACK. Routing the seam
+  * `crates/jack-provider/src/diag.rs`, whose whole job is the stderr FALLBACK. Routing the seam
     through itself would be circular.
   * a line carrying the marker `#791-ok` on it or the line above, for a genuine exception. The
     marker must say why in the comment; the gate only enforces that it is there.
@@ -42,10 +42,27 @@ import re
 import sys
 
 # The crates BELOW the renderer: they have no owner and no channel of their own.
-SCAN_DIRS = ("crates/jack-core/src", "crates/jack-tui/src")
+#
+# The first two are where #791 itself was. The rest are the below-renderer crates that kept raw
+# writes because the seam then lived in `jack-core`, which none of them may depend on: the seam is
+# now `jack_provider::diag`, a leaf they all reach, so no crate below the renderer is left with an
+# excuse. Adding one to the workspace means adding it here.
+SCAN_DIRS = (
+    "crates/jack-core/src",
+    "crates/jack-tui/src",
+    "crates/jack-tools/src",
+    "crates/jack-sage/src",
+    "crates/jack-dynmem/src",
+    "crates/jack-mcp/src",
+    # The seam's own home. Scanned as well, because `jack-provider` writes below the renderer too:
+    # the `JACK_THINKING` warning and the egress preconnect notice are lib paths every caller
+    # reaches, and an ordinary launch can hit them long after the screen is owned.
+    "crates/jack-provider/src",
+)
 
-# The seam's own fallback — routing `diag::emit` through `diag::emit` would be circular.
-ALLOW_FILES = {os.path.join("crates", "jack-core", "src", "diag.rs")}
+# The seam's own fallback — routing `diag::emit` through `diag::emit` would be circular. It now
+# lives in jack-provider; `jack-core`'s `diag.rs` is a re-export and has no `eprintln!` at all.
+ALLOW_FILES = {os.path.join("crates", "jack-provider", "src", "diag.rs")}
 
 MARKER = "#791-ok"
 
@@ -135,7 +152,7 @@ def run(root):
     for rel, line_no, text in found:
         print(
             f"FAIL {rel}:{line_no}: raw stderr below the renderer paints UNDER the TUI frame "
-            f"(#791) — use `jack_core::diag::emit`, or mark `{MARKER}` with a reason:\n"
+            f"(#791) — use `jack_provider::diag::emit`, or mark `{MARKER}` with a reason:\n"
             f"    {text}"
         )
     if found:

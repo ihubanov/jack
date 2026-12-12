@@ -1,0 +1,50 @@
+# #120 criterion 3: the FIXED task set both A/B arms run. One task per line, sorted.
+#
+# ## Why this list and not a fresh one
+#
+# It is the same 25-task hold-out the closed `ab4` done-check arms were scored on. Reusing it buys
+# two things a fresh sample would not: (a) every task already has a `jack-flash-full` baseline and a
+# closed-arm verdict on this exact binary family, so a pair that lands near baseline is comparable to
+# a known number; (b) the five 3600 s tasks (`install-windows-3.11`, `sam-cell-seg`, `train-fasttext`,
+# `video-processing`, `winning-avg-corewars`) are a deliberate floor — they are the slow tail, so the
+# wall-clock bar is measured on more than fast tasks.
+#
+# The list is copied from `bench/tbench2-holdout/tasks.txt` (#592) rather than referenced, because the
+# TB harness on the Mac does not see this repo's `bench/` tree. The copy is pinned by sha256 in
+# `120-ab-graph-queue.sh`: if this file drifts, the queue refuses to launch rather than run two arms
+# on two different task sets.
+#
+# ## It is FIXED, and that is the point
+#
+# Both arms get this list byte-for-byte. A task may not be added, dropped or reordered to fit a
+# result — a run that edits the denominator after seeing a pass count answers a different question.
+# The 25th task (`train-fasttext`) has timed out in every prior arm; it stays in and contributes 0
+# to both sides rather than being trimmed out.
+#
+# Task names are terminal-bench task ids under `tasks/terminal-bench-2`; the `.` vs `-` in
+# `install-windows-3.11` is the dataset's own spelling and is not normalised.
+build-cython-ext
+fix-code-vulnerability
+gcode-to-text
+git-leak-recovery
+headless-terminal
+install-windows-3.11
+make-mips-interpreter
+model-extraction-relu-logits
+modernize-scientific-stack
+mteb-leaderboard
+path-tracing-reverse
+polyglot-rust-c
+query-optimize
+raman-fitting
+regex-log
+rstan-to-pystan
+sam-cell-seg
+sanitize-git-repo
+schemelike-metacircular-eval
+sparql-university
+sqlite-db-truncate
+sqlite-with-gcov
+torch-pipeline-parallelism
+torch-tensor-parallelism
+train-fasttext

@@ -557,7 +557,7 @@ impl AnthropicWire {
     pub fn live_from_env() -> Result<Self, ProviderError> {
         let wire = Self::from_env(Box::new(ReqwestTransport::new()?))?;
         if let Some(line) = wire.preconnect() {
-            eprintln!("{line}");
+            crate::diag::emit(&line);
         }
         Ok(wire)
     }

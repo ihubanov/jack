@@ -43,6 +43,12 @@ ruling:
 | **Invalid tool call** | The tool call is malformed: unparseable arguments, an unknown tool name, or arguments that do not satisfy the tool's schema. |
 | **Empty reply** | No text and no tool call. |
 
+> **The empty class has since outgrown this page's budget.** §3.4's "exactly once" is the
+> 2026-11-12 ruling; #813 later raised the budget to **3** with a backoff, and #169 added what
+> happens after it is spent in a run nobody is watching. Both live in
+> `docs/spec/core/post-stream-recovery-empty-burst-unattended.md`, which **extends** §3.4–§3.5
+> rather than replacing them: the detect → discard → retry → surface ladder here is unchanged.
+
 The threshold and the exact token/word lists are the implementer's to pin, and each class needs its
 own asserted test — a detector that only catches the empty reply must fail the gate. The ruling
 names the classes; it does not fix the numbers.
@@ -60,9 +66,15 @@ Given a reply that the detector classes as degenerate:
    recall-candidate — for the degenerate text *or* a summary of it. The existing memory write paths
    are the ones to bypass, not a new filter to add after them.
 4. **Retry exactly once.** Re-issue the same request, with the degenerate reply absent. One retry —
-   not a retry budget, not a backoff loop.
+   not a retry budget, not a backoff loop. *(The **empty reply** class has since been given a
+   budget of 3 with a doubling backoff by #813, and an unattended escalation past it by #169 —
+   `docs/spec/core/post-stream-recovery-empty-burst-unattended.md`. The other five classes still
+   retry once.)*
 5. **If the retry is also degenerate, stop the turn with a visible error.** Visible means the user
    sees a failure message; the turn does not end silently and does not present an empty success.
+   *(For an empty burst in an **unattended** run, #169 adds: escalate and re-fire instead of
+   ending, and surface the stall out of band — see the same page. An attended run ends here, as
+   written.)*
 6. **Log the discarded replies for debugging.** Each discarded reply is logged with enough context
    to post-mortem it (at minimum its class; the reply text, bounded, is preferable) alongside the
    request it answered.

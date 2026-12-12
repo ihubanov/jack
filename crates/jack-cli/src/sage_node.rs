@@ -1008,6 +1008,16 @@ pub(crate) fn install_shutdown_teardown() {
             // exits 0/130, so re-raising here would race it and die OF the signal instead.
             if !signal_is_peer_owned(sig) {
                 detach_on_exit();
+                // #829 follow-up: the cause is named HERE, before the re-raise, because
+                // `die_of_recorded_signal` restores `SIG_DFL` and raises — the kernel kills the
+                // process inside that call, so nothing after it ever runs. `emit_recorded` was
+                // reachable only from `main` AFTER `await_signal_shutdown`, which is this thread's
+                // join: the watcher died first and the main thread never woke, so every signalled
+                // exit recorded a cause into the atomics and threw it away. That is the whole of
+                // #77's "teardown does not record WHY" — five lanes ended with `jack-teardown:` as
+                // their last line and not one `cause=`, while the unsignalled survivor logged
+                // `cause=stdin-eof` because it reached the emit by a different path.
+                jack_core::exit_reason::emit_recorded();
                 // Die OF the signal — but only after the node is stopped and the sentinel removed.
                 die_of_recorded_signal(sig);
             }
@@ -3297,6 +3307,16 @@ pub(crate) fn ensure() -> Result<String, String> {
     } = plan
     {
         reap_stale_node(&home, stale, reason);
+    }
+    // #101: an attach is the ONLY moment a stale scope can be reached — a respawn builds a fresh one
+    // — and it is exactly what an upgrade presents: an older `jack` started this node, the limits on
+    // disk have since changed, and the live unit still carries the old ones. Repair them in place
+    // rather than restarting the brain to pick up a property. Best-effort: the node is already up
+    // and answering, so a refused `set-property` is said once and the attach proceeds.
+    if already_running {
+        if let Err(e) = apply_node_scope_limits(&home) {
+            crate::vitals::warn_cause(crate::vitals::Cause::NodeRestart, &e);
+        }
     }
     // #436 S3 / #447: what the first-run judge provisioning did, carried into the gate report so a
     // failed install/start is never replaced by a later green read without a trace. An attacher
@@ -8879,17 +8899,30 @@ fn share_of(cap: &str, numerator: u64, denominator: u64) -> Option<String> {
     Some((bytes / denominator * numerator).to_string())
 }
 
-fn node_scope_command_with(
-    payload: &Command,
-    _home: &Path,
-    unit: &str,
-    bus_present: bool,
-) -> Result<Command, ScopeSkip> {
-    let bin = scope_binary(
-        std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some(),
-        find_on_path("systemd-run"),
-        bus_present,
-    )?;
+/// What one node scope is allowed: the cap, the OOM policy, and the two ratios derived from the cap.
+///
+/// Split out of [`node_scope_command_with`] so the REPAIR path (#101) issues exactly the numbers a
+/// START would. Two formulas for "what may this scope use" is how a scope could be repaired onto
+/// limits the launcher would never have set — and the defect here is precisely a scope whose live
+/// limits disagree with what this Jack would create.
+#[cfg(unix)]
+struct NodeScopeLimits {
+    /// The hard wall, as `systemd` spells it (`8G`, or `none` for no property at all).
+    cap: String,
+    /// The managed OOM policy.
+    oom: String,
+    /// The soft limit — a share of the cap, `None` when the cap cannot be divided.
+    high: Option<String>,
+    /// The zswap bound — a share of the cap, `None` on a systemd too old for the property.
+    zswap_max: Option<String>,
+}
+
+/// Derive [`NodeScopeLimits`] from the operator's overrides (#101, #916).
+///
+/// Both shares are derived from the CAP, so an operator override that lowers or raises the cap keeps
+/// them proportional, and `cap = none` drops them with it.
+#[cfg(unix)]
+fn node_scope_limits() -> NodeScopeLimits {
     let cap = std::env::var(NODE_SCOPE_MEMORY_MAX_ENV)
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -8898,9 +8931,6 @@ fn node_scope_command_with(
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| NODE_SCOPE_OOM_POLICY.to_string());
-    // Both are derived from the CAP, so an operator override that lowers or raises the cap keeps
-    // them proportional, and `cap = none` drops them with it. `-1` as the zswap share when the
-    // property is unsupported is the same "not emitted" signal `oom_policy_supported` uses.
     let high = share_of(
         &cap,
         NODE_SCOPE_MEMORY_HIGH_NUMERATOR,
@@ -8916,20 +8946,128 @@ fn node_scope_command_with(
             )
         })
         .flatten();
+    NodeScopeLimits {
+        cap,
+        oom,
+        high,
+        zswap_max,
+    }
+}
+
+fn node_scope_command_with(
+    payload: &Command,
+    _home: &Path,
+    unit: &str,
+    bus_present: bool,
+) -> Result<Command, ScopeSkip> {
+    let bin = scope_binary(
+        std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some(),
+        find_on_path("systemd-run"),
+        bus_present,
+    )?;
+    // One derivation, shared with the repair path (#101), so a repaired scope cannot land on limits
+    // a start would never have chosen. `None` for a share is the "not emitted" signal.
+    let limits = node_scope_limits();
     let mut command = scope_command(
         payload,
         &bin,
         unit,
-        &cap,
-        &oom,
+        &limits.cap,
+        &limits.oom,
         oom_policy_supported(),
-        high.as_deref(),
-        zswap_max.as_deref(),
+        limits.high.as_deref(),
+        limits.zswap_max.as_deref(),
     );
     if let Some(dir) = inferred_xdg_runtime_dir() {
         command.env("XDG_RUNTIME_DIR", dir);
     }
     Ok(command)
+}
+
+/// Bring a LIVE node scope onto the limits this Jack would have created it with (#101).
+///
+/// The scope is built once, by whichever `jack` performed the start. An UPGRADE cannot reach it:
+/// the running node stays in a unit created by the old launcher, so a later fix to the limits — the
+/// `memory.high` and `MemoryZSwapMax` of #916 — is on disk and simply not in force until something
+/// restarts the node. Restarting costs a brain reload, so the properties are applied to the running
+/// unit instead: `systemctl set-property` changes the cgroup immediately, no reload, no lost context.
+///
+/// **Measured, not compared against a written expectation.** `MemoryHigh=infinity` is the shape
+/// #916 removed *because* it lets the scope run to the wall and swap before it ever reclaims, so
+/// exactly that value — on the two properties that have a derived limit — is what is read and
+/// repaired. A finite value of the operator's own is left alone: it is a decision, not a leftover.
+///
+/// Best-effort and silent on success. Callers report a failure; a host without a user manager, or a
+/// unit already gone, must not fail the attach that already succeeded.
+#[cfg(unix)]
+fn apply_node_scope_limits(home: &Path) -> Result<(), String> {
+    let Some(unit) = read_sentinel_json(home).and_then(|v| {
+        v.get("scope")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    }) else {
+        return Ok(());
+    };
+    let Some(systemctl) = find_on_path("systemctl") else {
+        return Ok(());
+    };
+    fn read(unit: &str, systemctl: &std::path::Path, property: &str) -> Option<String> {
+        let out = std::process::Command::new(systemctl)
+            .args(["--user", "show", unit, "-p", property])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        // `-p X` answers `X=value`; systemd's `infinity` is the spelling `memory.stat` shows as `max`.
+        let value = text.trim().strip_prefix(property)?.strip_prefix('=')?;
+        Some(value.trim().to_string())
+    }
+    let stale = |property: &str, limit: &str| {
+        matches!(
+            read(&unit, &systemctl, property).as_deref(),
+            Some("infinity" | "max" | "0")
+        )
+        .then_some(limit.to_string())
+    };
+    let limits = node_scope_limits();
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(limit) = limits.high.as_deref().and_then(|l| stale("MemoryHigh", l)) {
+        wanted.push(format!("MemoryHigh={limit}"));
+    }
+    if let Some(limit) = limits
+        .zswap_max
+        .as_deref()
+        .and_then(|l| stale("MemoryZSwapMax", l))
+    {
+        wanted.push(format!("MemoryZSwapMax={limit}"));
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let out = std::process::Command::new(&systemctl)
+        .arg("--user")
+        .arg("set-property")
+        .arg(&unit)
+        .args(&wanted)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("could not repair the node scope: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "could not repair the node scope: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// Windows: the node is in the attacher's job object, so there is no scope to repair.
+#[cfg(not(unix))]
+fn apply_node_scope_limits(_home: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Windows has no `systemd-run` and no cgroups, so there is nothing to move the node INTO: the
@@ -10405,6 +10543,32 @@ mod tests {
         assert_eq!(size_bytes("eight"), None);
         assert_eq!(size_bytes("8X"), None);
         assert_eq!(size_bytes("8 G"), None);
+    }
+
+    /// #101: the REPAIR path derives every limit from [`node_scope_limits`], the same function the
+    /// START path calls — so a scope repaired after an upgrade is written the numbers this Jack would
+    /// have created it with, never a second formula that could drift from them.
+    #[cfg(unix)]
+    #[test]
+    fn the_repair_issues_the_numbers_a_start_would() {
+        std::env::set_var(NODE_SCOPE_MEMORY_MAX_ENV, "4G");
+        let limits = node_scope_limits();
+        std::env::remove_var(NODE_SCOPE_MEMORY_MAX_ENV);
+        assert_eq!(
+            limits.cap, "4G",
+            "the operator's cap is passed through as set"
+        );
+        // Defensive: the repair only ever writes these two, and only at a share of THAT cap.
+        assert_eq!(
+            limits.high.as_deref(),
+            Some("3221225472"),
+            "high is 3/4 of 4G"
+        );
+        let high = limits.high.expect("parsable cap");
+        assert!(
+            size_bytes(&high).expect("numeric") < size_bytes("4G").expect("numeric"),
+            "the soft limit must sit strictly below the wall it protects"
+        );
     }
 
     /// #916: `none` and an unparsable cap yield NO derived share — never a guessed one.

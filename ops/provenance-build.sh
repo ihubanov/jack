@@ -6,10 +6,18 @@
 # than one writer conflicts at EOF every time main moves; per-area was not fine-grained enough
 # (issue #79 — it blocked three MRs in one night). This generator builds docs/provenance/<area>.md
 # as the deterministic concatenation of that area's fragments; docs/provenance.md stays a
-# hand-written index. CI runs this and fails if the committed rollups drift.
+# hand-written index.
 #
-#   ops/provenance-build.sh              # regenerate the committed rollups in place (the CI job)
-#   ops/provenance-build.sh --self-test  # prove the gates are LOAD-BEARING (#118). Four RED shapes:
+# The rollups are NOT committed (#123) — .gitignore covers docs/provenance/*.md. Committing them
+# made every two branches that touch the same area conflict on a file nobody writes by hand, so
+# each merge cost a rebase, a regenerate and a full CI round for nothing. They are produced here,
+# in CI, and by the release export; the gate below judges the FRAGMENTS instead.
+#
+#   ops/provenance-build.sh              # regenerate the rollups in the working tree
+#   ops/provenance-build.sh --check      # the CI gate: regenerate, then assert the produced rollup
+#                                        # set is exactly the area-dir set, every rollup is non-empty,
+#                                        # and none has been committed again
+#   ops/provenance-build.sh --self-test  # prove the gates are LOAD-BEARING (#118). RED shapes:
 #                                        #   drift      — a committed rollup disagrees with its fragments
 #                                        #   under-publish — an area dir with no committed rollup
 #                                        #   over-publish  — a committed rollup with no area dir
@@ -109,6 +117,25 @@ set_eq() {
   return 1
 }
 
+# gate <provenance-dir>: the assertions of --check that do not need a git index — set equality plus
+# a per-rollup non-empty test. Split out so --self-test can pin it against a fixture tree, which a
+# git-index assertion cannot be (the fixture is never index-tracked).
+gate() {
+  local pv="$1" r blank=0
+  set_eq "$pv" || return 1
+  # BLANK, not merely 0 bytes. regen appends a newline per fragment, so a rollup built from an empty
+  # fragment is 1 byte and `-s` passes it — measured, not assumed (the EMPTY arm of --self-test first
+  # came back GREEN for exactly that reason). The shape worth redding is a rollup with no
+  # non-whitespace content at all: the area scrolled past as an empty section.
+  for r in "$pv"/*.md; do
+    grep -q '[^[:space:]]' "$r" && continue
+    echo "provenance: FAIL: generated rollup $r has no content — its fragments are empty/whitespace." >&2
+    blank=$((blank + 1))
+  done
+  [ "$blank" -eq 0 ] || return 1
+  return 0
+}
+
 case "${1:-}" in
   --self-test)
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -119,6 +146,10 @@ case "${1:-}" in
     # models the state CI used to find in the tree — the rollups as regeneration produces them — by
     # regenerating it here. The arms below then still compare "generated once" against "generated
     # after a perturbation", which is the staleness this gate has always been about.
+    #
+    # #123 also REPLACED the CI gate: `git diff --exit-code` over untracked rewrites is inert, so
+    # --check now runs `gate()` (set equality + non-empty) on the real tree. The two arms below that
+    # already carried those axes keep them, and the EMPTY arm at the end pins the axis --check adds.
     cp -a docs/provenance "$tmp/head"
     regen "$tmp/head"        # head models the regenerated (previously committed) rollups
     cp -a "$tmp/head" "$tmp/wt"
@@ -235,7 +266,57 @@ case "${1:-}" in
     else
       _truncation eacces
     fi
-    echo "SELF-TEST PASS: the gates are load-bearing (GREEN clean; RED on drift, under-publish, over-publish, truncation)."
+
+    # RED — EMPTY (#123). The axis --check adds and regen's refusal cannot reach: a fragment that
+    # enumerates fine but carries no bytes concatenates to a 0-byte rollup and nothing else here
+    # notices, because set equality holds and no diff is left to run. gate() must RED on it, and on
+    # the right axis. A GREEN here means --check would pass a whitespace-only area. The arm is
+    # end-to-end — fragments cleared to one EMPTY file, regen run, gate applied — so it exercises the
+    # real path rather than gate() on a hand-emptied rollup.
+    rm -rf "$tmp/ctl"; cp -a "$tmp/head" "$tmp/ctl"
+    a_ctl="$(basename "$(LC_ALL=C ls -d "$tmp/ctl"/*/ | head -1)")"
+    rm -f "$tmp/ctl/$a_ctl"/*.md
+    : > "$tmp/ctl/$a_ctl/seed.md"        # enumerates, carries nothing
+    regen "$tmp/ctl"                     # succeeds: one fragment exists
+    [ -f "$tmp/ctl/$a_ctl.md" ] || { echo "SELF-TEST FAIL: regen did not write $a_ctl.md."; exit 1; }
+    out="$(gate "$tmp/ctl" 2>&1)" && {
+      echo "SELF-TEST FAIL: an EMPTY rollup passed the gate — --check is blind to it:"; exit 1; }
+    printf '%s\n' "$out" | grep -q "has no content" || {
+      echo "SELF-TEST FAIL: the empty-rollup case went RED for the WRONG reason:"
+      printf '%s\n' "$out"
+      exit 1
+    }
+    echo "  ok   RED: an empty regenerated rollup is detected"
+
+    # Positive control for that arm: the same fixture with bytes in the fragment must go GREEN, so
+    # the EMPTY arm above cannot pass by reddening every tree.
+    printf 'a row\n' > "$tmp/ctl/$a_ctl/seed.md"
+    regen "$tmp/ctl"
+    gate "$tmp/ctl" || { echo "SELF-TEST FAIL: a filled rollup REDded the gate (over-broad)."; exit 1; }
+    echo "  ok   GREEN: the same fixture with bytes passes"
+
+    echo "SELF-TEST PASS: the gates are load-bearing (GREEN clean; RED on drift, under-publish, over-publish, truncation, empty)."
+    ;;
+  --check)
+    # The CI gate (#123). With the rollups uncommitted, `git diff --exit-code` over them compares a
+    # rewrite against nothing and always passes — inert. What is left to prove is that the FRAGMENTS
+    # are well formed enough to build from and that the build really produced one non-empty rollup per
+    # area dir. The set equality is the only thing that catches an area whose fragments vanished (the
+    # rollup would be refused entirely rather than produce an empty one) or a stale rollup left behind
+    # by a since-deleted area dir.
+    #
+    # A committed rollup is RED, not merely redundant: one re-added rollup is enough to bring the
+    # per-merge conflict this issue exists to remove straight back.
+    tracked="$(git ls-files -- docs/provenance/ 2>/dev/null | grep -E '^docs/provenance/[^/]+\.md$' || true)"
+    if [ -n "$tracked" ]; then
+      echo "provenance: FAIL: these rollups are committed again — remove them (they are generated):" >&2
+      printf '  %s\n' $tracked >&2
+      echo "  .gitignore covers docs/provenance/*.md; ops/provenance-build.sh regenerates them." >&2
+      exit 1
+    fi
+    regen docs/provenance
+    gate docs/provenance
+    echo "provenance: ${SE_ND} dirs / ${SE_NR} rollups, set-equal, every rollup non-empty, none committed"
     ;;
   *)
     regen docs/provenance

@@ -105,15 +105,127 @@ pub struct PoolWait {
     pub tools: std::sync::atomic::AtomicUsize,
     /// When the wait began, or `None` when no pool is running.
     pub started: std::sync::Mutex<Option<std::time::Instant>>,
+    /// #120 crit 4: the round's rows and their state, in claim order.
+    ///
+    /// `subtasks` is the frontier's SIZE, which says a wait exists but not what it is doing: three
+    /// rows read identically as `2 subtasks` whether they are starting, running or finishing, and a
+    /// round that spends forty minutes on one row is indistinguishable from a hang — the exact
+    /// "what is the graph doing" the criterion asks the footer to answer.
+    ///
+    /// Filled from the renderer's own child events, not a second cross-crate seam. The pool's
+    /// children already arrive as `AgentStarted` labelled `graph subtask <id>` and end on
+    /// `AgentFinished`/`AgentSettled`; only the STATE between start and end was missing. Rows are
+    /// keyed on that id, so a duplicate lifecycle event can never make the footer claim two rows.
+    pub rows: std::sync::Mutex<Vec<PoolRow>>,
+}
+
+/// The `description` a pooled subtask is spawned with, ahead of its graph node id (#120 crit 4).
+///
+/// It is the bridge between the pool and the footer: the child's `AgentStarted` already carries the
+/// description as its label, so this prefix is how the renderer tells a graph row from an ordinary
+/// child. Defined here and used by the spawner (`crates/jack-cli/src/subagents.rs`) so the two can
+/// never disagree about the spelling.
+pub const GRAPH_SUBTASK_LABEL: &str = "graph subtask ";
+
+/// One subtask of the armed round, as the footer names it (#120 crit 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolRow {
+    /// The row's spawn id — the key every later child event carries, so it is what a state change
+    /// matches on.
+    pub id: String,
+    /// The plan's own line for the row (the graph node id the pool labelled it with).
+    pub label: String,
+    /// What the row is doing.
+    pub state: SubtaskState,
+}
+
+/// How one pooled subtask stands (#120 crit 4).
+///
+/// Taken from the terminal's own events rather than guessed: `Running` on the child's start, `Done`
+/// or `Exhausted` on its outcome. There is deliberately no `Pending` — a row enters the list when
+/// the pool actually spawns it, so the footer never claims work that has not begun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtaskState {
+    /// The child is executing.
+    Running,
+    /// The child finished and reported success.
+    Done,
+    /// The child ended failed (its read budget, a hard tool failure).
+    Exhausted,
+    /// The child's loop stopped, verdict still behind the §13 capture.
+    Settled,
+}
+
+impl SubtaskState {
+    /// The footer's word for this state.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Exhausted => "failed",
+            Self::Settled => "settling",
+        }
+    }
 }
 
 impl PoolWait {
-    /// Arm the wait for `subtasks` rows: counts reset, clock starts, tool total zero.
+    /// Arm the wait for `subtasks` rows: counts reset, clock starts, tool total zero, rows dropped.
     pub fn arm(&self, subtasks: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.subtasks.store(subtasks, Relaxed);
         self.tools.store(0, Relaxed);
+        self.rows.lock().unwrap().clear();
         *self.started.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// Whether a wait is running — the gate a caller checks before it records a row.
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.started.lock().unwrap().is_some()
+    }
+
+    /// Add a row the pool just spawned, or move an existing one to `state`.
+    ///
+    /// Idempotent on `id`: a repeated lifecycle event changes the state and not the identity.
+    pub fn set_row(&self, id: &str, label: &str, state: SubtaskState) {
+        let mut rows = self.rows.lock().unwrap();
+        match rows.iter_mut().find(|row| row.id == id) {
+            Some(row) => row.state = state,
+            None => rows.push(PoolRow {
+                id: id.to_string(),
+                label: label.to_string(),
+                state,
+            }),
+        }
+    }
+
+    /// Move an EXISTING row to `state`, and say whether there was one.
+    ///
+    /// The finish and settle arms must not insert: an armed round can contain children that are not
+    /// graph rows at all (the lead's own `Explore`, say), and their `AgentFinished` carries no label
+    /// to identify them by. Inserting on those would add a row the pool never claimed — a phantom
+    /// that inflates the tally while the `· label` half stays blank for it.
+    pub fn advance_row(&self, id: &str, state: SubtaskState) -> bool {
+        match self
+            .rows
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.id == id)
+        {
+            Some(row) => {
+                row.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The armed round's rows, in claim order.
+    #[must_use]
+    pub fn rows(&self) -> Vec<PoolRow> {
+        self.rows.lock().unwrap().clone()
     }
 
     /// Count one more tool call from a pooled subtask.
@@ -1128,6 +1240,80 @@ mod tests {
         };
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["outcome"]["denied"]["reason"], "outside workspace");
+    }
+
+    /// #120 crit 4: the round's rows are keyed on the spawn id, so a repeated lifecycle event
+    /// advances a row instead of doubling it.
+    ///
+    /// Every later event for a child carries the same id as its start, and a promoted child can
+    /// report `settled` before it reports `finished`. If the setter appended instead of matching,
+    /// the footer's tally would count one subtask twice and read `2 running` for a single row — the
+    /// exact "what is the graph doing" confusion the criterion exists to remove.
+    #[test]
+    fn set_row_is_idempotent_on_the_spawn_id() {
+        let pool = PoolWait::default();
+        pool.arm(3);
+        pool.set_row("a", "todo-1", SubtaskState::Running);
+        pool.set_row("b", "todo-2", SubtaskState::Running);
+        assert_eq!(
+            pool.rows()
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["todo-1", "todo-2"],
+            "rows keep claim order"
+        );
+
+        // The same child, twice more — settling and then finishing.
+        pool.advance_row("a", SubtaskState::Settled);
+        pool.advance_row("a", SubtaskState::Done);
+        let rows = pool.rows();
+        assert_eq!(rows.len(), 2, "no row was duplicated: {rows:?}");
+        let a = rows.iter().find(|r| r.id == "a").expect("the row survives");
+        assert_eq!(a.state, SubtaskState::Done);
+        assert_eq!(a.label, "todo-1", "a later event keeps the original label");
+    }
+
+    /// #120 crit 4: an end event for a child the pool never claimed must not ADD a row.
+    ///
+    /// The lead's own ordinary children (an `Explore` beside the graph, say) start and finish while
+    /// a round is armed, and `AgentFinished`/`AgentSettled` carry no label with which to identify
+    /// them. Inserting on those would put rows the pool never claimed into the tally, each with a
+    /// blank `· label` half — the count would overstate the round.
+    #[test]
+    fn an_end_event_for_an_unclaimed_child_adds_no_row() {
+        let pool = PoolWait::default();
+        pool.arm(1);
+        pool.set_row("graph-1", "todo-1", SubtaskState::Running);
+
+        assert!(
+            !pool.advance_row("lead-child", SubtaskState::Done),
+            "an unknown id reports that it matched nothing"
+        );
+        assert_eq!(pool.rows().len(), 1, "no phantom row was added");
+
+        assert!(
+            pool.advance_row("graph-1", SubtaskState::Done),
+            "the claimed row is matched"
+        );
+        assert_eq!(pool.rows()[0].state, SubtaskState::Done);
+    }
+
+    /// #120 crit 4: arming a fresh round drops the previous round's rows, so a re-run cannot
+    /// inherit finished rows; `is_armed` is the gate that keeps a non-graph child out.
+    #[test]
+    fn arming_a_new_round_drops_the_old_rows() {
+        let pool = PoolWait::default();
+        assert!(!pool.is_armed(), "a fresh pool is not armed");
+        pool.arm(2);
+        assert!(pool.is_armed());
+        pool.set_row("a", "todo-1", SubtaskState::Done);
+        assert_eq!(pool.rows().len(), 1);
+
+        pool.arm(4);
+        assert!(pool.rows().is_empty(), "the old round's rows are gone");
+        assert_eq!(pool.subtasks.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(pool.tools.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// #329: only a session that ENDED on an input failure reports failure. A clean quit (`None`)
