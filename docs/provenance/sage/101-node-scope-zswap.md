@@ -66,3 +66,50 @@ RED, so the strip cannot paper over a real one. Self-test now 11 seeded violatio
 own reasons plus both positive arms.
 
 **Not changed.** The lease/attacher logic, the cap and `OOMPolicy`, and the #603 watchdog.
+
+---
+
+## The second visit: the premise had moved, and the real defect is a stale scope
+
+Re-measured on 2026-12-12, read-only, same host. Node pid 414009 in
+`jack-sage-node-00308bab0e7a62e2-…-1.scope`, up since 2026-12-11 14:55. **The 5.6 GB kernel
+bucket is not there now:** `memory.current` 937,897,984 against `memory.max` 8589934592, with
+`memory.peak` 2,373,300,224 — it has never been near the cap. `kernel` is **7,335,936 (0.8 %)**;
+the bulk is `anon` 754,139,136 (80 %) and `file` 177,295,360 (19 %), and `smaps_rollup` agrees
+(`Anonymous` 645,832 kB, `Private_Dirty` 645,844 kB of a 703,620 kB RSS — the node's own heap).
+`sock` and `shmem` are **0**, `slab` 2,897,832, `memory.events` `max 0` / `oom_kill 0`, and
+`journalctl --user` over 6 h has zero oom-kill lines. So the answer to "page cache? slab? tmpfs?"
+is again none of them — and the best reading of the round-one figure is that it was taken while
+the judge was resident, since the judge is absent now (`pgrep` for `ollama`/`llama-server` empty)
+and a scope holding only the node has nothing to compress.
+
+**What the scope actually carries** (`systemctl --user show`, and the transient unit's `[Scope]`
+section, which has `MemoryMax` alone):
+
+```
+MemoryMax=8589934592   MemoryHigh=infinity   MemoryZSwapMax=infinity   MemorySwapMax=infinity
+```
+
+That is the exact state #916 removed. It is not a wiring gap: the installed `jack` carries the
+property (`strings` finds `property=MemoryHigh`), systemd is 259 past the 254 floor, and the unit
+was built by a launcher that predates the fix — `/proc/414009/exe` is
+`~/.local/opt/jack.prev/bin/sage-gui (deleted)` and the installed binaries are dated 35 minutes
+after that launcher started the node. The fix is on disk and out of force, which is the same gap
+the first visit recorded, now with the mechanism named: an UPGRADE cannot reach a unit that is
+already running.
+
+**Jack side.** The limits are derived once, in `node_scope_limits`, so the repair cannot drift from
+a start, and an attach re-applies them to the live unit with `systemctl set-property` — the cgroup
+changes at once, no brain reload. The trigger is the measured value, not a written expectation:
+`MemoryHigh` and `MemoryZSwapMax` are repaired only when they read `infinity` (systemd's `max`/`0`
+also count), so a finite limit of the operator's own is treated as a decision and left alone. A
+refused `set-property` is said once through the `node-restart` cause and the attach proceeds, since
+the node is already up and answering.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | A live node scope built by a pre-#916 launcher carries `MemoryHigh=infinity` and `MemoryZSwapMax=infinity` while the fixed launcher is the one on disk; the node keeps running and never re-applies them. | `systemctl --user show <unit>` and `/proc/<pid>/exe` on the running node | — | — |
+
+| Date | Behavior | Established by (Jack implementation) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | An attach repairs the live scope's `MemoryHigh`/`MemoryZSwapMax` from the same derivation the start path uses, once, and only where the value is still infinite. | `sage_node::tests::the_repair_issues_the_numbers_a_start_would` | — | — |
