@@ -2076,6 +2076,21 @@ fn empty_escape_base_ms() -> u64 {
 /// acceptance asks for no more than budget + 1 calls.
 pub const EMPTY_REPLY_SILENCES: u32 = 3;
 
+/// #103: how many times a spent verification allowance is handed back on a run that declared **no**
+/// wall clock.
+///
+/// Only the undeclared fallback. A run with a declared ceiling (`--timeout`, so `-p`) is bounded by
+/// that clock instead (see the regrant site): a count is what was ending runs with most of the
+/// ceiling still unspent, which is the suspension the issue is filed on. But `budget_remains`
+/// answers `true` forever with no ceiling declared, so something has to terminate those runs.
+///
+/// **Three, not one.** The reported case is an ATTENDED interactive lane, and `run_budget` comes
+/// only from `--timeout` (`crates/jack-cli/src/turn.rs`), so interactive declares no clock at all —
+/// a fallback of one would leave the reported ending exactly where it was. Each grant re-arms the
+/// full refusal allowance, so three of them is four whole allowances instead of one, and still
+/// finite, so a model that ignores every refusal cannot hang the run.
+pub const REFUSAL_REGRANTS_UNDECLARED: u32 = 3;
+
 /// The wait before re-asking after a silent reply, while the gate is still in play. Doubles per
 /// empty.
 ///
@@ -2334,8 +2349,10 @@ fn turn_text(blocks: &[ContentBlock]) -> String {
 /// unavailable judge (`axis` U). Both take the same path — correction turns up to the run's refusal
 /// budget (`verify.max_refusals`), then [`TurnOutcome::BudgetExhausted`].
 ///
-/// #821: a spent budget does not end the job by itself — the allowance is handed back once and the
-/// run continues, and only a second spend settles it (naming the budget and the unproven goal).
+/// #821/#103: a spent budget does not end the job by itself — the allowance is handed back and the
+/// run continues, and only a spent re-armed allowance settles it (naming the budget and the unproven
+/// goal). #103: how many times it is handed back is the run's declared clock where it declared one,
+/// and [`REFUSAL_REGRANTS_UNDECLARED`] where it did not.
 struct StopDecision {
     /// `A`/`B`/`C` for a content block; `U` when the judge could not answer.
     axis: &'static str,
@@ -9531,11 +9548,20 @@ impl Agent {
                 // handed back and the model gets a fresh run at the task with everything the gate
                 // learned (goals, citations) intact.
                 //
-                // Bounded by `refusal_regrants`, because handing it back unconditionally IS the loop
-                // the budget exists to catch. In practice a model that addresses the refusals settles
-                // well inside the first allowance (raise `max_refusals` rather than this if runs are
-                // being cut off with correctable work left). One grant, deliberately: it is the
-                // "never end on the counter" guarantee, not a second allowance.
+                // Handing it back unconditionally IS the loop the budget exists to catch, so the
+                // regrant is bounded — but bounded by the WALL CLOCK where the run declared one,
+                // not by a grant count. Same reasoning, and the same shape, as #147 directly above:
+                // the operator's standing rule is that a budget never stops the job, and a count
+                // was ending runs with most of the ceiling untouched. Measured (2026-12-12, an
+                // architect lane, 0.2.3332): the done-check ended the turn twice on
+                // `budget=spent unverified: 3 acceptance criteria were still not proved` while a
+                // 50-run proof was mid-flight at 5/5 passing, because the single grant was already
+                // spent. The ending is now reached when the CLOCK runs out, which is the only
+                // fact that says the task really has no more room.
+                //
+                // An undeclared run falls back to a grant count instead: nothing declared means
+                // `budget_remains` is `true` forever, so the clock cannot be the bound there and
+                // unbinding would spin. [`REFUSAL_REGRANTS_UNDECLARED`] is that fallback.
                 let unproven = self.verify_ledger.lock_ok().unverified_summary();
                 // A block reported on the UNAVAILABLE axis does not regrant: the judge is just as
                 // absent on a fresh allowance, so handing it back buys the same refusal again and
@@ -9546,7 +9572,18 @@ impl Agent {
                 // refused on the work still ends naming the spent budget (below), because that is
                 // the fact the operator needs and a rung-4 label alone could not say it.
                 let budget_spent_on_work = decision.decision != "unavailable";
-                let can_regrant = budget_spent_on_work && refusal_regrants < 1;
+                // #103: the bound is the CLOCK when the run declared one — `budget_remains` is
+                // already the same pair every other ceiling read uses (#606 §4.2), so the regrant
+                // and the deliver steer cannot disagree about which ceiling is in force. Only an
+                // undeclared run falls back to the grant count, which is all that terminates it:
+                // `budget_remains` is `true` forever there.
+                let declared = self.plan_gate.lock_ok().budget_declared();
+                let can_regrant = budget_spent_on_work
+                    && if declared {
+                        self.plan_gate.lock_ok().budget_remains(Instant::now())
+                    } else {
+                        refusal_regrants < REFUSAL_REGRANTS_UNDECLARED
+                    };
                 if can_regrant {
                     // `refusals` is already the count handed back out of the budget, which is why
                     // the spent count is logged rather than a `+ 1` that would read past the
@@ -9567,10 +9604,18 @@ impl Agent {
                         let what = unproven
                             .as_deref()
                             .map_or(String::new(), |summary| format!(" Unproven: {summary}"));
+                        // The ceiling the notice names is the one actually in force: the clock
+                        // when the run declared one (so no count can be "of N"), otherwise the
+                        // undeclared fallback. A bare "of 1" would be the pre-#103 single grant.
+                        let ceiling = if declared {
+                            String::new()
+                        } else {
+                            format!(" of {REFUSAL_REGRANTS_UNDECLARED}")
+                        };
                         obs.notice(&format!(
                             "the verification budget was spent, so the run continues with the \
-                             allowance handed back rather than ending (grant {refusal_regrants} of \
-                             1).{what}"
+                             allowance handed back rather than ending (grant {refusal_regrants}\
+                             {ceiling}).{what}"
                         ));
                     }
                     messages.push(Message {
@@ -25279,10 +25324,21 @@ mod tests {
         };
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                // #821: the refusal allowance is 3 and a spent one is handed back once, so the
-                // ending cannot land until the run has made up to 3 + 1 + 3 + 1 turns. Four claims
-                // would run the script dry mid-allowance and end on the empty stream instead,
-                // starving A.4 of the second ask this row counts.
+                // #821/#103: a spent budget is handed back rather than ending the job, so the ending
+                // cannot land until the re-armed allowances are gone too. Spare claims keep the script
+                // ahead of the run, because running it dry would end on the empty stream instead and
+                // starve A.4 of the second ask this row counts. (A block on the unavailable axis does
+                // not regrant, so this row spends only the first allowance in practice.)
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
                 .with_script(claim())
                 .with_script(claim())
                 .with_script(claim())
@@ -25361,7 +25417,8 @@ mod tests {
         // refusal into a pass, and must not invent a fifth ending name.
         assert!(
             matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
-            "the settle keeps the gate's own ending name",
+            "the settle keeps the gate's own ending name: {:?}",
+            result.outcome,
         );
         assert!(!result.verified, "a refused run is never recorded verified");
         witness(
@@ -30286,6 +30343,8 @@ mod tests {
                 .with_script(end_turn_script("done — sshd is fixed"))
                 .with_script(end_turn_script("done — sshd is fixed"))
                 .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
+                .with_script(end_turn_script("done — sshd is fixed"))
                 .with_script(end_turn_script("done — sshd is fixed")),
         );
         let agent = Agent::new(
@@ -30357,8 +30416,8 @@ mod tests {
         // count is pinned because it is deterministic once the script is long enough not to starve
         // (a shorter script ended the run on an empty stream at a different count).
         assert_eq!(
-            run.turns, 9,
-            "one tool turn, then the whole allowance, the regrant, the allowance again, and the \
+            run.turns, 17,
+            "one tool turn, then the whole allowance and its regrant four times over, and the \
              claim that finally ends it"
         );
         // The correction demand names the gap, so the model can act rather than guess.

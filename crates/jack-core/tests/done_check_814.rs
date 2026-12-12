@@ -445,8 +445,18 @@ async fn an_engineering_goal_still_needs_real_evidence() {
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(tool_turn("c2", "Bash", bash("cargo build")))
             .with_script(text_turn("Done — the parser fix is in."))
-            // #821: both spent allowances' worth of claims (3 + regrant + 3 + the ending claim),
-            // so the run ends on a SPENT budget rather than on an empty stream.
+            // #821/#103: every spent allowance's worth of claims (each allowance is a claim plus
+            // its three refusals, and #103 hands a spent allowance back three times on a run with
+            // no declared clock), so the run ends on a SPENT budget rather than an empty stream.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
