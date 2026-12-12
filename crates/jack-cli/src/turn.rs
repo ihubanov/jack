@@ -1085,16 +1085,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // #711 S1: owned so the companion tap can layer UNDER it (innermost) and still be handed to
     // the tee as a `&dyn` — the one ordering that needs no second 30-method forwarding shim.
     let hook_observer = std::sync::Arc::new(
-        jack_core::hooks::HookTurnObserver::new(
-            prep.hooks.clone(),
-            hook_permission_mode.clone(),
-        )
-        // #74: the class a `SendMessage` target carries, so a project hook can refuse an
-        // `uncleared` peer. Resolved ONCE here, as the #749 listing is, so a hook never reads
-        // ambient socket state mid-turn. Jack adds no rule — the project's hook does.
-        .with_clearance(crate::peer_locations::clearance_resolver(
-            crate::peer_locations::peer_locations(),
-        )),
+        jack_core::hooks::HookTurnObserver::new(prep.hooks.clone(), hook_permission_mode.clone())
+            // #74: the class a `SendMessage` target carries, so a project hook can refuse an
+            // `uncleared` peer. Resolved ONCE here, as the #749 listing is, so a hook never reads
+            // ambient socket state mid-turn. Jack adds no rule — the project's hook does.
+            .with_clearance(crate::peer_locations::clearance_resolver(
+                crate::peer_locations::peer_locations(),
+            )),
     );
     // #711 S1: the companion's observation bus, armed once per process by the switch. With it off
     // `armed_bus()` is one `OnceLock` load and no tap is built, so the chain is the pre-#711 one.

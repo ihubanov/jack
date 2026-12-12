@@ -1237,9 +1237,9 @@ impl TurnObserver for HookTurnObserver {
     fn pre_tool_decision(&self, call_id: &str, name: &str, input: &Value) -> PreToolGate {
         let enriched = self.clearance_input(name, input);
         let seen = enriched.as_ref().unwrap_or(input);
-        let gate = self
-            .seam
-            .pre_tool_use_gate(self.permission_mode.as_deref(), name, seen, call_id);
+        let gate =
+            self.seam
+                .pre_tool_use_gate(self.permission_mode.as_deref(), name, seen, call_id);
         if gate.deny.is_some() {
             self.denied.lock_ok().insert(call_id.to_owned());
         }
@@ -2954,13 +2954,14 @@ mod tests {
         .unwrap();
 
         let seam = open_session_seam(&home, &cwd, &[plugin], "session-74", None, None);
-        let observer = HookTurnObserver::new(seam, None).with_clearance(Arc::new(|socket: &str| {
-            if socket.contains("foreign") {
-                crate::egress::TargetClass::Uncleared
-            } else {
-                crate::egress::TargetClass::Cleared
-            }
-        }));
+        let observer =
+            HookTurnObserver::new(seam, None).with_clearance(Arc::new(|socket: &str| {
+                if socket.contains("foreign") {
+                    crate::egress::TargetClass::Uncleared
+                } else {
+                    crate::egress::TargetClass::Cleared
+                }
+            }));
 
         let uncleared = json!({"to": "uds:/run/foreign/42.sock", "message": "project data"});
         let gate = observer.pre_tool_decision(
@@ -2975,11 +2976,8 @@ mod tests {
         );
 
         let cleared = json!({"to": "uds:/tmp/jack-1000/777.sock", "message": "project data"});
-        let gate = observer.pre_tool_decision(
-            "call-74-b",
-            crate::team::SEND_MESSAGE_TOOL_NAME,
-            &cleared,
-        );
+        let gate =
+            observer.pre_tool_decision("call-74-b", crate::team::SEND_MESSAGE_TOOL_NAME, &cleared);
         assert_eq!(gate.deny, None, "the same send to a cleared peer must pass");
 
         // The hook saw the class on BOTH calls — so the two arms differ by the value, not by
@@ -3003,14 +3001,17 @@ mod tests {
         let home = temp_dir("74-only-home");
         let cwd = temp_dir("74-only-cwd");
         let seam = open_session_seam(&home, &cwd, &[], "session-74-only", None, None);
-        let observer = HookTurnObserver::new(seam, None).with_clearance(Arc::new(|_socket: &str| {
-            crate::egress::TargetClass::Uncleared
-        }));
+        let observer =
+            HookTurnObserver::new(seam, None).with_clearance(Arc::new(|_socket: &str| {
+                crate::egress::TargetClass::Uncleared
+            }));
 
         let uds = json!({"to": "uds:/run/foreign/42.sock", "message": "x"});
         assert_eq!(
             observer.clearance_input(crate::team::SEND_MESSAGE_TOOL_NAME, &uds),
-            Some(json!({"to": "uds:/run/foreign/42.sock", "message": "x", "clearance": "uncleared-official"}))
+            Some(
+                json!({"to": "uds:/run/foreign/42.sock", "message": "x", "clearance": "uncleared-official"})
+            )
         );
         // A teammate name and a bridge session are not sockets this machine can classify.
         for address in ["lead", "bridge:session_123"] {
