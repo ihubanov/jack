@@ -1464,8 +1464,9 @@ def evaluate_budget(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
                     # Armed but unreachable (#679): the answer stands and only the write is held.
                     "JACK_JUDGE_URL": "http://127.0.0.1:1",
                     # Shortens the ESCAPE rungs only. The empty-reply silence ladder this case
-                    # walks is a fixed const with no env knob, so its ~28 s stands: left in
-                    # because the same env is what an escape-bearing run would need.
+                    # walks is a fixed const with no env knob, so its own cost stands (two rungs,
+                    # 4 s + 8 s: the third empty returns before its wait). Left in because this
+                    # env is what an escape-bearing run would need.
                     "JACK_EMPTY_ESCAPE_BASE_MS": "50",
                 }
             )
