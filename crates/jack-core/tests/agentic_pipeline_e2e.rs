@@ -545,13 +545,22 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
 #[tokio::test]
 async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
     // Confident, unchecked "done" claims only: the gate blocks each, asks for one correction at a
-    // time, and prevents continuation once both allowances are spent. Nothing is committed.
+    // time, and prevents continuation once every allowance is spent. Nothing is committed.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
-            // #821: both spent allowances' worth of claims (3 + regrant + 3 + the ending claim),
-            // so the run ends on a SPENT budget rather than on an empty stream.
+            // #821/#103: every spent allowance's worth of claims (each allowance is a claim plus
+            // its three refusals, and #103 hands a spent allowance back three times on a run with
+            // no declared clock), so the run ends on a SPENT budget rather than on an empty stream.
             .with_script(text_turn("done — I fixed the release gate"))
             .with_script(text_turn("done — definitely fixed it"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
+            .with_script(text_turn("done — still unverified"))
             .with_script(text_turn("done — still unverified"))
             .with_script(text_turn("done — still unverified"))
             .with_script(text_turn("done — still unverified"))
@@ -605,8 +614,8 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
         .await
         .expect("the run terminates");
 
-    // #647: the budget is spent, handed back once (#821), spent again — the ending says the task
-    // is unfinished.
+    // #647/#103: the budget is spent, handed back on each grant, and spent again — the ending says
+    // the task is unfinished.
     assert!(
         matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
         "a second confident failure spends the refusal budget",
