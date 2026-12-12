@@ -1,0 +1,19 @@
+Capture for issue #77, the recording half: five lanes exited together and the log could not say
+why. Established from the dead lanes' own debug logs beside the one surviving lane's, all on the
+same build; no reference source was read.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | **A signalled exit records a cause and then throws it away.** The five lanes torn down at 13:38:18-20Z end on `jack-teardown: teardown: lock=…` with **zero** `jack-exit: cause=` lines; the one lane that survived ends on `jack-exit: cause=stdin-eof` as its **last** line. | counted `cause=` and `jack-teardown` per log: 2781768, 2721465, 2722336 → 0 cause lines, 1 teardown line each; 2721756 → `cause=stdin-eof` at line 5714, after its teardown | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **The cause line is unreachable on a signal because it is written after the re-raise.** `record` only stores atomics; the line and the record file come from `emit_recorded`, which `main` calls *after* `await_signal_shutdown` — the watcher's join — while the watcher itself calls `die_of_recorded_signal` (restore `SIG_DFL`, `raise`) and is killed inside it. The main thread therefore never returns from the join. | ordered the exit path against the logs: `jack-teardown` (detach) precedes the re-raise, and no `cause=` follows it on any of the five | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **A signal with no tty and a reparented process reads differently from one with both intact**, and until now the line could not tell them apart — its only evidence of the sender was the signal number. | compared 2722336 (never had a terminal) against 2721465 (mid-Bash, terminal held) — both exited within 1.4 s and both logs are identical in shape | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **Ruled out as senders, by observation:** no `oom-kill` and no kill line in the user journal for 13:30-13:45; all scopes ended cleanly; `jack-sage-reaper.service` ran at 13:37:31 but `kill -TERM`s only `sage-gui` that is init-parented and older than 10 min, so it cannot see a jack pid. | journal window and the reaper script's own filter | `docs/spec/core/exit-cause.md` | — |
+
+**Jack side (#77).** The invariants this slice adds:
+
+| Date | Behavior | Established by (Jack implementation) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | **The cause is emitted on the watcher before `die_of_recorded_signal`**, so the line and the per-session record survive the kernel kill. The `main`-side emit is kept: it is the only path for `-p` (whose peer-owned arm returns the join immediately) and for every non-signalled ending. | `exit_reason::tests::*`, plus the ordering in `sage_node::install_shutdown_teardown` | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **The line carries `ppid=` and `tty=attached\|none`**, read at emit time so they describe the moment of death: `ppid=1` is the reparented signature the fleet showed, and the tty state separates a yanked pane or piped driver from a live terminal. | `exit_reason::tests::the_line_carries_the_parent_and_the_tty_state` | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **A failed input stream gets its own cause** (`internal-error`). The `InputEvent::Fatal` arm recorded nothing before, so the one class the issue names was silent and read exactly like an unestablished cause. | `exit_reason::tests::an_internal_error_reads_as_one_rather_than_as_an_unestablished_cause` | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **Declared non-coverage.** The sender of the 13:38 wave is still unnamed: this slice makes the *next* occurrence name it, it does not recover this one. `-p` keeps its peer-owned arm, whose exit status and report are owned by the print driver, not by this recorder. | sequence comparison above — no `cause=` predates the fix on any affected lane | `docs/spec/core/exit-cause.md` | — |
