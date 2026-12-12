@@ -1308,6 +1308,17 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             #[cfg(unix)]
             let _ = tokio::task::spawn_blocking(jack_tools::kill_live_children).await;
             let _ = tokio::task::spawn_blocking(crate::sage_node::detach_on_exit).await;
+            // #166: `process::exit` runs NO destructors, so a `Screen` guard in an interactive
+            // session never gets its `Drop` and the operator's shell is handed back every mode the
+            // session took — measured: the shell then reads the next paste's framing literally
+            // (`zsh: bad pattern: [200~cd`), and only `reset` clears it.
+            //
+            // `restore_line_settings` is the one shared restorer the signal, panic and `Drop` paths
+            // already use, and it is at-most-once (`SCREEN_TAKEN` is swapped), so calling it here
+            // is a no-op for a session whose handler already ran, and the whole fix for any that
+            // reached this arm some other way. A `-p` run took no modes, so it writes nothing.
+            #[cfg(feature = "tui")]
+            crate::interactive::restore_line_settings();
             std::process::exit(code);
         });
     }
