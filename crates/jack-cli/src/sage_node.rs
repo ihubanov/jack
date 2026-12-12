@@ -2815,8 +2815,16 @@ fn addr_answers(home: &Path) -> bool {
         return false;
     };
     (0..DIAL_ATTEMPTS).any(|attempt| {
-        if TcpStream::connect_timeout(&addr, DIAL_WINDOW).is_ok() {
-            return true;
+        match TcpStream::connect_timeout(&addr, DIAL_WINDOW) {
+            Ok(_) => return true,
+            // REFUSED is a definitive answer, not an inconclusive one: the kernel replied and
+            // nothing is bound there, so retrying only burns the gaps. That matters because the
+            // dial runs synchronously ahead of first paint (#200), and a refused port is exactly
+            // the cold start every TUI gate performs — it should cost ~0 ms, not the retry span.
+            // A full listen backlog is NOT this case: Linux drops the SYN and we time out, which
+            // is the inconclusive signal #160 needed the retries for, so it still retries.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return false,
+            Err(_) => {}
         }
         if attempt + 1 < DIAL_ATTEMPTS {
             std::thread::sleep(DIAL_RETRY_GAP);
@@ -3350,7 +3358,11 @@ pub(crate) fn ensure() -> Result<String, String> {
     // stale-sentinel hazard — is a unit test rather than a property of the I/O around it.
     let sentinel_now = read_sentinel_json(&home);
     let pid_matches = sentinel_now.as_ref().is_some_and(sentinel_pid_matches);
-    let plan = attach_plan(sentinel_now.as_ref(), addr_answers(&home), pid_matches);
+    // The address is dialled ONCE here and the answer is REUSED below by the foreign-brain
+    // guard. It used to be dialled twice — once for the plan, once for the guard — so a cold start
+    // paid the whole retry budget twice, synchronously, ahead of first paint (#200).
+    let port_answers = addr_answers(&home);
+    let plan = attach_plan(sentinel_now.as_ref(), port_answers, pid_matches);
     let already_running = plan.attach();
     // #603: a recorded process that is ALIVE but not answering is not "nothing to do" — it has to
     // go before a new node starts, or its sentinel and the new node both claim the address. Reap it
@@ -3414,7 +3426,7 @@ pub(crate) fn ensure() -> Result<String, String> {
     // embedding target once at boot. Its sentinel record waits for `start_locked`: the record
     // lives in the node's own sentinel file, which does not exist until the node is up.
     if !already_running {
-        if addr_answers(&home) {
+        if port_answers {
             return Err(format!(
                 "a SAGE node is listening on {} but it is not Jack's (no live node sentinel at {}); \
                  refusing to attach to a foreign brain",
