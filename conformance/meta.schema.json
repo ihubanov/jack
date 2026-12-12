@@ -13,8 +13,8 @@
       "description": "Stable case name, unique within the fixture category (directory)."
     },
     "kind": {
-      "enum": ["cli", "cli-cases", "http", "socket", "tool", "wire"],
-      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`); `wire` = one `-p` turn against a recording stub gateway, asserted on the captured request bodies (see `wire`). `http`/`socket` drivers are not implemented yet."
+      "enum": ["cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"],
+      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`); `wire` = one `-p` turn against a recording stub gateway, asserted on the captured request bodies (see `wire`); `dispatch` = one `-p` turn whose model call arms a background job, asserted on the arm result, the mid-stream window and the terminal report (see `dispatch`). `http`/`socket` drivers are not implemented yet."
     },
     "status": {
       "enum": ["active", "pending"],
@@ -133,6 +133,19 @@
         "context_window": { "type": "integer", "description": "Context window the stub advertises, so elision/fold behaviour is exercised at a known budget." },
         "final_text": { "type": "string", "description": "Text of the stub's final assistant message." },
         "timeout_s": { "type": "number", "description": "Wall-clock bound for the turn." }
+      }
+    },
+    "dispatch": {
+      "type": "object",
+      "description": "For kind=dispatch: the prompt and armed job for one `-p` turn whose model call starts a BACKGROUND job, then asserted on the arm result, the mid-stream window and the terminal report. See `fixtures/tools/monitor-dispatch.meta.json`.",
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "description": "The user prompt for the turn." },
+        "tool": { "type": "string", "description": "Tool the stub arms, e.g. `Monitor`." },
+        "tool_input": { "type": "object", "description": "Input object for the arming tool call; `command` is required." },
+        "mid_stream_literal": { "type": "string", "description": "Bytes the script prints, which a later request must carry while the script is still alive." },
+        "terminal_literal": { "type": "string", "description": "The terminal report header to find exactly once, e.g. `finished: exit code 0`." },
+        "timeout_s": { "type": "integer", "description": "Wall-clock bound for the run." }
       }
     },
     "provenance": {

@@ -1,0 +1,93 @@
+# #120 criterion 3, ARM A — `JACK_GRAPH=1`. The configuration under test.
+#
+# ## Why the contrast is `JACK_GRAPH=1` vs `0` and nothing else (read before editing)
+#
+# Since #609 the graph pilot is ONE switch, `JACK_GRAPH`, ON by default. That makes setting it to `1`
+# alone a no-op *against an unconfigured run*, so `1` alone is not a control — the README's own
+# "Consequence" box says so. Criterion 3 asks for `1` vs `0` and that is exactly the pair these two
+# yamls are: they differ by ONE key, `JACK_GRAPH`. Everything else, including the model, the task
+# list, `n_attempts`, `n_concurrent_trials` and the two parity knobs the closed ab4 control carried
+# (`JACK_VERIFY_DONE_CHECK`, `JACK_SAGE_MEMORY_GATE`), is byte-identical across the pair.
+#
+# `JACK_GRAPH=1` is still written explicitly rather than omitted for one reason: an inherited
+# environment must not be able to flip the arm. The operator's own `~/.local/share/jack/feature-defaults.sh`
+# sets `JACK_GRAPH=0`, so an arm that merely omitted the key would be arm B on any host that sources it.
+#
+# ## The task set is FIXED and is written into the yaml, not left to a command-line filter
+#
+# The task names are written into the yaml as `task_names:` the way `bench-queue-711-640`'s
+# `render_jobs.py` does it, rather than left to a `--include-task-name` filter. A config that only
+# names its tasks when the operator remembers the filter is not the ready-to-run config this file
+# promises, and a forgotten filter would run all 89 tasks and silently change the denominator.
+#
+# The membership is the 25-task hold-out in `120-ab-tasks.txt` in this directory. The yaml is the
+# pinned copy and the queue script compares the two before launching, so the same tasks in both arms
+# is a checked property rather than a promise. A run whose denominator drifts is not a paired
+# comparison and must not be reported as one.
+#
+# ## The mount, and what is still a placeholder
+#
+# `source:` is the CI artifact for the sha both arms mount, staged on the Mac under
+# `~/Documents/jack592/binaries/` (never `/tmp` — that is neither on disk nor the container's /tmp).
+# The sha256 in `120-ab-graph-queue.sh` is the pin; the queue script refuses the launch when the
+# staged file does not hash to it. A laptop build must never appear here (#823).
+job_name: ab120-graph-on
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      JACK_THINKING: ""
+      # Parity with the closed ab4 control (job-base-11d598d1.yaml): both arms carry both knobs, so
+      # the pair differs by the graph switch and nothing else.
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_SAGE_MEMORY_GATE: "1"
+      # THE variable under test. ARM A.
+      JACK_GRAPH: "1"
+      # Not a size. Width is computed per round from the plan's declared write sets and capped here;
+      # a linear plan still computes 1. Read `graph_counts.max_width_used` for what actually ran.
+      JACK_GRAPH_MAX_WORKERS: "2"
+datasets:
+  - path: tasks/terminal-bench-2
+    task_names:
+      - "build-cython-ext"
+      - "fix-code-vulnerability"
+      - "gcode-to-text"
+      - "git-leak-recovery"
+      - "headless-terminal"
+      - "install-windows-3.11"
+      - "make-mips-interpreter"
+      - "model-extraction-relu-logits"
+      - "modernize-scientific-stack"
+      - "mteb-leaderboard"
+      - "path-tracing-reverse"
+      - "polyglot-rust-c"
+      - "query-optimize"
+      - "raman-fitting"
+      - "regex-log"
+      - "rstan-to-pystan"
+      - "sam-cell-seg"
+      - "sanitize-git-repo"
+      - "schemelike-metacircular-eval"
+      - "sparql-university"
+      - "sqlite-db-truncate"
+      - "sqlite-with-gcov"
+      - "torch-pipeline-parallelism"
+      - "torch-tensor-parallelism"
+      - "train-fasttext"
+environment:
+  type: docker
+  mounts:
+    - type: bind
+      # TO PIN AT LAUNCH to the staged CI artifact. Must contain #131, or the refused/swept rounds
+      # this criterion also wants logged are invisible (the pre-#131 pool line carries neither
+      # `swept=` nor `already_claimed=`).
+      source: /Users/sniffski/Documents/jack592/binaries/jack-<BUILD-WITH-131>
+      target: /usr/local/bin/jack
+      read_only: true
+n_attempts: 1
+n_concurrent_trials: 2

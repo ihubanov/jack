@@ -207,8 +207,15 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             // came through: a background `jack-tools` worker ran `cargo test` on the laptop, and
             // the lead's registered `no-local-build.sh` hook never saw the call.
             let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
-                Arc::new(jack_core::hooks::HookTurnObserver::new(seam.clone(), None))
-                    as Arc<dyn jack_core::TurnObserver>
+                // #74: a background child sends `SendMessage` too, so the class reaches its hook
+                // exactly as it does on the lead's turn — this is the same seam, not a second one.
+                Arc::new(
+                    jack_core::hooks::HookTurnObserver::new(seam.clone(), None).with_clearance(
+                        crate::peer_locations::clearance_resolver(
+                            crate::peer_locations::peer_locations(),
+                        ),
+                    ),
+                ) as Arc<dyn jack_core::TurnObserver>
             });
             let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
                 .as_ref()
@@ -1554,7 +1561,7 @@ pub fn agent_tool_runner(
                   declared: Option<Vec<String>>,
                   isolation: Option<jack_core::Isolation>| {
                 let spec = jack_core::SubagentSpec {
-                    description: format!("graph subtask {id}"),
+                    description: format!("{}{id}", jack_tui::GRAPH_SUBTASK_LABEL),
                     prompt: prompt.to_string(),
                     subagent_type: None,
                     model: None,

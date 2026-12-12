@@ -9,13 +9,24 @@
 //!   `retries=1 stranded=0`. (The ladder is longer than one try, but the retry recovers, so only one
 //!   of its tries is spent.)
 //! * **arm `stranded`** — every call returns the empty stream. The WHOLE ladder is spent, the turn
-//!   ends non-zero with the visible error, and the exit summary reports `retries=3 stranded=1`.
+//!   ends non-zero with the visible error, and the exit summary reports `retries=6 stranded=1`.
 //!
 //! The call COUNT is the primary discriminator: the retry is a budget, not a loop, so a call beyond
 //! the ladder would mean the rung regressed into an unbounded re-ask. `#813` made that budget a
 //! ladder of [`TRIES`] rather than a single try — the observed shape is a gateway blip
-//! (`input_tokens=0`) that stayed live through one retry — so the stranded arm now spends three.
+//! (`input_tokens=0`) that stayed live through one retry — so the stranded arm spends three.
 //!
+//! `#169` adds a SECOND, slower ladder behind that one for runs with no reader: once the fast tries
+//! are spent, a headless (`-p`, `dispatch.headless`) or [`unattended`] run backs off and re-fires the
+//! task itself rather than ending a turn nobody will prompt — [`ESCAPES`] bounded rounds of it, so
+//! the stranded arm spends `TRIES` fast retries and then `ESCAPES` escape rounds. This is `-p`, so
+//! the escape applies here and the whole budget is `TRIES + ESCAPES` retries on top of the first
+//! ask. The ending is unchanged in KIND — still non-zero, still the visible error — only reached
+//! after the slower ladder, which is exactly what #169 is for: an attended session would have been
+//! prompted long before. `retries=` counts BOTH ladders (the escape `note_retry()`s too, so the
+//! number keeps telling the same story whichever ladder served the try).
+//!
+//! [`unattended`]: jack_core::agent::AgentConfig
 //! The gateway answers with the recorded empty-no-stop-reason shape: `message_start` then
 //! `message_stop`, no `message_delta`, so no stop reason ever arrives. Both bodies are INLINE
 //! rather than `include_str!` of the fixtures under `conformance/`: that tree is pruned from the
@@ -185,6 +196,10 @@ fn run_once(first: String, later: String, label: &str) -> Run {
         // Keep the call count attributable to the empty-stream rung alone.
         .env("JACK_GRAPH", "0")
         .env("JACK_VERIFY_GATE", "0")
+        // #169: the escape rung's real wait is 8 s doubling (~56 s for three), which is right on a
+        // live lane and pure dead time in a test. Shortened here to 1 ms so the escapes are free;
+        // the COUNT is what this file asserts, not the wall clock. Read at use, so it applies.
+        .env("JACK_EMPTY_ESCAPE_BASE_MS", "1")
         .current_dir(&home)
         .output()
         .expect("run jack -p");
@@ -205,6 +220,11 @@ fn run_once(first: String, later: String, label: &str) -> Run {
 /// product side). The asserts derive every call count from it, so a budget change moved in one
 /// place here cannot leave an arm pinning the old number.
 const TRIES: usize = 3;
+
+/// How many SLOWER escape rounds a run with no reader spends after the fast tries (`#169`,
+/// `EMPTY_ESCAPE_ROUNDS` on the product side). Summed with [`TRIES`] rather than pinned, for the
+/// same reason: the two ladders are separate budgets and either may be retuned.
+const ESCAPES: usize = 3;
 
 /// Acceptance (a): empty stream then a normal reply ⇒ the turn COMPLETES on the first retry.
 #[test]
@@ -241,7 +261,7 @@ fn an_empty_stream_is_retried_and_the_turn_completes() {
     );
 }
 
-/// Acceptance (b): every stream empty ⇒ the visible error once the whole ladder is spent.
+/// Acceptance (b): every stream empty ⇒ the visible error once BOTH ladders are spent.
 #[test]
 fn a_second_empty_stream_ends_with_the_visible_error() {
     let run = run_once(
@@ -252,8 +272,9 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
 
     assert_eq!(
         run.calls,
-        TRIES + 1,
-        "every call is empty, so the WHOLE ladder is spent — {TRIES} retries on top of the first \
+        TRIES + ESCAPES + 1,
+        "every call is empty, so the WHOLE budget is spent — {TRIES} fast retries, then the \
+         {ESCAPES} backed-off escape rounds #169 gives a run with no reader, on top of the first \
          ask — and the turn ends rather than re-asking forever. stderr={}\n{}",
         run.stderr,
         run.debug
@@ -275,10 +296,22 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
         "the trace must say the stream ended before a stop reason: {}",
         run.debug
     );
+    // Both ladders are walked, and BOTH are visible in the trace: the fast tries, then the escape
+    // rounds. Pinning `TRIES` alone would also pass on a run that never escaped — the #169 bug.
     assert!(
+        run.debug.contains(&format!("escape={ESCAPES}/{ESCAPES}")),
+        "the trace must show the escape ladder fully spent, not just the fast one: {}",
         run.debug
-            .contains(&format!("empty-stream retries={TRIES} stranded=1")),
-        "the exit summary must count every spent try and the stranding: {}",
+    );
+    // Both ladders are walked and the count spans BOTH: the escape `note_retry()`s too, so the
+    // number still equals the calls made minus the first ask. Pinning `TRIES` alone would also pass
+    // on a run that never escaped, which is the #169 bug itself.
+    assert!(
+        run.debug.contains(&format!(
+            "empty-stream retries={} stranded=1",
+            TRIES + ESCAPES
+        )),
+        "the exit summary must count every spent try on BOTH ladders, and the stranding: {}",
         run.debug
     );
 }

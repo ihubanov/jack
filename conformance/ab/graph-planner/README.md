@@ -173,3 +173,27 @@ Six hold-out tasks have no Qwen baseline at all (`build-cython-ext`,
 `train-fasttext`). A Qwen arm can therefore only be scored on 19 tasks, and its baseline is
 **0/13 on valid results** — it is not a paired comparison in the sense the Flash arm is.
 Predictions for Qwen are written as a lower bound, not a verdict.
+
+## Counting stall incidents — `stall-incidents.py`
+
+`stall-incidents.py` is the durable form of the #120 criterion 2 recount. That criterion is a claim
+about a COUNT ("every incident is counted, zero unexplained, each with a test"), and the 2026-12-11
+count was taken with an ad-hoc script that was never committed, so nothing could re-derive it. This
+tool re-derives it.
+
+```
+python3 conformance/ab/graph-planner/stall-incidents.py [LOGDIR ...] [--since WHEN] [--json PATH] [--no-fail]
+python3 conformance/ab/graph-planner/stall-incidents.py --self-test
+```
+
+It counts the three shapes the criterion names — a subtask claimed and never finished, a parent
+idling on a dead child, a lost lease — over `~/.jack/debug` by default, and prints the evidence for
+each *explained* row so a zero can be re-checked rather than believed. `--since` defaults to the
+criterion's `-48h` window. It exits 1 on an unexplained row, so it works as a check.
+
+Read its `--self-test` before changing a pattern: the two false-positive shapes (a `stalled=0`
+planner line; a `lost-lease` hit inside a Bash `command=`) are carried there with deny controls.
+
+Known limit, printed on every run: a build that predates #131 writes no `swept=`/`already_claimed=`,
+so on a window that old shape 3 can only be read off `lost=`. The tool reports which pool line
+format it saw for exactly that reason.

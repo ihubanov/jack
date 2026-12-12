@@ -33,7 +33,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-KINDS = {"cli", "cli-cases", "http", "socket", "tool", "wire"}
+KINDS = {"cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"}
 STATUSES = {"active", "pending"}
 SOURCES = {"reference", "jack-internal"}
 COMPARES = {"exact", "contains", "regex", "nonempty", "json_subset"}
@@ -192,6 +192,32 @@ def validate_meta(meta: dict) -> list[str]:
             errs.append("kind=wire requires an `expect` object")
         if "runner" in meta:
             errs.append("kind=wire supplies its own argv; drop the `runner` block")
+        return errs
+
+    # `dispatch` drives its own `-p` turn against the stub and asserts the arm result, the
+    # mid-stream window and the terminal report, so it validates separately as well.
+    if meta.get("kind") == "dispatch":
+        disp = meta.get("dispatch")
+        if not isinstance(disp, dict):
+            errs.append("kind=dispatch requires a `dispatch` object")
+        else:
+            prompt = disp.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                errs.append("`dispatch.prompt` must be a non-empty string")
+            tool_input = disp.get("tool_input")
+            if not isinstance(tool_input, dict):
+                errs.append("`dispatch.tool_input` must be an object")
+            elif not isinstance(tool_input.get("command"), str) or not tool_input["command"].strip():
+                errs.append("`dispatch.tool_input.command` must be a non-empty string")
+            for field in ("tool", "mid_stream_literal", "terminal_literal"):
+                if disp.get(field) is not None and not isinstance(disp.get(field), str):
+                    errs.append(f"`dispatch.{field}` must be a string")
+            if disp.get("timeout_s") is not None and (
+                not isinstance(disp.get("timeout_s"), int) or disp["timeout_s"] < 1
+            ):
+                errs.append("`dispatch.timeout_s` must be a positive int")
+        if "runner" in meta:
+            errs.append("kind=dispatch supplies its own argv; drop the `runner` block")
         return errs
 
     if meta.get("status") == "active":
@@ -1140,12 +1166,210 @@ def evaluate_wire(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def evaluate_dispatch(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
+    """Drive one background DISPATCH through a `-p` turn and assert it on the wire + the log.
+
+    `--invoke-tool Monitor` cannot reach a dispatch: the sink check is the first statement of
+    `call()`, and only a live session replaces the unwired tool with the real one, so the
+    single-tool driver can only ever produce the refusal (that is the separate case
+    `invoke-monitor-unwired`). A dispatch needs a SESSION, so this driver runs one.
+
+    What is asserted is the #431 protocol and nothing weaker:
+
+    * **the arm result** — `background: true`, `liveWatchCount: 1` and a `liveWatches` entry naming
+      the armed script, read out of the tool_result the model is handed;
+    * **the mid-stream window** — a LATER request carrying the script's own bytes, while the script
+      is still alive. This is the half a build that notified only on exit cannot produce, and it is
+      read from the request bodies because #463 keeps windows out of the durable log on purpose;
+    * **exactly one terminal report** — `finished: exit code 0`, in the report log (#383), with the
+      shell `kind` that lets a resumed session attribute it. Counting is exact, so a second window
+      attributed to a closed job fails rather than passing as "at least one".
+
+    The script prints, then sleeps past the 5 s `SAMPLE_INTERVAL`, so a sample is due while it is
+    alive. The stub answers the first model call with the `Monitor` call and every later one with
+    text, which is what makes "the conversation continued" observable as a further request.
+    """
+    disp = meta["dispatch"]
+    prompt = disp["prompt"]
+    tool_input = disp.get("tool_input") or {}
+    mid_literal = disp.get("mid_stream_literal")
+    terminal_literal = disp.get("terminal_literal", "finished: exit code 0")
+    timeout = int(disp.get("timeout_s", 240))
+    session_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"jack-conformance-dispatch/{Path(meta_path).name}"))
+
+    tmp = tempfile.mkdtemp(prefix="jack-dispatch-")
+    try:
+        cfg = Path(tmp) / "cfg"
+        home = Path(tmp) / "home"
+        work = Path(tmp) / "work"
+        for directory in (cfg, home, work):
+            directory.mkdir(parents=True)
+
+        def env_for(port: int) -> dict:
+            env = dict(os.environ)
+            env.update(
+                {
+                    "JACK_CONFIG_DIR": str(cfg),
+                    "HOME": str(home),
+                    "JACK_BASE_URL": f"http://127.0.0.1:{port}",
+                    "JACK_API_KEY": "dispatch-stub-key",
+                    "JACK_MODEL": "dispatch-stub-model",
+                    "JACK_PROVIDER": "anthropic-wire",
+                    # A closed port, as the wire driver does: the judge must not decide a case by
+                    # whether some service happens to be listening on the default.
+                    "JACK_JUDGE_URL": "http://127.0.0.1:1",
+                }
+            )
+            return env
+
+        subprocess.run(
+            [bin_path, "--trust-workspace"],
+            cwd=work,
+            env=env_for(1),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+
+        # One round: the first model call arms the watch, every later call is a relay answer.
+        stub = _WireStub(1, disp.get("tool", "Monitor"), tool_input, "ok")
+        stub.start()
+        try:
+            subprocess.run(
+                [bin_path, "-p", prompt, "--no-guardrails", "--session-id", session_id],
+                cwd=work,
+                env=env_for(stub.port),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                False,
+                [
+                    f"the run did not finish within {timeout}s "
+                    f"(stub saw {stub.model_calls} model call(s))"
+                ],
+            )
+        finally:
+            stub.stop()
+
+        requests: list[dict] = []
+        for raw in stub.bodies:
+            try:
+                parsed = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001 - a count_tokens probe is not a request
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
+                requests.append(parsed)
+
+        problems: list[str] = []
+        # `project_slug` is the cwd with `/` turned into `-`; the record is per session.
+        slug = str(work).replace("/", "-")
+        log = cfg / "projects" / slug / f"{session_id}.reports.ndjson"
+        records: list[dict] = []
+        if log.is_file():
+            for line in log.read_text("utf-8", "replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except Exception:  # noqa: BLE001 - a torn line is not a record
+                    pass
+
+        # ---- the arm result, as the model was handed it ------------------------------------
+        # A tool's answer reaches the next request inside a `tool_result` block, which
+        # `_text_blocks` skips (it collects `text` blocks only). Both shapes are read here.
+        def all_text(message: dict) -> list[str]:
+            texts = _text_blocks(message)
+            content = message.get("content")
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                inner = block.get("content")
+                if isinstance(inner, str):
+                    texts.append(inner)
+                elif isinstance(inner, list):
+                    for piece in inner:
+                        if isinstance(piece, dict) and piece.get("type") == "text":
+                            texts.append(piece.get("text") or "")
+            return texts
+
+        armed_text = ""
+        for request in requests[1:]:
+            for message in request["messages"]:
+                for text in all_text(message):
+                    if "Live watches (" in text or "in the background (" in text:
+                        armed_text = text
+                        break
+                if armed_text:
+                    break
+            if armed_text:
+                break
+        if not armed_text:
+            problems.append(
+                "the arm result never reached the model: no later request carries "
+                "`Live watches (`/`in the background (`; "
+                f"the stub saw {len(requests)} request(s)"
+            )
+        else:
+            # `data` is a transcript-level `toolUseResult`; the MODEL is handed the content only,
+            # so every needle here is content. Asserting on `data` is what a first cut did, and a
+            # real replay caught it: `background`/`liveWatchCount` never appear in a request body.
+            for needle, label in (
+                ("in the background (", "the background arm result"),
+                ("You will be woken with its output as it prints",
+                 "the wake promise (a dispatch, not a foreground wait)"),
+                ("Live watches (1):", "the whole live set in the content"),
+            ):
+                if needle not in armed_text:
+                    problems.append(f"the arm result does not carry {label}")
+            if tool_input.get("command") and tool_input["command"] not in armed_text:
+                problems.append("the armed script is not named in the live set")
+
+        # ---- the mid-stream window: a later request, while the script was alive -------------
+        if mid_literal:
+            carriers = [
+                i
+                for i, request in enumerate(requests[1:], start=1)
+                if any(mid_literal in text for m in request["messages"] for text in _text_blocks(m))
+            ]
+            if not carriers:
+                problems.append(
+                    f"no request carries the mid-stream window ({mid_literal!r}): a build that "
+                    "notified only on exit would land here, and the watch would be silent until "
+                    "the script ended"
+                )
+
+        # ---- exactly one terminal report ---------------------------------------------------
+        terminal = [r for r in records if terminal_literal in (r.get("report") or "")]
+        if len(terminal) != 1:
+            problems.append(
+                f"expected exactly one terminal report carrying {terminal_literal!r}, got "
+                f"{len(terminal)} (log: {log})"
+            )
+        elif terminal[0].get("kind") != "shell":
+            problems.append(
+                "the terminal record is not attributed to a shell job "
+                f"(kind={terminal[0].get('kind')!r}), so a resume could not tell it from a subagent"
+            )
+
+        return (not problems, problems)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Run one active case; return (ok, problems)."""
     if meta.get("kind") == "tool":
         return evaluate_tool(meta, meta_path, bin_path)
     if meta.get("kind") == "wire":
         return evaluate_wire(meta, meta_path, bin_path)
+    if meta.get("kind") == "dispatch":
+        return evaluate_dispatch(meta, meta_path, bin_path)
 
     runner = meta["runner"]
     argv = [bin_path, *runner.get("args", [])]
@@ -1500,7 +1724,8 @@ def self_test(root: Path) -> int:
     probe_shape = {
         "name", "kind", "status", "source", "captured_against_commit",
         "captured_against_bundle_sha256", "payload", "spec", "reason", "cases", "notes",
-        "invoke", "setup", "setup_root", "workspace", "wire", "provenance", "runner", "expect",
+        "invoke", "setup", "setup_root", "workspace", "wire", "dispatch", "provenance", "runner",
+        "expect",
     }
     undeclared = probe_shape - declared
     dead = declared - probe_shape

@@ -162,7 +162,7 @@ pub(crate) fn resolve_thinking(raw: Option<&str>) -> (Option<&'static str>, Opti
 
 /// Read the `JACK_THINKING` escape hatch (#597). Returns the operator's mode, trimmed; `None` when
 /// unset or empty — which emits no `thinking` field at all. An unrecognised value resolves to
-/// `disabled` (see [`resolve_thinking`]) and warns once per process on stderr (a `std::sync::Once`,
+/// `disabled` (see [`resolve_thinking`]) and warns once per process (a `std::sync::Once`,
 /// as `jack-cli`'s one-shot degrade notices do): the value comes from
 /// process env, so it is one process-wide fact, and both wires call through here — one warning is
 /// the whole story, and repeating it every turn would bury the line it has to surface.
@@ -171,7 +171,7 @@ pub fn thinking_from_env() -> Option<String> {
     let (mode, warning) = resolve_thinking(jack_config::env_first_set(THINKING_KEYS).as_deref());
     if let Some(warning) = warning {
         static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| eprintln!("{warning}"));
+        WARNED.call_once(|| crate::diag::emit(&warning));
     }
     mode.map(str::to_string)
 }

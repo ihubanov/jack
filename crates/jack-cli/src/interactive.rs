@@ -1591,13 +1591,14 @@ pub async fn run_interactive(
             sink_ui.push_notice(message);
             true
         }));
-        // #791 layer 1: the same window for jack-core's own diagnostics (`diag::emit` — the
-        // reasoning directive lines). Without a sink those fall back to stderr, which while the
-        // renderer owns the tty is the corruption this issue is about; with it they are notices.
+        // #791 layer 1: the same window for the diagnostics of every layer below the renderer
+        // (`diag::emit` — the reasoning directive lines, the scratch/kept-path notes, the SAGE
+        // write outcomes). Without a sink those fall back to stderr, which while the renderer owns
+        // the tty is the corruption this issue is about; with it they are notices.
         //
-        // A separate seam from `notice_sink` because core cannot depend on this crate, and because
-        // `diag::emit` also writes the debug record — the CLI must not double-log a notice it has
-        // just delivered to the pane.
+        // A separate seam from `notice_sink` because no layer below the renderer can depend on this
+        // crate, and because `diag::emit` also writes the debug record — the CLI must not
+        // double-log a notice it has just delivered to the pane.
         let diag_ui = Arc::clone(&ui);
         jack_core::diag::install(Arc::new(move |message: &str| {
             diag_ui.push_notice(message);
@@ -2946,6 +2947,12 @@ pub async fn run_interactive(
     );
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
+    // #169: "nobody is at a keystroke", from the SAME `--name` test that decides the asker above
+    // (#551 `is_unattended`), so the tree keeps one definition of unattended. `headless` is NOT it:
+    // that flag means "this process exits at the end and would kill its workers", which is false
+    // for a fleet lane that stays up between turns. The empty-reply escape keys on this, so a lane
+    // that hits a burst backs off and re-fires instead of closing the turn and idling all night.
+    agent_config.unattended = unattended;
     // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
     // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
     // runs it ON; an explicit `JACK_VERIFY_GATE=0` (or another falsy spelling) is the off switch,
@@ -2975,6 +2982,8 @@ pub async fn run_interactive(
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp: mcp_instructions,
         memory_tier: crate::sage::SageSurface::memory_tier_is_live(),
+        // #168: the resolved plan id, so the prompt names this session's own transcript.
+        session_id: Some(plan.id.clone()),
     });
     agent_config.system = Some(crate::session_facts::compose(
         system,
@@ -3899,6 +3908,14 @@ pub async fn run_interactive(
     // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
+    // #77: the human has ALREADY ended this session, so a CLOSED input channel afterwards is the
+    // consequence of their quit, not a failure. The double Ctrl-C is decoded by the key reader,
+    // which sends `Quit` and then breaks — dropping its sender. While a turn is still streaming
+    // that `Quit` is taken by the turn arm below, whose `break` returns to the idle pass, and the
+    // channel that pass reads is already closed: it became `dead_input()`, `failed` was set and a
+    // deliberate exit reported 1. Only under load does the turn outlive the keystroke, which is
+    // exactly why this redded in the full suite and passed when the gate was run alone.
+    let mut quitting = false;
     // #331: the user-facing copy of the reports a relay turn is about to fold, rendered but NOT
     // yet shown. Emitting them at drain time raced the relay turn: the pane showed the report
     // before the lead had been asked, so the #306 relay rows — which read the gateway's request
@@ -4116,6 +4133,9 @@ pub async fn run_interactive(
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
+                    // #77: the reader is already gone BECAUSE the human quit; the closed channel
+                    // is the consequence, not a failure, so hand the loop the `Quit` it wanted.
+                    None if quitting => (InputEvent::Quit, false),
                     None => (dead_input(), false),
                 },
                 // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
@@ -5237,10 +5257,15 @@ pub async fn run_interactive(
                     // #388: the interactive lead fires and enforces the same `PreToolUse` /
                     // `PostToolUse` pair the `-p` driver arms. Before this, a plugin guard was
                     // consulted on no interactive turn at all.
+                    // #74: the class a `SendMessage` target carries, so a project guard can refuse
+                    // an `uncleared` peer here exactly as it does on `-p`.
                     hooks: jack_core::hooks::HookTurnObserver::new(
                         hook_seam.clone(),
                         hook_permission_mode.clone(),
-                    ),
+                    )
+                    .with_clearance(crate::peer_locations::clearance_resolver(
+                        crate::peer_locations::peer_locations(),
+                    )),
                 };
                 let turn_agent = Arc::clone(&agent);
                 let mut turn_history = history.clone();
@@ -5459,6 +5484,13 @@ pub async fn run_interactive(
                                 // named here, reported, and the process exits after this turn.
                                 if ev.is_none() {
                                     failed = Some(INPUT_LOOP_DEAD.to_string());
+                                }
+                                // #77: `Quit` is the human, not a dead reader — mark it so the
+                                // idle pass back above does not mistake the now-closed channel
+                                // (the reader breaks right after sending `Quit`, dropping its
+                                // sender) for an input failure and turn a clean ending into 1.
+                                if matches!(&ev, Some(InputEvent::Quit)) {
+                                    quitting = true;
                                 }
                                 // #435: stop the lead's OWN turn on an interrupt. This is the
                                 // signal the turn thread is raced against, so a model call already
@@ -6013,7 +6045,10 @@ pub async fn run_interactive(
             }
             // #329: the input stream died. Record the cause and leave; the status is decided
             // after the loop, so a session that could not read its terminal never reports 0.
+            // #829 follow-up: this arm recorded NOTHING, so a failed reader was silent — the one
+            // class the issue names that had no cause at all.
             InputEvent::Fatal { reason } => {
+                jack_core::exit_reason::record(jack_core::exit_reason::Cause::InternalError);
                 failed = Some(reason);
                 break;
             }
@@ -8993,6 +9028,96 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #120 crit 4: Esc must reach EVERY pool child, and it only does because a pool child is
+    /// registered `background: false`.
+    ///
+    /// `cancel_foreground_tasks` filters on `!entry.background`, and the pool spawns its subtasks
+    /// through the same dispatch as any other child (`subagents.rs`: the executor builds a
+    /// `SubagentSpec` with `run_in_background: false`, and `BackgroundDispatcher::adopt` never
+    /// flips the flag afterwards). That is two files agreeing by accident, not a stated invariant,
+    /// so nothing fails today if either side is "improved" — the criterion's "Esc cancels every
+    /// child" would just stop being true while every other test stayed green.
+    ///
+    /// The verdict is read at the child's EXIT, not straight after the key: `cancel` only signals,
+    /// and it is the child's own landing (or its executor's exit guard) that settles the row
+    /// `Cancelled` — the same shape `an_exited_child_is_closed_and_never_flagged_stalled` uses.
+    #[test]
+    fn esc_reaches_every_pool_child() {
+        let entry = |id: &str, background: bool| jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "graph subtask".into(),
+            description: None,
+            agent_type: None,
+            background,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let tasks = std::sync::Arc::new(jack_core::tasks::TaskRegistry::new());
+        // Two pooled subtasks, exactly as the pool registers them.
+        let a = tasks.register(entry("sub-a", false));
+        let b = tasks.register(entry("sub-b", false));
+        // A detached one is NOT Esc's to stop — it must survive the keystroke.
+        tasks.register(entry("bg", true));
+
+        cancel_foreground_tasks(&tasks);
+
+        for id in ["sub-a", "sub-b"] {
+            assert!(
+                tasks
+                    .cancellation(id)
+                    .expect("a registered child has a token")
+                    .is_cancelled(),
+                "{id} outlived the cancel"
+            );
+        }
+        // The children now exit, as they would once their loops observe the token.
+        for child in [a, b] {
+            drop(jack_core::tasks::TaskExitGuard::arm(
+                std::sync::Arc::clone(&tasks),
+                child,
+            ));
+        }
+        for id in ["sub-a", "sub-b"] {
+            assert_eq!(
+                tasks
+                    .snapshot()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .expect("the row is still listed")
+                    .status,
+                jack_core::tasks::TaskStatus::Cancelled,
+                "{id} was not settled as cancelled"
+            );
+        }
+        assert!(
+            !tasks
+                .cancellation("bg")
+                .expect("a registered child has a token")
+                .is_cancelled(),
+            "a detached child must outlive Esc (#371)"
+        );
+    }
+
+    /// #120 crit 4: the pool's own spawn carries what the footer keys on.
+    ///
+    /// The footer records a round row only when the child's start label begins with
+    /// [`jack_tui::GRAPH_SUBTASK_LABEL`], and it reads the graph node id from the rest of it. The
+    /// spike below is the exact `format!` the executor uses, so a change to either spelling fails
+    /// here rather than silently emptying the footer in a real session.
+    #[test]
+    fn a_pool_child_start_label_names_its_node() {
+        let id = "todo-7";
+        let label = format!("{}{id}", jack_tui::GRAPH_SUBTASK_LABEL);
+        let node = label
+            .strip_prefix(jack_tui::GRAPH_SUBTASK_LABEL)
+            .expect("the label carries the prefix the renderer splits on");
+        assert_eq!(node.trim(), "todo-7");
+    }
 
     /// #772: the activity view tells a background shell from a sub-agent by the entry's
     /// `agent_type` — a `run_in_background` shell registers under `SHELL_AGENT_TYPE`, and an

@@ -541,6 +541,12 @@ pub struct WaitingOn {
     /// it is the wait's own span, not the turn's, so a pool entered late in a long turn still reads
     /// its true age. `None` draws no elapsed at all (the single-child row supplies none).
     pub elapsed: Option<std::time::Duration>,
+    /// #120 crit 4: the armed round's rows and their state, when the caller has them.
+    ///
+    /// The count in `name` says the pool is doing *something*; these say *what*. Without them a
+    /// three-row round reads identically at every stage of its life and a row stuck for forty
+    /// minutes is indistinguishable from a healthy one. Empty draws exactly the #782 row.
+    pub rows: Vec<crate::PoolRow>,
 }
 
 /// #767: the idle row's lead when the last turn ended and nothing is running. Drawn instead of a
@@ -599,13 +605,21 @@ pub enum Row {
         interrupt: Option<String>,
         /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
         /// tool count, both observed by the renderer (never fabricated).
-        waiting: Option<WaitingOn>,
+        ///
+        /// Boxed with `pool_wait` below (#120): a [`WaitingOn`] carries its rows as a `Vec`, which
+        /// made this variant 321 bytes against the idle row's 89 and tripped
+        /// `clippy::large_enum_variant`. The row is built once per frame and dropped — never
+        /// stored, never cloned into a collection — so one box per live wait is cheaper than
+        /// copying 240-odd bytes of struct on every frame, and it takes both waits out of the
+        /// enum's size rather than only one (boxing one alone leaves the enum smaller but still
+        /// over the threshold).
+        waiting: Option<Box<WaitingOn>>,
         /// #782: the pool the main thread is blocked on, when one is running - how many of its
         /// subtasks it is working, and how many tool calls they have made between them. Takes
         /// precedence over `waiting` in the render: the pool is what the turn is actually blocked
         /// on, and a row naming one child while the main thread waits on a whole round hides the
         /// wait the operator needs to see.
-        pool_wait: Option<WaitingOn>,
+        pool_wait: Option<Box<WaitingOn>>,
         /// #471: how many background monitors are live. The count is the session's (the registry
         /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
         monitors: usize,
@@ -738,7 +752,9 @@ impl Row {
     #[must_use]
     pub fn with_waiting(mut self, waiting: Option<WaitingOn>) -> Self {
         if let Row::Working { waiting: slot, .. } = &mut self {
-            *slot = waiting;
+            // Boxed here, not at the call sites (#120): the renderer keeps passing a plain
+            // `WaitingOn` and the indirection stays this module's business.
+            *slot = waiting.map(Box::new);
         }
         self
     }
@@ -771,7 +787,7 @@ impl Row {
             } else {
                 spinner_verb(turn)
             };
-            *slot = pool_wait;
+            *slot = pool_wait.map(Box::new);
         }
         self
     }
@@ -1018,6 +1034,48 @@ impl Row {
                         token: Token::StatusText,
                         shade: None,
                     });
+                    // #120 crit 4: WHAT the round is doing, not just that it is running. The count
+                    // above is the frontier's size and never moves during a round, so on its own it
+                    // cannot tell a healthy round from one row wedged for forty minutes. The tally
+                    // is per-state and the oldest live row is named, which is the row a stall would
+                    // show up on. Omitted when the caller has no rows, so the #782 text stands.
+                    if !pool.rows.is_empty() {
+                        let mut running = 0usize;
+                        let mut done = 0usize;
+                        let mut failed = 0usize;
+                        let mut live: Option<&str> = None;
+                        for row in &pool.rows {
+                            match row.state {
+                                crate::SubtaskState::Running => {
+                                    running += 1;
+                                    live = live.or(Some(row.label.as_str()));
+                                }
+                                crate::SubtaskState::Done => done += 1,
+                                crate::SubtaskState::Exhausted => failed += 1,
+                                crate::SubtaskState::Settled => {}
+                            }
+                        }
+                        let mut tally = format!(" ({running} running");
+                        if done > 0 {
+                            tally.push_str(&format!(", {done} done"));
+                        }
+                        if failed > 0 {
+                            tally.push_str(&format!(", {failed} failed"));
+                        }
+                        tally.push(')');
+                        segs.push(Segment {
+                            text: tally,
+                            token: Token::StatusText,
+                            shade: None,
+                        });
+                        if let Some(label) = live {
+                            segs.push(Segment {
+                                text: format!(" \u{b7} {label}"),
+                                token: Token::DimDetail,
+                                shade: None,
+                            });
+                        }
+                    }
                 } else if let Some(waiting) = waiting {
                     segs.push(Segment {
                         text: format!(
@@ -1819,6 +1877,7 @@ mod tests {
                 name: "Explore".into(),
                 tools,
                 elapsed: None,
+                rows: Vec::new(),
             };
             Row::working(1, TurnMetrics::default(), None).with_waiting(Some(waiting))
         };
@@ -1851,6 +1910,7 @@ mod tests {
                 name: format!("{subtasks} subtasks"),
                 tools,
                 elapsed: Some(std::time::Duration::from_secs(secs)),
+                rows: Vec::new(),
             };
             Row::working(1, TurnMetrics::default(), None).with_pool_wait(Some(pool), 1)
         };
@@ -1897,6 +1957,7 @@ mod tests {
                 name: "4 subtasks".into(),
                 tools: 2,
                 elapsed: Some(std::time::Duration::from_secs(30)),
+                rows: Vec::new(),
             }),
             1,
         );
@@ -1908,6 +1969,106 @@ mod tests {
         assert!(
             late.contains(", 30.0s"),
             "the wait's age is drawn, not the hour-long turn's: {late}"
+        );
+    }
+
+    /// #120 crit 4: the pool segment says WHAT the round is doing, not only how many rows it is.
+    ///
+    /// On the #782 text alone a round reads identically at every stage of its life: `3 subtasks` is
+    /// the same string before the first row starts and after the last one finishes, so a row wedged
+    /// on its first tool call for forty minutes is indistinguishable from a healthy round. The tally
+    /// is per-state and the oldest still-running row is named — that is the row a stall shows up on.
+    #[test]
+    fn working_row_tallies_the_pool_rows_and_names_the_live_one() {
+        let pool = |rows: Vec<crate::PoolRow>| WaitingOn {
+            name: "3 subtasks".into(),
+            tools: 4,
+            elapsed: Some(std::time::Duration::from_secs(90)),
+            rows,
+        };
+        let joined: String = Row::working(1, TurnMetrics::default(), None)
+            .with_pool_wait(
+                Some(pool(vec![
+                    crate::PoolRow {
+                        id: "a".into(),
+                        label: "todo-1".into(),
+                        state: crate::SubtaskState::Running,
+                    },
+                    crate::PoolRow {
+                        id: "b".into(),
+                        label: "todo-2".into(),
+                        state: crate::SubtaskState::Running,
+                    },
+                    crate::PoolRow {
+                        id: "c".into(),
+                        label: "todo-3".into(),
+                        state: crate::SubtaskState::Done,
+                    },
+                ])),
+                1,
+            )
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            joined.contains("(2 running, 1 done)"),
+            "the row tallies each state: {joined}"
+        );
+        assert!(
+            joined.contains("\u{b7} todo-1"),
+            "the oldest live row is named: {joined}"
+        );
+        assert!(
+            !joined.contains("todo-3"),
+            "a finished row is counted, not named: {joined}"
+        );
+
+        // A failure is drawn; the settled state is neither running nor finished, so it is silent in
+        // the tally while still never claiming the row runs.
+        let failed: String = Row::working(1, TurnMetrics::default(), None)
+            .with_pool_wait(
+                Some(pool(vec![
+                    crate::PoolRow {
+                        id: "a".into(),
+                        label: "todo-1".into(),
+                        state: crate::SubtaskState::Exhausted,
+                    },
+                    crate::PoolRow {
+                        id: "b".into(),
+                        label: "todo-2".into(),
+                        state: crate::SubtaskState::Settled,
+                    },
+                ])),
+                1,
+            )
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            failed.contains("(0 running, 1 failed)"),
+            "a failed row is counted and no settled one reads as running: {failed}"
+        );
+        assert!(
+            !failed.contains("\u{b7} todo-"),
+            "no live row, so nothing is named: {failed}"
+        );
+
+        // No rows at all draws exactly the #782 text — the shape every single-child wait uses.
+        let none: String = Row::working(1, TurnMetrics::default(), None)
+            .with_pool_wait(Some(pool(Vec::new())), 1)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            !none.contains('('),
+            "an unrowed pool draws no empty tally: {none}"
+        );
+        assert!(
+            none.contains("waiting on 3 subtasks: 4 tools, 1m30s"),
+            "the #782 text is unchanged without rows: {none}"
         );
     }
 
