@@ -342,6 +342,82 @@ fn dump_system_prompt_carries_every_spec_section_in_order() {
 }
 
 #[test]
+fn dump_system_prompt_states_where_this_sessions_own_transcript_is() {
+    // #168: asked to read its own history, Jack grepped the ledger (token METRICS, so a project-name
+    // grep reads 0 there), then wandered into a sibling tool's private store under the home
+    // directory, and only then found the real file with a broad `find`. ~2 minutes.
+    //
+    // The answer is derivable from the session id and the cwd, so the prompt now STATES it: the id
+    // and the absolute transcript path, resolved through the store's own `project_dir` +
+    // `transcript_path`, which is exactly where the session writes. A dump has no plan, so the id
+    // comes from `latest_session_id` — the same newest-transcript rule `--dump-session` uses.
+    //
+    // This fails without the section (nothing else in the prompt carries a `.jsonl` path), which is
+    // the regression it pins.
+    let s = Scratch::new("self-transcript");
+    // Learn the SLUG from the product rather than deriving it here: `context()` reads the cwd with
+    // `getcwd()`, which resolves symlinks, so a slug slugged from the raw temp path (on macOS
+    // `/var` -> `/private/var`) would build the project dir the child never looks in.
+    let (code, out, stderr) = s.jack(&["--dump-session", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let slug: String = serde_json::from_str::<serde_json::Value>(&out)
+        .expect("dump-session is JSON")["project_slug"]
+        .as_str()
+        .expect("a slug is always reported")
+        .to_string();
+    let id = "11111111-2222-3333-4444-555555555555";
+    let project = s.root.join("cfg").join("projects").join(&slug);
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join(format!("{id}.jsonl")),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    // And the PATH from the product too: `--dump-session` resolves this same newest-transcript rule,
+    // so the assertion is against the store's own answer, not a path this test rebuilt.
+    let (code, out, stderr) = s.jack(&["--dump-session", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let resolved = serde_json::from_str::<serde_json::Value>(&out).expect("dump-session is JSON");
+    let path = resolved["transcript_path"]
+        .as_str()
+        .expect("the transcript now exists")
+        .to_string();
+
+    let (code, stdout, stderr) = s.jack(&["--dump-system-prompt", "--model", "jack-test"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("# Your Own Transcript"),
+        "the prompt does not say where this session's own transcript is:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(id),
+        "the section does not name this session's own id:\n{stdout}"
+    );
+    // The REAL store: `<config-home>/projects/<slug>/<id>.jsonl` — not the ledger, not the sibling
+    // tool's tree.
+    assert!(
+        stdout.contains(&format!("`{path}`")),
+        "the section does not state the real transcript path `{path}`:\n{stdout}"
+    );
+    assert!(
+        path.contains(&format!("/projects/{slug}/")) && path.ends_with(&format!("{id}.jsonl")),
+        "the resolved path is not the session store's own layout: {path}"
+    );
+    let section_at = stdout.find("# Your Own Transcript").unwrap();
+    let section = &stdout[section_at..];
+    // Boundary, stated in the section itself rather than left to be discovered: the money path for
+    // "read your own history" must not be one of the two wrong ones.
+    assert!(
+        section.contains("holds token-accounting metrics"),
+        "the ledger boundary (metrics, not conversation) is not stated:\n{section}"
+    );
+    assert!(
+        section.contains("belongs to another agent application"),
+        "the sibling store boundary (a different application's tree) is not stated:\n{section}"
+    );
+}
+
+#[test]
 fn dump_system_prompt_emits_a_configured_knowledge_cutoff() {
     // #248: `build_facts` set the cutoff fact empty unconditionally, so the renderer's
     // `Your knowledge cutoff is …` sentence (`prompt::environment`) was unreachable from the
