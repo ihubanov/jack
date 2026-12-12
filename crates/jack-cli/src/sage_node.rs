@@ -1135,10 +1135,27 @@ pub(crate) fn await_signal_shutdown() {
 
 // --- Process identity: pid AND start time, so a recycled pid is never mistaken for the original. ---
 
-/// `/proc/<pid>` exists — the cheap liveness probe on a host with procfs.
+/// Does that process still RUN? On a host with procfs, `/proc/<pid>` merely EXISTING is not the
+/// answer: a zombie keeps its entry until its parent reaps it, while serving nothing.
+///
+/// That is not cosmetic — [`process_matches`] is the ownership rule, so a zombie pid "proves" that
+/// an address is Jack's. It hid #160 for a whole debugging round: the node was killed by a test (so
+/// a zombie for an instant) while a FOREIGN node bound the address it had freed, and the re-probe
+/// adopted the stranger because the dead pid still had a `/proc` entry. The sentinel recorded no
+/// start time either, so [`process_matches`] fell back to bare liveness and had nothing else to
+/// contradict it. Read the state field and call `Z` (zombie) and `X`/`x` (dead) not alive.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_alive(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return Path::new(&format!("/proc/{pid}")).exists();
+    };
+    // Field 3 (state) is the first token AFTER the parenthesised `comm`, which may itself hold
+    // spaces and parentheses — so split on the LAST `)`, exactly as [`proc_starttime`] does.
+    let state = raw
+        .rsplit_once(')')
+        .and_then(|(_, after)| after.split_whitespace().next());
+    // `None` (an unreadable shape) counts as alive: only a state we positively know is dead is dead.
+    !matches!(state, Some("Z") | Some("X") | Some("x"))
 }
 
 /// `kill(pid, 0)` — the cheap liveness probe without procfs (#357 S3, macOS). Nothing is
@@ -2761,13 +2778,51 @@ fn write_sentinel_json(home: &Path, v: &serde_json::Value) -> Result<(), String>
     })
 }
 
+/// One dial attempt's window. A loopback `connect` is a handshake with the kernel, not a request to
+/// the node, so it either completes at once or the port is not being served.
+///
+/// This is deliberately SMALL: the attempts together share a budget about the size of the single
+/// 400 ms sample this replaced. `/vitals` runs every check SYNCHRONOUSLY on the session thread, so
+/// whatever the dial spends here freezes the pty, and a harness waiting on the rendered report then
+/// sits out its own deadline. Four full-width attempts cost 4×400 ms — enough to turn a 0.6 s pass
+/// into a 60 s timeout under load. Four short attempts cover the same span for ~460 ms and retry
+/// into it rather than sampling one slice, which is the property that was actually missing.
+const DIAL_WINDOW: Duration = Duration::from_millis(100);
+
+/// Dial attempts, and the gap between them.
+const DIAL_ATTEMPTS: u32 = 4;
+const DIAL_RETRY_GAP: Duration = Duration::from_millis(20);
+
 /// Is anything answering on the address Jack recorded in its own sentinel (else the fallback)?
+///
+/// **This single boolean IS the ownership check's only dial** (#195/#207): `node_is_jacks` and
+/// `ensure`'s foreign-brain guard both turn on it, and that guard is what refuses a stranger's
+/// brain. So a false read is not cosmetic — it falls through to the start path, which needs a
+/// `sage-gui` binary, and without one the re-probe gives up WITHOUT ever dialling. That is what hid
+/// #160: the session said LOST, backed off, and never connected to the address it was backing off
+/// to, so the waiting test never saw a `PROBE`.
+///
+/// One 400 ms sample is too thin to answer it under load. Measured on the ARM build host with 16
+/// burners on an 8-core box, this address — live and listening the whole time — read `false` four
+/// times in a single run, while the very next sample read `true`. A listen backlog delays the accept
+/// past one window; the answer is a property of the address, not of one scheduling slice. Retry
+/// across the span instead of trusting the first sample. No answer on any attempt is a genuine
+/// "nothing there", and the attempts keep the single sample's budget at ~460 ms (see
+/// [`DIAL_WINDOW`]).
 fn addr_answers(home: &Path) -> bool {
     let addr = sentinel_addr(home).unwrap_or_else(|| JACK_NODE_ADDR.to_string());
-    match addr.parse::<SocketAddr>() {
-        Ok(a) => TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok(),
-        Err(_) => false,
-    }
+    let Ok(addr) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    (0..DIAL_ATTEMPTS).any(|attempt| {
+        if TcpStream::connect_timeout(&addr, DIAL_WINDOW).is_ok() {
+            return true;
+        }
+        if attempt + 1 < DIAL_ATTEMPTS {
+            std::thread::sleep(DIAL_RETRY_GAP);
+        }
+        false
+    })
 }
 
 /// Is the node on Jack's address **Jack's**? Requires a sentinel whose pid is still alive **and** a
