@@ -7322,12 +7322,16 @@ impl Agent {
                     self.backoff_sleep(wait).await;
                 }
                 // #103: the `action=continue` logged above had no `continue` under it, so the arm
-                // fell straight through to the §4.4 handling with the empty turn unstored and the
-                // loop re-entered only because the turn was over — the run ended after ONE model
-                // call regardless of `EMPTY_REPLY_SILENCES`. Reaching here always means
-                // `0 < empty_refusals < EMPTY_REPLY_SILENCES` (`gate_silence_spent` returned
-                // above at the bound), so the ladder has rounds left and must take one.
-                if empty_refusals > 0 {
+                // fell straight through to the §4.4 handling with the empty turn unstored.
+                //
+                // The skip is GATED ON NO VERIFY GATE. With the gate armed, the fall-through is
+                // what puts this empty turn in front of `self.stop_gate` (the call far below), and
+                // that is what refuses and pushes the steer — skipping it here means the gate
+                // never sees an empty turn at all, `refusals` never advances, and the run walks
+                // `EMPTY_REPLY_SILENCES` empties to the bound having never steered once. An
+                // unarmed run has no gate to reach, so there the fall-through is pure §4.4
+                // treatment of a reply that is not a reply, and the ladder is the better answer.
+                if empty_refusals > 0 && !self.config.verify.gate {
                     continue;
                 }
             }
