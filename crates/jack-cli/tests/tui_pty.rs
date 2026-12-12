@@ -22925,12 +22925,15 @@ fn gate217_a_bundled_skill_is_listed_under_its_layer_with_its_description() {
     // Every skill the issue names that was not already covered by the USER-layer gate: a row under
     // the built-in group, its name and its own description. The description is what turns a bare
     // name into a decision (#796), and it is the text the router ranks — a row without one is
-    // listed but unreachable. (`orchestrate`, the other half of the issue's `orchestrate/batch`
-    // item, is covered by its own expansion gate above; `board`, `ci-watch` and the rest predate
-    // the issue and are asserted in-crate.)
+    // listed but unreachable. All six of the issue's items are here, `orchestrate` and `batch`
+    // included: they are separate skills (the second is the list-shaped form of the first), so
+    // neither one's listing stands in for the other's. `board`, `ci-watch` and the rest predate
+    // the issue and are asserted in-crate.
     for (name, opening) in [
         ("remember", "Save a fact"),
         ("skillify", "Turn a procedure"),
+        ("orchestrate", "Fan a task out"),
+        ("batch", "Run the same treatment"),
         ("update-config", "Change Jack settings"),
         ("keybindings", "View and rebind TUI keys"),
         ("fewer-permission-prompts", "Scan session transcripts"),
@@ -22939,7 +22942,11 @@ fn gate217_a_bundled_skill_is_listed_under_its_layer_with_its_description() {
             let t = line.trim_end();
             // A LISTING row, not a stray mention: the name in the left column, the description
             // behind it. Read the raw grid — `flat` joins every word and cannot show a row.
-            t.trim_start()
+            // The selection cursor prefixes the row it sits on (`> batch …`), so strip that
+            // marker too: it moves as the harness runs and must not decide whether a name matches.
+            let t = t.trim_start();
+            t.strip_prefix("> ")
+                .unwrap_or(t)
                 .starts_with(name)
                 .then(|| t.to_string())
                 .filter(|t| t.contains(name))
