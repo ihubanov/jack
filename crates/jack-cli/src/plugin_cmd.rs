@@ -719,21 +719,51 @@ const SUPPORTED_KINDS: &str =
 /// `lsp/`. The entry contributes nothing and the plugin still loads, so the verdict is `ignored`,
 /// not `refused`; only the warning stays, because silent acceptance is the opposite failure.
 #[must_use]
+#[cfg(test)]
 pub fn unconsumed_warnings(roots: &[std::path::PathBuf]) -> Vec<String> {
+    unconsumed_keyed(roots)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// [`unconsumed_warnings`] carrying the `plugin@version` each line belongs to (#167).
+/// The key is what makes the line sayable once per plugin VERSION rather than once per start: a
+/// plugin that ships a `bin/` in 1.0.21 is the same fact tomorrow, and only a version change makes
+/// it worth re-reading.
+fn unconsumed_keyed(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for root in roots {
         let Some(plugin) = plugin_name(root) else {
             continue;
         };
+        let version = version_at(root).unwrap_or_else(|| "unversioned".to_string());
         for entry in unconsumed_entries(root) {
-            out.push(format!(
-                "jack: plugin `{plugin}` carries {}, which Jack does not read (reads: \
-                 {SUPPORTED_KINDS}) — ignored, the plugin still loads",
-                root.join(&entry).display()
+            out.push((
+                format!("{plugin}@{version}"),
+                format!(
+                    "jack: plugin `{plugin}` carries {}, which Jack does not read (reads: \
+                     {SUPPORTED_KINDS}) — ignored, the plugin still loads",
+                    root.join(&entry).display()
+                ),
             ));
         }
     }
     out
+}
+
+/// `<config-home>/plugin-unconsumed-shown.json` — the `plugin@version` keys already said (#167).
+fn shown_ledger(config_home: &std::path::Path) -> std::path::PathBuf {
+    config_home.join("plugin-unconsumed-shown.json")
+}
+
+/// Keys already said. A missing or malformed ledger reads as "nothing said yet": one repeated
+/// warning is a far smaller fault than a session that will not start.
+fn load_shown(config_home: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let Ok(body) = std::fs::read_to_string(shown_ledger(config_home)) else {
+        return std::collections::BTreeSet::new();
+    };
+    serde_json::from_str::<std::collections::BTreeSet<String>>(&body).unwrap_or_default()
 }
 
 /// Warn, by plugin name and by path, about every top-level entry a root carries that no payload
@@ -750,9 +780,54 @@ pub fn unconsumed_warnings(roots: &[std::path::PathBuf]) -> Vec<String> {
 /// with no manifest is not a plugin at all (E4) and stays silent, exactly as it does for every
 /// other kind.
 pub fn report_unconsumed(roots: &[std::path::PathBuf]) {
-    for line in unconsumed_warnings(roots) {
-        eprintln!("{line}");
+    report_unconsumed_at(roots, &crate::config_home());
+}
+
+/// [`report_unconsumed`] with the ledger's directory supplied, so a test need not move `HOME`.
+///
+/// #167: the line is for the plugin AUTHOR, not the operator, and it printed on every start for as
+/// long as the plugin kept shipping the entry. It is now said once per `plugin@version` and not
+/// again until that version changes; a version bump re-opens it, because the packaging may have
+/// changed with it. Every line is `debug::log`ged regardless, so `--debug` still shows the
+/// warnings for a plugin whose notice was already spent, and a fresh entry under an
+/// already-notified version stays silent rather than re-announcing the plugin.
+///
+/// Silence is the point: a start with nothing wrong says nothing. The inspectable surface is
+/// unchanged — `--dump-skills`' `unconsumed` list still enumerates every entry on demand.
+fn report_unconsumed_at(
+    roots: &[std::path::PathBuf],
+    config_home: &std::path::Path,
+) -> Vec<String> {
+    let keyed = unconsumed_keyed(roots);
+    if keyed.is_empty() {
+        return Vec::new();
     }
+    for (_, line) in &keyed {
+        jack_provider::debug::log(line);
+    }
+    let mut shown = load_shown(config_home);
+    let mut fresh: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut said = Vec::new();
+    for (key, line) in keyed {
+        if shown.contains(&key) {
+            continue;
+        }
+        fresh.insert(key);
+        eprintln!("{line}");
+        said.push(line);
+    }
+    if fresh.is_empty() {
+        return said;
+    }
+    shown.append(&mut fresh);
+    // Advisory in every direction: an unwritable config home costs one repeated warning on the
+    // next start, never this session.
+    if std::fs::create_dir_all(config_home).is_ok() {
+        if let Ok(body) = serde_json::to_string(&shown) {
+            let _ = std::fs::write(shown_ledger(config_home), body);
+        }
+    }
+    said
 }
 
 /// Top-level entries under one root that no payload kind consumed, sorted by name (#572).
@@ -1418,6 +1493,67 @@ mod tests {
             "the supported payload still loads: {agents:?}"
         );
         assert_eq!(agents[0].0, "oddplug:helper");
+    }
+
+    /// #167: the line is for the plugin AUTHOR and printed on every start, for as long as the
+    /// plugin kept shipping the entry. It is now said once per `plugin@version` and not again
+    /// until that version changes — so a start with nothing wrong says nothing, which is the
+    /// operator's actual complaint (five such lines, every start).
+    ///
+    /// Asserted through the real writer with a real ledger, not the pure helper: the silence lives
+    /// in the ledger, so a test of `unconsumed_warnings` alone would pass while every start still
+    /// printed. The version bump re-opening the notice is the other half — packaging may have
+    /// changed with it.
+    #[test]
+    fn an_ignored_entry_is_said_once_per_version_and_not_again() {
+        let root = ScratchRoot::new("once");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"noisyplug","version":"1.0.0"}"#);
+        root.write("bin/tool", "#!/bin/sh\n");
+        let home = ScratchRoot::new("once-home");
+
+        let first = capture_report(&root.0, &home.0);
+        assert_eq!(first.len(), 1, "one line per ignored top-level entry");
+        assert!(first[0].contains("noisyplug"), "{}", first[0]);
+        assert!(
+            first[0].contains(&format!("{}bin", std::path::MAIN_SEPARATOR)),
+            "must name the path it came from: {}",
+            first[0]
+        );
+        assert!(
+            first[0].contains("reads: ") && first[0].contains("agents/"),
+            "must still say which kinds ARE read: {}",
+            first[0]
+        );
+
+        // Second start, unchanged version: the entry is still there and ungated, but already said.
+        let second = capture_report(&root.0, &home.0);
+        assert!(second.is_empty(), "said once, silently: {second:?}");
+
+        // A version bump re-opens it: the packaging that carried the entry may have changed.
+        root.write(&manifest, r#"{"name":"noisyplug","version":"1.0.1"}"#);
+        let third = capture_report(&root.0, &home.0);
+        assert_eq!(third.len(), 1, "a new version may re-pack the entry");
+        assert!(
+            third[0].contains(&format!("{}bin", std::path::MAIN_SEPARATOR)),
+            "{}",
+            third[0]
+        );
+    }
+
+    /// The lines a report actually said, through the real ledger.
+    ///
+    /// `report_unconsumed_at` returns what it printed, so a test asserts the silence without
+    /// capturing fd 2 — the cargo harness owns that fd and the swap was invisible to it. The
+    /// ledger directory is a parameter, so the tests never move `HOME`.
+    fn capture_report(root: &std::path::Path, home: &std::path::Path) -> Vec<String> {
+        let owned = root.to_path_buf();
+        let roots = std::slice::from_ref(&owned);
+        report_unconsumed_at(roots, home)
     }
 
     /// #628 negative control: a fully consumed root warns about nothing, so a line above is
