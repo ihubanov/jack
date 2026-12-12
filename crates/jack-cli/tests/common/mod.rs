@@ -605,33 +605,24 @@ pub fn pid_alive(pid: u64) -> bool {
     }
 }
 
-/// Point a test's Jack at a STUB node instead of letting it start a real one (#903).
+/// **The leak.** A test home with no `JACK_SAGE_URL` takes the own-node path: `sage_node::ensure`
+/// starts a real `sage-gui serve`. That start is wrapped in its own `systemd-run --scope` (`#603`),
+/// so the unit is OUTSIDE the test process tree — the test exiting, a timeout kill, or
+/// `remove_dir_all` of the home does not stop it. 1,650 such scopes accumulated on the build host
+/// on 2026-12-09, and their GPU probes wedged the driver.
 ///
-/// **The leak this prevents.** A test home with no `JACK_SAGE_URL` takes the own-node path:
-/// `sage_node::ensure` starts a real `sage-gui serve`. That start is wrapped in its own
-/// `systemd-run --scope` (`#603`), so the unit is OUTSIDE the test process tree — the test exiting,
-/// a timeout kill, or `remove_dir_all` of the home does not stop it. 1,650 such scopes accumulated
-/// on the build host on 2026-12-09, and their GPU probes wedged the driver.
+/// **Measured, not assumed (#96).** With the guard below in place, the node-starting suite leaves
+/// ZERO new `jack-sage-node-*` scopes: 2 `sage-gui` / 0 scopes / 2 `llama-server` before and after
+/// a full green run. A test that needs a real node keeps the real path — the guard stops its scope
+/// on the way out, including on a panic.
 ///
-/// **Two switches, deliberately, because they stop different things:**
-/// * a URL, so Jack attaches rather than starts (no process at all), and
-/// * [`no_scope_env`] as a belt for the case where a test DOES want its own node: with the scope
-///   off, the node is a child of the test process, so a kill of the process group reaches it.
+/// Two older helpers, `stub_sage_url()` and `no_scope_env()`, once stood here as a belt for the
+/// same job. Both had ZERO call sites, so they were deleted rather than left as a second, unwired
+/// answer to a question the guard already settles.
 ///
-/// Callers that genuinely test node starts should NOT set the URL, so they keep exercising the
-/// real path; they still get the scope-off belt so a leak cannot outlive the run.
-pub fn stub_sage_url() -> &'static str {
-    // Documentation-range loopback (TEST-NET-3) that nothing listens on. A test that wants an
-    // answer points at its own stub; this value only has to be SET, so `ensure` is never consulted.
-    "http://127.0.0.1:9"
-}
-
-/// Keep a test-started node in the TEST's process tree instead of a detached systemd scope
-/// (`#903`). Paired with [`stub_sage_url`] for tests that must not start a node at all.
-pub fn no_scope_env(cmd: &mut Command) -> &mut Command {
-    cmd.env("JACK_SAGE_NODE_NO_SCOPE", "1")
-}
-
+/// The half that cannot be re-remembered is `ops/sage-node-leak-gate.sh`, wired into the PR gate
+/// (#96): a guard can be deleted by a later refactor, and the gate reds on the count.
+///
 /// A guard that stops a SAGE node scope the test outlived, unit name and all (#903).
 ///
 /// `Drop` rather than an explicit call at the end of the test body, because the leak is at its
