@@ -200,6 +200,28 @@ impl PoolWait {
         }
     }
 
+    /// Move an EXISTING row to `state`, and say whether there was one.
+    ///
+    /// The finish and settle arms must not insert: an armed round can contain children that are not
+    /// graph rows at all (the lead's own `Explore`, say), and their `AgentFinished` carries no label
+    /// to identify them by. Inserting on those would add a row the pool never claimed — a phantom
+    /// that inflates the tally while the `· label` half stays blank for it.
+    pub fn advance_row(&self, id: &str, state: SubtaskState) -> bool {
+        match self
+            .rows
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.id == id)
+        {
+            Some(row) => {
+                row.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The armed round's rows, in claim order.
     #[must_use]
     pub fn rows(&self) -> Vec<PoolRow> {
@@ -1218,6 +1240,80 @@ mod tests {
         };
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["outcome"]["denied"]["reason"], "outside workspace");
+    }
+
+    /// #120 crit 4: the round's rows are keyed on the spawn id, so a repeated lifecycle event
+    /// advances a row instead of doubling it.
+    ///
+    /// Every later event for a child carries the same id as its start, and a promoted child can
+    /// report `settled` before it reports `finished`. If the setter appended instead of matching,
+    /// the footer's tally would count one subtask twice and read `2 running` for a single row — the
+    /// exact "what is the graph doing" confusion the criterion exists to remove.
+    #[test]
+    fn set_row_is_idempotent_on_the_spawn_id() {
+        let pool = PoolWait::default();
+        pool.arm(3);
+        pool.set_row("a", "todo-1", SubtaskState::Running);
+        pool.set_row("b", "todo-2", SubtaskState::Running);
+        assert_eq!(
+            pool.rows()
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["todo-1", "todo-2"],
+            "rows keep claim order"
+        );
+
+        // The same child, twice more — settling and then finishing.
+        pool.advance_row("a", SubtaskState::Settled);
+        pool.advance_row("a", SubtaskState::Done);
+        let rows = pool.rows();
+        assert_eq!(rows.len(), 2, "no row was duplicated: {rows:?}");
+        let a = rows.iter().find(|r| r.id == "a").expect("the row survives");
+        assert_eq!(a.state, SubtaskState::Done);
+        assert_eq!(a.label, "todo-1", "a later event keeps the original label");
+    }
+
+    /// #120 crit 4: an end event for a child the pool never claimed must not ADD a row.
+    ///
+    /// The lead's own ordinary children (an `Explore` beside the graph, say) start and finish while
+    /// a round is armed, and `AgentFinished`/`AgentSettled` carry no label with which to identify
+    /// them. Inserting on those would put rows the pool never claimed into the tally, each with a
+    /// blank `· label` half — the count would overstate the round.
+    #[test]
+    fn an_end_event_for_an_unclaimed_child_adds_no_row() {
+        let pool = PoolWait::default();
+        pool.arm(1);
+        pool.set_row("graph-1", "todo-1", SubtaskState::Running);
+
+        assert!(
+            !pool.advance_row("lead-child", SubtaskState::Done),
+            "an unknown id reports that it matched nothing"
+        );
+        assert_eq!(pool.rows().len(), 1, "no phantom row was added");
+
+        assert!(
+            pool.advance_row("graph-1", SubtaskState::Done),
+            "the claimed row is matched"
+        );
+        assert_eq!(pool.rows()[0].state, SubtaskState::Done);
+    }
+
+    /// #120 crit 4: arming a fresh round drops the previous round's rows, so a re-run cannot
+    /// inherit finished rows; `is_armed` is the gate that keeps a non-graph child out.
+    #[test]
+    fn arming_a_new_round_drops_the_old_rows() {
+        let pool = PoolWait::default();
+        assert!(!pool.is_armed(), "a fresh pool is not armed");
+        pool.arm(2);
+        assert!(pool.is_armed());
+        pool.set_row("a", "todo-1", SubtaskState::Done);
+        assert_eq!(pool.rows().len(), 1);
+
+        pool.arm(4);
+        assert!(pool.rows().is_empty(), "the old round's rows are gone");
+        assert_eq!(pool.subtasks.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(pool.tools.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// #329: only a session that ENDED on an input failure reports failure. A clean quit (`None`)

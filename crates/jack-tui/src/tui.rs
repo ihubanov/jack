@@ -11345,7 +11345,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     } else {
                         crate::SubtaskState::Exhausted
                     };
-                    self.pool_wait.set_row(&agent_id, "", state);
+                    self.pool_wait.advance_row(&agent_id, state);
                 }
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
@@ -11365,7 +11365,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // without yet claiming its verdict (that is `AgentFinished`'s).
                 if self.pool_wait.is_armed() {
                     self.pool_wait
-                        .set_row(&agent_id, "", crate::SubtaskState::Settled);
+                        .advance_row(&agent_id, crate::SubtaskState::Settled);
                 }
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {

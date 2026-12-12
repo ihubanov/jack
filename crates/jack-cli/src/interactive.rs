@@ -9003,6 +9003,10 @@ mod tests {
     /// flips the flag afterwards). That is two files agreeing by accident, not a stated invariant,
     /// so nothing fails today if either side is "improved" — the criterion's "Esc cancels every
     /// child" would just stop being true while every other test stayed green.
+    ///
+    /// The verdict is read at the child's EXIT, not straight after the key: `cancel` only signals,
+    /// and it is the child's own landing (or its executor's exit guard) that settles the row
+    /// `Cancelled` — the same shape `an_exited_child_is_closed_and_never_flagged_stalled` uses.
     #[test]
     fn esc_reaches_every_pool_child() {
         let entry = |id: &str, background: bool| jack_core::tasks::TaskEntry {
@@ -9018,20 +9022,16 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
         };
-        let tasks = jack_core::tasks::TaskRegistry::new();
+        let tasks = std::sync::Arc::new(jack_core::tasks::TaskRegistry::new());
         // Two pooled subtasks, exactly as the pool registers them.
-        tasks.register(entry("sub-a", false));
-        tasks.register(entry("sub-b", false));
+        let a = tasks.register(entry("sub-a", false));
+        let b = tasks.register(entry("sub-b", false));
         // A detached one is NOT Esc's to stop — it must survive the keystroke.
         tasks.register(entry("bg", true));
 
         cancel_foreground_tasks(&tasks);
 
         for id in ["sub-a", "sub-b"] {
-            // The token is what Esc can actually set: `TaskRegistry::cancel` raises it and runs the
-            // stopper, then returns. The row's STATUS settles later, in the child's own exit path
-            // (`finish_if_live`), because only the child knows when it stopped. Asserting `Cancelled`
-            // here asserts a phase this function never reaches.
             assert!(
                 tasks
                     .cancellation(id)
@@ -9039,15 +9039,24 @@ mod tests {
                     .is_cancelled(),
                 "{id} outlived the cancel"
             );
-            assert!(
+        }
+        // The children now exit, as they would once their loops observe the token.
+        for child in [a, b] {
+            drop(jack_core::tasks::TaskExitGuard::arm(
+                std::sync::Arc::clone(&tasks),
+                child,
+            ));
+        }
+        for id in ["sub-a", "sub-b"] {
+            assert_eq!(
                 tasks
                     .snapshot()
                     .iter()
                     .find(|e| e.id == id)
                     .expect("the row is still listed")
-                    .status
-                    .is_live(),
-                "{id} left the live set — the footer would drop the row before it reported"
+                    .status,
+                jack_core::tasks::TaskStatus::Cancelled,
+                "{id} was not settled as cancelled"
             );
         }
         assert!(
