@@ -659,7 +659,12 @@ impl MonitorRelay {
         stall: Option<Duration>,
     ) {
         self.reports.notify(CompletionNotification {
-            handle: SpawnHandle::new(event.id.clone(), event.description.clone()),
+            // #65/#431: a monitored script is a SHELL job, and `SpawnHandle::new` hard-defaults to
+            // `SpawnKind::Subagent`. Left defaulted, every monitor report was logged with
+            // `kind: "subagent"` and folded with the subagent marker, so a resumed session could not
+            // tell a watch from a child agent — while a real `run_in_background` shell job deposits
+            // through `SpawnHandle::shell` (shell_jobs.rs) and records the truth.
+            handle: SpawnHandle::shell(event.id.clone(), event.description.clone()),
             report: render(&event.description, event, folded, stall),
             bound_note: None,
             is_error: event.exit.is_some_and(|exit| exit.is_error()),
