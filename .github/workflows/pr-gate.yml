@@ -481,7 +481,7 @@ jobs:
           SUITE="cargo test -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring"
           if systemctl --user list-units --no-pager >/dev/null 2>&1; then
             echo "user systemd manager present — wrapping the suite in the leak gate"
-            ops/sage-node-leak-gate.sh --around -- $SUITE
+            scripts/sage-node-leak-gate.sh --around -- $SUITE
           else
             echo "no user systemd manager here — no scope can leak on this runner; running the suite unwrapped"
             $SUITE
