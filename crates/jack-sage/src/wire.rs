@@ -8409,6 +8409,63 @@ mod egress_tests {
             "the degraded recall must carry no federate_chains: {body}"
         );
     }
+
+    /// #71 G1, over a SERVED endpoint: `domain_tag` on the wire is exactly what the caller named,
+    /// and the empty string when they named nothing.
+    ///
+    /// This is the gap the federation spec records (§6 fence 4, §7 G1): the body defaults
+    /// `domain_tag` to `""` (`wire.rs:2029`) and the node filters the field by EXACT equality, so an
+    /// unscoped federated recall is the *unscoped search* and private rows are eligible. Asserted on
+    /// the bytes the stub RECEIVED, because the helper's own field value proves nothing about what
+    /// went on the wire.
+    #[test]
+    fn recall_body_carries_the_callers_domain_and_empty_when_unscoped() {
+        // Scoped: the caller names a domain, so that exact domain is what the node filters on.
+        let (endpoint, seen) = serve_scripted(vec![health_with_peers("1"), one_local_row()]);
+        let mut t = transport(&endpoint);
+        t.config.federation = RecallScope::Federated;
+
+        let mut scoped = RecallRequest::new("q");
+        scoped.domain = Some("jack-dev".into());
+        t.recall_fetch(&scoped, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("a scoped recall succeeds");
+
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "the pre-check plus one recall");
+            let body = request_body(&seen[1]);
+            assert_eq!(
+                body["domain_tag"], "jack-dev",
+                "the named domain must ride the body unchanged: {body}"
+            );
+        }
+
+        // Unscoped: nothing named, so the body carries the empty string — NOT the configured base.
+        // This is the G1 hole, pinned so a future "helpful" default cannot silently appear.
+        let (endpoint, seen) = serve_scripted(vec![health_with_peers("1"), one_local_row()]);
+        let mut t = transport(&endpoint);
+        t.config.federation = RecallScope::Federated;
+
+        let unscoped = RecallRequest::new("q");
+        assert_eq!(
+            unscoped.domain, None,
+            "the request starts with no domain by construction"
+        );
+        t.recall_fetch(&unscoped, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
+            .expect("an unscoped recall succeeds");
+
+        let seen = seen.lock().unwrap();
+        let body = request_body(&seen[1]);
+        assert_eq!(
+            body["domain_tag"], "",
+            "no domain named must send the empty string, not the configured base: {body}"
+        );
+        assert_eq!(
+            body.get("scope").and_then(Value::as_str),
+            Some("federated"),
+            "the unscoped body is still the federated one — the hole is the scope, not the arm"
+        );
+    }
 }
 
 /// #259: the identity mint is the setup path's first-run artifact, so its two load-bearing
