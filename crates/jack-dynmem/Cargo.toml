@@ -19,7 +19,7 @@ live-transport = ["dep:reqwest", "dep:tokio"]
 # core stays independent of the provider's message type; `jack-core` enables it when it wires the
 # fold. This feature does NOT decide which threads fold: the fold runs for every thread, isolated
 # by `ThreadKey` (#346).
-provider-msg = ["dep:jack-provider"]
+provider-msg = []
 
 [dependencies]
 # The env knobs (`JACK_EMBED_URL` / `JACK_EMBED_MODEL`) are read through the shared chains.
@@ -32,8 +32,10 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "time"], optional = true }
-# Only for the `provider-msg` adapter impl; the fold core itself never names the provider type.
-jack-provider = { workspace = true, optional = true }
+# The `provider-msg` adapter impl is behind the feature, but the crate is not: the diagnostic seam
+# (`jack_provider::diag`, #791) lives there and the store's SQLite-fallback notice must reach it
+# whatever the feature set. `jack-provider` is a dep-light leaf, so this costs the fold core nothing.
+jack-provider.workspace = true
 
 # #861: the indexed transcript store. `rusqlite` is `bundled` (workspace pin), so SQLite compiles
 # from source and links statically on every release shape. It is NOT optional: a corrupt index
