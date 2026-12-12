@@ -520,9 +520,21 @@ async fn a_present_tense_claim_with_no_read_is_still_refused() {
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Bash", bash("ls -la /srv/www")))
             .with_script(tool_turn("c1", "Write", read("/srv/www/report.html")))
-            // Every claim is refused while the budget lasts, so the script carries one per refusal
-            // plus the ending.
+            // Every claim is refused while the budget lasts, so the script carries every allowance's
+            // worth: a claim plus its three refusals, and #103 hands a spent allowance back three
+            // times on a run with no declared clock, then the ending.
             .with_script(text_turn("Wrote the report."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
