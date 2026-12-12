@@ -97,4 +97,6 @@ Each is stated so a check can be written against it, with documentation-range ad
 
 Defines the name rule and the ownership contract only. It does **not** implement the change
 (jack-core), does **not** decide external-node governance, and does **not** re-measure the #207
-contamination — that is the audit on **#185**.
+contamination — that is the audit on **#185**. Multi-brain and federated topologies are
+`docs/spec/sage/federation.md` (#71), which uses this page's rule and keeps a hub a *peer* rather
+than a transport.

@@ -9,7 +9,10 @@ surface, its request schemas and its actual responses — plus the launcher bann
 > Clean-room. The beast/SAGE **client only exists at runtime**, inside a wired session; every claim
 > here is from RUNNING it (invoking the tools and reading the responses), never from the observed CLI
 > source tree. Companion: `docs/spec/sage/sage-bridges.md` (#11 — the *bridges*: banner,
-> toggles, PDF/vision). This page pins the **client contract** `jack-beast` (#93) must reproduce.
+> toggles, PDF/vision). The recall fields this page lists that ask for a peer (`scope`,
+> `federated`, `federate_chains`) are carried by `docs/spec/sage/federation.md` (#71), which says
+> what may cross and what must not.
+> This page pins the **client contract** `jack-beast` (#93) must reproduce.
 
 ---
 
