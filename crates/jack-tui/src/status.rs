@@ -605,13 +605,21 @@ pub enum Row {
         interrupt: Option<String>,
         /// #373: the sub-agent the lead is waiting on, when one is running — its name and live
         /// tool count, both observed by the renderer (never fabricated).
-        waiting: Option<WaitingOn>,
+        ///
+        /// Boxed with `pool_wait` below (#120): a [`WaitingOn`] carries its rows as a `Vec`, which
+        /// made this variant 321 bytes against the idle row's 89 and tripped
+        /// `clippy::large_enum_variant`. The row is built once per frame and dropped — never
+        /// stored, never cloned into a collection — so one box per live wait is cheaper than
+        /// copying 240-odd bytes of struct on every frame, and it takes both waits out of the
+        /// enum's size rather than only one (boxing one alone leaves the enum smaller but still
+        /// over the threshold).
+        waiting: Option<Box<WaitingOn>>,
         /// #782: the pool the main thread is blocked on, when one is running - how many of its
         /// subtasks it is working, and how many tool calls they have made between them. Takes
         /// precedence over `waiting` in the render: the pool is what the turn is actually blocked
         /// on, and a row naming one child while the main thread waits on a whole round hides the
         /// wait the operator needs to see.
-        pool_wait: Option<WaitingOn>,
+        pool_wait: Option<Box<WaitingOn>>,
         /// #471: how many background monitors are live. The count is the session's (the registry
         /// is the source), pushed here by `UiEvent::MonitorsChanged`; `0` draws nothing.
         monitors: usize,
@@ -744,7 +752,9 @@ impl Row {
     #[must_use]
     pub fn with_waiting(mut self, waiting: Option<WaitingOn>) -> Self {
         if let Row::Working { waiting: slot, .. } = &mut self {
-            *slot = waiting;
+            // Boxed here, not at the call sites (#120): the renderer keeps passing a plain
+            // `WaitingOn` and the indirection stays this module's business.
+            *slot = waiting.map(Box::new);
         }
         self
     }
@@ -777,7 +787,7 @@ impl Row {
             } else {
                 spinner_verb(turn)
             };
-            *slot = pool_wait;
+            *slot = pool_wait.map(Box::new);
         }
         self
     }
