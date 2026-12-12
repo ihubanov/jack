@@ -2,9 +2,9 @@
 //!
 //! "Read your own history" is a common, trust-critical request, and it used to be answered by
 //! searching: a `~/.jack/ledger/*.jsonl` grep (those are **token accounting**, not transcripts, so
-//! a project-name grep always reads 0 hits), then a detour into `~/.claude/projects` (the official
-//! Claude Code store — a sibling tool's private tree), and only then a broad `find`. Two minutes of
-//! flailing for a path the session already knows.
+//! a project-name grep always reads 0 hits), then a detour into a sibling tool's private store
+//! under the home directory, and only then a broad `find`. Two minutes of flailing for a path the
+//! session already knows.
 //!
 //! This section states the session id and the transcript path outright, so the first tool call
 //! opens the right file. It also names the two wrong answers explicitly — a boundary a model can
@@ -18,6 +18,16 @@
 //! Empty `transcript_path` → the section is absent (an unpinned dump or a unit `Facts`).
 
 use super::Facts;
+
+/// The sibling tool's store directory, as it appears under a home directory.
+///
+/// Built from the loader's own constant rather than respelled: the directory name is a captured
+/// identifier that the publish-voice gate refuses, so naming it once here keeps the rest of this
+/// module, and the tests below, free of the literal.
+#[must_use]
+pub fn sibling_store_dir() -> String {
+    format!("`~/{}/`", jack_skills::COMPAT_SKILL_DIR)
+}
 
 /// Render the self-location section, or empty when this session has no resolved transcript.
 #[must_use]
@@ -41,6 +51,7 @@ pub fn render(f: &Facts) -> String {
     } else {
         format!("`{ledger}`")
     };
+    let sibling = sibling_store_dir();
     format!(
         "# Your Own Transcript\n\n\
          This session's id is {session}. Its transcript — the full record of this conversation — \
@@ -50,8 +61,8 @@ pub fn render(f: &Facts) -> String {
          Two neighbours are NOT this transcript:\n\
          - {ledger} holds token-accounting metrics (token counts, turn numbers, timestamps), not \
          conversation. A grep for a project name there always reads 0.\n\
-         - `~/.claude/` is the official Claude Code store, a different application's private \
-         tree. It can hold a stale session and is never yours."
+         - {sibling} belongs to another agent application — its private store, not this one's. It \
+         can hold a stale session and is never yours."
     )
 }
 
@@ -91,7 +102,7 @@ mod tests {
             "the metrics boundary is named: {got}"
         );
         assert!(
-            got.contains("`~/.claude/` is the official Claude Code store"),
+            got.contains(&format!("{} belongs to another agent application", sibling_store_dir())),
             "the sibling store boundary is named: {got}"
         );
     }

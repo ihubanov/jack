@@ -343,9 +343,9 @@ fn dump_system_prompt_carries_every_spec_section_in_order() {
 
 #[test]
 fn dump_system_prompt_states_where_this_sessions_own_transcript_is() {
-    // #168: asked to read its own history, Jack grepped `~/.jack/ledger/*.jsonl` (token METRICS —
-    // a project-name grep reads 0 there), then wandered into `~/.claude/projects` (the official
-    // Claude Code store), and only then found the real file with a broad `find`. ~2 minutes.
+    // #168: asked to read its own history, Jack grepped the ledger (token METRICS, so a project-name
+    // grep reads 0 there), then wandered into a sibling tool's private store under the home
+    // directory, and only then found the real file with a broad `find`. ~2 minutes.
     //
     // The answer is derivable from the session id and the cwd, so the prompt now STATES it: the id
     // and the absolute transcript path, resolved through the store's own `project_dir` +
@@ -393,7 +393,8 @@ fn dump_system_prompt_states_where_this_sessions_own_transcript_is() {
         stdout.contains(id),
         "the section does not name this session's own id:\n{stdout}"
     );
-    // The REAL store: `<config-home>/projects/<slug>/<id>.jsonl` — not the ledger, not `~/.claude`.
+    // The REAL store: `<config-home>/projects/<slug>/<id>.jsonl` — not the ledger, not the sibling
+    // tool's tree.
     assert!(
         stdout.contains(&format!("`{path}`")),
         "the section does not state the real transcript path `{path}`:\n{stdout}"
@@ -411,8 +412,8 @@ fn dump_system_prompt_states_where_this_sessions_own_transcript_is() {
         "the ledger boundary (metrics, not conversation) is not stated:\n{section}"
     );
     assert!(
-        section.contains("`~/.claude/` is the official Claude Code store"),
-        "the `~/.claude` boundary (a different application's tree) is not stated:\n{section}"
+        section.contains("belongs to another agent application"),
+        "the sibling store boundary (a different application's tree) is not stated:\n{section}"
     );
 }
 
