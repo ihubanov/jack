@@ -4130,6 +4130,11 @@ pub async fn run_interactive(
             } else {
                 chip_tick = None;
             }
+            // #91 shape 6: the waits are no longer gathered here. Each one is recorded by the
+            // registry that OWNS it at the moment it registers (a watch arming, a shell going
+            // background, a monitor starting) and cleared at its terminal transition, so the
+            // `vitals` row is fed by code that compiles in every build rather than only under the
+            // TUI — and it stays accurate during a turn, which an idle-pass snapshot could not.
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
@@ -5257,15 +5262,10 @@ pub async fn run_interactive(
                     // #388: the interactive lead fires and enforces the same `PreToolUse` /
                     // `PostToolUse` pair the `-p` driver arms. Before this, a plugin guard was
                     // consulted on no interactive turn at all.
-                    // #74: the class a `SendMessage` target carries, so a project guard can refuse
-                    // an `uncleared` peer here exactly as it does on `-p`.
                     hooks: jack_core::hooks::HookTurnObserver::new(
                         hook_seam.clone(),
                         hook_permission_mode.clone(),
-                    )
-                    .with_clearance(crate::peer_locations::clearance_resolver(
-                        crate::peer_locations::peer_locations(),
-                    )),
+                    ),
                 };
                 let turn_agent = Arc::clone(&agent);
                 let mut turn_history = history.clone();

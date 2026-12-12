@@ -523,6 +523,10 @@ impl MonitorSink for MonitorRelay {
         self.pending.started();
         // #471: the same moment is when the live set — what the model is told about and what a
         // duplicate check and a stop read — gains this watch.
+        // #91 shape 6: the job is now a wait this session is holding. Recorded where it becomes
+        // live, so `vitals` names it and its age even in a headless run whose idle loop never
+        // publishes a snapshot.
+        jack_tools::active_waits::armed("monitor", &job.id, job.description.clone());
         if let Ok(mut live) = self.live.lock() {
             live.push(LiveEntry {
                 id: job.id,
@@ -536,6 +540,7 @@ impl MonitorSink for MonitorRelay {
         self.notify_change();
     }
 
+    /// Every live watch — for the panel, and for the #91 waits row.
     fn live(&self) -> Vec<LiveWatch> {
         self.live
             .lock()
@@ -689,6 +694,10 @@ impl MonitorRelay {
         // wake so a driver woken here re-checks its predicate and correctly sees nothing left.
         if terminal {
             self.pending.finished();
+            // The job is over, however it ended — the row must stop naming it. Every ending
+            // converges here (self-exit, `stop_all`, `stop_one`), so the settle belongs here rather
+            // than at each caller.
+            jack_tools::active_waits::settled(&event.id);
             // #471: the watch is no longer live, whether it exited on its own or was stopped.
             if let Ok(mut live) = self.live.lock() {
                 live.retain(|entry| entry.id != event.id);

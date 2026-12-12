@@ -1634,6 +1634,11 @@ fn spawn_background(
     #[cfg(unix)]
     drop(spawning);
 
+    // #91 shape 6: the job is now a wait this session is holding. Recorded here, where the job
+    // exists, so `vitals` names it and its age whether or not a TUI is drawing — the row's reader
+    // is compiled in every build and this feed therefore lives at the registration, not in a
+    // render loop.
+    crate::active_waits::armed("agent", &id, description.to_string());
     background.started(&crate::ShellJob {
         id: id.clone(),
         description: description.to_string(),
@@ -1720,6 +1725,8 @@ fn spawn_background(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&group);
+        // The job is no longer waited on, however it ended.
+        crate::active_waits::settled(&job_id);
         background.finished(crate::ShellCompletion {
             id: job_id,
             description: job_description,

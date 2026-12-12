@@ -34,12 +34,17 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
+## FAILING
+
+- 1 switch(es) have NO curated row: JACK_ACTIVE_WAIT_WARN_SECS
+
 ## The switches
 
-223 switches.
+224 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
+| `JACK_ACTIVE_WAIT_WARN_SECS` | #708 | ? | jack vitals — Jack's built-in self-check, layer 1 of #708. | none |  |
 | `JACK_AGENTS_INLINE_MAX` | #762 | unset | #762 — the capped, searchable skill and agent-type catalogs. | none | run-ending or operator-only (never default) |
 | `JACK_API_KEY` | #153 | unset | The env name for the provider API key (plan §4.4): JACK_API_KEY (legacy fallbacks removed, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_AUTODISPATCH` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |

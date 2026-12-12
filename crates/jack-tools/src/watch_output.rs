@@ -1425,6 +1425,11 @@ impl WatchOutputTool {
             ));
         }
         registry.lock().push(Arc::clone(&record));
+        // #91 shape 6: a live watcher is a wait this session is holding. Recorded at the arm, beside
+        // the push that makes it live, so `vitals` names it and its age in every build — the row is
+        // not a rendering concern and must not depend on a TUI being drawn.
+        // Read from the record, not the local: `description` was moved into the `Watch` above.
+        crate::active_waits::armed("watch", &id, record.description().to_string());
         let judge = self.judge.as_ref().and_then(JudgeSlot::get);
         spawn_supervisor(
             Arc::clone(&record),
@@ -1780,6 +1785,7 @@ fn supervise(
                     WatchOutcome::new(Verdict::DoneFailure, err, String::new(), 0),
                 );
                 watch.finished.store(true, Ordering::Release);
+                crate::active_waits::settled(watch.id());
                 return;
             }
         },
@@ -1922,6 +1928,8 @@ fn supervise(
         crate::bash::untrack_group_of(child.id());
     }
     watch.finished.store(true, Ordering::Release);
+    // It ended, however it did — the row must not keep naming a watcher nobody is holding.
+    crate::active_waits::settled(watch.id());
 }
 
 /// Hint lines present in the window, for the judge's orientation. Only ever shown, never applied.
@@ -2902,6 +2910,53 @@ mod tests {
         );
     }
 
+    /// #91 shape 6, the defect: the row's READER (`vitals`) is compiled in the default build while
+    /// the old publisher sat in the `tui`-gated idle loop, so every headless leg compiled the row
+    /// with nothing feeding it and clippy called the publisher dead. Arming a watch must therefore
+    /// put it in the shared store by itself, and stopping it must take it out again.
+    #[tokio::test]
+    async fn arming_a_watch_publishes_it_as_a_wait_and_stopping_it_settles_it() {
+        let dir = fixture("active-waits");
+        std::fs::write(dir.join("a.log"), "x\n").unwrap();
+        let registry = WatchRegistry::new(dir.path(), "waits");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_millis(200));
+        let ctx = ctx(&dir);
+        let label = "the deploy log for the active-waits test";
+
+        let armed = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "a.log",
+                       "goal": label, "description": label}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(armed, Outcome::Ok { .. }), "the arm: {armed:?}");
+        let id = registry.live()[0].id().to_string();
+
+        let shown = crate::active_waits::snapshot().expect("a session is registered");
+        assert!(
+            shown
+                .iter()
+                .any(|(what, _)| what == &format!("watch {label}")),
+            "the armed wait is named in the row: {shown:?}"
+        );
+
+        let stopped = tool.call(json!({"action": "stop", "id": id}), &ctx).await;
+        assert!(
+            matches!(stopped, Outcome::Ok { .. }),
+            "the stop: {stopped:?}"
+        );
+        assert!(until(|| registry.live_count() == 0), "the stop ends it");
+        assert!(
+            until(|| {
+                crate::active_waits::snapshot()
+                    .is_some_and(|waits| !waits.iter().any(|(what, _)| what.contains(label)))
+            }),
+            "the settled wait is gone from the row"
+        );
+    }
+
     /// #915: a DIFFERENT target is a different resource and must not stop the first watcher.
     #[tokio::test]
     async fn arming_a_different_target_leaves_the_first_watch_live() {
@@ -2972,6 +3027,55 @@ mod tests {
         assert_eq!(
             registry.all()[0].latest().unwrap().verdict,
             Verdict::Stopped
+        );
+    }
+
+    /// #91 shape 6: the row's feed must come from the ARM itself, not from a TUI render loop. This
+    /// drives the real tool and asserts the record exists, then that a stop clears it — the two
+    /// transitions the row depends on, through the code that actually performs them.
+    #[tokio::test]
+    async fn arming_a_watch_records_a_wait_and_stopping_it_clears_the_wait() {
+        let dir = fixture("waitfeed");
+        std::fs::write(dir.join("run.log"), "x\n").unwrap();
+        let registry = WatchRegistry::new(&*dir, "wf");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
+        let ctx = ctx(&dir);
+        let armed = tool
+            .call(
+                json!({"action": "arm", "source": "file", "target": "run.log",
+                       "goal": "the deploy settles", "description": "the deploy log"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = armed else {
+            panic!("arm succeeds: {armed:?}");
+        };
+        assert!(
+            crate::active_waits::snapshot()
+                .expect("a session is registered by the arm")
+                .iter()
+                .any(|(what, _)| what == "watch the deploy log"),
+            "the armed wait is named in the row"
+        );
+
+        let id = data.expect("arm carries data")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(matches!(
+            tool.call(json!({"action": "stop", "id": id}), &ctx).await,
+            Outcome::Ok { .. }
+        ));
+        assert!(
+            until(|| registry.live_count() == 0),
+            "the stop ends the watcher"
+        );
+        assert!(
+            !crate::active_waits::snapshot()
+                .expect("still registered")
+                .iter()
+                .any(|(what, _)| what == "watch the deploy log"),
+            "the ended wait no longer appears in the row"
         );
     }
 
