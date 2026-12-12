@@ -31,7 +31,7 @@ use crate::theme::{Theme, Token};
 use crate::tool_render::{self, Tone};
 use crate::{
     ComposerKey, InputEvent, ModelChoice, ModelPicker, PermissionDecision, PermissionRequest, Ui,
-    UiEvent,
+    UiEvent, GRAPH_SUBTASK_LABEL,
 };
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -2498,6 +2498,7 @@ impl<B: Backend> TuiUi<B> {
             },
             tools,
             elapsed: Some(elapsed),
+            rows: self.pool_wait.rows(),
         })
     }
 
@@ -2520,6 +2521,8 @@ impl<B: Backend> TuiUi<B> {
                 tools: agent.tools,
                 // The row shows this child's tool count; its own age is not drawn today.
                 elapsed: None,
+                // Only a pool wait carries per-row state; this is the single-child shape.
+                rows: Vec::new(),
             })
     }
 
@@ -11212,6 +11215,20 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         });
                     }
                 }
+                // #120 crit 4: a pooled subtask's start is the one event that names a row of the
+                // armed round, so it is also where the footer's per-row state begins. Keyed on the
+                // child's own spawn id, which is what every later lifecycle event carries. Gated on
+                // an armed wait — a plain `general-purpose` child is not graph work and must not
+                // enter the round list.
+                if self.pool_wait.is_armed() {
+                    if let Some(node) = label.strip_prefix(GRAPH_SUBTASK_LABEL) {
+                        self.pool_wait.set_row(
+                            &agent_id,
+                            node.trim(),
+                            crate::SubtaskState::Running,
+                        );
+                    }
+                }
                 // #387: open the child's own transcript with its brief, so the cycle view names
                 // what the agent was asked to do before its first token arrives.
                 let theme = self.theme.lock().unwrap().clone();
@@ -11319,6 +11336,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 ok,
                 detail,
             } => {
+                // #120 crit 4: the row's verdict, so the footer stops claiming a finished subtask
+                // is running. Set BEFORE the early-`None` lookup below, because the round list is
+                // keyed on the same id and must advance even if the tree row has already gone.
+                if self.pool_wait.is_armed() {
+                    let state = if ok {
+                        crate::SubtaskState::Done
+                    } else {
+                        crate::SubtaskState::Exhausted
+                    };
+                    self.pool_wait.advance_row(&agent_id, state);
+                }
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.finished = Some(ok);
@@ -11333,6 +11361,12 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // drops its live mark — while leaving the verdict to `AgentFinished`. The clock stops
             // here too: the instant this event describes is when the child's work ended.
             UiEvent::AgentSettled { agent_id } => {
+                // #120 crit 4: the child's loop stopped, so the footer stops saying it is running
+                // without yet claiming its verdict (that is `AgentFinished`'s).
+                if self.pool_wait.is_armed() {
+                    self.pool_wait
+                        .advance_row(&agent_id, crate::SubtaskState::Settled);
+                }
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.settled = true;
