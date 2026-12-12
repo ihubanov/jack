@@ -51,11 +51,12 @@ _ci_files() {
     return 0
 }
 
-# 0 when ANY CI file names <pattern>.
+# 0 when ANY CI file names <pattern>. ERE (-E), because callers pass alternations like
+# `gates/alpha/(run.sh|check.py)`; under the default BRE the `|` is literal and matches nothing.
 _wired() {
     local root="$1" pat="$2" f
     while IFS= read -r f; do
-        grep -q -- "$pat" "$f" && return 0
+        grep -qE -- "$pat" "$f" && return 0
     done < <(_ci_files "$root")
     return 1
 }
@@ -94,10 +95,27 @@ _scan() {
         [ -d "$dir" ] || continue
         name="$(basename "$dir")"
         found=$((found + 1))
-        if _wired "$root" "gates/$name"; then
-            echo "  ok        gates/$name is run by a CI file"
+        # Match the ENTRYPOINT, not just the directory. A job that merely names `gates/<name>` can
+        # stop running the gate and still look wired: with both `run.sh` invocations deleted from
+        # pr-gate.yml, the presence GUARD line `[ ! -d conformance/gates/sage-federation-privacy ]`
+        # alone still satisfied a directory match and this check stayed green (measured, not
+        # argued). Only the entrypoint appearing on a command line means the gate actually runs.
+        # The alternation is built from the entrypoints this gate really has, so it also closes the
+        # KNOWN LIMIT that `gates/alpha-extra` satisfied `gates/alpha`.
+        eps=""
+        for e in run.sh check.sh check.py; do
+            [ -f "$dir/$e" ] && eps="${eps:+$eps|}$e"
+        done
+        # A gate with no entrypoint yet (a fixture, or a half-created dir) still has a canonical one;
+        # defaulting keeps the check about the CALL rather than about the file existing.
+        eps="${eps:-run.sh|check.sh|check.py}"
+        if [ -n "$eps" ] && _wired "$root" "gates/$name/(${eps})\b"; then
+            echo "  ok        gates/$name is run by a CI file (entrypoint named)"
+        elif [ -n "$eps" ]; then
+            echo "  UNWIRED   gates/$name is named but its entrypoint ($eps) never runs — call it, or declare it in manual-only.txt with a reason" >&2
+            unref=$((unref + 1))
         else
-            echo "  UNWIRED   gates/$name is run by NOTHING — add a job to a CI file" >&2
+            echo "  UNWIRED   gates/$name has no entrypoint (run.sh/check.sh/check.py)" >&2
             unref=$((unref + 1))
         fi
     done
@@ -211,10 +229,12 @@ _self_test() {
     mkdir -p "$tmp/d/conformance/gates"
     printf 'script: []\n' > "$tmp/d/.gitlab-ci.yml"
     _expect FAIL "no gate directories (would be vacuous)" "$tmp/d"
-    # (e) a substring must not satisfy the reference: "gates/alpha-extra" is not "gates/alpha"
+    # (e) a substring must not satisfy the reference: wiring `gates/alpha-extra/run.sh` does NOT run
+    # gate `alpha`. This used to PASS (the match was a bare substring); requiring the entrypoint on
+    # the directory closes it, so it is RED now.
     mkdir -p "$tmp/e/conformance/gates/alpha"
     printf 'script:\n  - bash conformance/gates/alpha-extra/run.sh\n' > "$tmp/e/.gitlab-ci.yml"
-    _expect PASS "substring note: gates/alpha matches gates/alpha-extra" "$tmp/e"
+    _expect FAIL "substring only: gates/alpha-extra does NOT satisfy gates/alpha" "$tmp/e"
     # ---- #203: the ops/ half. These three are the branches the widening added. ----
     # (f) an ops gate wired in CI -> GREEN
     mkdir -p "$tmp/f/conformance/gates/alpha" "$tmp/f/ops" "$tmp/f/conformance/gates/gate-wiring"
