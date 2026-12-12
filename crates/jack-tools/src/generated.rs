@@ -95,9 +95,25 @@ pub(crate) fn refusal_for(path: &Path, workspace_root: &Path) -> Option<String> 
          not written by hand (#460). Run that script (in a full `--workspace --all-features` \
          build — on the fleet host, or from the CI job's artifact) and commit its output. If you \
          cannot run it, stop and ask the operator: do not hand-apply the expected diff, even \
-         when it is byte-identical.</tool_use_error>",
-        rel.display()
+         when it is byte-identical.{}</tool_use_error>",
+        rel.display(),
+        merge_note(&rel)
     ))
+}
+
+/// The extra sentence for a path whose conflicts a merge driver already resolves (#123).
+///
+/// The driver does not loosen the rule — it runs the SAME script a hand edit imitates — so this
+/// only tells the agent where the run comes from when the file is in front of it *because of a
+/// merge*.
+fn merge_note(rel: &Path) -> &'static str {
+    if rel == Path::new(SELF_MAP) {
+        " A merge that conflicts here is resolved by the `merge=jack-regen` driver \
+         (`ops/merge-regen.sh`) where it is configured; where it is not (and on GitHub's merge \
+         button, which ignores drivers), run the script yourself — the rule is unchanged."
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +138,16 @@ mod tests {
         .expect("self-map.json is generated");
         assert!(msg.contains("ops/self-map-regen.sh"), "{msg}");
         assert!(msg.contains("#460"), "{msg}");
+        // #123: the self-map names its merge driver so a conflict is not read as a hand-edit case.
+        assert!(msg.contains("merge=jack-regen"), "{msg}");
+    }
+
+    #[test]
+    fn only_the_self_map_names_a_merge_driver() {
+        // A rollup is no longer committed (#123), so it has no conflict to drive.
+        let root = root_with("ops/provenance-build.sh");
+        let msg = refusal_for(&root.join("docs/provenance/tools.md"), &root).expect("rollup");
+        assert!(!msg.contains("merge=jack-regen"), "{msg}");
     }
 
     #[test]

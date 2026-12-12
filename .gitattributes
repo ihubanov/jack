@@ -9,3 +9,37 @@
 # the index (observed on main: 75 stray rows duplicating the per-area files). Correct behavior: a
 # stale branch must CONFLICT and rebase onto the split, moving its rows into docs/provenance/<area>.md
 # and dropping its docs/provenance.md edit.
+#
+# The provenance ROLLUPS no longer need a driver at all: #123 stopped committing them, so there is
+# no rollup blob to conflict on. The fragments (docs/provenance/<area>/<issue>-<slug>.md) are
+# hand-written and disjoint per issue.
+#
+# ---------------------------------------------------------------------------------------------
+# The self-map, however, MUST stay committed: `crates/jack-cli/src/self_map_tool.rs` embeds it with
+# `include_str!`, so a checkout without the file does not compile. It is generated — every branch
+# that changes a registration rewrites it, and two such branches always conflict on it. It gets a
+# regen-on-merge driver instead (#123):
+#
+#   crates/jack-cli/src/generated/self-map.json merge=jack-regen
+#
+# WHAT A LANE MUST DO. `merge=jack-regen` resolves NOTHING by itself: git looks up
+# `merge.jack-regen.driver` and, if that key is unset, falls back to the plain text merge. So the
+# driver is a ONE-TIME `git config` step per clone, recorded in
+# `docs/spec/agents/generated-artifacts.md` §"Regenerate-on-merge driver":
+#
+#   git config merge.jack-regen.driver 'ops/merge-regen.sh %O %A %B %L %P'
+#
+# GitHub's own server-side merge button IGNORES custom drivers (it uses its own merge machinery),
+# so this covers LOCAL merges and lane rebases only. When the merge button reports a conflict, or a
+# driver run fails, the server-side conflict is still resolved the old way:
+#
+#   JACK_BIN=<all-features build> ops/self-map-regen.sh --write   # write the merged tree's map
+#   git add crates/jack-cli/src/generated/self-map.json
+#   # then re-run CI — nothing about a conflict-free file makes the tree's map right by itself.
+#
+# The driver cannot be worse than no driver: it fails non-zero on no binary, empty output or
+# non-JSON output, which leaves the ordinary conflict markers for a human instead of a wrong map.
+
+# Generated artifact kept committed only because it is `include_str!`-embedded. Regenerated from
+# the MERGED tree, never merged textually. See the note above.
+crates/jack-cli/src/generated/self-map.json merge=jack-regen
