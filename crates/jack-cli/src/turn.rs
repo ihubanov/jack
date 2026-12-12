@@ -4222,6 +4222,9 @@ async fn prepare(
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp: mcp_instructions,
         memory_tier: crate::sage::SageSurface::memory_tier_is_live(),
+        // #168: the REAL plan id, so the self-location section names this run's own transcript
+        // rather than a newest-file guess.
+        session_id: Some(plan.id.clone()),
     });
     agent_config.system = Some(crate::session_facts::compose(
         system,

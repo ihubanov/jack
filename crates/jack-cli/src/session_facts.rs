@@ -60,6 +60,11 @@ pub(crate) struct SessionConfig {
     /// session's SAGE transport, never from a settings key: the prompt must describe the tier that
     /// actually exists, not one a config file claims.
     pub memory_tier: bool,
+    /// **#168** — this session's id, when the caller already resolved one from its
+    /// [`jack_core::session::SessionPlan`]. `None` falls back to the newest transcript in the
+    /// project directory — the `--continue` rule, which is all an unsessioned dump can honestly
+    /// know. Either way the id is READ from the store, never constructed.
+    pub session_id: Option<String>,
 }
 
 /// Resolve a top-level settings key through the established precedence (`docs/spec/config/config-resolution.md`
@@ -302,9 +307,35 @@ fn is_worktree(cwd: &Path) -> bool {
     cwd.join(".git").is_file()
 }
 
+/// **#168** — this session's own transcript, as `(session_id, absolute path)`.
+///
+/// Both halves come from the session store's own resolution ([`SessionStore::transcript_path`]),
+/// so the path can never disagree with where the session writes. The id is the caller's resolved
+/// plan id when it has one; an unsessioned caller (`--dump-system-prompt`) falls back to
+/// [`SessionStore::latest_session_id`] — the same newest-transcript rule `--dump-session` uses.
+/// `(String::new(), String::new())` when the store has neither.
+fn self_transcript(cfg: &SessionConfig) -> (String, String) {
+    let store = jack_core::session::SessionStore::new(cfg.config_home.clone(), cfg.cwd.clone());
+    let id = match cfg.session_id.clone() {
+        Some(id) => Some(id),
+        None => store.latest_session_id(),
+    };
+    match id {
+        Some(id) => {
+            let path = store.transcript_path(&id).display().to_string();
+            (id, path)
+        }
+        None => (String::new(), String::new()),
+    }
+}
+
 /// Build the [`Facts`] a session renders from — resolved once, from the values the run uses.
 pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
     let (output_style, output_style_prompt) = output_style(&cfg.layers, &cfg.config_home);
+    // #168: where this session's own record is, plus the metrics directory the model reaches for
+    // first and must not settle on. Both are named EXPLICITLY in the prompt so "read your history"
+    // resolves on the first tool call instead of a `find` (the observed 2-minute detour).
+    let (session_id, transcript_path) = self_transcript(cfg);
     Facts {
         cwd: cfg.cwd.display().to_string(),
         is_git: is_git(&cfg.cwd),
@@ -326,6 +357,11 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         // carried in by the caller — never a settings key, which the issue rules out: a config claim
         // could describe a node that is not there. Both states are pinned in this module's tests.
         memory_tier: cfg.memory_tier,
+        session_id,
+        transcript_path,
+        ledger_dir: jack_core::token_ledger::dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -516,6 +552,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         let facts = build_facts(&cfg);
         let anchor = language_anchor(None, &facts);
@@ -558,6 +595,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         let facts = build_facts(&cfg);
         assert!(facts.language.is_empty());
@@ -584,6 +622,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: true,
+            session_id: None,
         };
         assert!(build_facts(&cfg).memory_tier);
     }
@@ -614,6 +653,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         let facts = build_facts(&cfg);
         assert_eq!(facts.language, "French");
@@ -756,6 +796,7 @@ mod tests {
                 extra_dirs: vec![],
                 connected_mcp: vec![],
                 memory_tier: false,
+                session_id: None,
             }
         };
 
@@ -789,6 +830,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         let facts = build_facts(&cfg);
         assert_eq!(facts.memory_files.len(), 1);
@@ -823,6 +865,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         assert_eq!(build_facts(&known).knowledge_cutoff, "2026-01");
 
@@ -839,6 +882,7 @@ mod tests {
             extra_dirs: vec![],
             connected_mcp: vec![],
             memory_tier: false,
+            session_id: None,
         };
         assert!(build_facts(&unknown).knowledge_cutoff.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
