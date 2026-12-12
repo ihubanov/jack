@@ -34,10 +34,6 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
-## FAILING
-
-- 1 switch(es) have NO curated row: JACK_EMPTY_ESCAPE_BASE_MS
-
 ## The switches
 
 223 switches.
@@ -102,7 +98,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_EMBED_MAX_TOKENS` | #811 | unset | The env name for the embedder's context window in tokens (#811): JACK_EMBED_MAX_TOKENS. | none | run-ending or operator-only (never default) |
 | `JACK_EMBED_MODEL` | #153 | unset | The env name for the embedding model: JACK_EMBED_MODEL (Jack's own name, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_EMBED_URL` | #153 | unset | The env name for the embedding endpoint used by the dynamic-memory transcript tier (POST /v1/embeddings): JACK_EMBED_URL. | none | run-ending or operator-only (never default) |
-| `JACK_EMPTY_ESCAPE_BASE_MS` | none | ? | The agent loop: prompt → provider stream → tool calls → results → repeat. | none |  |
+| `JACK_EMPTY_ESCAPE_BASE_MS` | none | unset | The agent loop: prompt → provider stream → tool calls → results → repeat. | none | run-ending or operator-only (never default) |
 | `JACK_ENDPOINT` | #561 | unset | The sampling host (#561): the piece that answers an MCP server's sampling/createMessage with Jack's own model. | none | run-ending or operator-only (never default) |
 | `JACK_EVIDENCE_TAG` | #604 | off | The one switch. | none | experimental |
 | `JACK_FIRST_SET_PROBE` | #153 | unset | # jack-config — the config & environment resolution seam This crate owns the *shape* of Jack's config-dir / settings-layer / env resolution — see doc… | none | run-ending or operator-only (never default) |
@@ -383,7 +379,7 @@ The measurement exists but no promotion verdict does, so these stay opt-in.
 | `JACK_SAGE_MEMORY_TIER` | #697 |
 | `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (135)
+### Deliberately never default-on (136)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -425,6 +421,7 @@ the operator supplies the value.
 | `JACK_EMBED_MAX_TOKENS` | value knob: unset means no override |
 | `JACK_EMBED_MODEL` | value knob: unset means no override |
 | `JACK_EMBED_URL` | value knob: unset means no override |
+| `JACK_EMPTY_ESCAPE_BASE_MS` | the escape rung's wait in ms; a test shortens it rather than walking the real ~56 s |
 | `JACK_ENDPOINT` | the gateway endpoint |
 | `JACK_FIRST_SET_PROBE` | a test probe name, not a product knob |
 | `JACK_FUNCTION_RESULT_CLEARING` | a numeric keep count |
