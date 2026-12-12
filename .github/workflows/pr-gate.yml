@@ -537,22 +537,32 @@ jobs:
       - name: the required fold — every gate that RAN must have passed
         id: fold
         if: always()
+        env:
+          # Carried in the ENVIRONMENT, not spliced into the script body. `toJSON(steps)` is
+          # multi-line JSON, and substituting it inline put its own newlines and indentation into
+          # the shell text; `python3 -c` then received it already re-indented and died with
+          # "JSONDecodeError: Expecting property name enclosed in double quotes" at the very first
+          # property — the fold failed on its own plumbing, not on a gate.
+          STEP_MAP: ${{ toJSON(steps) }}
         run: |
           set -eu
           # Not `success()`: a step skipped by its `if` must not fail the fold, but a step that
           # was cancelled (`cancelled`) is not a pass either. The list is derived, not written out,
           # so a fold that grows a gate cannot forget to include it.
-          map="${{ toJSON(steps) }}"
           bad=0
-          # The Python below sits at THIS block's own indent, so YAML stripping leaves it at column
-          # 0. Indented further, it reached `python -c` already offset and died with
-          # "IndentationError: unexpected indent" — the fold failed on its own body, not on a gate.
-          rows=$(printf '%s' "$map" | python3 -c '
-          import json,sys
-          for s in json.load(sys.stdin):
-              i=s.get("id","")
+          # `toJSON(steps)` is an OBJECT keyed by step id, so the rows are read from its VALUES;
+          # iterating the mapping directly yields the bare key strings and every `.get` on them
+          # would fail. A list is accepted too, so the shape GitHub returns is not load-bearing.
+          rows=$(python3 -c '
+          import json, os, sys
+          raw = json.loads(os.environ["STEP_MAP"])
+          steps = raw.values() if isinstance(raw, dict) else raw
+          for s in steps:
+              if not isinstance(s, dict):
+                  continue
+              i = s.get("id", "")
               if i.startswith("gate_"):
-                  print(s.get("outcome","missing") + "|" + i)') || exit 1
+                  print(s.get("outcome", "missing") + "|" + i)') || exit 1
           # `grep -c` exits 1 on empty input; under `set -e` that killed the guard before it
           # could report, so the vacuous case reddened with no explanation.
           n=$(printf '%s\n' "$rows" | grep -c . || true)
