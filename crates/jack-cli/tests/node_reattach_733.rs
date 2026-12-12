@@ -909,7 +909,8 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
     //
     // The pace must clear the backoff STEP, not just the poll interval. `probe_due` admits one probe
     // and then doubles the wait from `REATTACH_BASE` (1 s), so a round released every few 20 ms
-    // looks burns the whole budget inside the first second: measured on the Jetson, round-per-4th-
+    // looks burns the whole budget inside the first second: measured on the ARM build host,
+    // round-per-4th-
     // look (~80 ms) consumed all 11 rounds in ~880 ms with zero probes and ran to the deadline.
     // One round per 1.1 s crosses each 1 s step with a round to spare, and 11 rounds cover the
     // 1/2/4 s steps long past the point a working probe would have dialled.
