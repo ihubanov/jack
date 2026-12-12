@@ -19,3 +19,14 @@ because the node is reached through it and the permission engine classifies ever
 **Non-coverage:** does not implement the `/brain` and `/links` commands (a second, separate change);
 does not spawn a real browser or node in a unit test — the presenter steps and the stub node/browser
 come with the command change.
+
+## The claim the guide makes about domains, measured
+
+The guide tells a user to pass a domain on a federated recall (gap G1). That is only honest copy if
+the wire really behaves that way, so it was exercised rather than quoted: a stub node is **served** on
+a loopback port and the federated recall is **fetched** through the real transport, asserting the
+bytes the stub received.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | **`domain_tag` is exactly what the caller named, and the empty string when they named nothing.** A scoped recall sends the domain verbatim; an unscoped one sends `""` — **not** the configured base — so an unscoped federated recall is the unscoped search and private rows are eligible. The unscoped body still carries `scope: "federated"`: the hole is the scope, not the arm. | `wire::egress_tests::recall_body_carries_the_callers_domain_and_empty_when_unscoped` in `crates/jack-sage/src/wire.rs` — served endpoint + `recall_fetch`, asserted on the received body via `request_body`, both arms (`1 passed`, 2026-12-12). | `docs/spec/sage/federation.md` §6 fence 4, §7 G1 | served stub (`serve_scripted`, loopback) |
