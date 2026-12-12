@@ -1806,24 +1806,20 @@ pub(crate) fn record_managed_judge_url(node_addr: &str, url: &str) {
 
 /// The waits the live session is holding, as `(what it is waiting on, seconds it has waited)`.
 ///
-/// Published by the session itself rather than read here, because [`run_all`] is a free function
-/// with no session handle: every other row either reads the host or a process-global, and this one
-/// is the same — the global is just filled by the idle loop instead of by a constructor. `None`
-/// (nothing ever published) is distinct from `Some(vec![])` (a session with no waits), so a
-/// standalone `jack vitals` SKIPs instead of claiming a quiet session it cannot see.
-static ACTIVE_WAITS: std::sync::Mutex<Option<Vec<(String, u64)>>> = std::sync::Mutex::new(None);
-
-/// Record the session's current waits (#91 shape 6). Called from the idle loop, so the row is as
-/// fresh as the last pass and costs one lock.
-pub(crate) fn record_active_waits(waits: Vec<(String, u64)>) {
-    if let Ok(mut slot) = ACTIVE_WAITS.lock() {
-        *slot = Some(waits);
-    }
-}
-
-/// The published waits, or `None` when no session has published any in this process.
+/// Read from [`jack_tools::active_waits`] rather than stored here, because [`run_all`] is a free
+/// function with no session handle: like every other row it is read from process state, but that
+/// state is filled at REGISTRATION (a watch arming, a shell going background, a monitor starting)
+/// rather than by a snapshot from the idle loop. `None` (no session registered) stays distinct from
+/// `Some(vec![])` (a session holding nothing), so a standalone `jack vitals` SKIPs instead of
+/// claiming a quiet session it cannot see.
+///
+/// The store lives beside the registries that own the waits. This checker is compiled
+/// unconditionally while the old publisher — the TUI idle loop in `interactive` — is
+/// `#[cfg(feature = "tui")]`, so every headless leg had no feed at all and the publisher was dead
+/// code (clippy's `never used` on the default build). Publishing only while idle was wrong for a
+/// second reason: a turn is exactly when a wait most wants naming.
 fn active_waits() -> Option<Vec<(String, u64)>> {
-    ACTIVE_WAITS.lock().ok().and_then(|slot| slot.clone())
+    jack_tools::active_waits::snapshot()
 }
 
 /// Is anything the session is waiting on old enough to be a stall? (#91 shape 6)

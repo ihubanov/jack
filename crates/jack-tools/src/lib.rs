@@ -566,6 +566,10 @@ impl ToolSet {
     }
 }
 
+// #91 shape 6: the waits a live session holds, for the `vitals` active-waits row. Unconditional,
+// and fed by the registries that own the waits rather than by the TUI's idle loop: the checker
+// (`vitals`) is compiled in the default build, so its feed has to be too.
+pub mod active_waits;
 mod ask_user_question;
 mod bash;
 // #577: a worker's result as a typed value. Registered on the CHILD path only (see

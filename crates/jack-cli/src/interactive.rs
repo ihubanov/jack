@@ -71,7 +71,7 @@ use jack_perm::{
     WorkspaceTrust,
 };
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
-use jack_tools::{schedule_store, MonitorSink as _, Tool as _, ToolContext};
+use jack_tools::{schedule_store, Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
     PointerAction, PointerKind, RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,
@@ -1957,9 +1957,6 @@ pub async fn run_interactive(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
-    // #91 shape 6: the idle loop publishes the waits it can see (a vitals row), so it keeps its own
-    // handle — `wait_armer` below consumes the registry itself.
-    let waits_registry = watch_registry.clone();
     let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
         Arc::clone(&watch_tool),
         watch_registry,
@@ -4133,30 +4130,11 @@ pub async fn run_interactive(
             } else {
                 chip_tick = None;
             }
-            // #91 shape 6: publish what the session is waiting on, so `vitals`' `active-waits` row
-            // can name it and its age. This is the one row with no host or file behind it — the
-            // waits are the session's own — so the registry is fed from here, on every idle pass,
-            // rather than read by the check. One lock per source, and only while idle: a turn
-            // publishes nothing because a turn is not a wait.
-            {
-                let now = std::time::Instant::now();
-                let mut waits: Vec<(String, u64)> = waits_registry
-                    .live()
-                    .iter()
-                    .map(|watch| (format!("watch {}", watch.description()), watch.age_secs()))
-                    .collect();
-                waits.extend(
-                    monitor_relay.live().iter().map(|monitor| {
-                        (format!("monitor {}", monitor.description), monitor.age_secs)
-                    }),
-                );
-                waits.extend(tasks.live_background().iter().filter_map(|entry| {
-                    entry
-                        .elapsed_secs(now)
-                        .map(|secs| (format!("agent {}", entry.label()), secs))
-                }));
-                crate::vitals::record_active_waits(waits);
-            }
+            // #91 shape 6: the waits are no longer gathered here. Each one is recorded by the
+            // registry that OWNS it at the moment it registers (a watch arming, a shell going
+            // background, a monitor starting) and cleared at its terminal transition, so the
+            // `vitals` row is fed by code that compiles in every build rather than only under the
+            // TUI — and it stays accurate during a turn, which an idle-pass snapshot could not.
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
