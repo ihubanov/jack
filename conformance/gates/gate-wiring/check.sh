@@ -51,12 +51,22 @@ _ci_files() {
     return 0
 }
 
-# 0 when ANY CI file names <pattern>. ERE (-E), because callers pass alternations like
-# `gates/alpha/(run.sh|check.py)`; under the default BRE the `|` is literal and matches nothing.
+# 0 when ANY CI file names <pattern> outside a comment. ERE (-E), because callers pass alternations
+# like `gates/alpha/(run.sh|check.py)`; under the default BRE the `|` is literal and matches nothing.
+#
+# Comments are stripped first. Without that, a mention in prose counts as wiring and a commented-out
+# invocation reads as running: deleting both `run.sh` lines from pr-gate.yml is RED, then adding one
+# comment `# run it with: bash .../run.sh` above the guard turns it GREEN with nothing executing
+# (measured). That was the third instance of the same shape — the directory satisfied the match, then
+# the presence guard, then the entrypoint's name in a comment. A commented-out call SHOULD be red.
 _wired() {
     local root="$1" pat="$2" f
     while IFS= read -r f; do
-        grep -qE -- "$pat" "$f" && return 0
+        # Comments are stripped so a commented-out invocation is not wiring. Process substitution,
+        # NOT a pipe: under `set -o pipefail` a `sed | grep -q` pipeline yields 141 when grep exits
+        # early on a match (sed takes SIGPIPE), so the `&&` would never fire and every wired gate
+        # would read UNWIRED.
+        grep -qE -- "$pat" <(sed -E 's/(^|[[:space:]])#.*$//' "$f") && return 0
     done < <(_ci_files "$root")
     return 1
 }
@@ -99,9 +109,10 @@ _scan() {
         # stop running the gate and still look wired: with both `run.sh` invocations deleted from
         # pr-gate.yml, the presence GUARD line `[ ! -d conformance/gates/sage-federation-privacy ]`
         # alone still satisfied a directory match and this check stayed green (measured, not
-        # argued). Only the entrypoint appearing on a command line means the gate actually runs.
-        # The alternation is built from the entrypoints this gate really has, so it also closes the
-        # KNOWN LIMIT that `gates/alpha-extra` satisfied `gates/alpha`.
+        # argued). A match is now split into two halves: the directory, then this gate's own
+        # entrypoint on a comment-stripped line. That is what closed the recorded substring limit
+        # (`gates/alpha-extra/run.sh` no longer satisfies `gates/alpha`; case e is RED for it) and the
+        # CI-comment hole (case l2). The alternation is built from the entrypoints this gate has.
         eps=""
         for e in run.sh check.sh check.py; do
             [ -f "$dir/$e" ] && eps="${eps:+$eps|}$e"
@@ -277,6 +288,16 @@ _self_test() {
     printf '#!/usr/bin/env bash\n# see conformance/gates/alpha/run.sh for the real thing\necho hi\n' > "$tmp/l/ops/alpha-gate.sh"
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l/.gitlab-ci.yml"
     _expect FAIL "gate that only MENTIONS a wired gate in a comment" "$tmp/l"
+    # (l2) the same prose mention, but in the CI FILE rather than in a script `_ci_files` never scans.
+    # This is the third instance of the shape: an actual invocation deleted, one comment left naming
+    # the entrypoint, and the check greened with nothing executing. Comments are stripped to stop it.
+    mkdir -p "$tmp/l2/conformance/gates/alpha" "$tmp/l2/conformance/gates/gate-wiring"
+    printf 'script:\n  # run it with: bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l2/.gitlab-ci.yml"
+    _expect FAIL "entrypoint named ONLY in a CI comment (not called)" "$tmp/l2"
+    # (l3) the control for (l2): the same line with the `#` removed IS wiring -> GREEN.
+    mkdir -p "$tmp/l3/conformance/gates/alpha" "$tmp/l3/conformance/gates/gate-wiring"
+    printf 'script:\n  # run it with: bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l3/.gitlab-ci.yml"
+    _expect PASS "the same entrypoint actually called" "$tmp/l3"
     # (m) GitLab retired (#195): a gate wired ONLY in a GitHub workflow -> GREEN. Scanning the dead
     # file alone would have called this UNWIRED and pushed it back to a CI nobody runs.
     mkdir -p "$tmp/m/conformance/gates/alpha" "$tmp/m/conformance/gates/gate-wiring" "$tmp/m/.github/workflows"
@@ -293,10 +314,13 @@ _self_test() {
     echo "[self-test] the form CI actually runs); a manual-only declaration with no reason; a missing CI"
     echo "[self-test] file; an empty gate set; an alias whose TARGET is unwired; and a gate that only"
     echo "[self-test] MENTIONS a wired one"
-    echo "[self-test] KNOWN LIMIT (case e): the match is a substring, so a job naming gates/alpha-extra"
-    echo "[self-test] also satisfies gates/alpha. Tightening it needs per-gate entrypoint names, which"
-    echo "[self-test] the seven current gates do not share (run.sh vs check.py vs check.sh). Recorded,"
-    echo "[self-test] not hidden: this check catches a gate wired to NOTHING, which is the live defect."
+    echo "[self-test] Remaining limit: the DIRECTORY part is still a substring match, so a job naming"
+    echo "[self-test] gates/alpha-extra/run.sh does not run gate alpha (case e, now RED), but a path that"
+    echo "[self-test] merely CONTAINS gates/alpha/ plus an entrypoint would satisfy it. Three holes have"
+    echo "[self-test] been closed in this shape and each is pinned above: the directory alone (guard line),"
+    echo "[self-test] a superstring directory (case e), and a mention in a CI comment (case l2). The match"
+    echo "[self-test] now requires the ENTRYPOINT on a comment-stripped line — still a mention, not a call."
+    echo "[self-test] What it does catch is the live defect: a gate wired to NOTHING, and one named but"
 }
 
 case "${1:-}" in
