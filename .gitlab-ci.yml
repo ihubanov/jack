@@ -300,12 +300,6 @@ small-gates:
       python3 conformance/gates/platform-cfg-paths/check.py
       GATE
     - |
-      # #71: a private SAGE memory must never cross a peer link (docs/spec/sage/federation.md).
-      bash ops/combined-gates.sh required sage-federation-privacy <<'GATE'
-      bash conformance/gates/sage-federation-privacy/run.sh --self-test
-      bash conformance/gates/sage-federation-privacy/run.sh
-      GATE
-    - |
       bash ops/combined-gates.sh required provenance <<'GATE'
       bash ops/provenance-build.sh --self-test
       bash ops/provenance-build.sh

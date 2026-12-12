@@ -31,20 +31,45 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 
-# Which file is the single source of execution. If it is absent or unreadable we FAIL — a missing
-# CI file must never read as "nothing unwired", which is the vacuous pass this gate exists to deny.
-CI_REL=".gitlab-ci.yml"
+# Which files are the sources of execution. GitLab is RETIRED (#195): nothing reads
+# `.gitlab-ci.yml` any more, so scanning it ALONE greened gates that can never run — which is the
+# same vacuous pass this gate exists to deny, one level up. Every workflow that can carry a job is
+# scanned as well, and the UNION decides "referenced": wired in either place counts, wired nowhere
+# does not. If no CI file is readable we still FAIL.
+CI_RELS=".gitlab-ci.yml .github/workflows/internal.yml .github/workflows/pr-gate.yml"
 
-# A gate is "referenced" when the CI file mentions its path. Matching the PATH (gates/<name>) and
+# Every readable CI file under <root>. Any further workflow counts too, so a gate wired into a new
+# workflow is not reported UNWIRED for the crime of not being on the list above.
+_ci_files() {
+    local root="$1" rel f
+    for rel in $CI_RELS; do [ -r "$root/$rel" ] && printf '%s\n' "$root/$rel"; done
+    for f in "$root"/.github/workflows/*.yml; do
+        [ -r "$f" ] || continue
+        case " $CI_RELS " in *" ${f#"$root"/} "*) continue ;; esac
+        printf '%s\n' "$f"
+    done
+    return 0
+}
+
+# 0 when ANY CI file names <pattern>.
+_wired() {
+    local root="$1" pat="$2" f
+    while IFS= read -r f; do
+        grep -q -- "$pat" "$f" && return 0
+    done < <(_ci_files "$root")
+    return 1
+}
+
+# A gate is "referenced" when a CI file mentions its path. Matching the PATH (gates/<name>) and
 # not the bare name avoids a false green from an unrelated word that happens to equal a gate's name.
 _scan() {
     local root="$1"
-    local ci="$root/$CI_REL"
     local gates="$root/conformance/gates"
     local manual="$root/conformance/gates/gate-wiring/manual-only.txt"
     local name dir f rel
     local unref=0 found=0
-    [ -r "$ci" ] || { echo "FAIL: $CI_REL is missing or unreadable at $root — cannot judge wiring" >&2; return 1; }
+    _ci_files "$root" | grep -q . \
+        || { echo "FAIL: no readable CI file ($CI_RELS) at $root — cannot judge wiring" >&2; return 1; }
     [ -d "$gates" ] || { echo "FAIL: conformance/gates/ is missing at $root" >&2; return 1; }
     # A declared-manual entry must carry a REASON after `#`, or the list becomes a silencer.
     _declared() {  # _declared <rel-path>  -> 0 when declared WITH a reason
@@ -69,10 +94,10 @@ _scan() {
         [ -d "$dir" ] || continue
         name="$(basename "$dir")"
         found=$((found + 1))
-        if grep -q "gates/$name" "$ci"; then
-            echo "  ok        gates/$name is run by $CI_REL"
+        if _wired "$root" "gates/$name"; then
+            echo "  ok        gates/$name is run by a CI file"
         else
-            echo "  UNWIRED   gates/$name is run by NOTHING — add a job to $CI_REL" >&2
+            echo "  UNWIRED   gates/$name is run by NOTHING — add a job to a CI file" >&2
             unref=$((unref + 1))
         fi
     done
@@ -90,16 +115,16 @@ _scan() {
         [ -e "$f" ] || continue
         rel="${f#"$root"/}"
         found=$((found + 1))
-        if grep -q "$(basename "$f")" "$ci"; then
-            echo "  ok        $rel is run by $CI_REL"
-        elif tgt="$(_alias_target "$f")" && [ -n "$tgt" ] && grep -q "$tgt" "$ci"; then
+        if _wired "$root" "$(basename "$f")"; then
+            echo "  ok        $rel is run by a CI file"
+        elif tgt="$(_alias_target "$f")" && [ -n "$tgt" ] && _wired "$root" "$tgt"; then
             # A THIN ALIAS is wired through its target. `ops/ip-provenance-gate.sh` is one line —
             # `exec bash <root>/conformance/gates/ip-provenance/run.sh "$@"` — and CI runs that
             # target under its canonical path. Calling it UNWIRED would be false, and declaring it
             # manual-only would be worse: it would record a hand-run gate that CI runs every push.
             # Only an `exec` line counts, and the TARGET must itself be wired — an alias of an
             # unwired gate stays RED (self-test case (k)), so this cannot launder one.
-            echo "  alias     $rel execs $tgt, which $CI_REL runs"
+            echo "  alias     $rel execs $tgt, which a CI file runs"
         else
             # `_declared` returns 1 when the gate is NOT declared, and under `set -e` a bare
             # failing call exits the WHOLE check before the case below can print UNWIRED or the
@@ -232,6 +257,17 @@ _self_test() {
     printf '#!/usr/bin/env bash\n# see conformance/gates/alpha/run.sh for the real thing\necho hi\n' > "$tmp/l/ops/alpha-gate.sh"
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l/.gitlab-ci.yml"
     _expect FAIL "gate that only MENTIONS a wired gate in a comment" "$tmp/l"
+    # (m) GitLab retired (#195): a gate wired ONLY in a GitHub workflow -> GREEN. Scanning the dead
+    # file alone would have called this UNWIRED and pushed it back to a CI nobody runs.
+    mkdir -p "$tmp/m/conformance/gates/alpha" "$tmp/m/conformance/gates/gate-wiring" "$tmp/m/.github/workflows"
+    printf 'script:\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/m/.gitlab-ci.yml"
+    printf 'jobs:\n  x:\n    steps:\n      - run: bash conformance/gates/alpha/run.sh\n' > "$tmp/m/.github/workflows/internal.yml"
+    _expect PASS "wired ONLY in a GitHub workflow" "$tmp/m"
+    # (n) a gate wired in NEITHER -> RED, with the union in place (the control for (m)).
+    mkdir -p "$tmp/n/conformance/gates/alpha" "$tmp/n/conformance/gates/gate-wiring" "$tmp/n/.github/workflows"
+    printf 'script:\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/n/.gitlab-ci.yml"
+    printf 'jobs: {}\n' > "$tmp/n/.github/workflows/internal.yml"
+    _expect FAIL "wired in neither CI file" "$tmp/n"
     echo "[self-test] PASS — RED is reachable for: an unwired conformance gate; an unwired OPS gate"
     echo "[self-test] WITH its UNWIRED line and FAIL summary printed (asserted on a real child process,"
     echo "[self-test] the form CI actually runs); a manual-only declaration with no reason; a missing CI"
