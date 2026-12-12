@@ -263,10 +263,15 @@ fn resolve_live(ctx: &ToolContext) -> LiveState {
                 WorkspaceTrust::Trusted => "trusted".to_string(),
                 WorkspaceTrust::Untrusted => "untrusted".to_string(),
             });
+    // #168: the newest transcript AND its absolute path, so the live overlay answers "where is my
+    // history" directly instead of leaving the model to build the path itself.
     let session = jack_core::session::SessionStore::from_env(ctx.cwd.clone())
         .ok()
-        .and_then(|store| store.latest_session_id())
-        .map(|id| json!({"latest_transcript": id}));
+        .and_then(|store| {
+            let id = store.latest_session_id()?;
+            let path = store.transcript_path(&id).display().to_string();
+            Some(json!({"latest_transcript": id, "transcript_path": path}))
+        });
     // The loaded set is a live read by design: it answers "what can this session actually load",
     // which the bundled-name list in the artifact deliberately does not claim.
     let skills = {

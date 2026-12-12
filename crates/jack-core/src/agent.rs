@@ -151,6 +151,19 @@ pub struct AgentConfig {
     /// Plain data only — the judge transport is armed on the agent
     /// ([`Agent::with_auto_dispatch_judge`]) because it is not comparable.
     pub dispatch: DispatchSettings,
+    /// #169: this run has **no reader at a keystroke** — a fleet lane.
+    ///
+    /// [`DispatchSettings::headless`] also means "nobody is attached", but it carries `-p`'s second
+    /// meaning too (the process exits and kills its workers), so the interactive driver leaves it
+    /// `false` even for an unattended lane — and would wrongly stand auto-dispatch down if it did
+    /// not. The faults that must not end a turn for want of a human (an empty reply, §
+    /// [`EMPTY_ESCAPE_ROUNDS`]; a question, #918) key on "no reader", so they need a flag that says
+    /// exactly that and nothing else.
+    ///
+    /// The CLI sets it from the same `--name` test that decides the asker (`is_unattended`, #551),
+    /// so the tree has one definition of "unattended". `false` by default, which keeps every library
+    /// caller and every attended session on its shipped behaviour.
+    pub unattended: bool,
     /// #794: skill/agent routing enforced in code — the switch, and the capabilities to route to.
     /// Plain data: the agents and skills are catalogued by the launcher, which is the only layer
     /// that knows where they are discovered from. Empty candidates or `enforce: false` leave the
@@ -281,6 +294,7 @@ impl Default for AgentConfig {
             fallback_model: None,
             resident_stats_kib: None,
             dispatch: DispatchSettings::default(),
+            unattended: false,
             route: crate::route::RouteSettings::default(),
             route_candidates: Vec::new(),
             verify: crate::verify::VerificationSettings::default(),
@@ -2003,6 +2017,50 @@ pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
 /// lets the pool recover instead of spending two more tries inside the same blip (#813).
 const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
 
+/// #169: the instruction a headless run re-fires with once the fast ladder above is spent.
+///
+/// Not the `[empty-reply]` nudge: that one says "the user is waiting", which is true but useless to
+/// a run nobody is reading. This one says what an unattended run has to be told — carry on with the
+/// task from the standing prompt — and it is sent INSTEAD of only re-asking, so the continuation is
+/// re-established rather than merely repeated.
+const EMPTY_ESCAPE_RETRY: &str = "[empty-reply/escaped] The model has returned nothing \
+repeatedly while this run has no reader waiting. Continue the task below from the standing prompt \
+and the acceptance criteria it carries: pick up the next unproven item and act on it. Do not \
+restate the plan.";
+
+/// #169: the wait before an ESCAPE round, doubling per rung.
+///
+/// The fast ladder spends 500/1000/2000 ms (#813) and the four reported empty replies arrived 35 ms
+/// apart, which means the whole fast budget can be burnt inside a third of a second while the
+/// gateway is still down. An escape has to out-wait that, so it starts more than an order of
+/// magnitude longer than the last fast try and doubles from there: by the third rung the run has
+/// held off ~56 s in total, long enough for a pool hiccup to clear and short enough that a
+/// permanently dead model still ends promptly.
+const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
+
+/// #169: how many escape rounds one unattended run may spend in total before the turn really ends.
+///
+/// Three, for the same reason [`EMPTY_REPLY_RETRY_MAX`] is: it survives the burst with a try still
+/// in hand, and a model that answers nothing ten times running is a different fault. Each rung waits
+/// longer than the one before ([`EMPTY_ESCAPE_BASE_MS`]), so the bound is 3 rounds AND ~56 s of
+/// backoff — a permanently-empty model still terminates inside a bounded, reported ending instead of
+/// idling all night.
+/// `pub` for the same reason [`EMPTY_REPLY_RETRY_MAX`] is: the integration row that asserts the
+/// ladder is bounded (and that a recovered burst does not walk it) sizes itself from the real
+/// number rather than a copied literal.
+pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
+
+/// The escape rung's wait, with `JACK_EMPTY_ESCAPE_BASE_MS` able to shorten it.
+///
+/// The three rungs are ~56 s in total, which is right on a live lane and far too slow for a test
+/// that has to walk them. Read at USE rather than cached: it is one `var` lookup on a path that has
+/// just spent three model calls, so the cost is nothing and a test can set it without a global.
+fn empty_escape_base_ms() -> u64 {
+    std::env::var("JACK_EMPTY_ESCAPE_BASE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(EMPTY_ESCAPE_BASE_MS)
+}
 /// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
 ///
 /// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
@@ -5790,6 +5848,17 @@ impl Agent {
         // the same treatment the transport ladder gives one: a bounded number of tries AND a real
         // wait between them, so a recovering gateway is reachable without a tight retry loop.
         let mut empty_retries = 0u32;
+        // #169: how many ESCAPE rounds an unattended run has spent on a spent empty-reply ladder.
+        //
+        // The fast latch above is bounded per run, so once it is spent an unattended session used to
+        // end the turn and stop: nobody was there to type, the autonomous loop never re-fired, and
+        // the reported run sat idle 4h47m with a standing prompt and injected acceptance criteria
+        // both unanswered. An escape round backs off far longer than the fast ladder
+        // ([`EMPTY_ESCAPE_BASE_MS`]) and re-establishes the continuation ([`EMPTY_ESCAPE_RETRY`]),
+        // `continue`ing instead of ending. Bounded by [`EMPTY_ESCAPE_ROUNDS`], and only a headless
+        // run ever spends one, so an interactive turn is byte-identical — a reader is present there
+        // to answer, the same construction #815's cap escape uses.
+        let mut empty_escapes = 0u32;
         // #892: how many of those empty replies answered a STOP-GATE REFUSAL. The retry latch above
         // is bounded per RUN and is spent by the first three empties; after that the gate refuses,
         // the model answers nothing, and `continue` comes straight back — 80 rounds for 16 minutes
@@ -6992,9 +7061,74 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                if silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget)
+                let gate_silence_spent = silence_spent
+                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
+                let unarmed_spent =
+                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent;
+                // #169: the arms below would end the turn and this run has NO READER, so ending
+                // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
+                // the reported session idled 4h47m with a standing prompt and freshly injected
+                // acceptance criteria unanswered. An unattended run therefore gets a bounded ESCAPE
+                // before it is allowed to end — the same construction #815 uses for an empty
+                // `max_tokens` round, and for the same reason: nobody is there to say "go on", so
+                // the loop must say it itself.
+                //
+                // Each rung waits far longer than any fast try (`EMPTY_ESCAPE_BASE_MS`) because the
+                // burst is a gateway outage, not a model that declined — the four empties in the
+                // report were 35 ms apart, so the entire fast budget fits inside the blip. The
+                // continuation re-establishes the task rather than re-asking an answer nobody reads.
+                //
+                // An ATTENDED interactive session is untouched (a reader is present to answer), and
+                // the rung count is bounded (`EMPTY_ESCAPE_ROUNDS`) so a permanently-empty model
+                // still terminates — with the ending, and its notice, still in place below.
+                if (self.config.unattended || self.config.dispatch.headless)
+                    && would_end
+                    && empty_escapes < EMPTY_ESCAPE_ROUNDS
                 {
+                    // #725: still an empty stream and still being retried, so the retry counter
+                    // keeps telling the same story whichever ladder served the try.
+                    self.empty_stream.note_retry();
+                    empty_escapes += 1;
+                    let wait = (empty_escape_base_ms() << (empty_escapes - 1).min(4))
+                        .saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=escape-empty \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escape={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: the retries are spent, backing off {}s and \
+                             re-firing the task instead of ending (escape {} of \
+                             {EMPTY_ESCAPE_ROUNDS})",
+                            wait / 1000,
+                            empty_escapes
+                        ));
+                    }
+                    // Same merge the fast ladder uses, and for the same reason: this runs before
+                    // the assistant message is pushed, so `messages` still ends on the user's own
+                    // turn and a second consecutive user turn would be rejected by the adapters.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_ESCAPE_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    self.backoff_sleep(wait).await;
+                    continue;
+                }
+                if gate_silence_spent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget} \
@@ -7147,11 +7281,25 @@ impl Agent {
                     self.empty_stream.note_stranded();
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} \
-                         action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX}",
+                         action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
                         last_turn.stop_word(),
                         last_turn.thinking_chars,
                         last_turn.empty_cause(),
                     ));
+                    // #169: a halted unattended run that looks identical to a working one is the
+                    // worst case the issue describes, so the spent ladder is SAID and not only
+                    // counted — the gated sibling above already notices for its own ending.
+                    if let Some(obs) = observer {
+                        let escapes = if self.config.unattended || self.config.dispatch.headless {
+                            format!(" after {empty_escapes} backed-off retr(ies)")
+                        } else {
+                            String::new()
+                        };
+                        obs.notice(&format!(
+                            "{cause} — the reply stayed empty{escapes}; stopping the turn"
+                        ));
+                    }
                 }
                 // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as
                 // the provider would answer — about 3 s in the report, empirically the length of the
@@ -17725,20 +17873,20 @@ fn source_mix(items: &[jack_dynmem::RecalledItem]) -> String {
 /// resumed run it is the restored prompt; a folded teammate report is appended as a user message
 /// with `is_meta`, and every machine frame keeps its envelope at the start. A turn with no text
 /// (a restored history ending on a tool result) yields `None`: nothing to classify.
+///
+/// #170: the request is the ask's **FIRST** text block, not every block joined. Harness notes glue
+/// themselves onto that same user message (the `[teams-ended]` resume note and the #385
+/// `<read-budget>` reminder both `push` onto it), so joining hands their wording to the
+/// classifier: `[teams-ended]` says "teammates", `dispatch::asks_for_team` reads that as the
+/// operator asking for a team, and a RESUMED turn then stands its own auto-dispatch directive down
+/// while the hot turn keeps it — same transcript, different request. The glue is only ever
+/// appended AFTER the ask, so the first block is exactly the user's own words.
 fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     let last = messages.iter().rev().find(|m| m.role == Role::User)?;
-    let text = last
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.trim().is_empty() {
-        return None;
-    }
+    let text = last.content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })?;
     let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
     Some((text, machine_delivered))
 }
@@ -19156,14 +19304,21 @@ mod tests {
         let calls = provider.requests().len();
         // The first check turn plus at most `budget` steered ones: the turn that earns the refusal
         // is not a round of the budget, so budget + 1 calls is the ceiling the issue names.
+        //
+        // #169: this fixture is `headless`, so once that ceiling is reached the unattended escape
+        // ladder is allowed its own bound on top — the same run the reported session took, and the
+        // exact path that used to end in silence. The ladder is bounded separately, so the whole
+        // thing still terminates: budget + 1 here, then `EMPTY_ESCAPE_ROUNDS`.
+        let ceiling = budget as usize + 1 + EMPTY_ESCAPE_ROUNDS as usize;
         assert!(
-            calls <= budget as usize + 1,
-            "an empty reply to a refusal must spend the budget, not loop: {calls} model calls \
-             against a budget of {budget}"
+            calls <= ceiling,
+            "an empty reply to a refusal must spend the budget and then at most the escape bound, \
+             not loop: {calls} model calls against a ceiling of {ceiling} (budget {budget}, escapes \
+             {EMPTY_ESCAPE_ROUNDS})"
         );
         assert!(
-            result.turns <= budget + 1,
-            "the same bound on turns, counted by the run itself: {}",
+            result.turns <= budget + 1 + EMPTY_ESCAPE_ROUNDS,
+            "the same bound on turns, counted by the run itself (escapes included, #169): {}",
             result.turns
         );
         // The refusal had to be VISIBLE and answerable, or this row would pass on a gate that
@@ -39943,6 +40098,526 @@ mod tests {
         assert!(
             !matches!(run.outcome, TurnOutcome::Waiting { .. }),
             "the turn kept the wait"
+        );
+    }
+}
+
+/// #170: a **resumed** session's request must be the request a **hot** process would have sent.
+///
+/// The defect #170 recorded was measured on a `jack --resume` of a live ~9 MB / ~6,420-message
+/// session: the resumed lead re-derived its own state from scratch and got it wrong. Everything
+/// built for that turn — the fold, the two ledgers, the recall attachment — is only worth anything
+/// if the resumed request actually lands on the same bytes the same session would have sent without
+/// a restart. So this gate pins the equivalence itself rather than any one block's wording, and it
+/// does it at the measured size: the fixture is the 6,420-message shape, not a toy transcript.
+///
+/// ## The two arms
+///
+/// A **hot** session is one process that has lived through the whole history: its latches are
+/// armed, its fold cache is warm, and the request it sends next is the turn-opening one. A
+/// **resumed** one is a brand-new agent — cold latches, cold cache — handed the restored transcript
+/// and sending its very first request. Both are given the *same* session id and the *same* history,
+/// because a resume continues one session rather than starting another.
+///
+/// The request under test is the turn-opening request in both arms: the first request each run
+/// makes, compared block for block.
+///
+/// ## What is excluded, and why (the complete list)
+///
+/// A process boundary is real, so a handful of facts legitimately cannot survive it. Each exclusion
+/// below is a **deliberate** difference, carries the issue that introduced it, and is removed from
+/// both sides before comparing — so the assertion is "identical except these", and nothing may be
+/// quietly added to that set without editing this list:
+///
+/// 1. **`[teams-ended]`** (#253, gated by `first_run`). A resumed lead must be told its in-process
+///    teammates died with the restart. A hot process's later turn cannot know that: its own spawns'
+///    reports are still in flight. So the note is resume-only by design, emitted once on the
+///    process's first run.
+/// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). A `#385` reminder is latched per
+///    **process**, against the edit streak it fired at. Kept as an exclusion because that latch is
+///    process state by construction, even though neither arm owes one at a *turn-opening* request:
+///    both are armed here, and the armed window (`reads_this_turn`) starts at the ask, so it holds
+///    zero reads until the turn has actually read something. The reminder belongs to mid-turn
+///    requests. On an unarmed turn-open the lead branch reads the whole transcript instead and the
+///    latch difference would show — hence the exclusion.
+///
+/// Everything else must match, including the parts a naive fixture would get for free and a real
+/// resume would not: the recalled-memory attachment the fold put in place of the dropped history,
+/// the pinned live ask, both surviving ledgers, and the text tail.
+///
+/// ## Scope this does NOT cover (named so the gate is not read as wider than it is)
+///
+/// * **Mid-turn** requests. A memo (`<mid-turn-recall>`) is built from tool results that only exist
+///   after the opening request, so both arms would be mid-turn at different rounds. This gate pins
+///   the turn-opening request, which is the shape the resume defect was measured on.
+/// * **Sub-agent threads.** The teams note and the ledgers are main-thread-only, and a child's fold
+///   is keyed separately (#346); equivalence is a lead property.
+/// * **The SAGE decision tier and session pins.** They are live-node state, absent when the node is
+///   absent, so a tier-off fixture (#697) can compare without them — arm them and a resume with a
+///   cold tier would differ for a reason that is not the request assembler's.
+/// * **The `#515` spill path.** Tail items are kept small enough here that a single item never
+///   overtakes the cap, so no elide file (and its directory) can appear on one side only.
+/// * **Blocking similarity.** The recall stub is deterministic, so equal input gives equal hits; a
+///   live embedder's ranking is not asserted to be stable across processes.
+///
+/// ## Non-vacuity
+///
+/// Four things are asserted besides equality, because each alone would make a green run worthless:
+/// the fixture must be **over the fold budget** (otherwise nothing was dropped and "identical" is
+/// trivial); both requests must actually be **folded** and still carry the paused subject and the
+/// live ask; the restored history must contain a **spawn that never reported**, without which
+/// `fold_teams_ended` bails and the first exclusion is untested while the equality stays green; and
+/// the arms must differ **before** canonicalization (otherwise the exclusion machinery is never
+/// exercised and the list above is decoration).
+#[cfg(test)]
+mod request_equivalence_170 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Agent, AgentConfig, TurnOutcome};
+    use crate::testing::StubToolRunner;
+    use jack_provider::{
+        ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
+        StopReason, ToolDefinition, TranscriptEvent,
+    };
+    use serde_json::{json, Value};
+
+    /// The transcript size #170 was measured at (live, ~9 MB). Kept as the fixture's own size so
+    /// the gate is exercised on the shape the defect occurred in, not a convenient one.
+    const HISTORY_MESSAGES: usize = 6_420;
+
+    /// A window far below the fixture's tokens, so the fold engages in both arms and only a bounded
+    /// tail plus the recalled attachment reaches the wire — as on the real resume.
+    const WINDOW: usize = 200_000;
+
+    /// The hot process's turn-1 ask. `ASK_2` — the live ask both arms answer — is deliberately a
+    /// different string, so neither arm's cue is inherited from the other.
+    const ASK_1: &str = "audit the resumer: which lane fields does a restart lose?";
+    const ASK_2: &str = "now write the loss report and name every field you found";
+
+    /// A token only recall can carry: it lives in the folded-out region, so if an arm lost its
+    /// attachment the comparison could still pass while the session's own subject was gone.
+    const SUBJECT: &str = "lane-field-audit-170";
+
+    /// The two documented, process-scoped exclusions (see the module docs) — a block whose text
+    /// holds either marker is removed from both sides before the comparison.
+    const TEAMS_ENDED: &str = "[teams-ended]";
+    const READ_BUDGET: &str = "<read-budget>";
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            }],
+            is_meta: false,
+        }
+    }
+
+    fn result(id: &str, body: String) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: Value::String(body),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }
+    }
+
+    /// Every text byte on the wire, in order — what the model would actually read.
+    fn text_of(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// How many blocks carry `marker` — the shape each exclusion must keep, so it cannot be removed
+    /// wholesale by a change that also eats neighbouring content.
+    fn count_marker(messages: &[Message], marker: &str) -> usize {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| match block {
+                ContentBlock::Text { text } => text.contains(marker),
+                _ => false,
+            })
+            .count()
+    }
+
+    /// Drop the documented exclusions. Both halves go: the note's **text** and the typed
+    /// `TeamsEnded` record beside it (`#328`), which is equally process-scoped — leaving the record
+    /// in would differ by one block on the resumed arm while the readable note was stripped. A
+    /// message left with no blocks at all goes too, since the note can be alone on its own row.
+    fn canonical(messages: &[Message]) -> Vec<Message> {
+        messages
+            .iter()
+            .filter_map(|message| {
+                let content: Vec<ContentBlock> = message
+                    .content
+                    .iter()
+                    .filter(|block| match block {
+                        ContentBlock::Text { text } => {
+                            ![TEAMS_ENDED, READ_BUDGET].iter().any(|m| text.contains(m))
+                        }
+                        ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => false,
+                        _ => true,
+                    })
+                    .cloned()
+                    .collect();
+                (!content.is_empty()).then_some(Message {
+                    role: message.role,
+                    content,
+                    is_meta: message.is_meta,
+                })
+            })
+            .collect()
+    }
+
+    /// The same ruler the fold measures with (`history_tokens`), applied message by message.
+    fn history_tokens(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| super::history_tokens(std::slice::from_ref(message)))
+            .sum()
+    }
+
+    /// The restored transcript, at the measured scale.
+    ///
+    /// Shape: the subject, a long run of read-only tool rounds (so the #385 reminder has a streak
+    /// to fire on), the `ASK_1` turn with its reply, and then — on the operator's next message —
+    /// `ASK_2` as the live ask. Every round body carries filler so the transcript is genuinely over
+    /// the fold budget; the newest round stays small so nothing overtakes the tail cap and spills
+    /// (#515).
+    fn restored_history() -> Vec<Message> {
+        let filler = "filler line standing in for a large file read\n".repeat(30);
+        let mut history = vec![user(&format!(
+            "Stay on the {SUBJECT} subject: audit the resumer for lost lane fields."
+        ))];
+        // A spawn that never reported. This is what makes the note fire at all: `fold_teams_ended`
+        // bails when no spawn is unreported. It is also the asymmetry itself — only the *first*
+        // run after a restore can be looking at it, so only the resumed arm still owes the note.
+        history[0]
+            .content
+            .push(ContentBlock::Event(TranscriptEvent::Spawned {
+                id: "spawn-170".into(),
+                description: "lane-field auditor".into(),
+            }));
+        let rounds = HISTORY_MESSAGES.saturating_sub(6) / 2;
+        for i in 0..rounds {
+            let id = format!("read-{i}");
+            // Read-only for the whole run: a write would break the streak and the #385 reminder
+            // would stop being a fact about the process boundary.
+            history.push(call(
+                &id,
+                "Read",
+                json!({ "file_path": format!("crates/jack-cli/src/turn.rs:{}", i % 40 + 1) }),
+            ));
+            history.push(result(&id, filler.clone()));
+        }
+        history.push(user(ASK_1));
+        history.push(assistant(
+            "ten lane fields are dropped by the restore path; writing them up next.",
+        ));
+        history.push(user(ASK_2));
+        history
+    }
+
+    /// Makes one tool call, then answers — so the opening request (the one under test) is followed
+    /// by a real request rather than an empty tail.
+    #[derive(Clone)]
+    struct RoundThenAnswer {
+        calls: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+
+    impl RoundThenAnswer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// The request this process sent on its `index`th turn (0 is its very first).
+        fn request_at(&self, index: usize) -> Request {
+            self.requests.lock().unwrap()[index].clone()
+        }
+
+        /// The request on the turn under test in the resumed arm.
+        fn opening(&self) -> Request {
+            self.request_at(0)
+        }
+    }
+
+    impl Provider for RoundThenAnswer {
+        fn name(&self) -> &str {
+            "round-then-answer"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.requests.lock().unwrap().push(request);
+            let events: Vec<Result<Event, ProviderError>> = if n == 0 {
+                vec![
+                    Ok(Event::ToolCallDelta {
+                        id: "w-0".into(),
+                        name: Some("Read".into()),
+                        arguments_json: json!({ "file_path": "crates/jack-cli/src/turn.rs" })
+                            .to_string(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(Event::TextDelta {
+                        text: "done".into(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    /// A deterministic recall hit naming the folded-out subject, so the fold has the replacement
+    /// invariant 3 requires and the paused work survives the drop. Without a hit neither arm folds
+    /// and the comparison would be "the whole history equals itself".
+    struct SubjectRecall;
+
+    impl jack_dynmem::RecallDeps for SubjectRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:subject".into(),
+                text: format!(
+                    "the session's subject is {SUBJECT}: lane fields lost by the resumer"
+                ),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    fn read_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "Read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    /// One agent. The session id is shared by both arms: a resume continues a session, it does not
+    /// start a new one, and the id keys the fold cache, the ledgers and the note.
+    fn agent(provider: RoundThenAnswer) -> Agent {
+        Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-170-equivalence".into()),
+                context_window: Some(WINDOW),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(SubjectRecall))
+        .with_tools(
+            vec![read_tool()],
+            Box::new(StubToolRunner::returning("turn.rs contents")),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_resumed_request_matches_the_hot_request_it_continues() {
+        let history = restored_history();
+        let tokens = history_tokens(&history);
+        let limits = jack_dynmem::FoldLimits::for_window(WINDOW);
+        // Fail closed: a fixture that no longer reaches the fold is not the shape under test.
+        assert!(
+            tokens > limits.budget,
+            "the fixture must be over the fold budget ({tokens} <= {}), or no fold is under test",
+            limits.budget
+        );
+
+        // ---- The HOT arm: one process lives the first turn, then sends the next. ----
+        let hot_provider = RoundThenAnswer::new();
+        let hot = agent(hot_provider.clone());
+        // Turn 1, over the history as it stood before the operator's next message — this is what
+        // arms the process-scoped latches and warms the fold cache, i.e. what makes it hot.
+        let first = hot
+            .run(history[..history.len() - 1].to_vec())
+            .await
+            .expect("the first turn completes");
+        assert_eq!(first.outcome, TurnOutcome::EndTurn);
+        // The turn under test in the hot arm is its **next** — the request it sends for the same
+        // history the resumed arm is handed cold. The mark is taken at that boundary rather than
+        // assumed: the first turn makes a tool round before it answers, so it occupies more than
+        // one request and a fixed index would land back inside the turn just finished. `calls`
+        // counts the requests already sent, so the value taken here IS the index of the next one.
+        let hot_mark = hot_provider.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let second = hot
+            .run(history.clone())
+            .await
+            .expect("the second turn completes");
+        assert!(second.turns >= 1, "the hot arm sent no request");
+        let hot_opening = hot_provider.request_at(hot_mark);
+
+        // ---- The RESUMED arm: a new process, cold latches and cache, the restored transcript. ----
+        let resumed_provider = RoundThenAnswer::new();
+        let resumed = agent(resumed_provider.clone());
+        resumed
+            .run(history.clone())
+            .await
+            .expect("the resumed turn completes");
+        let resumed_opening = resumed_provider.opening();
+
+        // ---- Non-vacuity 1: both requests are FOLDED, not the history on the wire. ----
+        for (arm, request) in [("hot", &hot_opening), ("resumed", &resumed_opening)] {
+            assert!(
+                request.messages.len() < 400,
+                "the {arm} arm sent {} messages against a {HISTORY_MESSAGES}-message history: the \
+                 fold did not engage, so equality would prove nothing",
+                request.messages.len()
+            );
+            let sent = text_of(&request.messages);
+            assert!(
+                sent.contains("recalled-memory"),
+                "the {arm} arm folded with no recalled attachment, which the fold's invariant 3 \
+                 forbids — the fixture's recall stub stopped answering"
+            );
+            // The paused subject and the live ask must both still be there: equality over requests
+            // that had lost either would be equality over the wrong bytes.
+            assert!(
+                sent.contains(SUBJECT),
+                "the {arm} arm lost the session's folded-out subject"
+            );
+            assert!(
+                sent.contains(ASK_2),
+                "the {arm} arm does not carry the live ask"
+            );
+        }
+
+        // ---- Non-vacuity 2: the arms DO differ before canonicalization, on those facts. ----
+        // If they were identical raw, the exclusion list above would be untested decoration.
+        let hot_teams = count_marker(&hot_opening.messages, TEAMS_ENDED);
+        let resumed_teams = count_marker(&resumed_opening.messages, TEAMS_ENDED);
+        let hot_budget = count_marker(&hot_opening.messages, READ_BUDGET);
+        let resumed_budget = count_marker(&resumed_opening.messages, READ_BUDGET);
+        assert_eq!(
+            hot_teams, 0,
+            "a hot process's later turn must not re-fold the teams-ended note (#393)"
+        );
+        assert_eq!(
+            resumed_teams, 1,
+            "the resumed arm owes exactly one [teams-ended] note (#253); the fixture's unreported \
+             spawn must still be in the history"
+        );
+        assert_eq!(
+            (hot_budget, resumed_budget),
+            (0, 0),
+            "both arms are armed, and the armed read window starts at the ask, so a turn-opening \
+             request has read nothing yet and neither arm owes a <read-budget> reminder (#385). \
+             A resumed arm that still owed one would not be armed — i.e. the turn_request_text fix \
+             regressed"
+        );
+
+        // ---- The equivalence itself, over everything that is NOT process-scoped. ----
+        let hot_canon = canonical(&hot_opening.messages);
+        let resumed_canon = canonical(&resumed_opening.messages);
+        assert_eq!(
+            serde_json::to_value(&hot_canon).unwrap(),
+            serde_json::to_value(&resumed_canon).unwrap(),
+            "a resumed request diverged from the hot request it continues, beyond the two \
+             documented process-scoped exclusions.\nhot:     {}\nresumed: {}",
+            serde_json::to_string(&hot_canon).unwrap(),
+            serde_json::to_string(&resumed_canon).unwrap(),
+        );
+
+        // The envelope, not just the conversation: a resume may not reshape the call either.
+        assert_eq!(hot_opening.model, resumed_opening.model);
+        assert_eq!(hot_opening.system, resumed_opening.system);
+        assert_eq!(
+            hot_opening.tools, resumed_opening.tools,
+            "the advertised tool set must not depend on whether the process restarted"
+        );
+        assert_eq!(hot_opening.max_tokens, resumed_opening.max_tokens);
+        assert_eq!(hot_opening.stream, resumed_opening.stream);
+    }
+
+    /// The other direction of the same contract: a fresh process is deterministic, so two of them
+    /// over one transcript assemble byte-identical requests with no canonicalization at all.
+    /// Without this the exclusions above could hide a real divergence behind a marker that also
+    /// appears in ordinary content.
+    #[tokio::test]
+    async fn two_fresh_processes_over_one_transcript_assemble_identical_requests() {
+        let history = restored_history();
+        let mut openings = Vec::new();
+        for _ in 0..2 {
+            let provider = RoundThenAnswer::new();
+            agent(provider.clone())
+                .run(history.clone())
+                .await
+                .expect("the turn completes");
+            openings.push(provider.opening());
+        }
+        assert_eq!(
+            serde_json::to_value(&openings[0].messages).unwrap(),
+            serde_json::to_value(&openings[1].messages).unwrap(),
+            "two fresh processes over one transcript assembled different requests; the assembler \
+             is not deterministic and the equivalence gate above would be unstable"
         );
     }
 }

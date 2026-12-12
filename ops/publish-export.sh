@@ -5,7 +5,9 @@
 #
 # This is NOT a mirror of git history. It extracts HEAD's TRACKED files via `git archive`
 # (a tree, no history/blobs-of-the-past), then prunes every path in the canonical
-# exclusion list ops/publish-exclude.txt. The output tree IS the publish surface.
+# exclusion list ops/publish-exclude.txt. Anything generated-but-published is then produced INTO
+# the export (step 3), because it is gitignored and so cannot arrive through the archive (#123).
+# The output tree IS the publish surface.
 #
 # Why not a mirror: a mirror/push of this history would ship the excluded paths that
 # earlier commits still carry, and `git rm` later does not un-ship them. A fresh archive
@@ -52,7 +54,28 @@ shopt -u globstar nullglob dotglob
 
 echo "publish-export: wrote fresh snapshot to $OUT (pruned $pruned excluded path(s))."
 
-# 3. The VERSION file (#138). The published tree has NO history and therefore no tags, so a build
+# 3. The generated docs (#123). docs/feature-switches.md is a GENERATED file that IS published —
+#    docs/recommended-settings.md links it, and it is not on the exclusion list — but it is no
+#    longer COMMITTED (.gitignore covers it), so `git archive` above cannot carry it. Generate it
+#    here, from the INTERNAL tree's ops/feature-switches.tsv and code scan, into the export.
+#
+#    Fatal on failure, deliberately: a public tree whose settings page links a file that does not
+#    exist is worse than a failed export. The generator needs `$ROOT` (the internal tree) for the
+#    code scan and the evidence paths; ops/ itself is pruned from the export and is not used here.
+#
+#    The provenance rollups are NOT regenerated: docs/provenance/ is pruned whole (subtree), so a
+#    rollup written back in would make ops/publish-gate.sh report it as a present excluded path,
+#    and nothing in the public tree links one.
+python3 "$ROOT/ops/feature-switches-gen.py" \
+  --root "$ROOT" \
+  --out "$OUT/docs/feature-switches.md" \
+  --profile-out "$OUT/profiles/full.env" \
+  || { echo "publish-export FAIL: feature-switches generation failed — refusing a partial export" >&2; exit 1; }
+[ -s "$OUT/docs/feature-switches.md" ] \
+  || { echo "publish-export FAIL: generated docs/feature-switches.md is empty" >&2; exit 1; }
+echo "publish-export: generated docs/feature-switches.md"
+
+# 4. The VERSION file (#138). The published tree has NO history and therefore no tags, so a build
 #    of it cannot derive a version by `git describe` and falls back to the manifest literal — which
 #    is how every public build came to call itself 0.2.0 while an installed copy reported 0.2.29xx,
 #    i.e. the upgrade read as a DOWNGRADE. Writing the internal derived number into the export

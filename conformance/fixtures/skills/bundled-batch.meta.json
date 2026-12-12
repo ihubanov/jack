@@ -1,0 +1,23 @@
+{
+  "name": "bundled-batch",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a77.2, \u00a77.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "- batch \u2014 Run the same treatment across several items"
+    }
+  },
+  "notes": "Jack-internal acceptance for the `batch` bundled skill (#86): the delivered system prompt lists the skill by NAME and DESCRIPTION only (the body loads on demand, #502). NOT a reference-parity case: `batch` is Jack-authored, written for the list-shaped half of the issue's `orchestrate/batch` item."
+}

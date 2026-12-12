@@ -1,23 +1,29 @@
 {
   "name": "monitor-dispatch",
-  "kind": "tool",
-  "status": "pending",
+  "kind": "dispatch",
+  "status": "active",
   "source": "jack-internal",
   "captured_against_commit": "n/a (jack-internal)",
   "spec": "docs/spec/tools/monitor.md \u00a75.1",
   "payload": "monitor-dispatch.json",
   "provenance": "docs/provenance/tools/471-monitor-watch-hygiene.md",
-  "reason": "No runner driver produces a background DISPATCH. `KINDS` is {cli, cli-cases, http, socket, tool, wire} and every one of them terminates with the process, but a Monitor call's whole point is that the tool returns immediately and the script outlives it (spec \u00a74) -- so `--invoke-tool Monitor` can only ever reach the UNWIRED refusal, which is the separate active case `invoke-monitor-unwired`. The three observables this payload pins are each produced by a LIVE session sink (`MonitorRelay`): the arm result's `liveWatchCount`/`liveWatches`, the #463 `update` window versus the terminal `completed`/`failed` report, and the fact that conversation continues while the script is still alive. So the protocol is recorded here in the shape a driver will assert, and the case is listed-and-counted rather than silently dropped. The suite counts this as a manifest against T06; it does not yet compare it. Two real-PTY gates already COVER the behaviour (accept_431/accept_491, CI job `feature-tui`) -- what is missing is only the deterministic replay layer (#620).",
-  "notes": "Pinned from Jack's own source and spec, NOT captured from the reference. The schema field names are `crates/jack-tools/src/monitor.rs:763-779` and the report headers `crates/jack-cli/src/monitor_relay.rs:296-312`; both are Jack's design and may legitimately differ from the reference's, which is why `source` is `jack-internal`. A future driver should assert exactly this sequence and nothing weaker: a `-p` turn that arms, one mid-stream `update` carrying the script's own bytes BEFORE the script exits, a continued lead turn with no further user input, then exactly one terminal `completed` report. Asserting only the terminal report is the mis-build the existing gates already name -- a build that notified only on exit would pass it.",
-  "expect": {
-    "status": "ok",
-    "data": {
-      "compare": "json_subset",
-      "value": "{\"background\": true, \"liveWatchCount\": 1, \"liveWatches\": [{\"command\": \"echo READY; sleep 8; echo DONE\"}]}"
+  "dispatch": {
+    "prompt": "arm a watch for the ready line and then answer me",
+    "tool": "Monitor",
+    "tool_input": {
+      "command": "echo READY; sleep 8; echo DONE",
+      "description": "watch for the ready line",
+      "timeoutSeconds": 60
     },
-    "content": {
+    "mid_stream_literal": "READY",
+    "terminal_literal": "finished: exit code 0",
+    "timeout_s": 240
+  },
+  "notes": "Pinned from Jack's own source and spec, NOT captured from the reference. The arm-result field names are `crates/jack-tools/src/monitor.rs:834-848` and the report header is rendered at `crates/jack-cli/src/monitor_relay.rs:314-320`; both are Jack's design and may legitimately differ from the reference's, which is why `source` is `jack-internal`. The `kind: \"dispatch\"` driver exists because every other kind terminates with the process, while a Monitor call's whole point is that the tool returns immediately and the script outlives it (spec \u00a74) -- so `--invoke-tool Monitor` can only ever reach the UNWIRED refusal, which stays the separate active case `invoke-monitor-unwired`. The script prints, then sleeps past the 5 s `SAMPLE_INTERVAL`, so a sample is due WHILE IT IS ALIVE: that is what makes a build which notified only on exit fail here instead of passing on the terminal report alone. The mid-stream window is read from the request bodies, not the log, because #463 deliberately keeps non-terminal windows out of the durable record.",
+  "expect": {
+    "stdout": {
       "compare": "contains",
-      "value": "Live watches (1):"
+      "value": "READY"
     }
   }
 }

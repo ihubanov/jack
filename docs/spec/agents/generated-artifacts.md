@@ -52,6 +52,38 @@ any bytes are written or snapshotted for `/rewind`.
 Not a permission decision: whether a call may run stays with `jack-perm`. This is the tool
 refusing an operation that cannot produce the evidence it claims.
 
+## Regenerate-on-merge driver (#123)
+
+Refusing the hand edit does not help a **merge**: git has already written conflict markers into
+the artifact before any agent looks at it, and resolving them by hand is the very transcription
+§"The rule" forbids. Every branch that changes a registration rewrites `self-map.json`, so two
+such branches always conflict on it, and a textual merge is both a conflict *and* a wrong
+answer.
+
+That one file therefore has a git merge driver, `ops/merge-regen.sh`, declared in
+`.gitattributes` as `crates/jack-cli/src/generated/self-map.json merge=jack-regen`. It throws the
+three versions away and runs the regenerator against the **merged tree**; the artifact is again
+the script's output, so the rule above holds unchanged — only the *runner* changed.
+
+It cannot be gitignored like the provenance rollups: `crates/jack-cli/src/self_map_tool.rs`
+embeds it with `include_str!`, so a checkout without the file does not compile.
+
+**One-time setup per clone.** `merge=jack-regen` alone resolves nothing — git needs the command
+registered:
+
+    git config merge.jack-regen.driver 'ops/merge-regen.sh %O %A %B %L %P'
+
+**The server-side merge button ignores it.** GitHub merges with its own machinery and never runs a
+custom driver, so a conflict reported by the button is still resolved the manual-regenerate way:
+in a checkout of the branch run `JACK_BIN=<--workspace --all-features build> ops/self-map-regen.sh
+--write`, commit, and let CI run. That is the same recipe a failed driver run leaves you with.
+
+The driver **fails rather than guesses**: no binary, a failed generator, an empty result or a
+non-JSON result all leave conflict markers and a non-zero exit, so the merge stops. `JACK_BIN`
+must name a `--workspace --all-features` build — a default-features binary emits a different
+`tools` section and would look like drift to the very `--check` gate the artifact must pass. No
+laptop build (#412): the binary comes from the Jetson or from CI.
+
 ## Verification
 
 - `crates/jack-tools/src/generated.rs` unit tests: the self-map is guarded; a rollup is guarded
