@@ -102,7 +102,10 @@ mod tests {
             "the metrics boundary is named: {got}"
         );
         assert!(
-            got.contains(&format!("{} belongs to another agent application", sibling_store_dir())),
+            got.contains(&format!(
+                "{} belongs to another agent application",
+                sibling_store_dir()
+            )),
             "the sibling store boundary is named: {got}"
         );
     }
