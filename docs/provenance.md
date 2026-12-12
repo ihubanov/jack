@@ -20,9 +20,11 @@ Provenance is split **per area** and, within an area, **per issue**. Rows live O
 edit the same file (the old per-area append-log still conflicted at EOF whenever two
 branches touched the same area — issue #79). `docs/provenance/<area>.md` is the **generated**
 rollup for that area: a deterministic concatenation of its fragments, built by
-`ops/provenance-build.sh`; CI regenerates it and **fails if the committed rollup has drifted**.
-So edit your fragment, then run the script — never hand-edit a rollup. This file is the
-hand-written index over those rollups.
+`ops/provenance-build.sh`. The rollups are **not committed** (#123) — `.gitignore` covers them,
+CI regenerates them and gates the FRAGMENTS, and `ops/publish-export.sh` regenerates them into a
+release export. So edit your fragment and stop there; running the script locally is only to read
+the result, and a `git add` that stages a rollup means it should be `git rm --cached` again. This
+file is the hand-written index over those rollups.
 
 | Area | Rollup |
 |---|---|

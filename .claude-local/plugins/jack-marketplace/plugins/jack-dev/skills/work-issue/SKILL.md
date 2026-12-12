@@ -53,6 +53,26 @@ description: The full work loop for a claimed issue — implement in Rust from t
    for 15+ minutes before the pipeline terminalises (#477).
 8. When CI is green and review is approved, the **Architect** merges and closes the issue.
 
+## When a merge conflicts on the self-map (#123)
+
+`crates/jack-cli/src/generated/self-map.json` is generated but `include_str!`-embedded, so it
+stays committed and two branches that touch a registration always conflict on it. It has a
+regenerate-on-merge driver — **if you installed it once** in this clone:
+
+    git config merge.jack-regen.driver 'ops/merge-regen.sh %O %A %B %L %P'
+
+The driver needs `JACK_BIN` pointing at a `--workspace --all-features` build (a default-features
+binary writes a different `tools` set and looks like drift). Build it on the Jetson, never here
+(#412), and export it before the merge or `git pull --rebase`; with no binary the driver fails on
+purpose and leaves the conflict. GitHub's merge button ignores the driver, so a conflict it
+reports is resolved the manual way:
+
+    JACK_BIN=…/jack ops/self-map-regen.sh --write
+    git add crates/jack-cli/src/generated/self-map.json
+
+then commit and let CI run. Never hand-apply the diff. The provenance rollups and
+`docs/feature-switches.md` need none of this — they are not committed.
+
 ## Batch your pushes (#563)
 
 **One push per round of fixes.** A push restarts the full pipeline on a shared, throttled runner
