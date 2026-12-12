@@ -123,6 +123,20 @@ fn clear_for(kind: jack_peer::PeerKind) -> TargetClass {
     }
 }
 
+/// #74: the socket-path classifier a `PreToolUse` hook is fed through.
+///
+/// `classify_egress` is `live-transport`-gated (its only caller is the launch wiring), but a hook
+/// payload is built on every turn in every build. This resolve-once wrapper takes the locations as
+/// the caller found them and is ungated, so `HookTurnObserver::with_clearance` compiles where the
+/// gate itself is reachable. It is not a policy: it only says which class a path is (see the module
+/// note — the DECISION stays `classify_in`'s).
+#[must_use]
+pub fn clearance_resolver(
+    locations: Vec<jack_peer::PeerLocation>,
+) -> jack_core::hooks::ClearanceFn {
+    std::sync::Arc::new(move |socket: &str| classify_in(socket, &locations))
+}
+
 /// One line of the `--dump-egress` report: the address, how it classifies, and what Jack decides.
 #[derive(Debug, Clone)]
 pub struct EgressReport {
