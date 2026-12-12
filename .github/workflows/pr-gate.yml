@@ -550,27 +550,38 @@ jobs:
           # was cancelled (`cancelled`) is not a pass either. The list is derived, not written out,
           # so a fold that grows a gate cannot forget to include it.
           bad=0
-          # `toJSON(steps)` is an OBJECT keyed by step id, so the rows are read from its VALUES;
-          # iterating the mapping directly yields the bare key strings and every `.get` on them
-          # would fail. A list is accepted too, so the shape GitHub returns is not load-bearing.
+          # `toJSON(steps)` is an OBJECT KEYED BY STEP ID, and the id is NOT repeated inside the
+          # value — a value carries only `outputs`, `outcome` and `conclusion`. Taking the id from
+          # the VALUE therefore matched nothing: every row had an empty id, and the fold reported
+          # "NO gate step reported" on a job where every gate had passed. The id is read from the
+          # KEY. A value-carried `id` and a list shape are still accepted, so no one shape is
+          # load-bearing.
           rows=$(python3 -c '
-          import json, os, sys
+          import json, os
           raw = json.loads(os.environ["STEP_MAP"])
-          steps = raw.values() if isinstance(raw, dict) else raw
-          for s in steps:
+          if isinstance(raw, dict):
+              pairs = list(raw.items())
+          elif isinstance(raw, list):
+              pairs = [(None, s) for s in raw]
+          else:
+              pairs = []
+          for key, s in pairs:
               if not isinstance(s, dict):
                   continue
-              i = s.get("id", "")
+              i = key if isinstance(key, str) and key.startswith("gate_") else s.get("id", "")
               if i.startswith("gate_"):
                   print(s.get("outcome", "missing") + "|" + i)') || exit 1
           # `grep -c` exits 1 on empty input; under `set -e` that killed the guard before it
           # could report, so the vacuous case reddened with no explanation.
           n=$(printf '%s\n' "$rows" | grep -c . || true)
           [ "$n" -gt 0 ] || { echo "feature-gates: NO gate step reported — the fold measured nothing"; exit 1; }
+          # Every discovered gate is LISTED with its outcome, pass or skip, so a run that stopped
+          # reporting one is visible in the log and not merely inside the count.
           for row in $rows; do
             outcome=${row%%|*}; id=${row#*|}
             case "$outcome" in
-              success|skipped) ;;
+              success) echo "PASS  $id" ;;
+              skipped) echo "SKIP  $id" ;;
               *) echo "FAIL  $outcome  $id"; bad=1 ;;
             esac
           done
