@@ -22859,3 +22859,104 @@ fn gate216_a_timed_out_directive_is_a_notice_and_reaches_the_debug_log() {
     let _ = sess.wait_exit_code(20);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// GATE 217 (#86) — a BUNDLED skill is listed, with its description, under its own layer.
+///
+/// #86 ships the session-automation skills as compiled-in built-ins. Registration alone does not
+/// make one visible: `/skills` is the surface an operator actually reads, and gate129 above proves
+/// only the USER layer there (it seeds a user skill). A built-in that the listing dropped — or drew
+/// as a bare name — would be "advertised in the menu but dead" for exactly the skills the issue
+/// adds, and no gate would notice.
+///
+/// The trigger half (the description carries the words a user's ask shares) is the in-crate test
+/// `the_session_automation_skills_are_listed_and_trigger` in `jack-skills`; this is the listing half
+/// the issue also asks for. The pair is deliberate: that one runs offline on every crate test, this
+/// one drives the shipped binary.
+///
+/// A tall, wide frame: the whole built-in group has to FIT. `/skills` opens the assets MENU (#847),
+/// whose group headings and tab header scroll off a short frame first — the count assertions would
+/// then read a frame that had merely scrolled rather than one that had dropped a row.
+#[test]
+fn gate217_a_bundled_skill_is_listed_under_its_layer_with_its_description() {
+    let _serial = pty_lock();
+    let base_url = serve_sse("ok");
+    let home = private_home("86-skills-listing");
+    let sess = Session::start_with_cols(&base_url, &home, &[], true, &[], true, None, 160, 70);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+
+    submit(&sess, "/skills");
+
+    // The pane WRAPS prose, so match on flattened words (gate23/gate124's rule) for the one-line
+    // assertions; the row shape itself is read off the raw grid below.
+    fn flat(s: &Session) -> String {
+        s.grid_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    await_or_block!(
+        sess.wait_until(|s| flat(s).contains("built-in")),
+        "`/skills` never listed the built-in layer (#86):\n{}",
+        sess.grid_text()
+    );
+    let flat = flat(&sess);
+
+    // THE discriminator, as in gate129: the command was SERVED, not refused as unknown.
+    assert!(
+        !flat.contains("Unknown skill: skills"),
+        "`/skills` was refused as an unknown command:\n{}",
+        sess.grid_text()
+    );
+
+    // The group heading counts the layer by name, and the count is the registry's own — a row added
+    // to `BUNDLED` without reaching the listing (or the reverse) shows up as a mismatch here. The
+    // heading carries the count in parentheses (`built-in (15):`), and the tab header repeats it.
+    let expected = jack_skills::bundled_names().len();
+    assert!(
+        flat.contains(&format!("built-in ({expected})")),
+        "the listing must count all {expected} built-ins; it read:\n{}",
+        sess.grid_text()
+    );
+
+    // Every skill the issue names that was not already covered by the USER-layer gate: a row under
+    // the built-in group, its name and its own description. The description is what turns a bare
+    // name into a decision (#796), and it is the text the router ranks — a row without one is
+    // listed but unreachable. (`orchestrate`, the other half of the issue's `orchestrate/batch`
+    // item, is covered by its own expansion gate above; `board`, `ci-watch` and the rest predate
+    // the issue and are asserted in-crate.)
+    for (name, opening) in [
+        ("remember", "Save a fact"),
+        ("skillify", "Turn a procedure"),
+        ("update-config", "Change Jack settings"),
+        ("keybindings", "View and rebind TUI keys"),
+        ("fewer-permission-prompts", "Scan session transcripts"),
+    ] {
+        let row = sess.grid_text().lines().find_map(|line| {
+            let t = line.trim_end();
+            // A LISTING row, not a stray mention: the name in the left column, the description
+            // behind it. Read the raw grid — `flat` joins every word and cannot show a row.
+            t.trim_start()
+                .starts_with(name)
+                .then(|| t.to_string())
+                .filter(|t| t.contains(name))
+        });
+        let row = row.unwrap_or_else(|| {
+            panic!(
+                "`{name}` was not listed in `/skills`:\n{}",
+                sess.grid_text()
+            )
+        });
+        assert!(
+            row.contains(opening),
+            "the `{name}` row must carry its description, not a bare name: {row:?}"
+        );
+    }
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}
