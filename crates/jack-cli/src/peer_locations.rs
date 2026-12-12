@@ -125,11 +125,12 @@ fn clear_for(kind: jack_peer::PeerKind) -> TargetClass {
 
 /// #74: the socket-path classifier a `PreToolUse` hook is fed through.
 ///
-/// `classify_egress` is `live-transport`-gated (its only caller is the launch wiring), but a hook
-/// payload is built on every turn in every build. This resolve-once wrapper takes the locations as
-/// the caller found them and is ungated, so `HookTurnObserver::with_clearance` compiles where the
-/// gate itself is reachable. It is not a policy: it only says which class a path is (see the module
-/// note — the DECISION stays `classify_in`'s).
+/// Gated on `live-transport` because every caller arms a hook observer and every one of those
+/// modules (`turn`, `subagents`, `interactive`) is gated — `tui` implies `live-transport`, so the
+/// two features together cover the set. Ungated it had no caller in a default build and was
+/// `-D dead-code` in clippy. The decision itself stays [`classify_in`]'s and stays ungated: it is
+/// not a policy, it only says which class a path is.
+#[cfg(feature = "live-transport")]
 #[must_use]
 pub fn clearance_resolver(
     locations: Vec<jack_peer::PeerLocation>,
