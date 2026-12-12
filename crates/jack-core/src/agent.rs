@@ -151,6 +151,19 @@ pub struct AgentConfig {
     /// Plain data only — the judge transport is armed on the agent
     /// ([`Agent::with_auto_dispatch_judge`]) because it is not comparable.
     pub dispatch: DispatchSettings,
+    /// #169: this run has **no reader at a keystroke** — a fleet lane.
+    ///
+    /// [`DispatchSettings::headless`] also means "nobody is attached", but it carries `-p`'s second
+    /// meaning too (the process exits and kills its workers), so the interactive driver leaves it
+    /// `false` even for an unattended lane — and would wrongly stand auto-dispatch down if it did
+    /// not. The faults that must not end a turn for want of a human (an empty reply, §
+    /// [`EMPTY_ESCAPE_ROUNDS`]; a question, #918) key on "no reader", so they need a flag that says
+    /// exactly that and nothing else.
+    ///
+    /// The CLI sets it from the same `--name` test that decides the asker (`is_unattended`, #551),
+    /// so the tree has one definition of "unattended". `false` by default, which keeps every library
+    /// caller and every attended session on its shipped behaviour.
+    pub unattended: bool,
     /// #794: skill/agent routing enforced in code — the switch, and the capabilities to route to.
     /// Plain data: the agents and skills are catalogued by the launcher, which is the only layer
     /// that knows where they are discovered from. Empty candidates or `enforce: false` leave the
@@ -281,6 +294,7 @@ impl Default for AgentConfig {
             fallback_model: None,
             resident_stats_kib: None,
             dispatch: DispatchSettings::default(),
+            unattended: false,
             route: crate::route::RouteSettings::default(),
             route_candidates: Vec::new(),
             verify: crate::verify::VerificationSettings::default(),
@@ -2003,6 +2017,50 @@ pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
 /// lets the pool recover instead of spending two more tries inside the same blip (#813).
 const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
 
+/// #169: the instruction a headless run re-fires with once the fast ladder above is spent.
+///
+/// Not the `[empty-reply]` nudge: that one says "the user is waiting", which is true but useless to
+/// a run nobody is reading. This one says what an unattended run has to be told — carry on with the
+/// task from the standing prompt — and it is sent INSTEAD of only re-asking, so the continuation is
+/// re-established rather than merely repeated.
+const EMPTY_ESCAPE_RETRY: &str = "[empty-reply/escaped] The model has returned nothing \
+repeatedly while this run has no reader waiting. Continue the task below from the standing prompt \
+and the acceptance criteria it carries: pick up the next unproven item and act on it. Do not \
+restate the plan.";
+
+/// #169: the wait before an ESCAPE round, doubling per rung.
+///
+/// The fast ladder spends 500/1000/2000 ms (#813) and the four reported empty replies arrived 35 ms
+/// apart, which means the whole fast budget can be burnt inside a third of a second while the
+/// gateway is still down. An escape has to out-wait that, so it starts more than an order of
+/// magnitude longer than the last fast try and doubles from there: by the third rung the run has
+/// held off ~56 s in total, long enough for a pool hiccup to clear and short enough that a
+/// permanently dead model still ends promptly.
+const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
+
+/// #169: how many escape rounds one unattended run may spend in total before the turn really ends.
+///
+/// Three, for the same reason [`EMPTY_REPLY_RETRY_MAX`] is: it survives the burst with a try still
+/// in hand, and a model that answers nothing ten times running is a different fault. Each rung waits
+/// longer than the one before ([`EMPTY_ESCAPE_BASE_MS`]), so the bound is 3 rounds AND ~56 s of
+/// backoff — a permanently-empty model still terminates inside a bounded, reported ending instead of
+/// idling all night.
+/// `pub` for the same reason [`EMPTY_REPLY_RETRY_MAX`] is: the integration row that asserts the
+/// ladder is bounded (and that a recovered burst does not walk it) sizes itself from the real
+/// number rather than a copied literal.
+pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
+
+/// The escape rung's wait, with `JACK_EMPTY_ESCAPE_BASE_MS` able to shorten it.
+///
+/// The three rungs are ~56 s in total, which is right on a live lane and far too slow for a test
+/// that has to walk them. Read at USE rather than cached: it is one `var` lookup on a path that has
+/// just spent three model calls, so the cost is nothing and a test can set it without a global.
+fn empty_escape_base_ms() -> u64 {
+    std::env::var("JACK_EMPTY_ESCAPE_BASE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(EMPTY_ESCAPE_BASE_MS)
+}
 /// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
 ///
 /// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
@@ -5790,6 +5848,17 @@ impl Agent {
         // the same treatment the transport ladder gives one: a bounded number of tries AND a real
         // wait between them, so a recovering gateway is reachable without a tight retry loop.
         let mut empty_retries = 0u32;
+        // #169: how many ESCAPE rounds an unattended run has spent on a spent empty-reply ladder.
+        //
+        // The fast latch above is bounded per run, so once it is spent an unattended session used to
+        // end the turn and stop: nobody was there to type, the autonomous loop never re-fired, and
+        // the reported run sat idle 4h47m with a standing prompt and injected acceptance criteria
+        // both unanswered. An escape round backs off far longer than the fast ladder
+        // ([`EMPTY_ESCAPE_BASE_MS`]) and re-establishes the continuation ([`EMPTY_ESCAPE_RETRY`]),
+        // `continue`ing instead of ending. Bounded by [`EMPTY_ESCAPE_ROUNDS`], and only a headless
+        // run ever spends one, so an interactive turn is byte-identical — a reader is present there
+        // to answer, the same construction #815's cap escape uses.
+        let mut empty_escapes = 0u32;
         // #892: how many of those empty replies answered a STOP-GATE REFUSAL. The retry latch above
         // is bounded per RUN and is spent by the first three empties; after that the gate refuses,
         // the model answers nothing, and `continue` comes straight back — 80 rounds for 16 minutes
@@ -6992,9 +7061,74 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                if silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget)
+                let gate_silence_spent = silence_spent
+                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
+                let unarmed_spent =
+                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent;
+                // #169: the arms below would end the turn and this run has NO READER, so ending
+                // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
+                // the reported session idled 4h47m with a standing prompt and freshly injected
+                // acceptance criteria unanswered. An unattended run therefore gets a bounded ESCAPE
+                // before it is allowed to end — the same construction #815 uses for an empty
+                // `max_tokens` round, and for the same reason: nobody is there to say "go on", so
+                // the loop must say it itself.
+                //
+                // Each rung waits far longer than any fast try (`EMPTY_ESCAPE_BASE_MS`) because the
+                // burst is a gateway outage, not a model that declined — the four empties in the
+                // report were 35 ms apart, so the entire fast budget fits inside the blip. The
+                // continuation re-establishes the task rather than re-asking an answer nobody reads.
+                //
+                // An ATTENDED interactive session is untouched (a reader is present to answer), and
+                // the rung count is bounded (`EMPTY_ESCAPE_ROUNDS`) so a permanently-empty model
+                // still terminates — with the ending, and its notice, still in place below.
+                if (self.config.unattended || self.config.dispatch.headless)
+                    && would_end
+                    && empty_escapes < EMPTY_ESCAPE_ROUNDS
                 {
+                    // #725: still an empty stream and still being retried, so the retry counter
+                    // keeps telling the same story whichever ladder served the try.
+                    self.empty_stream.note_retry();
+                    empty_escapes += 1;
+                    let wait = (empty_escape_base_ms() << (empty_escapes - 1).min(4))
+                        .saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=escape-empty \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escape={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: the retries are spent, backing off {}s and \
+                             re-firing the task instead of ending (escape {} of \
+                             {EMPTY_ESCAPE_ROUNDS})",
+                            wait / 1000,
+                            empty_escapes
+                        ));
+                    }
+                    // Same merge the fast ladder uses, and for the same reason: this runs before
+                    // the assistant message is pushed, so `messages` still ends on the user's own
+                    // turn and a second consecutive user turn would be rejected by the adapters.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_ESCAPE_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    self.backoff_sleep(wait).await;
+                    continue;
+                }
+                if gate_silence_spent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} \
                          action=end-verify-steer refusals={refusals} of={budget} \
@@ -7147,11 +7281,25 @@ impl Agent {
                     self.empty_stream.note_stranded();
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} cause={} \
-                         action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX}",
+                         action=end retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
                         last_turn.stop_word(),
                         last_turn.thinking_chars,
                         last_turn.empty_cause(),
                     ));
+                    // #169: a halted unattended run that looks identical to a working one is the
+                    // worst case the issue describes, so the spent ladder is SAID and not only
+                    // counted — the gated sibling above already notices for its own ending.
+                    if let Some(obs) = observer {
+                        let escapes = if self.config.unattended || self.config.dispatch.headless {
+                            format!(" after {empty_escapes} backed-off retr(ies)")
+                        } else {
+                            String::new()
+                        };
+                        obs.notice(&format!(
+                            "{cause} — the reply stayed empty{escapes}; stopping the turn"
+                        ));
+                    }
                 }
                 // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as
                 // the provider would answer — about 3 s in the report, empirically the length of the
@@ -19156,14 +19304,21 @@ mod tests {
         let calls = provider.requests().len();
         // The first check turn plus at most `budget` steered ones: the turn that earns the refusal
         // is not a round of the budget, so budget + 1 calls is the ceiling the issue names.
+        //
+        // #169: this fixture is `headless`, so once that ceiling is reached the unattended escape
+        // ladder is allowed its own bound on top — the same run the reported session took, and the
+        // exact path that used to end in silence. The ladder is bounded separately, so the whole
+        // thing still terminates: budget + 1 here, then `EMPTY_ESCAPE_ROUNDS`.
+        let ceiling = budget as usize + 1 + EMPTY_ESCAPE_ROUNDS as usize;
         assert!(
-            calls <= budget as usize + 1,
-            "an empty reply to a refusal must spend the budget, not loop: {calls} model calls \
-             against a budget of {budget}"
+            calls <= ceiling,
+            "an empty reply to a refusal must spend the budget and then at most the escape bound, \
+             not loop: {calls} model calls against a ceiling of {ceiling} (budget {budget}, escapes \
+             {EMPTY_ESCAPE_ROUNDS})"
         );
         assert!(
-            result.turns <= budget + 1,
-            "the same bound on turns, counted by the run itself: {}",
+            result.turns <= budget + 1 + EMPTY_ESCAPE_ROUNDS,
+            "the same bound on turns, counted by the run itself (escapes included, #169): {}",
             result.turns
         );
         // The refusal had to be VISIBLE and answerable, or this row would pass on a gate that

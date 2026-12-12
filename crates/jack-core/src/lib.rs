@@ -308,8 +308,8 @@ pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
     EmptyTurn, NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunCounters, RunResult,
     SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput, ToolRunner, TurnObserver,
-    TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_REPLY_RETRY_MAX, FOLD_MARKER,
-    JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
+    TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS, EMPTY_REPLY_RETRY_MAX,
+    FOLD_MARKER, JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,
