@@ -2017,6 +2017,52 @@ mod tests {
         assert_eq!(registry.snapshot()[0].id, "child-1");
     }
 
+    /// #913: a background SHELL's only sign of life is its log growing — it makes no model call
+    /// and no tool call, so nothing bumps a tool clock. The reported symptom was a watcher printing
+    /// a heartbeat every 90 s shown as `stalled · 5m11s` with fresh lines in its log: the clock was
+    /// never reset by output, so 90 s of ordinary cadence accumulated into the 300 s window until
+    /// the shell looked dead while it was plainly working.
+    ///
+    /// Ten heartbeats at the real 90 s cadence, deeply past [`DEFAULT_STALL_SECS`], so the test only
+    /// passes if each growth RESETS the window rather than the process merely being young.
+    ///
+    /// Then the complement: 301 s after the final heartbeat the same row DOES stall, so a predicate
+    /// that never fired could not pass this either.
+    #[test]
+    fn a_ninety_second_heartbeat_is_never_stalled_under_the_default_threshold() {
+        let registry = TaskRegistry::new();
+        let mut task = entry("watch", "tail the deploy log", true);
+        task.started_at = Some(at(0));
+        task.last_activity_at = Some(at(0));
+        registry.register(task);
+
+        for beat in 1..=10u64 {
+            let wrote = at(beat * 90);
+            registry.entries.lock_ok()[0].last_activity_at = Some(wrote);
+            // Checked 89 s after the line landed: still the widest gap the cadence allows, and a
+            // third of the default window.
+            let stalled = stall(&registry, wrote + Duration::from_secs(89));
+            assert!(
+                stalled.is_empty(),
+                "a shell that wrote {}s in must not be flagged, got {stalled:?}",
+                beat * 90
+            );
+            assert_eq!(
+                registry.snapshot()[0].status,
+                TaskStatus::Running,
+                "a writing shell stays Running"
+            );
+        }
+
+        // The complement, from that last live instant: silence past the window does flag it.
+        let stalled = stall(&registry, at(900) + Duration::from_secs(301));
+        assert_eq!(
+            stalled,
+            vec![("watch".to_string(), 301, StallCause::NoFirstChunk)],
+            "genuine silence still fires — otherwise this test is vacuous"
+        );
+    }
+
     #[test]
     fn a_stalled_child_still_counts_as_live_and_resumes_on_activity() {
         let registry = TaskRegistry::new();

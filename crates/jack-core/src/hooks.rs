@@ -1115,6 +1115,11 @@ impl RefusalLedger {
 /// The call identity `tool_call` saw, keyed by call id: `(tool_name, tool_input)`.
 type CallIdentity = HashMap<String, (String, Value)>;
 
+/// How a `SendMessage` target classifies, keyed by the socket path without its `uds:` prefix
+/// (#74). The embedder supplies it: `jack-core` does not depend on `jack-peer`, and the classifier
+/// has to read the configured runtime sockets.
+pub type ClearanceFn = Arc<dyn Fn(&str) -> crate::egress::TargetClass + Send + Sync>;
+
 /// The tool-event half of the lifecycle bus (#256 slice 3): a [`TurnObserver`] that fires
 /// `PreToolUse` / `PostToolUse` at the loop's **dispatch seam**.
 ///
@@ -1128,6 +1133,11 @@ type CallIdentity = HashMap<String, (String, Value)>;
 /// rendering a live stream; a UI observer is layered separately where one is needed.
 pub struct HookTurnObserver {
     seam: SubagentHookSeam,
+    /// #74: how a `SendMessage` target classifies, so the clearance reaches the hook's
+    /// `tool_input`. Injected because the classifier (`jack-cli`'s `peer_locations`) reads runtime
+    /// sockets and this crate does not depend on `jack-peer`. `None` leaves every input exactly as
+    /// the model wrote it, so a session that arms no resolver behaves as it did before #74.
+    clearance: Option<ClearanceFn>,
     /// The **effective** permission mode when the caller knows it; `None` omits the field rather
     /// than inventing one (the `SubagentStop` precedent).
     permission_mode: Option<String>,
@@ -1148,10 +1158,55 @@ impl HookTurnObserver {
     pub fn new(seam: SubagentHookSeam, permission_mode: Option<String>) -> Self {
         Self {
             seam,
+            clearance: None,
             permission_mode,
             calls: Mutex::new(HashMap::new()),
             denied: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// #74: arm the `SendMessage` target classifier, so a `PreToolUse` hook receives the target's
+    /// **clearance** as a value it can branch on instead of re-deriving a runtime from a path.
+    ///
+    /// Jack adds no rule of its own here. The class is exposed and the project decides; a project
+    /// with no hook keeps the un-refused send, which is the issue's second acceptance point.
+    #[must_use]
+    pub fn with_clearance(mut self, classify: ClearanceFn) -> Self {
+        self.clearance = Some(classify);
+        self
+    }
+
+    /// #74: the `tool_input` a hook sees for one call.
+    ///
+    /// For a `SendMessage` to a `uds:` peer this is the model's own input plus `clearance`, so a
+    /// project hook can refuse on `"uncleared-official"` without parsing an address. Every other
+    /// call keeps the input untouched (`None`) — a hook's own schema never grows a key it does not
+    /// describe.
+    ///
+    /// The words are the ones `ListPeers` already prints for a peer (`uncleared-official`, #749) —
+    /// the listing the `SendMessage` description tells the model to read before writing — so a
+    /// project branches on the class it was shown rather than learning a second vocabulary.
+    fn clearance_input(&self, name: &str, input: &Value) -> Option<Value> {
+        if name != crate::team::SEND_MESSAGE_TOOL_NAME {
+            return None;
+        }
+        // Only a `uds:` address names another runtime on this machine; a teammate name or a
+        // `bridge:` session is not a socket that can be classified here.
+        let address = input.get("to").and_then(Value::as_str)?;
+        let socket = address.strip_prefix("uds:")?;
+        let class = (self.clearance.as_ref()?)(socket);
+        let mut enriched = input.clone();
+        enriched.as_object_mut()?.insert(
+            "clearance".to_owned(),
+            Value::String(
+                match class {
+                    crate::egress::TargetClass::Uncleared => "uncleared-official",
+                    crate::egress::TargetClass::Cleared => "local",
+                }
+                .to_owned(),
+            ),
+        );
+        Some(enriched)
     }
 
     /// #878: drain the `additionalContext` the seam is holding — the inherent spelling, for a
@@ -1175,10 +1230,16 @@ impl TurnObserver for HookTurnObserver {
 
     /// #388: the `PreToolUse` gate. Fires the event **synchronously** — the loop must know whether
     /// the call may run before it runs it — and returns the reason when a hook refuses.
+    ///
+    /// #74: a `SendMessage` to a `uds:` peer is gated on the model's input *plus* the target's
+    /// clearance, so a project hook can refuse on the class alone. The loop still runs the tool on
+    /// the model's own input; the added key is for the hook's eyes.
     fn pre_tool_decision(&self, call_id: &str, name: &str, input: &Value) -> PreToolGate {
+        let enriched = self.clearance_input(name, input);
+        let seen = enriched.as_ref().unwrap_or(input);
         let gate =
             self.seam
-                .pre_tool_use_gate(self.permission_mode.as_deref(), name, input, call_id);
+                .pre_tool_use_gate(self.permission_mode.as_deref(), name, seen, call_id);
         if gate.deny.is_some() {
             self.denied.lock_ok().insert(call_id.to_owned());
         }
@@ -2846,6 +2907,135 @@ mod tests {
         );
         assert_eq!(gate.deny.as_deref(), Some("main-protect: no push"));
         assert!(gate.notices.is_empty(), "no notice on a clean deny");
+    }
+
+    /// The same plugin `hooks.json` helper, for a tool other than `Bash` (#74 needs `SendMessage`).
+    fn plugin_pre_tool_hooks_json_for(tool: &str, script: &str) -> String {
+        let var = PLUGIN_ROOT_ENVS[0];
+        format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"{tool}","hooks":[{{"type":"command","command":"sh ${{{var}}}/hooks/{script}"}}]}}]}}}}"#
+        )
+    }
+
+    /// **#74's acceptance test**: a project's OWN hook refuses a `SendMessage` to an
+    /// `uncleared-official` peer, the very same send to a `local` peer passes, and Jack honours
+    /// both — without any built-in refusal being added.
+    ///
+    /// The assertion is deliberately two-sided. A hook could refuse every send and look correct;
+    /// only the cleared arm succeeding proves the decision came from the **class** the embedder
+    /// exposed, not from Jack. The payload log is asserted too, so a deny cannot pass by accident
+    /// of some unrelated match: the script branches on `tool_input.clearance`, which is what #74
+    /// asks to be there.
+    ///
+    /// The resolver is injected here exactly as `jack-cli` injects it at launch (the classifier
+    /// itself lives in that crate and reads real sockets, so a pure stand-in keeps this hermetic).
+    #[test]
+    fn a_project_hook_refuses_an_uncleared_send_and_allows_a_cleared_one() {
+        let home = temp_dir("74-home");
+        let cwd = temp_dir("74-cwd");
+        let plugin = temp_dir("74-plugin");
+        let log = cwd.join("payloads.jsonl");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        // One script, branching only on the clearance: uncleared blocks, local falls through.
+        let script = [
+            "#!/bin/sh",
+            "payload=$(cat)",
+            format!("printf '%s\\n' \"$payload\" >> '{}'", log.display()).as_str(),
+            "case \"$payload\" in",
+            "  *'\"clearance\":\"uncleared-official\"'*) printf '{\"decision\":\"block\",\"reason\":\"egress: uncleared peer\"}' ;;",
+            "esac",
+        ]
+        .join("\n");
+        std::fs::write(plugin.join("hooks").join("gate.sh"), script).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json_for(crate::team::SEND_MESSAGE_TOOL_NAME, "gate.sh"),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-74", None, None);
+        let observer =
+            HookTurnObserver::new(seam, None).with_clearance(Arc::new(|socket: &str| {
+                if socket.contains("foreign") {
+                    crate::egress::TargetClass::Uncleared
+                } else {
+                    crate::egress::TargetClass::Cleared
+                }
+            }));
+
+        let uncleared = json!({"to": "uds:/run/foreign/42.sock", "message": "project data"});
+        let gate = observer.pre_tool_decision(
+            "call-74-a",
+            crate::team::SEND_MESSAGE_TOOL_NAME,
+            &uncleared,
+        );
+        assert_eq!(
+            gate.deny.as_deref(),
+            Some("egress: uncleared peer"),
+            "the project hook's deny must refuse the send"
+        );
+
+        let cleared = json!({"to": "uds:/tmp/jack-1000/777.sock", "message": "project data"});
+        let gate =
+            observer.pre_tool_decision("call-74-b", crate::team::SEND_MESSAGE_TOOL_NAME, &cleared);
+        assert_eq!(gate.deny, None, "the same send to a cleared peer must pass");
+
+        // The hook saw the class on BOTH calls — so the two arms differ by the value, not by
+        // whether the key was there.
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            seen.contains("\"clearance\":\"uncleared-official\""),
+            "the hook must receive the uncleared class: {seen}"
+        );
+        assert!(
+            seen.contains("\"clearance\":\"local\""),
+            "the hook must receive the local class: {seen}"
+        );
+    }
+
+    /// #74: only a `SendMessage` to a `uds:` peer is enriched — a teammate name, a `bridge:` peer
+    /// and every other tool keep the input the model wrote, and an observer with no resolver
+    /// behaves exactly as it did before #74.
+    #[test]
+    fn the_clearance_key_is_added_only_where_it_means_something() {
+        let home = temp_dir("74-only-home");
+        let cwd = temp_dir("74-only-cwd");
+        let seam = open_session_seam(&home, &cwd, &[], "session-74-only", None, None);
+        let observer =
+            HookTurnObserver::new(seam, None).with_clearance(Arc::new(|_socket: &str| {
+                crate::egress::TargetClass::Uncleared
+            }));
+
+        let uds = json!({"to": "uds:/run/foreign/42.sock", "message": "x"});
+        assert_eq!(
+            observer.clearance_input(crate::team::SEND_MESSAGE_TOOL_NAME, &uds),
+            Some(
+                json!({"to": "uds:/run/foreign/42.sock", "message": "x", "clearance": "uncleared-official"})
+            )
+        );
+        // A teammate name and a bridge session are not sockets this machine can classify.
+        for address in ["lead", "bridge:session_123"] {
+            let input = json!({"to": address, "message": "x"});
+            assert_eq!(
+                observer.clearance_input(crate::team::SEND_MESSAGE_TOOL_NAME, &input),
+                None,
+                "`{address}` must keep the untouched input"
+            );
+        }
+        assert_eq!(
+            observer.clearance_input("Bash", &json!({"command": "true"})),
+            None,
+            "no other tool is enriched"
+        );
+        // Without a resolver the input is untouched — the pre-#74 behaviour.
+        let plain = HookTurnObserver::new(
+            open_session_seam(&home, &cwd, &[], "session-74-plain", None, None),
+            None,
+        );
+        assert_eq!(
+            plain.clearance_input(crate::team::SEND_MESSAGE_TOOL_NAME, &uds),
+            None
+        );
     }
 
     /// #388: a hook that CANNOT run is reported, not silent — and, because the captured run's
