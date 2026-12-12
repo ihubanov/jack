@@ -24,6 +24,16 @@ the start path. What was missing is the half that cannot be re-remembered:
 - `stub_sage_url()` and `no_scope_env()` in `tests/common/mod.rs` had **zero call sites** anywhere
   in the tree: a second, unwired answer to the question the guard already settles.
 
+**Where the gate LIVES is load-bearing.** The first wiring put the step at `ops/…` and the public
+gate went red with `No such file or directory` (public run 49039043395, feature-gates job). The
+public workflow runs on the publish EXPORT, not the internal tree, and `ops/` is pruned by
+`ops/publish-exclude.txt` — and so is `conformance/`, the other obvious home. Measured on a real
+export rather than reasoned about: `ABSENT ops`, `ABSENT conformance`, `PRESENT scripts`; and after
+the move, `ABSENT ops`, `ABSENT conformance`, **`PRESENT scripts/sage-node-leak-gate.sh`**. `scripts/`
+is published and is already where `pr-gate.yml` invokes every other gate, so that is where it went.
+The alternative — teaching the export to ship a `ops/` path — would drag the rest of `ops/` into
+the public tree for one script.
+
 **The fix.** The gate is now a required step (`gate_sage_node_leak`) in `pr-gate.yml`'s
 `feature-gates` job, immediately after the live-transport leg on the same runner. The `fold` step
 derives its list from `toJSON(steps)` and keys on the `gate_` prefix, so the new step is required
