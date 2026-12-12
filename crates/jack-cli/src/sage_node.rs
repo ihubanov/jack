@@ -1008,6 +1008,16 @@ pub(crate) fn install_shutdown_teardown() {
             // exits 0/130, so re-raising here would race it and die OF the signal instead.
             if !signal_is_peer_owned(sig) {
                 detach_on_exit();
+                // #829 follow-up: the cause is named HERE, before the re-raise, because
+                // `die_of_recorded_signal` restores `SIG_DFL` and raises — the kernel kills the
+                // process inside that call, so nothing after it ever runs. `emit_recorded` was
+                // reachable only from `main` AFTER `await_signal_shutdown`, which is this thread's
+                // join: the watcher died first and the main thread never woke, so every signalled
+                // exit recorded a cause into the atomics and threw it away. That is the whole of
+                // #77's "teardown does not record WHY" — five lanes ended with `jack-teardown:` as
+                // their last line and not one `cause=`, while the unsignalled survivor logged
+                // `cause=stdin-eof` because it reached the emit by a different path.
+                jack_core::exit_reason::emit_recorded();
                 // Die OF the signal — but only after the node is stopped and the sentinel removed.
                 die_of_recorded_signal(sig);
             }

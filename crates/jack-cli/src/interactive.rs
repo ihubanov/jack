@@ -3908,6 +3908,14 @@ pub async fn run_interactive(
     // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
     // decide the exit status. `None` is a normal quit and exits 0.
     let mut failed: Option<String> = None;
+    // #77: the human has ALREADY ended this session, so a CLOSED input channel afterwards is the
+    // consequence of their quit, not a failure. The double Ctrl-C is decoded by the key reader,
+    // which sends `Quit` and then breaks — dropping its sender. While a turn is still streaming
+    // that `Quit` is taken by the turn arm below, whose `break` returns to the idle pass, and the
+    // channel that pass reads is already closed: it became `dead_input()`, `failed` was set and a
+    // deliberate exit reported 1. Only under load does the turn outlive the keystroke, which is
+    // exactly why this redded in the full suite and passed when the gate was run alone.
+    let mut quitting = false;
     // #331: the user-facing copy of the reports a relay turn is about to fold, rendered but NOT
     // yet shown. Emitting them at drain time raced the relay turn: the pane showed the report
     // before the lead had been asked, so the #306 relay rows — which read the gateway's request
@@ -4125,6 +4133,9 @@ pub async fn run_interactive(
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
+                    // #77: the reader is already gone BECAUSE the human quit; the closed channel
+                    // is the consequence, not a failure, so hand the loop the `Quit` it wanted.
+                    None if quitting => (InputEvent::Quit, false),
                     None => (dead_input(), false),
                 },
                 // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
@@ -5469,6 +5480,13 @@ pub async fn run_interactive(
                                 if ev.is_none() {
                                     failed = Some(INPUT_LOOP_DEAD.to_string());
                                 }
+                                // #77: `Quit` is the human, not a dead reader — mark it so the
+                                // idle pass back above does not mistake the now-closed channel
+                                // (the reader breaks right after sending `Quit`, dropping its
+                                // sender) for an input failure and turn a clean ending into 1.
+                                if matches!(&ev, Some(InputEvent::Quit)) {
+                                    quitting = true;
+                                }
                                 // #435: stop the lead's OWN turn on an interrupt. This is the
                                 // signal the turn thread is raced against, so a model call already
                                 // in flight is dropped now rather than running to completion in an
@@ -6022,7 +6040,10 @@ pub async fn run_interactive(
             }
             // #329: the input stream died. Record the cause and leave; the status is decided
             // after the loop, so a session that could not read its terminal never reports 0.
+            // #829 follow-up: this arm recorded NOTHING, so a failed reader was silent — the one
+            // class the issue names that had no cause at all.
             InputEvent::Fatal { reason } => {
+                jack_core::exit_reason::record(jack_core::exit_reason::Cause::InternalError);
                 failed = Some(reason);
                 break;
             }

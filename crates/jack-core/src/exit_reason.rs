@@ -31,6 +31,7 @@
 //! No caller reads this back to decide anything. A missing or unreadable record reports nothing
 //! and the run is exactly what it was before #829.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
@@ -68,6 +69,10 @@ pub enum Cause {
     ExplicitExit,
     /// `-p` ran its turn to completion — the ordered ending.
     PrintCompletion,
+    /// The input stream died under the session (`InputEvent::Fatal`) — a READ error on the
+    /// terminal, which is not the same as an EOF. Before this the arm recorded nothing at all, so
+    /// a session whose terminal was yanked read exactly like a cause no one had established.
+    InternalError,
 }
 
 impl Cause {
@@ -86,6 +91,7 @@ impl Cause {
             Self::Panic => 5,
             Self::ExplicitExit => 6,
             Self::PrintCompletion => 7,
+            Self::InternalError => 8,
         }
     }
 
@@ -103,6 +109,7 @@ impl Cause {
             Self::Panic => "panic",
             Self::ExplicitExit => "explicit-exit",
             Self::PrintCompletion => "print-completion",
+            Self::InternalError => "internal-error",
         }
     }
 
@@ -132,6 +139,7 @@ impl Cause {
             Self::Panic => "a panic (see the log for the message and backtrace)".to_owned(),
             Self::ExplicitExit => "an explicit /exit".to_owned(),
             Self::PrintCompletion => "the `-p` turn completed".to_owned(),
+            Self::InternalError => "a failure in the session's own input stream".to_owned(),
         }
     }
 }
@@ -235,6 +243,7 @@ pub fn recorded() -> Cause {
         k if k == Cause::Panic.disc() => Cause::Panic,
         k if k == Cause::ExplicitExit.disc() => Cause::ExplicitExit,
         k if k == Cause::PrintCompletion.disc() => Cause::PrintCompletion,
+        k if k == Cause::InternalError.disc() => Cause::InternalError,
         _ => Cause::Unknown,
     }
 }
@@ -249,7 +258,10 @@ pub fn clear() {
 
 /// Render the log line, e.g. `jack-exit: cause=signal sig=15 sender=4242`.
 ///
-/// Pure, so the shape the next failure is read through is testable without a log sink.
+/// Pure, so the shape the next failure is read through is testable without a log sink — except for
+/// the trigger context ([`trigger_context`]), which reads the live process and is therefore what a
+/// log reader needs most: the same `SIGTERM` means "the pane closed" with no tty and a dead parent,
+/// and "a `timeout` fired" with both intact.
 #[must_use]
 pub fn line(cause: Cause, session: Option<&str>) -> String {
     let detail = match cause {
@@ -261,7 +273,36 @@ pub fn line(cause: Cause, session: Option<&str>) -> String {
         _ => String::new(),
     };
     let session = session.map_or_else(String::new, |id| format!(" session={id}"));
-    format!("jack-exit: cause={}{detail}{session}", cause.token())
+    format!(
+        "jack-exit: cause={}{detail}{}{session}",
+        cause.token(),
+        trigger_context()
+    )
+}
+
+/// The state the trigger arrived in: `ppid=` always, and whether there is still a terminal.
+///
+/// `ppid=1` is the fleet's signature — the process had already been reparented to init when the
+/// signal landed, so nobody is left to ask. `tty=none` distinguishes a yanked pane or a piped
+/// driver from an interactive terminal. Both are read at EMIT time, so they describe the moment of
+/// death rather than the moment of start.
+///
+/// Cheap and non-blocking (one `getppid`, one `isatty`), and a teardown must not wait on either.
+#[must_use]
+pub fn trigger_context() -> String {
+    // SAFETY: `getppid` is on POSIX's async-signal-safe list and takes no argument.
+    #[cfg(unix)]
+    let ppid = unsafe { libc::getppid() };
+    // Windows has no `libc` in this crate and no reparenting to pid 1; a wrong number is worse
+    // than an honest absence, so the field is simply omitted there.
+    #[cfg(not(unix))]
+    let ppid = "-";
+    let tty = if std::io::stdin().is_terminal() {
+        "attached"
+    } else {
+        "none"
+    };
+    format!(" ppid={ppid} tty={tty}")
 }
 
 /// The record file for one session: `<config home>/projects/<slug>/<session-id>.exit.json`.
@@ -555,9 +596,41 @@ mod tests {
 
     /// Every test shares the three atomics, so each one clears first. They run in one binary and
     /// `record` is process-wide by design, exactly like the seam it complements.
+    ///
+    /// Clearing is not enough on its own: `cargo test` runs these on parallel threads, so one
+    /// test's `record` lands between another's `clear` and its assertion — that is how four of
+    /// them failed with a `PrintCompletion` they never recorded. The lock below, not the clear, is
+    /// what makes them independent.
     fn fresh(tag: &str) -> PathBuf {
+        serial();
         clear();
         scratch(tag)
+    }
+
+    /// Serialize the whole binary.
+    ///
+    /// The guard is parked in a thread-local rather than returned, because [`fresh`] hands back a
+    /// directory path and every test would otherwise have to bind a guard it does not want. Each
+    /// test runs on its own thread, so holding it for the thread's life holds it for exactly the
+    /// test — and the thread-local's drop gives it back.
+    ///
+    /// A poisoned mutex is taken anyway: a test that panicked would otherwise fail every later
+    /// test in the run second.
+    fn serial() {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        thread_local! {
+            static HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        HELD.with(|held| {
+            if held.borrow().is_none() {
+                *held.borrow_mut() = Some(
+                    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+        });
     }
 
     #[test]
@@ -631,10 +704,73 @@ mod tests {
             },
             Some("abc"),
         );
-        assert_eq!(
-            line,
-            "jack-exit: cause=signal sig=15 sender=4242 session=abc"
+        // Prefix/end matched: the trigger context (`ppid=`, `tty=`) is read from the live process,
+        // so pinning it exactly here would make the test depend on where it runs.
+        assert!(
+            line.starts_with("jack-exit: cause=signal sig=15 sender=4242"),
+            "{line}"
         );
+        assert!(line.ends_with(" session=abc"), "{line}");
+    }
+
+    #[test]
+    fn the_line_carries_the_parent_and_the_tty_state() {
+        // The brief's second ask. Without these the sender pid alone still cannot separate "the
+        // pane closed" (no tty, parent gone) from "a timeout fired" (tty intact, parent alive).
+        let line = line(Cause::ParentDeath, None);
+        let ppid = line
+            .split(" ppid=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .expect("a ppid field");
+        assert!(!ppid.is_empty() && ppid != "0", "{line}");
+        assert!(
+            line.contains(" tty=attached") || line.contains(" tty=none"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn every_cause_has_a_distinct_token_and_description() {
+        // The issue's "a test per cause class". A new variant that reused a disc, a token or a
+        // sentence would make two different endings read as one.
+        let all = [
+            Cause::Unknown,
+            Cause::Signal {
+                sig: libc::SIGHUP,
+                sender: Some(77),
+            },
+            Cause::ParentDeath,
+            Cause::StdinEof,
+            Cause::ScopeKill { oom: 2 },
+            Cause::Panic,
+            Cause::ExplicitExit,
+            Cause::PrintCompletion,
+            Cause::InternalError,
+        ];
+        let mut discs: Vec<u8> = all.iter().map(|c| c.disc()).collect();
+        discs.sort_unstable();
+        discs.dedup();
+        assert_eq!(discs.len(), all.len(), "two causes share a discriminant");
+
+        let mut tokens: Vec<&str> = all.iter().map(|c| c.token()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), all.len(), "two causes share a token");
+
+        for cause in all {
+            assert!(!cause.describe().is_empty(), "{cause:?} has no sentence");
+        }
+    }
+
+    #[test]
+    fn an_internal_error_reads_as_one_rather_than_as_an_unestablished_cause() {
+        fresh("internal");
+        record(Cause::InternalError);
+        assert_eq!(recorded(), Cause::InternalError);
+        assert!(recorded().describe().contains("input stream"));
+        // And it must not be mistakable for the ordinary EOF it used to be folded into.
+        assert_ne!(Cause::InternalError.token(), Cause::StdinEof.token());
     }
 
     #[test]
