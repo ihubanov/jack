@@ -7321,6 +7321,15 @@ impl Agent {
                     ));
                     self.backoff_sleep(wait).await;
                 }
+                // #103: the `action=continue` logged above had no `continue` under it, so the arm
+                // fell straight through to the §4.4 handling with the empty turn unstored and the
+                // loop re-entered only because the turn was over — the run ended after ONE model
+                // call regardless of `EMPTY_REPLY_SILENCES`. Reaching here always means
+                // `0 < empty_refusals < EMPTY_REPLY_SILENCES` (`gate_silence_spent` returned
+                // above at the bound), so the ladder has rounds left and must take one.
+                if empty_refusals > 0 {
+                    continue;
+                }
             }
 
             // §4.4 (#543): a completed reply that is unusable as an answer is DISCARDED and the model
@@ -19302,6 +19311,16 @@ mod tests {
             .expect("the bounded run completes instead of looping");
 
         let calls = provider.requests().len();
+        // #103: the ladder has to actually be WALKED. The ceiling below is a maximum, so it passed
+        // even when the `action=continue` arm had no `continue` under it and the run ended on the
+        // FIRST empty — one model call, `EndTurn`, and a spent budget reported as `error`. More
+        // than one retry is the whole property: the gate only refuses what it can judge, so the
+        // empties must be re-asked for the budget ever to be spent.
+        assert!(
+            calls > 2,
+            "the empty-reply ladder must retry past the first empty, so a spent budget is \
+             reachable at all: {calls} model call(s)"
+        );
         // The first check turn plus at most `budget` steered ones: the turn that earns the refusal
         // is not a round of the budget, so budget + 1 calls is the ceiling the issue names.
         //

@@ -552,3 +552,47 @@ population. So a time-limit ending must be a **distinct, counted outcome**:
   Jack can carry that fact; it needs a harness-side record. Stated here so the pair is read
   correctly: **a rise in timeouts with a larger fall in wrong-dones is the expected shape of these
   fixes, and a rise in timeouts with no fall is a regression.**
+
+## A.7 A spent budget is an evidence gap, not an error (#103)
+
+A.6 requires `BudgetExhausted` to be a distinct, counted outcome, and it now is: `stop.rs` carries
+the `StopReason`, `failure_detail` carries the named allowance, and the wire word is
+`budget_exhausted`. What A.6 leaves open is the **reported verdict**, and the collapse it described
+moved rather than disappeared — it landed on `subtype` instead of `stop_reason`. A run that spent
+its whole allowance produced `subtype: "error"`, indistinguishable from a build that crashed, so
+every consumer of that field filed it as a defect and retried a run that had nothing wrong with it.
+
+**The ruling: a spent budget reports `subtype: "evidence_gap"`.** The reason a budget is not an
+error is the reason A.6 gives for wanting it counted at all — the run did real work and then ran out
+of the allowance to prove the rest. `error` is right for a turn that answered nothing and wrong for
+one that answered as far as it was allowed to.
+
+The mapping is `terminal_subtype` (`crates/jack-cli/src/turn.rs:6667`), which answers
+`evidence_gap` for `TurnOutcome::BudgetExhausted` and falls through to the verdict's own subtype
+otherwise. It is asserted twice, at two tiers:
+
+- the unit tier, through the constructor — `a_spent_verify_budget_reports_evidence_gap`
+  (`crates/jack-cli/src/turn.rs:8333`), which also pins that the named allowance still rides
+  `failure_detail`, so the ending stays specific about which budget ran out;
+- the conformance tier, through the real `-p` path —
+  `conformance/fixtures/core/103-a-spent-budget-is-not-an-error.meta.json`.
+
+**`is_error` is NOT the arm to assert.** `ResultEvent::with_subtype` derives it as
+`subtype != "success"`, so an `evidence_gap` frame still carries `true`. A consumer that branches on
+the subtype sees the gap; one that branches on the bare boolean does not, and will still retry. If a
+later issue wants the boolean itself to change, that is a change to `with_subtype`'s derivation and
+must be stated as one — this page does not claim it.
+
+**How the conformance case reaches a spent budget.** The stub answers every model call with a
+ZERO-BLOCK 200 and the empty-reply ladder is walked to its bound (3 in-budget retries,
+`EMPTY_REPLY_SILENCES`), after which `gate_silence_spent` returns `EmptyTurn::BudgetExhausted`
+before the nudge arm. The zero-block shape is load-bearing and is the part most likely to rot: a
+**whitespace-only** reply is a different class (`BlankReply`), earns exactly ONE nudge and then
+falls through to an `EndTurn` — it can never reach a spent budget, so a whitespace stub looks
+almost identical and proves nothing. The judge points at a closed loopback port (#347): since #679
+an armed-but-unanswerable judge holds only the memory write and lets the answer stand, and an empty
+stream never reaches a verdict at all, so the judge is not what ends this run.
+
+Two floors keep the case honest: the stub must have served **at least 2** calls (a one-shot run
+never walked a ladder) and at most `max_calls` (a ladder that fails to terminate is a red, not a
+timeout).

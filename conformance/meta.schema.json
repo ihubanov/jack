@@ -13,8 +13,8 @@
       "description": "Stable case name, unique within the fixture category (directory)."
     },
     "kind": {
-      "enum": ["cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"],
-      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`); `wire` = one `-p` turn against a recording stub gateway, asserted on the captured request bodies (see `wire`); `dispatch` = one `-p` turn whose model call arms a background job, asserted on the arm result, the mid-stream window and the terminal report (see `dispatch`). `http`/`socket` drivers are not implemented yet."
+      "enum": ["budget", "cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"],
+      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`); `wire` = one `-p` turn against a recording stub gateway, asserted on the captured request bodies (see `wire`); `dispatch` = one `-p` turn whose model call arms a background job, asserted on the arm result, the mid-stream window and the terminal report (see `dispatch`); `budget` = one `-p` turn driven to a SPENT budget by an always-empty reply, asserted on the ending's `evidence_gap` subtype and its named allowance (see `budget`). `http`/`socket` drivers are not implemented yet."
     },
     "status": {
       "enum": ["active", "pending"],
@@ -145,6 +145,17 @@
         "tool_input": { "type": "object", "description": "Input object for the arming tool call; `command` is required." },
         "mid_stream_literal": { "type": "string", "description": "Bytes the script prints, which a later request must carry while the script is still alive." },
         "terminal_literal": { "type": "string", "description": "The terminal report header to find exactly once, e.g. `finished: exit code 0`." },
+        "timeout_s": { "type": "integer", "description": "Wall-clock bound for the run." }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "description": "For kind=budget: one `-p` turn whose every model call answers with an EMPTY reply, so the empty-reply budget is climbed to its bound and the run must end `BudgetExhausted` — reported as `subtype: evidence_gap`, not `error`. See `fixtures/core/103-a-spent-budget-is-not-an-error.meta.json`.",
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "description": "The user prompt for the turn." },
+        "reply_text": { "type": "string", "description": "Every model call's whole answer. Empty (the default) selects a ZERO-BLOCK reply, the only empty shape that climbs the empty-reply budget to a spent `BudgetExhausted`; any non-empty text is an ordinary answering turn." },
+        "max_calls": { "type": "integer", "description": "Upper bound on model calls, so a ladder that fails to terminate is a red rather than a timeout." },
         "timeout_s": { "type": "integer", "description": "Wall-clock bound for the run." }
       }
     },

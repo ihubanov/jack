@@ -33,7 +33,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-KINDS = {"cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"}
+KINDS = {"budget", "cli", "cli-cases", "dispatch", "http", "socket", "tool", "wire"}
 STATUSES = {"active", "pending"}
 SOURCES = {"reference", "jack-internal"}
 COMPARES = {"exact", "contains", "regex", "nonempty", "json_subset"}
@@ -218,6 +218,46 @@ def validate_meta(meta: dict) -> list[str]:
                 errs.append("`dispatch.timeout_s` must be a positive int")
         if "runner" in meta:
             errs.append("kind=dispatch supplies its own argv; drop the `runner` block")
+        return errs
+
+    # `budget` drives its own `-p` turn against an always-empty stub and asserts the ending, so it
+    # validates separately too.
+    if meta.get("kind") == "budget":
+        bud = meta.get("budget")
+        if not isinstance(bud, dict):
+            errs.append("kind=budget requires a `budget` object")
+        else:
+            prompt = bud.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                errs.append("`budget.prompt` must be a non-empty string")
+            for field in ("reply_text",):
+                if bud.get(field) is not None and not isinstance(bud.get(field), str):
+                    errs.append(f"`budget.{field}` must be a string")
+            for field in ("timeout_s", "max_calls"):
+                if bud.get(field) is not None and (
+                    not isinstance(bud.get(field), int) or bud[field] < 1
+                ):
+                    errs.append(f"`budget.{field}` must be a positive int")
+        if "runner" in meta:
+            errs.append("kind=budget supplies its own argv; drop the `runner` block")
+        return errs
+
+    # `budget` also supplies its own invocation (a stub that never produces content) and asserts
+    # the terminal result record, so it validates separately.
+    if meta.get("kind") == "budget":
+        budget = meta.get("budget")
+        if not isinstance(budget, dict):
+            errs.append("kind=budget requires a `budget` object")
+        else:
+            prompt = budget.get("prompt")
+            if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+                errs.append("`budget.prompt` must be a non-empty string")
+            if budget.get("timeout_s") is not None and (
+                not isinstance(budget.get("timeout_s"), int) or budget["timeout_s"] < 1
+            ):
+                errs.append("`budget.timeout_s` must be a positive int")
+        if "runner" in meta:
+            errs.append("kind=budget supplies its own argv; drop the `runner` block")
         return errs
 
     if meta.get("status") == "active":
@@ -753,6 +793,29 @@ def _tool_use_turn(tool_name: str, tool_input: dict, call_id: str) -> bytes:
     )
 
 
+def _empty_turn() -> bytes:
+    """A 200 carrying ZERO content blocks — the plain empty completion (#686).
+
+    This is the only empty shape that climbs the empty-reply ladder. A whitespace-only reply is a
+    different class (`BlankReply`): it gets exactly one nudge and then falls through to an
+    `EndTurn`/`error`, so it can never reach a spent budget on its own.
+    """
+    return _sse(
+        [
+            _wire_message_start(),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 0},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
 def _text_turn(text: str) -> bytes:
     return _sse(
         [
@@ -817,6 +880,10 @@ class _WireStub:
                     stub.model_calls += 1
                     if stub.model_calls <= rounds:
                         payload = _tool_use_turn(tool_name, tool_input, f"toolu_wire_{stub.model_calls}")
+                    elif final_text == "":
+                        # An empty `final_text` is the ZERO-BLOCK turn, not a text turn saying
+                        # nothing: only the zero-block shape climbs the empty ladder.
+                        payload = _empty_turn()
                     else:
                         payload = _text_turn(final_text)
                     ctype = "text/event-stream"
@@ -1362,6 +1429,153 @@ def evaluate_dispatch(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool,
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def evaluate_budget(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
+    """Drive one `-p` turn to a SPENT budget and assert the ending it is reported under.
+
+    The stub answers every model call with a ZERO-BLOCK reply, so the empty-reply budget is climbed
+    to its bound and the run ends `BudgetExhausted` (#94/#169): the retries are spent, the headless
+    escape rounds are spent, and the loop terminates with the refusal-budget ending.
+
+    The zero-block shape is load-bearing. A whitespace-only reply is a DIFFERENT class
+    (`BlankReply`): it earns exactly one nudge and then falls through to an `EndTurn`, so it can
+    never climb to a spent budget. An empty `budget.reply_text` (the default) selects the
+    zero-block turn; any non-empty text selects an ordinary answering turn.
+
+    What the case measures is the CONTRACT at that ending, and specifically the #919 ruling that a
+    budget is not a defect — it did work and then could not prove the rest. On `--output-format
+    json` that is `subtype: "evidence_gap"`, never `"error"`, and an `outcome` still naming the
+    refusal budget, so the named gap survives to the record. `is_error` is deliberately NOT
+    asserted here: `ResultEvent::with_subtype` derives it as `subtype != "success"`, so an
+    `evidence_gap` frame still carries `true`. The issue's wording ("never filed as an error")
+    holds for the subtype a consumer dispatches on, not for that boolean.
+
+    A judge is armed (the gate is the install default) but points at a closed port, so `#679`'s
+    answer stands and only the memory write is held. The judge is therefore NOT what ends this run:
+    an empty stream never reaches the verdict at all. `JACK_EMPTY_ESCAPE_BASE_MS` shortens the
+    three escape backoffs, which are ~56 s at their shipped values.
+    """
+    bud = meta["budget"]
+    prompt = bud["prompt"]
+    reply_text = bud.get("reply_text", "")
+    timeout = int(bud.get("timeout_s", 180))
+    max_calls = int(bud.get("max_calls", 40))
+
+    tmp = tempfile.mkdtemp(prefix="jack-budget-")
+    try:
+        cfg = Path(tmp) / "cfg"
+        home = Path(tmp) / "home"
+        work = Path(tmp) / "work"
+        for directory in (cfg, home, work):
+            directory.mkdir(parents=True)
+
+        def budget_env(port: int) -> dict:
+            env = dict(os.environ)
+            env.update(
+                {
+                    "JACK_CONFIG_DIR": str(cfg),
+                    "HOME": str(home),
+                    "JACK_BASE_URL": f"http://127.0.0.1:{port}",
+                    "JACK_API_KEY": "budget-stub-key",
+                    "JACK_MODEL": "budget-stub-model",
+                    "JACK_PROVIDER": "anthropic-wire",
+                    # Armed but unreachable (#679): the answer stands and only the write is held.
+                    "JACK_JUDGE_URL": "http://127.0.0.1:1",
+                    # The three escape rungs are ~56 s shipped; walk them in well under a second.
+                    "JACK_EMPTY_ESCAPE_BASE_MS": "50",
+                }
+            )
+            return env
+
+        subprocess.run(
+            [bin_path, "--trust-workspace"],
+            cwd=work,
+            env=budget_env(1),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+
+        stub = _WireStub(0, "Read", {}, reply_text)
+        stub.start()
+        try:
+            proc = subprocess.run(
+                [bin_path, "-p", prompt, "--no-guardrails", "--output-format", "json"],
+                cwd=work,
+                env=budget_env(stub.port),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                False,
+                [
+                    f"the run did not finish within {timeout}s "
+                    f"(stub saw {stub.model_calls} model call(s))"
+                ],
+            )
+        finally:
+            stub.stop()
+
+        out = proc.stdout.decode("utf-8", "replace")
+        problems: list[str] = []
+        # A budget never stops the job but it also never compacts it: the model was asked more than
+        # once, so a one-call run cannot have walked a ladder at all.
+        if stub.model_calls < 2:
+            problems.append(
+                f"the stub served only {stub.model_calls} model call(s); a spent budget needs "
+                "at least one retry (got a one-shot run, so no ladder was walked)"
+            )
+        if stub.model_calls > max_calls:
+            problems.append(
+                f"the stub served {stub.model_calls} model call(s), past the bound `budget."
+                f"max_calls` {max_calls}: the ladder is not terminating"
+            )
+
+        record: dict | None = None
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(line)
+            except Exception:  # noqa: BLE001 - a non-JSON line is not the result record
+                continue
+            if isinstance(parsed, dict) and parsed.get("type") == "result":
+                record = parsed
+        if record is None:
+            return (
+                False,
+                [
+                    "no `result` record on stdout, so the ending was not reported at all "
+                    f"(exit {proc.returncode}, stderr tail {proc.stderr[-300:]!r})"
+                ],
+            )
+
+        # The arms, each naming itself so a red says which one failed.
+        if record.get("subtype") != "evidence_gap":
+            problems.append(
+                "the spent budget was not filed as `evidence_gap`, so a consumer reads it as a "
+                f"defect: subtype={record.get('subtype')!r} outcome={record.get('outcome')!r}"
+            )
+        outcome = record.get("outcome") or ""
+        if "BudgetExhausted" not in outcome:
+            problems.append(
+                "the run did not end `BudgetExhausted` at all, so nothing about a budget was "
+                f"measured: outcome={outcome!r} subtype={record.get('subtype')!r}"
+            )
+        elif "refusal budget" not in outcome:
+            problems.append(
+                "the ending does not name WHICH budget ran out, so the exhausted allowance and "
+                f"the named gap are lost: outcome={outcome!r}"
+            )
+        return (not problems, problems)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Run one active case; return (ok, problems)."""
     if meta.get("kind") == "tool":
@@ -1370,6 +1584,12 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
         return evaluate_wire(meta, meta_path, bin_path)
     if meta.get("kind") == "dispatch":
         return evaluate_dispatch(meta, meta_path, bin_path)
+    if meta.get("kind") == "budget":
+        return evaluate_budget(meta, meta_path, bin_path)
+    if meta.get("kind") == "budget":
+        return evaluate_budget(meta, meta_path, bin_path)
+    if meta.get("kind") == "budget":
+        return evaluate_budget(meta, meta_path, bin_path)
 
     runner = meta["runner"]
     argv = [bin_path, *runner.get("args", [])]
@@ -1724,7 +1944,8 @@ def self_test(root: Path) -> int:
     probe_shape = {
         "name", "kind", "status", "source", "captured_against_commit",
         "captured_against_bundle_sha256", "payload", "spec", "reason", "cases", "notes",
-        "invoke", "setup", "setup_root", "workspace", "wire", "dispatch", "provenance", "runner",
+        "invoke", "setup", "setup_root", "workspace", "wire", "dispatch", "budget", "provenance",
+        "runner",
         "expect",
     }
     undeclared = probe_shape - declared
@@ -1749,6 +1970,7 @@ def self_test(root: Path) -> int:
         "workspace": {"files"},
         "wire": {"prompt", "seed_prompt", "tool_name", "tool_args", "tool_rounds", "read_bytes",
                  "context_window", "final_text", "timeout_s"},
+        "budget": {"prompt", "reply_text", "timeout_s", "max_calls"},
     }
     for key, used in nested_expected.items():
         sub = schema["properties"].get(key, {})
