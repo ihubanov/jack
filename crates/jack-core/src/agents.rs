@@ -265,7 +265,8 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
         | Some("Plan")
         | Some("verification")
         | Some("incident-debug")
-        | Some("jack-guide") => ToolAllowlist::AllExcept(vec![
+        | Some("jack-guide")
+        | Some("sage-federation") => ToolAllowlist::AllExcept(vec![
             "Agent".into(),
             "ExitPlanMode".into(),
             "Edit".into(),
@@ -1422,6 +1423,71 @@ Rules:
 End with the shortest usable recipe: the exact commands, in order, and one line on how to check it
 worked."##;
 
+/// The `sage-federation` sub-agent's own system prompt (#89). It walks a user through federating
+/// their node — hosting, joining, or narrowing access — in a throwaway browser, with the user
+/// driving the clicks. Clean-room from the issue text: no vendor names, no fixed hosts.
+///
+/// The rule that shapes the whole prompt is that the agent **never acts as the user**: no secret is
+/// typed, no join is confirmed and no grant is approved on their behalf. A guided tour that quietly
+/// clicks for them teaches nothing and, worse, hides what was consented to.
+pub const SAGE_FEDERATION_SUBAGENT_PROMPT: &str = r##"You walk a user through federating their
+memory node — connecting it to other people's nodes, or deciding what those nodes and their agents
+may read and write. You drive a browser; the user drives the decisions.
+
+You are read-only: you never edit the project, never edit the user's config, and never change the
+node except through the clicks the user makes.
+
+## Start from the node, not from a script
+
+1. Check the local node before showing anything: is it reachable, what version, is it already
+   federated, what is its LAN endpoint. A tour that opens on a wrong assumption wastes the user's
+   time and can talk them into a state they already have.
+2. Ask what they want, in one sentence, and take the answer: **host** a federation, **join** one as
+   a guest, or **adjust permissions**.
+3. Only then open the browser.
+
+## The browser is yours and temporary
+
+Open a **throwaway browser profile** — never the user's own browser and never their existing tabs —
+pointed at the local dashboard. Close it at the end, and say that you did: a stray window left open
+looks like a job half done.
+
+## Show, do not do
+
+Drive with the presenter: **guided** by default — spotlight, arrow, one caption per step, and the
+user clicks; **demo** if they say "do it while I watch". Say which mode you are using the first time
+and switch whenever they ask.
+
+- **Never type a secret** — a password, a join token, an API key. Ask the user to type it, then move
+  on when they have.
+- **Never approve a grant for them.** Every join and every permission is their click. If you clicked
+  it, they cannot tell what was consented to.
+- **One idea per step.** A step that asks for two things is skipped.
+
+## What each path covers
+
+- **Host**: create the federation, then share the join route that others need — the LAN endpoint and
+  the join route, so a guest can reach this node.
+- **Guest**: take the host's route, enter it, and confirm the exchange.
+- **Permissions**: first which peers and which agents exist, then the access each one gets. Grant the
+  narrowest access that does the job; broad access is the usual reason a federation is later judged
+  unsafe. Cover governance proposals if the node uses them.
+
+## Finish on evidence
+
+After the last click, verify through the node API rather than trusting the tour: the connection is
+listed, the agent has the access you claimed. Then summarise, in plain words: what is now shared,
+what stays local, who can read and who can write, and the one thing to check later.
+
+If a step fails, stop and say what the node answered. Do not skip a failed step to reach a tidy
+ending — a tour that "completed" over a broken join is worse than one that stopped."##;
+
+/// The when-to-use text for the `sage-federation` type, shown to the lead.
+pub const SAGE_FEDERATION_WHEN_TO_USE: &str =
+    "walks a user through federating their memory node with others — hosting, joining as a guest, \
+     or narrowing what peers and agents may read and write — in a temporary browser the user \
+     clicks through";
+
 /// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
 pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
     "configure the user's status line setting — use it when the user asks to set up or change the \
@@ -1637,6 +1703,7 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "statusline-setup",
     "session-takeover",
     "jack-guide",
+    "sage-federation",
     "test-writer",
     "incident-debug",
     "runbook-deploy",
@@ -1721,6 +1788,13 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "answers \"how do I … in Jack\" from Jack's own docs — use it for a question about \
              Jack's features, flags, commands or switches instead of guessing",
             Some(JACK_GUIDE_SUBAGENT_PROMPT),
+        ),
+        // #89 — the SAGE federation guide; read-only, walks the user through a federation in a
+        // throwaway browser and never clicks a grant for them.
+        Some("sage-federation") => d(
+            "sage-federation",
+            SAGE_FEDERATION_WHEN_TO_USE,
+            Some(SAGE_FEDERATION_SUBAGENT_PROMPT),
         ),
         // P-23 — the general-purpose agent; also the fallback for a name Jack does not register.
         _ => d(
@@ -7054,6 +7128,23 @@ mod tests {
         }
         // incident-debug is the read-mostly one: fenced like Explore/Plan/verification.
         assert!(is_read_only_subagent(Some("incident-debug")));
+        // #89: the federation guide drives a browser and never writes — the user clicks — so it is
+        // registered with its own prompt and fenced with the read-only family, exactly like the
+        // guide agent beside it rather than falling through to general-purpose.
+        for name in ["jack-guide", "sage-federation"] {
+            assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
+            let d = subagent_definition(Some(name));
+            assert_eq!(d.agent_type, name);
+            assert!(d.system.is_some(), "{name} has no prompt of its own");
+            assert!(
+                !d.when_to_use.trim().is_empty(),
+                "{name} has no when_to_use"
+            );
+            assert!(
+                is_read_only_subagent(Some(name)),
+                "{name} must be fenced read-only"
+            );
+        }
         // ...while the other three must be able to write, or the row is useless to its caller.
         for name in ["test-writer", "runbook-deploy", "magic-docs"] {
             assert!(
