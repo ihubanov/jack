@@ -453,6 +453,10 @@
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
+          "name": "JACK_EMPTY_ESCAPE_BASE_MS",
+          "path": "crates/jack-core/src/agent.rs"
+        },
+        {
           "name": "JACK_ENDPOINT",
           "path": "crates/jack-cli/src/sampling_host.rs"
         },
