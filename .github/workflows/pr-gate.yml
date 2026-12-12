@@ -455,6 +455,33 @@ jobs:
           else
             echo "live-transport feature not declared yet — skipping"
           fi
+      - name: sage-node scopes (is a leaked managed node caught?) (#96)
+        id: gate_sage_node_leak
+        run: |
+          set -eu
+          # #903/#96. A test home with no `JACK_SAGE_URL` makes Jack start a REAL node, wrapped in
+          # its own `systemd-run --scope`; the unit is outside the test process tree, so the test
+          # exiting does not stop it. 1,650 such scopes once accumulated on a build host and their
+          # GPU probes wedged the driver. The tests stop their node through a `Drop` guard; this
+          # step is the half a later refactor cannot forget.
+          #
+          # Run the negative control FIRST and unconditionally. A gate whose comparison silently
+          # stopped working would otherwise report green forever.
+          ops/sage-node-leak-gate.sh --self-test
+          # GitHub's ubuntu runner has no user systemd manager, so no scope can be created there
+          # and `--around` answers exit 3 ("stated, not failed"). Treat 3 as a pass rather than
+          # skipping the tests: the node path still runs, and the gate starts biting for free on
+          # any runner that does have a manager without this step needing an edit.
+          rc=0
+          ops/sage-node-leak-gate.sh --around -- \
+            cargo test -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring \
+            || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "no user systemd manager here — no scope can leak on this runner (gate is inert)"
+          elif [ "$rc" -ne 0 ]; then
+            echo "sage-node-leak-gate: FAILED (rc=$rc) — a node scope survived the run, or a test failed"
+            exit "$rc"
+          fi
       - name: remote-transport (skipped when the feature is not declared)
         id: gate_mcp_remote
         if: env.REQ_MCP_REMOTE == '1'
