@@ -123,6 +123,21 @@ fn clear_for(kind: jack_peer::PeerKind) -> TargetClass {
     }
 }
 
+/// #74: the socket-path classifier a `PreToolUse` hook is fed through.
+///
+/// Gated on `live-transport` because every caller arms a hook observer and every one of those
+/// modules (`turn`, `subagents`, `interactive`) is gated — `tui` implies `live-transport`, so the
+/// two features together cover the set. Ungated it had no caller in a default build and was
+/// `-D dead-code` in clippy. The decision itself stays [`classify_in`]'s and stays ungated: it is
+/// not a policy, it only says which class a path is.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn clearance_resolver(
+    locations: Vec<jack_peer::PeerLocation>,
+) -> jack_core::hooks::ClearanceFn {
+    std::sync::Arc::new(move |socket: &str| classify_in(socket, &locations))
+}
+
 /// One line of the `--dump-egress` report: the address, how it classifies, and what Jack decides.
 #[derive(Debug, Clone)]
 pub struct EgressReport {
