@@ -4554,6 +4554,88 @@ fn gate22_ctrl_c_double_press_and_ctrl_d_empty_only() {
     );
 }
 
+/// GATE 166 (#77) — a double Ctrl-C still exits 0 when the turn is STREAMING, and records the
+/// deliberate `stdin-eof` cause rather than an input failure.
+///
+/// Every other gate that reaches the double-press (gate21b, gate22b, gate87) presses it on an
+/// IDLE composer: it submits, waits, and only then quits, so the turn has already ended. The bug
+/// lives in the other window, and the press ORDER is what makes it reachable.
+///
+/// The reader's `InterruptExit` arm sends `InputEvent::Quit` and `break`s, dropping its sender —
+/// so the `Quit` and the later channel close are two separate facts. Mid-turn, one `select!` arm
+/// serves `Interrupt | Quit | None` together; there the `Quit` ends only the TURN, the pass
+/// returns to idle, and the now-closed channel then reads as a dead reader and reds as exit 1.
+///
+/// The presses are staggered because of how that lands, measured: a press arriving with the turn
+/// already armed is eaten by the TURN select, the pass drops straight back to idle, and the second
+/// press's `Quit` is then handed to the IDLE arm — clean with or without the fix (the fix-removed
+/// mutant went green twice on that shape, 0.41s and 0.39s). Only an IDLE press one, receipted by
+/// the double-press hint, leaves press two's `Quit` to be read by the turn arm.
+#[test]
+fn gate166_double_ctrl_c_during_a_streaming_turn_exits_zero() {
+    let _serial = pty_lock();
+    let home = private_home("gate166");
+    let work = trusted_workdir("gate166");
+    let session_id = format!("dddddddd-dddd-4ddd-8ddd-{:012x}", std::process::id());
+    let base = serve_hang();
+
+    let extra = ["--session-id", &session_id];
+    let sess = Session::start_full(&base, &home, &extra, false, &[], true, Some(&work));
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"MIDTURN166" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Press one, while genuinely IDLE. The hint is the receipt that the idle path consumed it.
+    sess.send(&[0x03]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Press Ctrl-C again to exit")),
+        "no double-press hint after the first Ctrl-C — it was not consumed as an idle press:\n{}",
+        sess.grid_text()
+    );
+
+    // Submit and wait for the turn to commit, so press two reaches the TURN arm. It must land
+    // inside `CTRL_C_EXIT_WINDOW` of press one; that 800 ms budget is why no fixed sleep sits
+    // between them (the commit lands well within it).
+    sess.send(b"\r"); // → the model call now hangs forever
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("MIDTURN166")),
+        "the submitted turn never became visible — press two would not reach the turn arm:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x03]);
+
+    assert_eq!(
+        sess.wait_exit_code(30),
+        Some(0),
+        "a double Ctrl-C during a streaming turn must still exit 0; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+    );
+
+    // The cause too, not just the status: a quit that fell through the dead-input path exits 1,
+    // and a bare status would not say which of the two doors the session left by.
+    let record = jack_core::exit_reason::record_path(home.path(), work.path(), &session_id);
+    assert!(
+        wait_true(30, || jack_core::exit_reason::read(&record).is_some()),
+        "no exit record was written at {}",
+        record.display()
+    );
+    let last = jack_core::exit_reason::read(&record).expect("the record just appeared");
+    assert_eq!(
+        last.token, "stdin-eof",
+        "the double Ctrl-C was not recorded as a deliberate quit: {last:?}"
+    );
+}
+
 /// GATE 23 (#212) — `/help` tells the TRUTH about the slash surface.
 ///
 /// The old help said "no other slash command is built yet", but `/notacommand` IS intercepted and

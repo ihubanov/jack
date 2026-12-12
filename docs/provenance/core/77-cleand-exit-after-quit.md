@@ -16,3 +16,13 @@ source was read.
 |---|---|---|---|---|
 | 2026-12-12 | **A closed input channel that follows the human's own `Quit` is the consequence of that quit, not a failure.** A `quitting` latch is set in the turn arm on `Quit`, and the idle pass turns a closed channel into `InputEvent::Quit` while it is set instead of `dead_input()`. The cause is still recorded (the `Quit` arm records `stdin-eof`); only the STATUS is restored to 0. | `tui_pty::gate87_…`, green under full-suite load | `docs/spec/core/exit-cause.md` | — |
 | 2026-12-12 | **A `Fatal` after the latch is still a failure.** The latch is set only by `Quit`; a reader that dies without one leaves `failed` set, which is #329's contract and what `gate86`-style gates assert. | the `None if quitting` guard leaves the plain `None` arm intact | `docs/spec/core/exit-cause.md` | — |
+
+**Shape of the gate (#77).** Which press ORDER can reach the nested `select!` at all — measured on
+the Jetson against a mutant with the `None if quitting` guard deleted, so a green means the gate
+would not have caught the bug:
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-12 | **A back-to-back press pair does NOT reach the bug** — it passes with the fix removed (0.41s, 0.39s: two separate shapes). The first press is taken by the TURN select, which returns the pass straight to idle; the second press's `Quit` is then delivered to the IDLE arm, which ends the session cleanly either way. | fix-removed mutant green twice, `gate166` alone, `test result: ok. 1 passed` | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **Press one must be consumed strictly IDLE, receipted by the `Press Ctrl-C again to exit` hint**, for press two's `Quit` to be the thing the turn arm reads. Only then does the closed channel land on the altered `None if quitting` arm. | same gate with press one asserted on the hint: fix-removed mutant `left: Some(1) right: Some(0)`, `test result: FAILED`; hint visible in the failure's raw tail | `docs/spec/core/exit-cause.md` | — |
+| 2026-12-12 | **Re-proven on main after #190 merged (squash `677be3b51`), where the branch now carries only the gate.** Same outcome on that base: guard removed → `FAILED`, `left: Some(1) right: Some(0)`, 0.51s; guard present → `ok`, 0.49s. | the pair re-run on the main-based tree and on a copy with the `None if quitting` arm deleted | `docs/spec/core/exit-cause.md` | `crates/jack-cli/tests/tui_pty.rs` gate166 |
