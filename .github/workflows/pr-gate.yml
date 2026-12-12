@@ -467,7 +467,11 @@ jobs:
           #
           # Run the negative control FIRST and unconditionally, so a comparison that silently rotted
           # cannot report green. It is synthetic, so it needs no manager and works everywhere.
-          ops/sage-node-leak-gate.sh --self-test
+          # NOTE the path: `scripts/`, not `ops/`. The PUBLIC gate runs on the publish export,
+          # whose allowlist prunes `ops/` — and `conformance/` too — so a gate under either is
+          # "No such file or directory" on the public run while passing here (#205). `scripts/` is
+          # published and is already where this workflow keeps its other gates.
+          scripts/sage-node-leak-gate.sh --self-test
           # A bare GitHub runner has NO user systemd manager, so no scope can be created there and
           # `--around` bails with exit 3 BEFORE the command runs — measured, not assumed: wrapping
           # `echo` under a stubbed `systemctl` printed nothing and exited 3. Taking 3 as a pass
