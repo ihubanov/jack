@@ -2942,16 +2942,20 @@ fn cmdline_contains(pid: u32, pattern: &str) -> bool {
 /// #127: the `-f` patterns in `command` that a sweep will signal, paired with the ancestor pids
 /// they match.
 ///
-/// Only `pkill`/`pgrep` with `-f` are read: that is the shape whose match set can run to an
-/// ancestor, and the shape the issue reports. `killall` matches on `comm` and `kill %N` on a job
-/// spec, neither of which reaches a launcher holding text, so both stay on the plain path.
+/// Only **`pkill`** with `-f` is read: that is the shape whose match set can run to an ancestor,
+/// and the shape the issue reports. `killall` matches on `comm` and `kill %N` on a job spec,
+/// neither of which reaches a launcher holding text, so both stay on the plain path.
+///
+/// `pgrep` is explicitly NOT a sweep (#197). It only prints, so rewriting it into
+/// `pgrep | grep -vx | xargs kill` turns a read-only lookup into a SIGTERM to every match — the
+/// #197 incident, where a bare `pgrep -af jack` killed the whole fleet.
 #[cfg(target_os = "linux")]
 fn sweep_hits_own_ancestry(command: &str) -> Vec<u32> {
     let ancestors = self_and_ancestors();
     let mut hits: Vec<u32> = Vec::new();
     let words: Vec<&str> = command.split_whitespace().map(trim_quotes).collect();
     for (i, word) in words.iter().enumerate() {
-        if *word != "pkill" && *word != "pgrep" {
+        if *word != "pkill" {
             continue;
         }
         // `-f` may be bundled (`pkill -9 -f p`); any following word is the pattern.
@@ -2996,6 +3000,10 @@ fn ancestry_note(command: &str, excluded: &[u32]) -> String {
 /// `pkill` has no "except these pids", so the sweep is re-expressed as the issue suggests —
 /// `pgrep -f <pattern> | grep -vx <pids> | xargs -r kill` — which sends SIGTERM exactly as the
 /// bare `pkill` did. Any signal flag the original carried is preserved.
+///
+/// A `pgrep` in the same command is left byte-identical (#197): it is a READ-ONLY lookup, so
+/// appending `| xargs kill` to it fires SIGTERM at every match. That was the incident — a bare
+/// `pgrep -af jack` killed the fleet. Only `pkill -f` is a sweep.
 #[cfg(target_os = "linux")]
 fn exclude_ancestors(command: &str, excluded: &[u32]) -> String {
     if excluded.is_empty() {
@@ -3012,7 +3020,7 @@ fn exclude_ancestors(command: &str, excluded: &[u32]) -> String {
     while i < words.len() {
         let word = words[i];
         let quoted = trim_quotes(word);
-        if quoted == "pkill" || quoted == "pgrep" {
+        if quoted == "pkill" {
             // Take the option run and the first non-option word after it as the pattern.
             let mut signal: Option<String> = None;
             let mut matched_f = false;
@@ -3904,6 +3912,47 @@ mod tests {
         assert_eq!(exclude_ancestors("cargo test", &[7]), "cargo test");
         // A sweep without `-f` matches on `comm` only, which can never reach a launcher.
         assert_eq!(exclude_ancestors("pkill -9 cargo", &[7]), "pkill -9 cargo");
+    }
+
+    /// #197: `pgrep` is a LOOKUP, not a sweep, so it must come back byte-identical even when the
+    /// pattern matches an ancestor.
+    ///
+    /// #127 read `pgrep` as a sweep and rewrote a read-only lookup into
+    /// `pgrep … | grep -vx <own pids> | xargs -r kill`, so `pgrep -af jack` SIGTERMed every match.
+    /// On 2026-12-12 that killed five sessions at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pgrep_lookup_is_never_rewritten() {
+        // The exact architect command from the incident, which matches the launcher's own argv.
+        // `chain` only enters the rewrite when the pattern hit an ancestor, which it does here, so
+        // an empty answer would prove nothing.
+        let architect = r#"pgrep -af "jack" 2>/dev/null | grep -iE "subagent|--agent" | grep -v pgrep | head -6"#;
+        assert!(
+            !sweep_hits_own_ancestry_pids().is_empty(),
+            "the pattern must hit an ancestor for this to be the #197 case"
+        );
+        assert_eq!(exclude_ancestors(architect, &[7]), architect);
+
+        // The bare shape, and the shell-pipeline shape the brief calls out.
+        assert_eq!(exclude_ancestors("pgrep -f p", &[7]), "pgrep -f p");
+        assert_eq!(
+            exclude_ancestors("pgrep -af jack | wc -l", &[7]),
+            "pgrep -af jack | wc -l"
+        );
+
+        // `pkill` in the same command still IS rewritten — the fix must not disarm the #127 guard.
+        assert_eq!(
+            exclude_ancestors("pgrep -f j | head -3; pkill -f needle", &[7]),
+            "pgrep -f j | head -3; pgrep -f needle | grep -vx '7' | xargs -r kill"
+        );
+    }
+
+    /// The #197 test's precondition: this suite's own command line carries `jack`, so the pattern
+    /// resolves at least one ancestor. Asked through `pkill -f` because #197 stopped `pgrep` being
+    /// scanned at all — asking with `pgrep` would assert nothing and pass vacuously.
+    #[cfg(target_os = "linux")]
+    fn sweep_hits_own_ancestry_pids() -> Vec<u32> {
+        sweep_hits_own_ancestry("pkill -f jack")
     }
 
     /// #127: our own pid is always in the resolved ancestry, and the chain is ordered nearest
