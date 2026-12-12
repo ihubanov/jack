@@ -1084,15 +1084,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // when a settings file configures them.
     // #711 S1: owned so the companion tap can layer UNDER it (innermost) and still be handed to
     // the tee as a `&dyn` — the one ordering that needs no second 30-method forwarding shim.
-    let hook_observer = std::sync::Arc::new(
-        jack_core::hooks::HookTurnObserver::new(prep.hooks.clone(), hook_permission_mode.clone())
-            // #74: the class a `SendMessage` target carries, so a project hook can refuse an
-            // `uncleared` peer. Resolved ONCE here, as the #749 listing is, so a hook never reads
-            // ambient socket state mid-turn. Jack adds no rule — the project's hook does.
-            .with_clearance(crate::peer_locations::clearance_resolver(
-                crate::peer_locations::peer_locations(),
-            )),
-    );
+    let hook_observer = std::sync::Arc::new(jack_core::hooks::HookTurnObserver::new(
+        prep.hooks.clone(),
+        hook_permission_mode.clone(),
+    ));
     // #711 S1: the companion's observation bus, armed once per process by the switch. With it off
     // `armed_bus()` is one `OnceLock` load and no tap is built, so the chain is the pre-#711 one.
     let companion_tap: Option<jack_core::companion::CompanionTap> =
@@ -2142,19 +2137,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // never fired on this path — which is the benchmark and every `--input-format stream-json`
     // session. Armed here, innermost, exactly as `run_turn` does (`:1074`), so both drivers reach
     // one seam and a hook's `additionalContext` has somewhere to be held and drained.
-    let hook_observer = std::sync::Arc::new(
-        jack_core::hooks::HookTurnObserver::new(
-            prep.hooks.clone(),
-            // `None` when the session did not force one, exactly as `run_turn` passes it (`:1081`) —
-            // not the "default" string that `permission` was flattened to for the payloads.
-            permission_mode.map(str::to_string),
-        )
-        // #74: same clearance wiring as `run_turn` (`:1087`) — the held driver is the benchmark and
-        // every stream-json session, so a project guard that reads the class must gate here too.
-        .with_clearance(crate::peer_locations::clearance_resolver(
-            crate::peer_locations::peer_locations(),
-        )),
-    );
+    let hook_observer = std::sync::Arc::new(jack_core::hooks::HookTurnObserver::new(
+        prep.hooks.clone(),
+        // `None` when the session did not force one, exactly as `run_turn` passes it (`:1081`) —
+        // not the "default" string that `permission` was flattened to for the payloads.
+        permission_mode.map(str::to_string),
+    ));
     let companion_tap: Option<jack_core::companion::CompanionTap> =
         jack_core::companion::armed_bus().map(|bus| {
             jack_core::companion::CompanionTap::new(

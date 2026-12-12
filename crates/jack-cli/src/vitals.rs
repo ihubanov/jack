@@ -232,6 +232,14 @@ pub enum Expectation {
     /// profile is installed, because an install that never ran `jack config profile` has nothing to
     /// have diverged from.
     SettingsProfile,
+    /// The session's own waits are counted and aged — #91 shape 6.
+    ///
+    /// A session can sit for hours behind a monitor, a watch or a background agent with nothing on
+    /// screen to say so, and a session doing that looks exactly like a wedged one: the supervisor
+    /// caught it from OUTSIDE because Jack caught it from nowhere. The data is the session's own
+    /// registries, so this row is only as fresh as the last publish and SKIPs in a process with no
+    /// session.
+    ActiveWaits,
 }
 
 impl Expectation {
@@ -261,6 +269,7 @@ impl Expectation {
             Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
+            Self::ActiveWaits => "active-waits",
         }
     }
 
@@ -331,6 +340,9 @@ impl Expectation {
             Self::SettingsProfile => {
                 "the installed settings profile is the one in effect, and no switch differs from \
                  it (#88)"
+            }
+            Self::ActiveWaits => {
+                "the session's waits are counted and aged, so a long one is visible (#91)"
             }
         }
     }
@@ -433,6 +445,11 @@ impl Expectation {
             Self::SettingsProfile => Some(
                 "a switch in the environment disagrees with the installed profile — either unset \
                  it to take the profile's value, or edit the profile so it states what you meant",
+            ),
+            Self::ActiveWaits => Some(
+                "a wait old enough to be a stall: read the row's own names to see which watch, \
+                 monitor or agent is holding the session, and its age — then end the turn and let \
+                 the wait wake you instead of polling it",
             ),
         }
     }
@@ -608,6 +625,7 @@ pub fn run_all() -> Vec<Check> {
         check_memory_mode(),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
+        check_active_waits(),
     ]
 }
 
@@ -1783,6 +1801,104 @@ fn managed_judge_url_override(node_addr: &str) -> Option<String> {
 pub(crate) fn record_managed_judge_url(node_addr: &str, url: &str) {
     if let Ok(mut slot) = MANAGED_JUDGE_URL.lock() {
         *slot = Some((node_addr.trim().to_string(), url.trim().to_string()));
+    }
+}
+
+/// The waits the live session is holding, as `(what it is waiting on, seconds it has waited)`.
+///
+/// Read from [`jack_tools::active_waits`] rather than stored here, because [`run_all`] is a free
+/// function with no session handle: like every other row it is read from process state, but that
+/// state is filled at REGISTRATION (a watch arming, a shell going background, a monitor starting)
+/// rather than by a snapshot from the idle loop. `None` (no session registered) stays distinct from
+/// `Some(vec![])` (a session holding nothing), so a standalone `jack vitals` SKIPs instead of
+/// claiming a quiet session it cannot see.
+///
+/// The store lives beside the registries that own the waits. This checker is compiled
+/// unconditionally while the old publisher — the TUI idle loop in `interactive` — is
+/// `#[cfg(feature = "tui")]`, so every headless leg had no feed at all and the publisher was dead
+/// code (clippy's `never used` on the default build). Publishing only while idle was wrong for a
+/// second reason: a turn is exactly when a wait most wants naming.
+fn active_waits() -> Option<Vec<(String, u64)>> {
+    jack_tools::active_waits::snapshot()
+}
+
+/// Is anything the session is waiting on old enough to be a stall? (#91 shape 6)
+///
+/// Shape 6 is the one the operator caught from OUTSIDE: a session idle at the prompt behind an
+/// unfinished wait is indistinguishable from a wedged one, because nothing on screen names the wait
+/// or its age. This row names both, so the state is legible without a supervisor watching.
+///
+/// An age past `JACK_ACTIVE_WAIT_WARN_SECS` (default 15 min — the supervisor's own threshold, the
+/// lantern that fires for the interval they had to catch by hand) is a WARN, not a FAIL: a long
+/// wait is often legitimate, and the row's job is to make the reason visible, not to judge it.
+///
+/// The pure core is [`active_waits_check`] so a test can drive both arms without a session.
+#[must_use]
+fn check_active_waits() -> Check {
+    let warn_after = std::env::var("JACK_ACTIVE_WAIT_WARN_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(ACTIVE_WAIT_WARN_SECS);
+    active_waits_check(active_waits(), warn_after)
+}
+
+/// Default seconds a wait may age before the row names it (15 min, the supervisor's threshold).
+const ACTIVE_WAIT_WARN_SECS: u64 = 15 * 60;
+
+/// The pure core of [`check_active_waits`]: the published waits arrive as a value.
+fn active_waits_check(waits: Option<Vec<(String, u64)>>, warn_after: u64) -> Check {
+    let expectation = Expectation::ActiveWaits;
+    let Some(waits) = waits else {
+        return Check::skip(
+            expectation,
+            "no session has published its waits in this process — run `vitals` from the session \
+             (`/vitals`) rather than a standalone one",
+        );
+    };
+    if waits.is_empty() {
+        return Check::pass(expectation, "the session is waiting on nothing");
+    }
+    let oldest = waits.iter().map(|(_, secs)| *secs).max().unwrap_or(0);
+    // Oldest first: the row exists to point at the wait most likely to be the stall.
+    let mut ordered = waits.clone();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let shown: Vec<String> = ordered
+        .iter()
+        .take(4)
+        .map(|(what, secs)| format!("{what} for {}", humanise(secs / 60)))
+        .collect();
+    let more = if ordered.len() > shown.len() {
+        format!(" (+{} more)", ordered.len() - shown.len())
+    } else {
+        String::new()
+    };
+    let line = format!(
+        "{} wait(s) held, oldest {}: {}{more}",
+        ordered.len(),
+        humanise(oldest / 60),
+        shown.join("; ")
+    );
+    if oldest >= warn_after {
+        return Check::warn(
+            expectation,
+            format!("{line} — past the {}m mark", warn_after / 60),
+        );
+    }
+    Check::pass(expectation, line)
+}
+
+/// Minutes as `1h`/`2h 5m`/`3m`, for the wait ages. Distinct from [`humanise_age`], which is
+/// hour-granular and would print `0h` for every wait under an hour — exactly the ones this row is
+/// read for.
+fn humanise(minutes: u64) -> String {
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let (h, m) = (minutes / 60, minutes % 60);
+    if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h {m}m")
     }
 }
 
@@ -3478,6 +3594,71 @@ mod tests {
 
     fn check_skip(expectation: Expectation, why: impl Into<String>) -> Check {
         Check::skip(expectation, why)
+    }
+
+    /// #91 shape 6: nothing published is NOT a quiet session. `run_all` has no session handle, so a
+    /// standalone `vitals` that PASSed here would claim it looked at waits it cannot see.
+    #[test]
+    fn no_published_waits_skips_rather_than_passing() {
+        let check = active_waits_check(None, ACTIVE_WAIT_WARN_SECS);
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// A published empty set IS a session saying it waits on nothing.
+    #[test]
+    fn a_session_waiting_on_nothing_passes() {
+        let check = active_waits_check(Some(Vec::new()), ACTIVE_WAIT_WARN_SECS);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+    }
+
+    /// A young wait is visible but quiet; the row is there so the reason can be READ.
+    #[test]
+    fn a_young_wait_passes_and_is_named() {
+        let waits = vec![("watch CI".to_string(), 90)];
+        let check = active_waits_check(Some(waits), ACTIVE_WAIT_WARN_SECS);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(check.evidence.contains("watch CI"), "{}", check.evidence);
+        assert!(check.evidence.contains("1m"), "{}", check.evidence);
+    }
+
+    /// The shape the supervisor caught by hand: a wait old enough to BE a stall. It WARNs (a long
+    /// wait is often legitimate) and names the oldest wait first, so the row points at the suspect.
+    #[test]
+    fn a_wait_past_the_threshold_warns_and_names_the_oldest_first() {
+        let waits = vec![
+            ("agent quick".to_string(), 60),
+            ("monitor CI".to_string(), 40 * 60),
+        ];
+        let check = active_waits_check(Some(waits), ACTIVE_WAIT_WARN_SECS);
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        let oldest = check.evidence.find("monitor CI").expect("oldest is named");
+        let younger = check
+            .evidence
+            .find("agent quick")
+            .expect("all waits listed");
+        assert!(oldest < younger, "oldest first: {}", check.evidence);
+        assert!(check.evidence.contains("40m"), "{}", check.evidence);
+    }
+
+    /// More waits than the row shows are counted, never silently dropped — the `+N more` is what
+    /// keeps the figure honest against the ages the line lists.
+    #[test]
+    fn waits_beyond_the_cap_are_counted_in_the_line() {
+        let waits: Vec<(String, u64)> = (0..6)
+            .map(|i: u64| (format!("watch {i}"), i * 60))
+            .collect();
+        let check = active_waits_check(Some(waits), ACTIVE_WAIT_WARN_SECS);
+        assert!(check.evidence.contains("+2 more"), "{}", check.evidence);
+    }
+
+    /// Under an hour the age reads in minutes; `humanise_age`'s `0h` would flatten exactly the
+    /// waits this row exists for.
+    #[test]
+    fn short_ages_read_in_minutes() {
+        assert_eq!(humanise(0), "0m");
+        assert_eq!(humanise(59), "59m");
+        assert_eq!(humanise(60), "1h");
+        assert_eq!(humanise(125), "2h 5m");
     }
 
     /// #864: with the local judge switched off this check must not probe. Probing loads the model

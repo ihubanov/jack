@@ -181,6 +181,10 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
+          "name": "JACK_ACTIVE_WAIT_WARN_SECS",
+          "path": "crates/jack-cli/src/vitals.rs"
+        },
+        {
           "name": "JACK_AGENTS_INLINE_MAX",
           "path": "crates/jack-cli/src/catalog.rs"
         },
