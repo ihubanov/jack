@@ -1273,6 +1273,24 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
     }
 }
 
+/// The end-of-turn line for a reply that finished with background work still live (#913).
+///
+/// "I'll report when the watcher lands" is only a lead if the operator can reach the watcher, so
+/// the line carries the count AND the live `toggle-background-tasks` binding. Pure and id-addressed
+/// by the caller so the shape is testable without a session or a pty: a rebind renames the key, and
+/// an unbound action says so rather than naming a dead chord (the #145/T-50 dead-key class the idle
+/// `tasks` chip and the panel's own close hint already follow).
+fn background_still_running_line(running: usize, key: Option<&str>) -> String {
+    let tail = match key {
+        Some(key) => format!("{key} to see it"),
+        None => "no key bound to the list".to_string(),
+    };
+    format!(
+        "{running} background {} still running \u{b7} {tail}",
+        if running == 1 { "task" } else { "tasks" }
+    )
+}
+
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
@@ -5877,16 +5895,9 @@ pub async fn run_interactive(
                             let key = keymap
                                 .composer_binding(ComposerKey::ToggleBackgroundTasks)
                                 .map(|k| k.label());
-                            let tail = match key {
-                                Some(key) => format!("{key} to see it"),
-                                None => "no key bound to the list".to_string(),
-                            };
                             ui.emit(UiEvent::Notice {
                                 level: jack_tui::NoticeLevel::Info,
-                                message: format!(
-                                    "{running} background {} still running \u{b7} {tail}",
-                                    if running == 1 { "task" } else { "tasks" }
-                                ),
+                                message: background_still_running_line(running, key.as_deref()),
                             })
                             .await;
                         }
@@ -9029,6 +9040,35 @@ mod tests {
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
 
+    /// #913 item 3: a turn that ends with "I'll report when the watcher lands" must leave the
+    /// operator a thread to pull. The line names the count in the right plurality, and — the part
+    /// that was missing on every surface before this issue — the LIVE `toggle-background-tasks`
+    /// binding, so a rebind renames it and an unbound action says so instead of naming a dead
+    /// chord (the #145/T-50 class).
+    #[test]
+    fn the_end_of_turn_line_names_the_live_key_and_an_unbound_one_says_so() {
+        assert_eq!(
+            background_still_running_line(1, Some("^B")),
+            "1 background task still running \u{b7} ^B to see it",
+            "one task reads singular and names the live key"
+        );
+        // A rebind renames it: the drawn key is never the literal default.
+        assert_eq!(
+            background_still_running_line(1, Some("F9")),
+            "1 background task still running \u{b7} F9 to see it"
+        );
+        // Several read plural, and the count is what the operator acts on.
+        assert_eq!(
+            background_still_running_line(3, Some("^B")),
+            "3 background tasks still running \u{b7} ^B to see it"
+        );
+        // Unbound: the count survives and the line names no chord rather than a dead one.
+        assert_eq!(
+            background_still_running_line(2, None),
+            "2 background tasks still running \u{b7} no key bound to the list"
+        );
+    }
+
     /// #120 crit 4: Esc must reach EVERY pool child, and it only does because a pool child is
     /// registered `background: false`.
     ///
@@ -9118,7 +9158,6 @@ mod tests {
             .expect("the label carries the prefix the renderer splits on");
         assert_eq!(node.trim(), "todo-7");
     }
-
     /// #772: the activity view tells a background shell from a sub-agent by the entry's
     /// `agent_type` — a `run_in_background` shell registers under `SHELL_AGENT_TYPE`, and an
     /// `Explore`/`general-purpose` child must NOT be mistaken for one, because the two open
