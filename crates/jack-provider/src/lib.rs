@@ -21,6 +21,7 @@
 
 pub mod cancel;
 pub mod debug;
+pub mod diag;
 pub mod effort;
 mod egress;
 mod event;

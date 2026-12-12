@@ -558,8 +558,9 @@ pub fn open_vector_store_with(
             }
             crate::sqlite::Open::FellBack(notice) => {
                 // The operator must be able to see this without the debug sink being on: the switch
-                // says `sqlite` and they are getting the JSONL store.
-                eprintln!("jack: {notice}");
+                // says `sqlite` and they are getting the JSONL store. Through the seam, so a live
+                // TUI shows it as a notice instead of writing under the frame (#791).
+                jack_provider::diag::emit(&format!("jack: {notice}"));
             }
         }
     }

@@ -52,6 +52,11 @@ const RUN_DEADLINE: Duration = Duration::from_secs(240);
 /// How many rounds the scripted model plays: three recalls, then the text turn that ends the run.
 const RECALL_ROUNDS: usize = 3;
 
+/// The foreign-node arm's own round budget: recalls `0..FOREIGN_ROUNDS`, then the closing text round
+/// AT `FOREIGN_ROUNDS`. It is wider than [`RECALL_ROUNDS`] because that arm drives rounds to wait
+/// out a product backoff and must not run past the end of the recall script (#160).
+const FOREIGN_ROUNDS: usize = 11;
+
 /// The content each node answers with. Distinct per node on purpose — the recalled text is what
 /// proves which node served the recall.
 const OLD_CONTENT: &str = "AAA-733-OLD: the node that was killed";
@@ -440,7 +445,18 @@ struct Gateway {
 }
 
 impl Gateway {
+    /// A gateway whose first [`RECALL_ROUNDS`] rounds ask for a recall.
     fn start() -> Self {
+        Self::start_with_recall_rounds(RECALL_ROUNDS)
+    }
+
+    /// As [`Gateway::start`], but with the recall budget chosen by the caller.
+    ///
+    /// The round count is a parameter because a test that must WAIT for a product backoff needs
+    /// rounds left over to drive it: `sage_recall` is the only thing that can run a re-probe, so an
+    /// arm whose last recall round has already been spent can never make the probe fire again
+    /// (#160). One arm asks for a longer budget instead of sleeping.
+    fn start_with_recall_rounds(recall_rounds: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the model gateway");
         let addr = listener.local_addr().expect("gateway addr");
         let requests: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -476,7 +492,7 @@ impl Gateway {
                         allowed = cv.wait(allowed).expect("gate wait");
                     }
                     drop(allowed);
-                    let scripted = if n < RECALL_ROUNDS {
+                    let scripted = if n < recall_rounds {
                         recall_sse(n)
                     } else {
                         text_sse("733-DONE")
@@ -847,7 +863,9 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
     write_sentinel(&home, node_a.pid, &node_a.addr);
     let old_url = format!("http://{}", node_a.addr);
 
-    let gateway = Gateway::start();
+    // A deliberate budget of recall rounds: this arm drives rounds (see the loop below) and must not
+    // run off the end of the recall script, which would quietly stop the recalls.
+    let gateway = Gateway::start_with_recall_rounds(FOREIGN_ROUNDS);
     let stderr_path = dir.join("stderr.log");
     let mut session = spawn_session(&home, &old_url, &gateway, &stderr_path);
 
@@ -880,12 +898,45 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
             .contains("memory node LOST")
     });
 
-    // Well past the first backoff step, so a probe that WOULD adopt has had its chance.
-    std::thread::sleep(Duration::from_millis(1_500));
-    allow(&gateway, &mut session, &stderr_path, 2);
-    std::thread::sleep(Duration::from_millis(1_500));
+    // Round 2's recall is the last one that can run a re-probe, and the probe is gated by a backoff
+    // (one step, then doubling), so a fixed sleep can expire while the probe is still held off —
+    // that is the flake this test was reported for (#160): the assert read a record the probe had
+    // not written yet. Wait for the ownership DIAL itself, and let the deadline be the only thing
+    // that fails a run which genuinely never probed.
+    //
+    // Driving the rounds is what makes that wait work: a recall is the only thing that can run a
+    // probe, and a probe that is still inside its backoff needs a LATER recall to run on.
+    //
+    // The pace must clear the backoff STEP, not just the poll interval. `probe_due` admits one probe
+    // and then doubles the wait from `REATTACH_BASE` (1 s), so a round released every few 20 ms
+    // looks burns the whole budget inside the first second: measured on the ARM build host,
+    // round-per-4th-
+    // look (~80 ms) consumed all 11 rounds in ~880 ms with zero probes and ran to the deadline.
+    // One round per 1.1 s crosses each 1 s step with a round to spare, and 11 rounds cover the
+    // 1/2/4 s steps long past the point a working probe would have dialled.
+    let mut next = 2usize;
+    let mut last = Instant::now();
+    wait_for(
+        &mut session,
+        &stderr_path,
+        "the re-probe examined the foreign address",
+        || {
+            if foreign.probes() > 0 {
+                return true;
+            }
+            if last.elapsed() >= Duration::from_millis(1_100) && next < FOREIGN_ROUNDS {
+                gateway.release(next);
+                next += 1;
+                last = Instant::now();
+            }
+            false
+        },
+    );
 
-    allow(&gateway, &mut session, &stderr_path, 3);
+    // Drain to the script's closing text round so the turn ends and the session exits.
+    for n in next..=FOREIGN_ROUNDS {
+        gateway.release(n);
+    }
     let run = finish(session, &stderr_path);
 
     // The positive witness: the ownership check really did look at that address. Without this,

@@ -22667,3 +22667,195 @@ fn gate917a_interactive_session_reaches_a_plugin_declared_mcp_server() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The marker that identifies a **directive** call: a substring of the prompt `jack_prompts` renders
+/// for one (`"Write the single instruction this memory gives …"`). The body is JSON, but this phrase
+/// carries no byte the encoder escapes, so it survives in the raw request.
+const DIRECTIVE_MARKER: &str = "single instruction";
+
+/// Answer the FIRST model call with `first`, **hold** every request carrying [`DIRECTIVE_MARKER`] so
+/// the directive call rides past its ceiling, and answer any other call with `rest`.
+///
+/// Routed by what the call ASKS rather than by connection ordinal because the directive calls run
+/// concurrently with each other and the decision call follows them: an ordinal stub would answer
+/// whichever thread won.
+///
+/// **One thread per connection.** A held directive must not stall the gateway: the turn keeps going
+/// after it is abandoned, and every later call (the decision, then the round that ends the turn)
+/// arrives while the held socket is still open. Serialising the accept loop made those later calls
+/// queue behind the hold and time out as if the stub were down.
+fn serve_turn_and_hold_directives(first: String, rest: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let first_model_call = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let first = first.clone();
+            let rest = rest.clone();
+            let first_model_call = std::sync::Arc::clone(&first_model_call);
+            std::thread::spawn(move || {
+                // Drain the whole request before answering (#244): closing with unread bytes sends
+                // an RST that aborts the client's body read.
+                let raw = read_full_request(&mut sock);
+                if is_judge_request(&raw) {
+                    answer_judge(&mut sock);
+                    return;
+                }
+                // A held directive call: no response at all. The ceiling is what ends it, and the
+                // socket stays open (so the client reads a real timeout, not a reset) until this
+                // thread drops it well after any ceiling in this gate.
+                if String::from_utf8_lossy(&raw).contains(DIRECTIVE_MARKER) {
+                    std::thread::sleep(Duration::from_secs(300));
+                    return;
+                }
+                let seen = first_model_call.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = if seen == 0 { first } else { rest };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Write a lesson store holding ONE lesson that declares `retry`, and the pointer that makes it live.
+///
+/// `retry` is on the recovery table, so the pre-filter passes and the lesson is matched — which is
+/// the precondition for any directive call at all. The scope is computed exactly as the run computes
+/// it (`reasoning_scope`: the cwd's final component, role `actor`), so the file lands where the run
+/// reads rather than somewhere a comment hopes it does.
+fn seed_directive_lesson(lessons_dir: &std::path::Path) {
+    let project = std::env::current_dir()
+        .expect("the test has a cwd")
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("the cwd has a name")
+        .to_string();
+    std::fs::create_dir_all(lessons_dir).expect("lessons dir");
+    let generation = serde_json::json!({
+        "record": "generation",
+        "gen": 1,
+        "lessons": [{
+            "id": "l1",
+            "when": "a call failed on the first ask with budget high",
+            "lesson": "PREFER retry: retry once before changing approach",
+            "prefer": "retry",
+            "avoid": null,
+            "stored_rank": 0,
+        }],
+        "from_failure": null,
+        "trial": { "successes": 0, "tasks": 0, "matched_tasks": 0 },
+    });
+    let pointer = serde_json::json!({
+        "record": "pointer",
+        "scope": { "project": project, "role": "actor", "domain": "recovery" },
+        "live": 1,
+        "best": 1,
+    });
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&generation).expect("generation JSON"),
+        serde_json::to_string(&pointer).expect("pointer JSON"),
+    );
+    std::fs::write(
+        lessons_dir.join(format!("{project}~actor~recovery.lessons.jsonl")),
+        body,
+    )
+    .expect("write seed");
+}
+
+/// GATE 216 — #75, ACCEPTANCE: a directive call that TIMES OUT is a notice, not bytes under the frame.
+///
+/// The defect: `crate::reasoning` reported an abandoned directive with a bare `eprintln!`, so a slow
+/// provider painted the line over the composer — outside ratatui's buffer, which no repaint clears —
+/// and the operator had to press Ctrl+L. The line is now `diag::emit`, which prefers the renderer's
+/// sink and derives the debug record; stderr is only the headless fallback.
+///
+/// **Why the debug log is asserted and not just the row.** `stderr_capture` (layer 2) redirects fd 2
+/// into the same notice path while the screen is up, so a RAW `eprintln!` would also reach a row —
+/// a row-only gate would pass on the unfixed binary. `emit` additionally writes the debug record,
+/// and a raw write does not, so the log is what distinguishes routed from raw.
+#[test]
+fn gate216_a_timed_out_directive_is_a_notice_and_reaches_the_debug_log() {
+    let _serial = pty_lock();
+    const REPLY_75: &str = "T75_AFTER_ABANDON";
+    const FAILING_BASH: &str = "{\"command\":\"false\"}";
+
+    // The failing tool call is what raises the recovery choice at all (`out.is_error`); the round
+    // after its result is answered with text so the turn really ends.
+    let base = serve_turn_and_hold_directives(
+        tool_use_turn_body("c1", "Bash", FAILING_BASH),
+        text_turn_body(REPLY_75),
+    );
+    let home = scratch_home("jack-tui-pty-75");
+    let lessons = home.join("lessons");
+    seed_directive_lesson(&lessons);
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            // Armed, with a ceiling well under the hold so the call is ABANDONED rather than answered.
+            ("JACK_REASONING_AGENT", "on"),
+            ("JACK_REASONING_DIRECTIVE_MS", "120"),
+            ("JACK_REASONING_DECISION_MS", "120"),
+            (
+                "JACK_LESSONS_DIR",
+                lessons.to_str().expect("utf-8 lessons path"),
+            ),
+            // The scope the seed was written under; a developer's exported lane must not move it.
+            ("JACK_SAGE_ROLE", "actor"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "run a command that fails");
+
+    // The abandoned directive must appear as a `-!-` row: on screen, in the transcript, not painted
+    // underneath the frame.
+    let rowed = sess.wait_until(|s| {
+        s.grid_text()
+            .lines()
+            .any(|line| line.contains("the directive call for lesson l1"))
+    });
+    assert!(
+        rowed,
+        "the abandoned directive never became a row — it went to the tty under the frame (#75).\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("was abandoned at"),
+        "the row does not carry the diagnostic's own text, so it is not the real line:\n{}",
+        sess.grid_text()
+    );
+
+    // Routed, not merely captured: `emit` derives the debug record and a raw `eprintln!` does not.
+    let log = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log.contains("reasoning: choice"),
+        "#75: the abandoned directive never reached the debug record, so the line did not go \
+         through `diag::emit` (it was raw stderr, which layer 2 would also have shown).\nlog:\n{log}"
+    );
+
+    // The frame is still usable: a submitted turn lands, which repaints through the ordinary path.
+    sess.send(b"ok");
+    std::thread::sleep(Duration::from_millis(150));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(REPLY_75)),
+        "the turn after the abandoned directive never landed:\n{}",
+        sess.grid_text()
+    );
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -3022,9 +3022,9 @@ impl HttpSageTransport {
             // node was touched. The NEW fact must still be recorded, so this falls through to the
             // ordinary audited submit — a declined supersession is not a failed write.
             ReplacementOutcome::Declined { reason } => {
-                eprintln!(
+                jack_provider::diag::emit(&format!(
                     "sage-remember: supersession declined ({reason}); the fact was written anyway"
-                );
+                ));
                 let (_accepted, readback) =
                     self.submit_audited("sage_remember", request, &self.held_schedule())?;
                 Ok(readback)
@@ -3044,7 +3044,9 @@ impl HttpSageTransport {
             // replacement event names the refusal.
             ReplacementOutcome::ChallengeRefused { reason }
             | ReplacementOutcome::NotObserved { reason } => {
-                eprintln!("sage-remember: replacement NOT realised: {reason}");
+                jack_provider::diag::emit(&format!(
+                    "sage-remember: replacement NOT realised: {reason}"
+                ));
                 Ok(run.readback)
             }
         }
@@ -3356,9 +3358,9 @@ impl HttpSageTransport {
                 // already in the store.
                 PreVerdict::Duplicate(reason) => {
                     skipped_duplicates += 1;
-                    eprintln!(
+                    jack_provider::diag::emit(&format!(
                         "sage-reflect: kept an existing memory instead of duplicating: {reason}"
-                    );
+                    ));
                     continue;
                 }
                 PreVerdict::Rejected(reason) => {
