@@ -7321,6 +7321,19 @@ impl Agent {
                     ));
                     self.backoff_sleep(wait).await;
                 }
+                // #103: the `action=continue` logged above had no `continue` under it, so the arm
+                // fell straight through to the §4.4 handling with the empty turn unstored.
+                //
+                // The skip is GATED ON NO VERIFY GATE. With the gate armed, the fall-through is
+                // what puts this empty turn in front of `self.stop_gate` (the call far below), and
+                // that is what refuses and pushes the steer — skipping it here means the gate
+                // never sees an empty turn at all, `refusals` never advances, and the run walks
+                // `EMPTY_REPLY_SILENCES` empties to the bound having never steered once. An
+                // unarmed run has no gate to reach, so there the fall-through is pure §4.4
+                // treatment of a reply that is not a reply, and the ladder is the better answer.
+                if empty_refusals > 0 && !self.config.verify.gate {
+                    continue;
+                }
             }
 
             // §4.4 (#543): a completed reply that is unusable as an answer is DISCARDED and the model
@@ -19302,6 +19315,16 @@ mod tests {
             .expect("the bounded run completes instead of looping");
 
         let calls = provider.requests().len();
+        // #103: the ladder has to actually be WALKED. The ceiling below is a maximum, so it passed
+        // even when the `action=continue` arm had no `continue` under it and the run ended on the
+        // FIRST empty — one model call, `EndTurn`, and a spent budget reported as `error`. More
+        // than one retry is the whole property: the gate only refuses what it can judge, so the
+        // empties must be re-asked for the budget ever to be spent.
+        assert!(
+            calls > 2,
+            "the empty-reply ladder must retry past the first empty, so a spent budget is \
+             reachable at all: {calls} model call(s)"
+        );
         // The first check turn plus at most `budget` steered ones: the turn that earns the refusal
         // is not a round of the budget, so budget + 1 calls is the ceiling the issue names.
         //
