@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 22] = [
+const CHECK_IDS: [&str; 23] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -94,6 +94,9 @@ const CHECK_IDS: [&str; 22] = [
     // #88: last, as `run_all` appends it — it names the installed settings profile the rows above
     // were resolved under, and SKIPs on an install that never installed one.
     "settings-profile",
+    // #91 shape 6: last, as `run_all` appends it, and the only row with no host or file behind it —
+    // the session publishes its own waits, so a standalone run SKIPs and it never gates here.
+    "active-waits",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------
@@ -826,7 +829,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
     // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
     // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(18));
+    assert_eq!(report["skipped"], json!(19));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

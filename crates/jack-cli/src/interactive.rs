@@ -4148,6 +4148,11 @@ pub async fn run_interactive(
             } else {
                 chip_tick = None;
             }
+            // #91 shape 6: the waits are no longer gathered here. Each one is recorded by the
+            // registry that OWNS it at the moment it registers (a watch arming, a shell going
+            // background, a monitor starting) and cleared at its terminal transition, so the
+            // `vitals` row is fed by code that compiles in every build rather than only under the
+            // TUI — and it stays accurate during a turn, which an idle-pass snapshot could not.
             tokio::select! {
                 event = rx.recv() => match event {
                     Some(event) => (event, false),
