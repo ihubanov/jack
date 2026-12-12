@@ -1,9 +1,10 @@
 # Spec: an empty-completion burst is walked inside the budget, then re-fired, never left idle (#169)
 
 **Area:** `area::core` · **Issue:** #169 · **Extends:** `docs/spec/core/post-stream-recovery-degenerate.md`
-(§2 "Empty reply", §3) · **Status:** specified, **partially implemented** — the in-budget ladder
-(§3.1) is implemented and backs off; the unattended escalation (§3.2), the re-fire (§3.3) and the
-out-of-band surface (§3.4) are **absent** · **Register:** none (Jack's own loop, not a reference
+(§2 "Empty reply", §3) · **Status:** specified, **implemented except the out-of-band surface** — the
+in-budget ladder (§3.1) backs off, the unattended escalation (§3.2) is built as a bounded second
+ladder and the re-fire (§3.3) uses it; the out-of-band notice (§3.4) is **absent** — the observer
+notice lands on the pane path only · **Register:** none (Jack's own loop, not a reference
 parity gap)
 **Anchor:** every `crates/**` `path:line` below was re-read at **`1d64ddbc9`** — the `origin/main` tip this page was written against — using the `git show 1d64ddbc9:crates/…` form, not the working tree: the `agent.rs` fix for this issue is being written in the same tree, so a cite taken from the worktree could name a line that does not exist on `main`. The report lines are issue #169's own timeline, quoted as the observation.
 

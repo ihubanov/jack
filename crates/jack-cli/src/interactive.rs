@@ -2946,6 +2946,12 @@ pub async fn run_interactive(
     );
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
+    // #169: "nobody is at a keystroke", from the SAME `--name` test that decides the asker above
+    // (#551 `is_unattended`), so the tree keeps one definition of unattended. `headless` is NOT it:
+    // that flag means "this process exits at the end and would kill its workers", which is false
+    // for a fleet lane that stays up between turns. The empty-reply escape keys on this, so a lane
+    // that hits a burst backs off and re-fires instead of closing the turn and idling all night.
+    agent_config.unattended = unattended;
     // §10.2 turn-end verification gate (#303 S3/#445): resolved from the environment
     // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). A normal install
     // runs it ON; an explicit `JACK_VERIFY_GATE=0` (or another falsy spelling) is the off switch,
