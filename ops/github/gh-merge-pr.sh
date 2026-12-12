@@ -385,11 +385,47 @@ def self_test(here):
                               merge={}))
     check("a PR whose body carries control chars merges", code == 0, " | ".join(out))
 
+    # ---- both `commits` shapes: this previously ran ONLY in fixture mode, which serves the bare
+    # list, so it stayed green until the first live PR answered `{"commits": [...]}` and the
+    # `want=list` shape check blew up. Both shapes are driven through the real `Gh.commits` path;
+    # only the recorded payload differs.
+    gh = G.Gh(fixture={})
+    gh.fixture["wrapped"] = {"commits": [{"messageHeadline": "Relates to #73: live"}]}
+    check("a LIVE wrapped {'commits': [...]} read unwraps to the subjects",
+          gh.commits(7, key="wrapped") == ["Relates to #73: live"],
+          repr(gh.fixture["wrapped"]))
+    gh.fixture["bare"] = [{"messageHeadline": "Relates to #73: fixture"}]
+    check("a FIXTURE bare list still reads the same subjects",
+          gh.commits(7, key="bare") == ["Relates to #73: fixture"],
+          repr(gh.fixture["bare"]))
+    gh.fixture["empty-wrap"] = {"commits": []}
+    check("an empty wrapped read is an empty list, not a crash",
+          gh.commits(7, key="empty-wrap") == [], repr(gh.fixture["empty-wrap"]))
+    gh.fixture["neither"] = {"something": "else"}
+    try:
+        gh.commits(7, key="neither")
+        check("a dict with no `commits` key raises", False, "no GhError")
+    except G.GhError as exc:
+        check("a dict with no `commits` key raises rather than reading as no commits",
+              "no `commits` key" in str(exc), str(exc))
+    gh.fixture["commits-str"] = {"commits": "not-a-list"}
+    try:
+        gh.commits(7, key="commits-str")
+        check("a non-list `commits` raises", False, "no GhError")
+    except G.GhError as exc:
+        check("a non-list `commits` raises naming the type", "str" in str(exc), str(exc))
+    # `parse_json` must encode a non-str for ANY call, not only when `want` is passed: with `want`
+    # unset the old guard skipped the encoding and the value reached the control-char regex as a
+    # bare object.
+    check("parse_json encodes a non-str with no `want` given",
+          G.parse_json({"a": [1, "x"]}) == {"a": [1, "x"]})
+
     if fails:
         print("SELF-TEST FAIL: %d case(s)" % fails)
         return 1
     print("SELF-TEST PASS: label/draft/sha/check/closing-keyword/base-move all gate a merge; "
-          "UNKNOWN mergeability retries and timeouts refuse; the merge pins the sha.")
+          "UNKNOWN mergeability retries and timeouts refuse; the merge pins the sha; "
+          "both `commits` shapes read.")
     return 0
 
 
