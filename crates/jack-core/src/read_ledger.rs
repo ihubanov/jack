@@ -174,7 +174,7 @@ pub(crate) fn is_read_tool(name: &str) -> bool {
 /// A tool that writes or edits a file — the mark the ledger keeps so a post-write "I never read
 /// this" is impossible. `Write` and `Edit` both count; both invalidate the read for *editing*
 /// purposes but not as evidence that the read happened.
-pub(crate) fn is_write_tool(name: &str) -> bool {
+fn is_write_tool(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("write") || name.contains("edit")
 }
@@ -189,7 +189,7 @@ fn is_shell_tool(name: &str) -> bool {
     )
 }
 
-pub(crate) fn path_of(input: &Value) -> Option<String> {
+fn path_of(input: &Value) -> Option<String> {
     for key in ["file_path", "path", "file", "notebook_path"] {
         if let Some(path) = input.get(key).and_then(Value::as_str) {
             let path = path.trim();
