@@ -273,6 +273,10 @@
           "path": "crates/jack-tui/src/build_stamp.rs"
         },
         {
+          "name": "JACK_CAP_ESCAPE",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_CHILD_MAX_MODEL_REQUESTS",
           "path": "crates/jack-core/src/child_bound.rs"
         },

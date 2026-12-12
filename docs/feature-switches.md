@@ -34,9 +34,13 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
+## FAILING
+
+- 1 switch(es) have NO curated row: JACK_EMPTY_ESCAPE_BASE_MS
+
 ## The switches
 
-221 switches.
+223 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -56,6 +60,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_BUILD_DATE` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_DIRTY` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
 | `JACK_BUILD_VERSION` | #687 | unset | The build stamp (#687): the string that names which build is running. | none | run-ending or operator-only (never default) |
+| `JACK_CAP_ESCAPE` | #153 | on | #153: the switch that lets an unsuccessful reasoning-overflow escape keep ESCALATING instead of ending the run: JACK_CAP_ESCAPE. | none | experimental |
 | `JACK_CHILD_MAX_MODEL_REQUESTS` | #441 | unset | The environment variable an operator sets to override [MAX_MODEL_REQUESTS] for a run. | none | run-ending or operator-only (never default) |
 | `JACK_CHILD_MAX_TOOL_CALLS` | #441 | unset | The environment variable an operator sets to override [MAX_TOOL_CALLS] for a run. | none | run-ending or operator-only (never default) |
 | `JACK_CHILD_MAX_WALL_SECS` | #441 | unset | The environment variable an operator sets to override [MAX_WALL_SECS] for a run. | none | run-ending or operator-only (never default) |
@@ -97,6 +102,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_EMBED_MAX_TOKENS` | #811 | unset | The env name for the embedder's context window in tokens (#811): JACK_EMBED_MAX_TOKENS. | none | run-ending or operator-only (never default) |
 | `JACK_EMBED_MODEL` | #153 | unset | The env name for the embedding model: JACK_EMBED_MODEL (Jack's own name, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_EMBED_URL` | #153 | unset | The env name for the embedding endpoint used by the dynamic-memory transcript tier (POST /v1/embeddings): JACK_EMBED_URL. | none | run-ending or operator-only (never default) |
+| `JACK_EMPTY_ESCAPE_BASE_MS` | none | ? | The agent loop: prompt → provider stream → tool calls → results → repeat. | none |  |
 | `JACK_ENDPOINT` | #561 | unset | The sampling host (#561): the piece that answers an MCP server's sampling/createMessage with Jack's own model. | none | run-ending or operator-only (never default) |
 | `JACK_EVIDENCE_TAG` | #604 | off | The one switch. | none | experimental |
 | `JACK_FIRST_SET_PROBE` | #153 | unset | # jack-config — the config & environment resolution seam This crate owns the *shape* of Jack's config-dir / settings-layer / env resolution — see doc… | none | run-ending or operator-only (never default) |
@@ -279,7 +285,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
 | `JACK_VERIFY_CI_WAITING` | none |
 
-### Experimental with no evidence yet (76) — each needs ONE measurement
+### Experimental with no evidence yet (77) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -287,6 +293,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | switch | measurement that would earn a promotion |
 | --- | --- |
 | `JACK_AUTODISPATCH_GATE` | count of dispatch calls per turn, arms split on the gate |
+| `JACK_CAP_ESCAPE` | trials ending on an empty max_tokens round, escape on vs the shipped two-round end |
 | `JACK_CHILD_SEAM_CAPTURE` | child lines captured per run vs the transcription's error count |
 | `JACK_COMPANION` | tokens and wall clock per turn, companion on vs off |
 | `JACK_COMPANION_INTERRUPT` | interrupts caught vs interrupts missed, same corpus |
