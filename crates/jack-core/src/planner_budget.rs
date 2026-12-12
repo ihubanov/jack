@@ -849,6 +849,36 @@ mod tests {
         assert!(!budget.may_branch_steer(), "the citing rung is taken");
     }
 
+    /// #120 criterion 2: an escalation is NOT an exit from the ladder, so a stall that arrives after
+    /// one has neither rung left and cannot resolve — the one unexplained shape the 48 h recount
+    /// found (`jack-2563672.txt:12612`, escalated at `:12511`).
+    ///
+    /// Both refusals are asserted together because either alone would be survivable: a stall with
+    /// the branch rung still open would get a plan, and one with the escalation rung still open
+    /// would get a second report. Only their conjunction is the wedge, so a future change that
+    /// re-opens one of them has to fail here rather than silently soften the incident class.
+    #[test]
+    fn an_escalated_ask_leaves_a_later_stall_no_rung() {
+        let mut budget = ReplanBudget::new();
+        budget.record_cited(vec![("a".into(), "why".into())], 1);
+        budget.escalate();
+
+        assert!(
+            !budget.may_branch_steer(),
+            "the citing rung is still taken after the escalation, so no branch steer can land"
+        );
+        assert!(
+            !budget.injection_allowed(),
+            "and the latch holds every further steer out"
+        );
+        // Deliberately asserted as a FACT about the ladder rather than as a defect: the ask never
+        // leaves it, which is why the stall is explained only by the ladder being spent.
+        assert!(
+            budget.is_laddered(),
+            "the ask stays on the ladder for the rest of the turn; nothing clears it"
+        );
+    }
+
     /// The report reads the reason back after the fact, because the pool holds only the rows it
     /// CLAIMED and an exhausted row is never handed out again.
     #[test]
