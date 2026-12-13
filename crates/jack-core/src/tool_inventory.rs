@@ -383,11 +383,13 @@ mod tests {
     #[test]
     fn switch_off_adds_no_message() {
         // The switch is read from the process env; a test must not race on it, so this asserts the
-        // guard's contract through the pure resolver the helper uses.
-        assert!(!jack_config::missing_tool_hint_enabled(None));
-        assert!(!jack_config::missing_tool_hint_enabled(Some("")));
-        assert!(!jack_config::missing_tool_hint_enabled(Some("0")));
-        assert!(!jack_config::missing_tool_hint_enabled(Some("nonsense")));
+        // guard's contract through the pure resolver the helper uses. #824 flipped the default to
+        // ON, so unset/empty/garbage are the ON arm and only an explicit falsy value opts out.
+        assert!(jack_config::missing_tool_hint_enabled(None));
+        assert!(jack_config::missing_tool_hint_enabled(Some("")));
+        assert!(jack_config::missing_tool_hint_enabled(Some("nonsense")));
         assert!(jack_config::missing_tool_hint_enabled(Some("on")));
+        assert!(!jack_config::missing_tool_hint_enabled(Some("0")));
+        assert!(!jack_config::missing_tool_hint_enabled(Some("off")));
     }
 }

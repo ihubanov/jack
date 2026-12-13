@@ -253,7 +253,17 @@ fn run_once(name: &str, session: &str, switch: Option<&str>) -> (Vec<Vec<u8>>, S
     .env_remove("JACK_SAGE_URL")
     .env_remove("JACK_EMBED_URL")
     // Stage 1's prefetch would answer the SAME-cue case and muddy which stage produced a hit.
-    .env_remove("JACK_MEMORY_PREFETCH")
+    // Spelled `0`: prefetch is promoted by #76, so removing the variable leaves it ON and stage 1
+    // takes the same-cue request before the hot set ever sees it.
+    .env("JACK_MEMORY_PREFETCH", "0")
+    // #711 S2 OWNS the hot set when it is armed, and it is promoted by #76 — so a removed switch
+    // here hands the set to the companion duty, which returns on the `Some(duty)` branch BEFORE
+    // `jack-hotset:` is ever logged. The test's subject is the private #699 set, so the sibling has
+    // to be spelled off (all four, since any of them arms the bus that carries the duty).
+    .env("JACK_COMPANION_MEMORY", "0")
+    .env("JACK_COMPANION", "0")
+    .env("JACK_COMPANION_STEER", "0")
+    .env("JACK_COMPANION_INTERRUPT", "0")
     .current_dir(&home.path)
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
@@ -323,7 +333,8 @@ fn mid_turn_block(body: &[u8]) -> Option<String> {
 
 /// The one test this file exists for.
 ///
-/// #699 stage 2 claims that behind `JACK_MEMORY_HOTSET` (default OFF) a turn keeps a warm,
+/// #699 stage 2 claims that behind `JACK_MEMORY_HOTSET` (on by default since #76; the tests set it
+/// explicitly where they want the off arm) a turn keeps a warm,
 /// re-scored set of what recall already returned, and answers a **different** cue inside the same
 /// turn from it instead of paying the search again — and that what it injects is real recalled
 /// memory, never anything recall did not produce.
@@ -334,14 +345,16 @@ fn mid_turn_block(body: &[u8]) -> Option<String> {
 fn the_hot_set_arms_the_binary_and_answers_a_different_cue() {
     const SESSION: &str = "69999999-6999-4999-8999-699999999999";
 
-    let (off_requests, off_log) = run_once("off", SESSION, None);
+    // #76: the switch is on by default, so the control arm must spell the opt-out — `None` would
+    // now be the treatment arm.
+    let (off_requests, off_log) = run_once("off", SESSION, Some("0"));
     let (on_requests, on_log) = run_once("on", SESSION, Some("1"));
 
     // ---- 1. The switch is the control --------------------------------------------------------
     let off_lines = hotset_lines(&off_log);
     assert!(
         off_lines.is_empty(),
-        "with JACK_MEMORY_HOTSET unset the hot set must be silent — it emitted {off_lines:?}. The \
+        "with JACK_MEMORY_HOTSET=0 the hot set must be silent — it emitted {off_lines:?}. The \
          OFF arm is the pre-#699 path, so even one line here means the switch is not the control it \
          claims to be.\nlog:\n{off_log}"
     );

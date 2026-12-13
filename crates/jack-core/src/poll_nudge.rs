@@ -40,12 +40,11 @@
 //! outlives a run (the interactive driver reuses it), so a latch kept on `self` would nudge once per
 //! SESSION and then never again.
 //!
-//! ## Default OFF, like every other arm here
+//! ## Default ON
 //!
-//! `JACK_POLL_NUDGE` is the switch and [`PollNudgeSettings::install_default`] is **false**, so a run
-//! that sets nothing is byte-identical to the run before this module existed — the discipline
-//! [`crate::repeat_nudge::RepeatNudgeSettings`] and [`crate::planner::StagnationSettings`] use, and
-//! for the same reason: the A/B that justifies arming it has to run against a real control.
+//! `JACK_POLL_NUDGE` is the switch and [`PollNudgeSettings::install_default`] is **true** (#76): the
+//! issue is a measured waste, so a fresh install gets the fix and only an explicit `0`/`off` opts
+//! out, which is what an A/B arm sets to recover the old behaviour exactly.
 
 /// The operator's switch: `JACK_POLL_NUDGE`.
 pub const POLL_NUDGE_SWITCH: &str = "JACK_POLL_NUDGE";
@@ -425,17 +424,20 @@ pub struct PollNudgeSettings {
 }
 
 impl PollNudgeSettings {
-    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+    /// The install policy: **ON** (#76), so a fresh install gets the merged behaviour and only a
+    /// deliberate falsy value opts out.
     #[must_use]
     pub fn install_default() -> Self {
         Self {
-            nudge: false,
-            convert: false,
+            nudge: true,
+            convert: true,
         }
     }
 
     /// Resolve from the environment. An explicit [`POLL_NUDGE_SWITCH`] wins over the install
-    /// default; a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    /// default; an explicit falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) opts out and
+    /// unset or an unrecognised value stays on. The two switches are separate, so each opts out on
+    /// its own — dropping one must not drop the other.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -447,21 +449,21 @@ impl PollNudgeSettings {
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut settings = Self::install_default();
         if let Some(value) = get(POLL_NUDGE_SWITCH) {
-            settings.nudge = truthy(&value);
+            settings.nudge = promoted(&value);
         }
         if let Some(value) = get(WAIT_CONVERT_SWITCH) {
-            settings.convert = truthy(&value);
+            settings.convert = promoted(&value);
         }
         settings
     }
 }
 
-/// The same falsy set [`crate::planner`] uses, so two switches in one product cannot disagree about
-/// whether `"off"` means off.
-fn truthy(value: &str) -> bool {
+/// The #76 promotion rule: only an explicit falsy spelling — `0`, `false`, `no`, `off` — opts out,
+/// so unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off" | "disabled"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -739,15 +741,16 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_by_default_and_reads_its_own_key() {
-        assert!(!PollNudgeSettings::default().convert);
-        let settings = PollNudgeSettings::from_get(|key| match key {
-            WAIT_CONVERT_SWITCH => Some("1".to_string()),
+    fn both_switches_are_on_by_install_and_a_falsy_value_opts_out() {
+        assert!(PollNudgeSettings::install_default().nudge);
+        assert!(PollNudgeSettings::install_default().convert);
+        let opts_out = PollNudgeSettings::from_get(|key| match key {
+            WAIT_CONVERT_SWITCH => Some("0".to_string()),
             _ => None,
         });
-        assert!(settings.convert);
-        // The two switches are independent: arming one must not arm the other.
-        assert!(!settings.nudge);
+        assert!(!opts_out.convert, "the wait conversion opts out alone");
+        // The two switches are independent: opting out of one must not touch the other.
+        assert!(opts_out.nudge);
     }
 
     /// A latch with the converter wired — the production arm.
@@ -967,22 +970,32 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_by_install_and_parses_like_its_siblings() {
-        assert!(!PollNudgeSettings::install_default().nudge);
-        let off = PollNudgeSettings::from_get(|_| None);
-        assert!(!off.nudge);
-        for falsy in ["0", "false", "no", "off", "disabled", "", " Off "] {
+    fn the_switch_is_on_by_install_and_parses_like_its_siblings() {
+        assert!(PollNudgeSettings::install_default().nudge);
+        assert!(PollNudgeSettings::install_default().convert);
+        let unset = PollNudgeSettings::from_get(|_| None);
+        assert!(unset.nudge, "unset must be ON");
+        assert!(unset.convert, "unset must be ON");
+        for falsy in ["0", "false", "no", "off", "FALSE", " Off "] {
             assert!(
                 !PollNudgeSettings::from_get(|_| Some(falsy.to_string())).nudge,
                 "`{falsy}` must read as off"
             );
         }
-        for on in ["1", "true", "yes", "on"] {
+        for on in ["1", "true", "yes", "on", "nonsense"] {
             assert!(PollNudgeSettings::from_get(|_| Some(on.to_string())).nudge);
         }
+        // The two switches opt out independently.
+        let only_nudge =
+            PollNudgeSettings::from_get(|key| (key == POLL_NUDGE_SWITCH).then(|| "0".to_string()));
+        assert!(!only_nudge.nudge);
+        assert!(only_nudge.convert, "dropping the nudge keeps the convert");
         // Disarmed, the whole thing is inert.
-        assert!(PollNudge::new(PollNudgeSettings::default())
-            .observe("Bash", &json!({"command": LOOP}), false)
-            .is_none());
+        assert!(PollNudge::new(PollNudgeSettings {
+            nudge: false,
+            convert: false,
+        })
+        .observe("Bash", &json!({"command": LOOP}), false)
+        .is_none());
     }
 }

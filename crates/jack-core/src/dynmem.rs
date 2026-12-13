@@ -48,9 +48,9 @@
 //! serves one request sparsely and later ones densely, and no request ever waits on the shared
 //! embedder (#696).
 //!
-//! Without an armed tier (`JACK_TRANSCRIPT_DENSE`, default off) `embed_one` returns `None` and the
-//! ranking is sparse — `jack_dynmem::vector::search`'s documented degradation path. Sparse-only
-//! recall is *a* working recall, not a stub.
+//! Without an armed tier `embed_one` returns `None` and the ranking is sparse — the opt-out arm, an
+//! explicit falsy `JACK_TRANSCRIPT_DENSE` — `jack_dynmem::vector::search`'s documented degradation
+//! path. Sparse-only recall is *a* working recall, not a stub.
 //!
 //! [#235]: https://example.invalid/jack/-/issues/235
 
@@ -220,7 +220,7 @@ fn embed_line(outcome: &str, id: &str, detail: &str) -> String {
 ///
 /// `dense_armed` and `dense` are different questions: the first is the operator's switch, the second
 /// is whether an embedder actually resolved. Armed-with-nothing-resolved is a misconfiguration that
-/// otherwise looks exactly like the shipped default — every write sparse, and no reason given.
+/// otherwise looks exactly like a switched-off tier — every write sparse, and no reason given.
 fn inert_line() -> String {
     format!(
         "[dynmem] transcript-embed inert: JACK_TRANSCRIPT_DENSE is on but no embedder resolved, so \
@@ -856,8 +856,8 @@ pub struct DynmemStore {
     /// caller did not arm one.
     workspace: Option<String>,
     /// The dense tier that embeds this store's rows (#706), or `None` when
-    /// `JACK_TRANSCRIPT_DENSE` is off — which is the default, and in which case every write is the
-    /// sparse-only write it has always been.
+    /// `JACK_TRANSCRIPT_DENSE` is explicitly falsy — the opt-out, and in which case every write is
+    /// the sparse-only write it has always been.
     dense: Option<Arc<crate::transcript_dense::TranscriptDense>>,
     /// Whether `JACK_TRANSCRIPT_DENSE` is on, resolved once at construction (#714). `dense: None`
     /// alone cannot say why there is no tier, and the two reasons need different words: unarmed is
@@ -942,8 +942,9 @@ impl DynmemStore {
             store: Arc::new(Mutex::new(open_vector_store(&dir))),
             dir,
             workspace: None,
-            // #706: default off. An unarmed switch is "no dense tier", not a misconfiguration —
-            // the store then writes and recalls exactly as it did before this field existed.
+            // #706: unset is ON since #76. An explicit falsy switch is "no dense tier", not a
+            // misconfiguration — the store then writes and recalls exactly as it did before this
+            // field existed.
             dense: crate::transcript_dense::TranscriptDense::from_env().map(Arc::new),
             dense_armed: crate::transcript_dense::dense_enabled(),
             backfilling: Arc::new(AtomicBool::new(false)),
@@ -1133,8 +1134,8 @@ impl DynmemStore {
     /// whatever it finds into one batch. Without an armed tier this returns before doing anything.
     fn queue_for_backfill(&self, id: &str, text: &str) {
         if self.dense.is_none() {
-            // Armed but inert: say so ONCE. Unarmed is the shipped default and must stay quiet, so
-            // the two reasons for "no tier" are kept distinct here rather than collapsed.
+            // Armed but inert: say so ONCE. A switched-off tier stays quiet, so the two reasons for
+            // "no tier" are kept distinct here rather than collapsed.
             if self.dense_armed && !self.inert_reported.swap(true, Ordering::Relaxed) {
                 let sink = self.dense_debug.as_deref().map(PathBuf::as_path);
                 jack_dynmem::debug::emit(sink, &inert_line());
@@ -3112,7 +3113,7 @@ mod tests {
     /// guard still consumes the once-token, so a later call cannot sneak one out either.
     #[test]
     fn the_dense_exit_line_is_absent_with_the_switch_off() {
-        let _switch = SwitchGuard::set(None);
+        let _switch = SwitchGuard::set(Some("0"));
         let dir = std::env::temp_dir().join(format!("jack-dynmem-714off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = DynmemStore::open(&dir);
@@ -3141,7 +3142,7 @@ mod tests {
     /// seam exists to bypass it, so its line must never be suppressed by an unset knob.
     #[test]
     fn an_explicitly_attached_tier_reports_even_with_the_switch_off() {
-        let _switch = SwitchGuard::set(None);
+        let _switch = SwitchGuard::set(Some("0"));
         let dir = std::env::temp_dir().join(format!("jack-dynmem-714arm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tier = crate::transcript_dense::TranscriptDense::new(
@@ -4213,12 +4214,13 @@ mod tests {
 
     /// An armed-but-inert store says so **once**, and an unarmed one stays quiet.
     ///
-    /// The two reasons for "no tier" need different words: unarmed is the shipped default and must
-    /// not disturb a normal sink, while armed-with-no-embedder is a misconfiguration that otherwise
-    /// looks exactly like it — every write sparse, no reason given.
+    /// The two reasons for "no tier" need different words: a switched-off tier must not disturb a
+    /// normal sink, while armed-with-no-embedder is a misconfiguration that otherwise looks exactly
+    /// like it — every write sparse, no reason given.
     #[test]
     fn an_armed_but_inert_store_says_so_once_and_an_unarmed_one_is_silent() {
-        let _switch = SwitchGuard::set(None);
+        // Unarmed is an explicit falsy switch now, not an absent one (#76): unset means ON.
+        let _switch = SwitchGuard::set(Some("0"));
         // Clear the endpoint keys: "armed with no embedder" is exactly this state, and a process
         // that happens to have JACK_EMBED_URL exported would otherwise resolve a real tier.
         let saved: Vec<Option<std::ffi::OsString>> = jack_config::EMBED_URL_KEYS
@@ -4241,7 +4243,7 @@ mod tests {
                 || !std::fs::read_to_string(&sink)
                     .unwrap()
                     .contains("transcript-embed"),
-            "the shipped default must stay quiet"
+            "the unarmed default must stay quiet"
         );
 
         // Armed with no embedder: one line, and only one however many writes follow.

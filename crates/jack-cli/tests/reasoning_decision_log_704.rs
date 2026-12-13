@@ -338,9 +338,10 @@ fn drive_full(
 /// [`drive_full`] with the KIND-NAME switch set, so the two arms of #721 phase 2 differ in exactly
 /// one environment variable and nothing else.
 ///
-/// `name_map` is `Some("1")` for the arm that translates a named reply and `None` for the shipped
-/// default, in which the same reply must still be counted malformed. Driving one scripted run twice
-/// is what makes the pair comparable: the reply, the seed, the model and the turn count are held
+/// `name_map` is `Some("1")` for the arm that translates a named reply and a falsy spelling for the
+/// off arm, in which the same reply must still be counted malformed. Since #76 the switch is on by
+/// default, so the off arm names `"0"` rather than omitting the variable. Driving one scripted run
+/// twice is what makes the pair comparable: the reply, the seed, the model and the turn count are held
 /// constant by construction rather than by two hand-maintained fixtures.
 #[allow(clippy::too_many_arguments)]
 fn drive_switched(
@@ -911,7 +912,8 @@ fn a_named_option_reply_stays_malformed_when_the_switch_is_off() {
         // switch. Using the near-miss here instead would stay malformed either way and prove
         // nothing about what the switch changes.
         DIRECTIVE_REPLY_NAMED_KIND,
-        None,
+        // #76: the switch is on by default, so the off arm spells the opt-out.
+        Some("0"),
     );
     let summary = summary_lines(&log)
         .first()

@@ -419,27 +419,33 @@ fn run_arm(label: &str, session: &str, steer: Option<&str>) -> Ran {
     .env_remove("JACK_SAGE_ROLE")
     .env_remove("JACK_REASONING_AGENT")
     // The #699 pair would move the hot set for a different component.
-    .env_remove("JACK_MEMORY_PREFETCH")
-    .env_remove("JACK_MEMORY_HOTSET")
+    .env("JACK_MEMORY_PREFETCH", "0")
+    .env("JACK_MEMORY_HOTSET", "0")
     // S1's and S2's switches are off in every arm: `JACK_COMPANION_STEER` alone arms the bus
     // (`turn.rs:3126-3129`), so the tap is still installed without them, and leaving them off
     // keeps the observation tap from being attributed to the switch under test.
-    .env_remove("JACK_COMPANION")
-    .env_remove("JACK_COMPANION_MEMORY")
+    //
+    // SET to `0` rather than removed: every one of these is promoted since #76, so an absent
+    // variable is an ON sibling — and S4's interrupt switch arms the same desk, so leaving it out
+    // entirely would let the interrupt stage answer for the steer stage.
+    .env("JACK_COMPANION", "0")
+    .env("JACK_COMPANION_MEMORY", "0")
+    .env("JACK_COMPANION_INTERRUPT", "0")
     .current_dir(&home.path)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    // Set EXPLICITLY either way — `env_remove` in the off arm — so an operator's own
-    // `JACK_COMPANION_STEER` cannot silently turn a control into a treatment.
+    // Spelled `0` even in the `None` arm: since #76 the switch is promoted, so removing the
+    // variable leaves it ON — and the desk arms on `STEER || INTERRUPT`, so an unset interrupt would
+    // keep the stage armed under a steer-off arm and the "zeros" arm would measure its neighbour.
     match steer {
         Some(v) => cmd.env("JACK_COMPANION_STEER", v),
-        None => cmd.env_remove("JACK_COMPANION_STEER"),
+        None => cmd.env("JACK_COMPANION_STEER", "0"),
     };
     // Same rule for S4's switch: with it on, T1's steer could escalate to an interrupt and the
     // totals would no longer describe S3 alone.
-    cmd.env_remove("JACK_COMPANION_INTERRUPT");
+    cmd.env("JACK_COMPANION_INTERRUPT", "0");
 
     let mut child = cmd.spawn().expect("spawn jack in held stream-json mode");
     {
@@ -532,13 +538,14 @@ fn held_driver_feeds_the_steer_desk() {
 /// an unarmed stage reads as zero rather than as an absent key.
 #[test]
 fn held_driver_with_the_switch_off_reports_zeros() {
-    let ran = run_arm("off", "72700002-0000-4000-8000-000000000002", None);
+    // #76: `JACK_COMPANION_STEER` is on by default, so the off arm spells the opt-out.
+    let ran = run_arm("off", "72700002-0000-4000-8000-000000000002", Some("0"));
     eprintln!("held OFF {}", ran.counts);
 
     assert_eq!(
         ran.counts,
         Counts::default(),
-        "with `JACK_COMPANION_STEER` absent the held driver still reported counters, so something \
+        "with `JACK_COMPANION_STEER` off the held driver still reported counters, so something \
          armed the stage without the switch.\nstdout:\n{}",
         ran.stdout
     );

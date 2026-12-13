@@ -5029,7 +5029,13 @@ mod tests {
                 .with_script(text_turn("found it")),
         );
         let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
-            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+            .with_tools(vec![agent_tool_definition()], Box::new(runner))
+            // The report's exact bytes are asserted below; the nudge defaults ON since #824 and
+            // would append its sentence to the tool_result.
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            });
 
         let result = agent
             .run(vec![Message {
@@ -5145,7 +5151,13 @@ mod tests {
                 .with_script(text_turn("found it")),
         );
         let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
-            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+            .with_tools(vec![agent_tool_definition()], Box::new(runner))
+            // The child's report is compared to a bare string below; the nudge defaults ON since
+            // #824 and would append its sentence to the tool_result.
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            });
 
         let result = agent
             .run(vec![Message {

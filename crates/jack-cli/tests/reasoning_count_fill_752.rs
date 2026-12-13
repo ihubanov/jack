@@ -375,16 +375,17 @@ fn the_count_fill_switch_reaches_a_real_run() {
     );
 }
 
-/// THE NEGATIVE TWIN: the same failing run with the switch unset writes no line at all.
+/// THE NEGATIVE TWIN: the same failing run with the switch explicitly off writes no line at all.
 ///
-/// This is the shipped default, and the claim is stronger than "the fill added nothing": with the
+/// This is the opt-out arm — since #76 the fill is ON when the variable is absent, so the arm spells
+/// `0` rather than omitting it — and the claim is stronger than "the fill added nothing": with the
 /// switch off `apply_count_fill` is never CALLED, so no line can exist. Asserted on the sink rather
 /// than on the store because a `filled=none` line would be indistinguishable from a run that counted
 /// and declined — and that ambiguity is what this arm exists to remove.
 #[test]
 fn the_count_fill_switch_off_never_reaches_the_fill() {
     let home = scratch_home("cf-off");
-    let (rows, debug, stderr) = drive_in(&home, None, None, None);
+    let (rows, debug, stderr) = drive_in(&home, Some("0"), None, None);
     assert!(
         has_marker(&rows, REWRITE_MARKER),
         "the agent gate is still on, so the rewrite must still be spent — the fill is a separate \
@@ -393,7 +394,7 @@ fn the_count_fill_switch_off_never_reaches_the_fill() {
     );
     assert!(
         !debug.contains(FILL_MARKER),
-        "with the switch absent the fill must not be reached at all. debug sink: {debug}\n\
+        "with the switch off the fill must not be reached at all. debug sink: {debug}\n\
          stderr: {stderr}"
     );
     assert!(

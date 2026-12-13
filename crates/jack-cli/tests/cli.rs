@@ -892,7 +892,11 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
     std::fs::create_dir_all(root.join("vendor-notes")).unwrap();
     let r = root.to_str().unwrap();
 
-    let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
+    // Isolated home: #167 says each unconsumed entry ONCE PER `plugin@version`, recorded in
+    // `plugin-unconsumed-shown.json` under the config home. On the ambient `HOME` that notice is
+    // already spent by any earlier run of this binary, so a bare `run` measured the ledger rather
+    // than the warning and came back with no stderr line at all on the second run of the suite.
+    let (code, stdout, err) = run_isolated(&["--plugin-dir", r, "--dump-skills", "--json"]);
     assert_eq!(code, Some(0), "{err:?}");
     // #628: the census is no longer only in the dump — the same entry is WARNED about on stderr, so
     // a caller who never asked for `--dump-skills` still learns it was carried and unread. stderr,
