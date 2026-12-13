@@ -78,6 +78,54 @@ pub struct PeerInbox {
     #[cfg(unix)]
     listener: UnixListener,
     identity: SocketIdentity,
+    /// #254: `msg_id`s already taken in, with the instant each was last seen, so a resend is not
+    /// delivered twice. Behind an `Arc` because each connection is handled on its own thread
+    /// (#908) and a resend always arrives on a FRESH connection — per-connection state would
+    /// dedupe nothing.
+    #[cfg(unix)]
+    seen: SeenIds,
+}
+
+/// The recent `msg_id` set behind a [`PeerInbox`] (#254).
+///
+/// Bounded by age and by count: a sender resends within seconds (it is retrying a receipt it did
+/// not get), so a short window is enough, and the cap stops a long-lived session's inbox growing
+/// without limit. An id older than [`DEDUPE_WINDOW`] is a new send, not a resend.
+#[cfg(unix)]
+type SeenIds = std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>;
+
+/// How long a taken-in `msg_id` suppresses a second delivery (#254).
+///
+/// The sender's receipt timeout is seconds, so a resend lands well inside this. Longer than that
+/// and a deliberate re-send of the same bytes would be swallowed.
+#[cfg(unix)]
+const DEDUPE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The cap on remembered ids, so the window cannot grow the set without bound (#254).
+#[cfg(unix)]
+const DEDUPE_MAX: usize = 256;
+
+/// Record `id` and answer whether it was FRESH — `false` when it is a resend (#254).
+///
+/// Called under the lock, so two connections racing the same resend cannot both see it as fresh.
+/// Expired ids and the oldest over [`DEDUPE_MAX`] are pruned on the way through, so the set stays
+/// bounded without a sweeper thread.
+///
+/// `None` (a bare `handle_stream`, no inbox behind it) is always fresh.
+#[cfg(unix)]
+fn mark_seen(seen: Option<&SeenIds>, id: &str) -> bool {
+    let Some(seen) = seen else { return true };
+    let mut ids = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    ids.retain(|(_, at)| now.duration_since(*at) < DEDUPE_WINDOW);
+    if ids.iter().any(|(seen_id, _)| seen_id == id) {
+        return false;
+    }
+    ids.push((id.to_owned(), now));
+    if ids.len() > DEDUPE_MAX {
+        ids.remove(0);
+    }
+    true
 }
 
 impl PeerInbox {
@@ -119,6 +167,8 @@ impl PeerInbox {
             path,
             listener,
             identity,
+            #[cfg(unix)]
+            seen: SeenIds::default(),
         })
     }
 
@@ -172,12 +222,14 @@ impl PeerInbox {
     {
         std::thread::spawn(move || {
             let on_message = std::sync::Arc::new(on_message);
+            let seen = std::sync::Arc::clone(&self.seen);
             for stream in self.listener.incoming() {
                 match stream {
                     Ok(stream) => {
                         let on_message = std::sync::Arc::clone(&on_message);
+                        let seen = std::sync::Arc::clone(&seen);
                         std::thread::spawn(move || {
-                            let _ = Self::handle_stream(stream, &*on_message);
+                            let _ = Self::handle_stream_seen(stream, &*on_message, Some(&seen));
                         });
                     }
                     Err(_) => break,
@@ -202,7 +254,24 @@ impl PeerInbox {
     where
         F: Fn(Frame),
     {
-        Self::handle_stream_from(stream, current_uid(), on_message)
+        Self::handle_stream_seen(stream, on_message, None)
+    }
+
+    /// [`PeerInbox::handle_stream`] with an optional shared `seen` set for resend dedupe (#254).
+    ///
+    /// `None` keeps the old behaviour (every envelope delivered) and is what a bare
+    /// `handle_stream` does; `serve` passes the inbox's set so a resend is receipted but not
+    /// delivered twice.
+    #[cfg(unix)]
+    fn handle_stream_seen<F>(
+        stream: UnixStream,
+        on_message: &F,
+        seen: Option<&SeenIds>,
+    ) -> io::Result<()>
+    where
+        F: Fn(Frame),
+    {
+        Self::handle_stream_from(stream, current_uid(), on_message, seen)
     }
 
     /// [`PeerInbox::handle_stream`] with the expected uid injected, so the refusal arm can be
@@ -212,6 +281,7 @@ impl PeerInbox {
         stream: UnixStream,
         expected_uid: u32,
         on_message: &F,
+        seen: Option<&SeenIds>,
     ) -> io::Result<()>
     where
         F: Fn(Frame),
@@ -226,16 +296,20 @@ impl PeerInbox {
             }
             // Split per line: `reply` goes on the wire first, `deliver` is handed over only once
             // it has gone (#908).
+            //
+            // `reply` is RAW BYTES, not a `Frame`: a Jack peer is owed a Jack receipt, but an
+            // official-runtime sender cannot read one — it waits for a receipt in its OWN dialect
+            // (#254). Both are newline-terminated JSON, and only the bytes differ.
             let mut deliver: Option<Frame> = None;
-            let reply = match Frame::parse(&line) {
-                Ok(Frame::Ping) => Some(Frame::Pong),
+            let reply: Option<Vec<u8>> = match Frame::parse(&line) {
+                Ok(Frame::Ping) => Some(Frame::Pong.to_wire()),
                 // A Jack peer is acked with the plain delivered receipt. The richer #876 receipt
                 // that names the item it landed as is unaffected: the session writes that on the
                 // sender's own reply socket, a different connection, so this arm neither carries
                 // nor delays it.
                 Ok(Frame::Message { .. }) => {
                     deliver = Some(Frame::parse(&line).unwrap());
-                    Some(Frame::delivered())
+                    Some(Frame::delivered().to_wire())
                 }
                 // #749: the official runtime answers in ITS OWN envelope, whose `type` is "user",
                 // so `Frame::parse` rejects it. Without this arm the reply to a message we sent
@@ -251,22 +325,32 @@ impl PeerInbox {
                         } else {
                             incoming.from_name
                         };
-                        deliver = Some(Frame::message(who, incoming.body, incoming.from));
-                        // #908: a receipt IS written back now. The capture recorded this runtime
-                        // sending its envelope and closing without reading a reply, which is why
-                        // the arm used to write nothing — and writing nothing is exactly why an
-                        // official-client sender could only ever time out on a delivery that had
-                        // in fact landed. Writing into a socket the peer has already closed fails
-                        // harmlessly, and it is the only acknowledgement such a sender can get.
-                        Some(Frame::delivered())
+                        // #254: a receipt goes back on THIS connection, in the sender's dialect.
+                        // #908 wrote one here, but as `{"type":"receipt"}` — the Jack frame the
+                        // official runtime cannot parse (it reads a `success` boolean; see
+                        // `official::parse_receipt`). So the sender still got nothing it could
+                        // read, still timed out on a message that had landed, and still resent.
+                        // The reply is now shaped for the runtime that is waiting on it, and is
+                        // written before `on_message` runs (that call can block on a turn's lock).
+                        //
+                        // #254 dedupe: a resend is RECEIPTED again — the sender needs the receipt
+                        // or it keeps retrying — but not DELIVERED again, so the turn does not
+                        // carry the same message twice. An envelope with no `msg_id` matches
+                        // nothing, so it is always taken as fresh rather than deduping every
+                        // id-less envelope against every other.
+                        let fresh = incoming.msg_id.is_empty() || mark_seen(seen, &incoming.msg_id);
+                        if fresh {
+                            deliver = Some(Frame::message(who, incoming.body, incoming.from));
+                        }
+                        Some(crate::official::receipt(Some(&incoming.msg_id), !fresh))
                     }
-                    None => Some(Frame::unrecognised()),
+                    None => Some(Frame::unrecognised().to_wire()),
                 },
                 // A client never legitimately sends pong/receipt; treat as unrecognised.
-                Ok(_) => Some(Frame::unrecognised()),
+                Ok(_) => Some(Frame::unrecognised().to_wire()),
             };
             if let Some(reply) = reply {
-                writer.write_all(&reply.to_wire())?;
+                writer.write_all(&reply)?;
                 writer.flush()?;
             }
             if let Some(frame) = deliver {
@@ -610,13 +694,179 @@ mod tests {
             .read_line(&mut line)
             .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
         assert!(
-            Frame::parse(&line).unwrap().is_delivered(),
-            "an official envelope must be acked, got {line:?}"
+            crate::official::parse_receipt(&line).is_some(),
+            "an official envelope must be acked in its OWN dialect, got {line:?}"
         );
 
         drop(reader);
         drop(writer);
         handle.join().unwrap();
+    }
+
+    /// #254: a RESENT envelope is receipted again but delivered once.
+    ///
+    /// The sender resends because it got no receipt it could read (the `#254` bug). Both sends
+    /// must therefore come back with a receipt the official runtime can parse, and inside its own
+    /// timeout, or the sender keeps retrying — but only the FIRST may reach the turn, or the same
+    /// message appears twice.
+    #[test]
+    fn a_resent_official_envelope_is_receipted_but_delivered_once() {
+        let path = tmp_socket("dedupe");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            let seen = std::sync::Arc::clone(&inbox.seen);
+            std::thread::spawn(move || {
+                let on_message = move |f: Frame| tx.send(f).unwrap();
+                // Two connections, as a resending sender makes them: dedupe must survive the
+                // first connection being closed.
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().unwrap();
+                    PeerInbox::handle_stream_seen(stream, &on_message, Some(&seen)).unwrap();
+                }
+            })
+        };
+
+        // One envelope, sent twice with the SAME msg_id — exactly what a retry looks like.
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-dup","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#254-DUP: inert retry fixture. No action requested.\n\n"#,
+            r#"</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let mut receipts = Vec::new();
+        for _ in 0..2 {
+            let stream = UnixStream::connect(&path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer.write_all(wire.as_bytes()).unwrap();
+            writer.flush().unwrap();
+
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap_or_else(|err| {
+                panic!("a resent envelope went unacknowledged within the timeout: {err}")
+            });
+            // Each receipt must be one the official runtime can read — that is the whole point.
+            assert!(
+                crate::official::parse_receipt(&line).is_some(),
+                "receipt must be in the official dialect, got {line:?}"
+            );
+            receipts.push(line);
+            drop(reader);
+            drop(writer);
+        }
+
+        // Delivered exactly once: the first is a message, the second must not arrive at all.
+        assert!(
+            matches!(
+                rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Frame::Message { .. })
+            ),
+            "the first send must be delivered"
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the resend must be receipted but NOT delivered a second time"
+        );
+        assert!(
+            receipts[1].contains("duplicate"),
+            "the resend's receipt says so, got {:?}",
+            receipts[1]
+        );
+
+        handle.join().unwrap();
+    }
+
+    /// #254: a RESENT envelope is receipted again but delivered only once.
+    ///
+    /// This is the duplicate half of the bug. The sender resends because it got no receipt; once
+    /// it gets one it stops, but a second copy is already in flight (or a sender that lost the
+    /// first race still retries), and each copy used to become another item in the turn. The
+    /// receipt must keep coming — a silent resend just loses the sender again — so the resend is
+    /// answered and only its DELIVERY is suppressed.
+    ///
+    /// Both connections are driven through `serve`, because that is the only path that passes the
+    /// inbox's dedupe set (a resend always arrives on a fresh connection, so per-connection state
+    /// would dedupe nothing).
+    #[test]
+    fn a_resent_envelope_is_receipted_again_but_delivered_once() {
+        let path = tmp_socket("dupe");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        inbox.serve(move |f: Frame| {
+            let _ = tx.send(f);
+        });
+
+        let wire = |id: &str| {
+            format!(
+                concat!(
+                    r#"{{"msgV":1,"msg_id":"{id}","type":"user","message":{{"role":"user","content":"#,
+                    r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+                    r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+                    r#"JACK-#254-DUPE: repeated body, inert. No action requested.\n\n"#,
+                    r#"</cross-session-message>"}},"priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}}"#,
+                    "\n"
+                ),
+                id = id
+            )
+        };
+
+        // Send the SAME envelope twice, each on its own connection, reading the receipt each time.
+        let mut receipts = Vec::new();
+        for _ in 0..2 {
+            let stream = UnixStream::connect(&path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer.write_all(wire("m-dup").as_bytes()).unwrap();
+            writer.flush().unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .unwrap_or_else(|err| panic!("a resend must still be receipted: {err}"));
+            receipts.push(line);
+        }
+
+        // BOTH sends were receipted, and in the dialect the sender can read. The second says it
+        // was a duplicate, so the wire shows what happened rather than silently dropping it.
+        for (i, line) in receipts.iter().enumerate() {
+            assert!(
+                crate::official::parse_receipt(line).is_some(),
+                "send {i} must be receipted in the sender's dialect, got {line:?}"
+            );
+        }
+        assert!(
+            receipts[1].contains("duplicate"),
+            "the resend receipt must say it was a duplicate, got {:?}",
+            receipts[1]
+        );
+
+        // …but the turn is handed the body ONCE.
+        let first = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        match first {
+            Frame::Message { text, .. } => {
+                assert!(text.contains("JACK-#254-DUPE"), "got {text:?}");
+            }
+            other => panic!("expected the delivered message, got {other:?}"),
+        }
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "the resend must NOT be delivered a second time"
+        );
     }
 
     #[test]
@@ -705,7 +955,12 @@ mod tests {
         let listener = inbox.listener.try_clone().unwrap();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {})
+            PeerInbox::handle_stream_from(
+                stream,
+                current_uid().wrapping_add(1),
+                &|_f: Frame| {},
+                None,
+            )
         });
 
         let mut stream = UnixStream::connect(&path).unwrap();

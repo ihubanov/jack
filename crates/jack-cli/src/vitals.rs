@@ -196,6 +196,20 @@ pub enum Expectation {
     /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
     /// backend because an install that has not switched has nothing to have built.
     IndexFresh,
+    /// The one-off migration onto the sqlite index is making progress, has completed, or has
+    /// stopped with a reason — #252.
+    ///
+    /// #252 turns the index on by default and migrates in the background, on the promise that
+    /// "users must not notice the switch". The migration is the only part of that which can be
+    /// *slow*: it runs while the session's turns go on, it can be skipped for disk, and it can fail
+    /// verification and stay on JSONL. Nothing about that is visible on any other surface — a user
+    /// silently left on the slow store is exactly the outcome the requirement forbids — so this row
+    /// is the progress figure and the completion evidence, and the failure reason when there is one.
+    ///
+    /// It reads `<config_home>/dynmem/migration.json`, which the migration writes; a steady-state
+    /// install has no such file and SKIPs. That SKIP is deliberately quiet: an install that has
+    /// completed its migration once, or never needed one, must not carry a permanent warning.
+    IndexMigration,
     /// No memory write is sitting in the held-write outbox — #125.
     ///
     /// Every process of a user signs with one key and the node allows one in-flight transaction
@@ -266,6 +280,7 @@ impl Expectation {
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
             Self::IndexFresh => "dynmem-index",
+            Self::IndexMigration => "dynmem-migration",
             Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
@@ -332,6 +347,10 @@ impl Expectation {
             Self::IndexFresh => {
                 "on the sqlite backend the index exists and is not behind the store it is built \
                  from (#861)"
+            }
+            Self::IndexMigration => {
+                "the one-off migration onto the sqlite index completes, and its progress or its \
+                 reason for stopping is visible (#252)"
             }
             Self::HeldWriteOutbox => "no memory write is waiting in the held-write outbox (#125)",
             Self::LibgompPresent => {
@@ -430,6 +449,15 @@ impl Expectation {
             Self::IndexFresh => Some(
                 "run `jack dynmem reindex` — the index is derived and is rebuilt from \
                  chunks.jsonl, which the rebuild never touches",
+            ),
+            // #252: a failed migration retries on the next start by itself, so the fix is only
+            // needed for the two states that do not clear on their own — a low-disk skip and a
+            // migration that keeps failing verification.
+            Self::IndexMigration => Some(
+                "a failed or skipped migration retries on the next start: free the disk (both the \
+                 store and the index exist for one release) so a low-disk skip can proceed, and read \
+                 `dynmem-migration`'s reason before forcing anything — `jack dynmem reindex` builds \
+                 the same index by hand",
             ),
             Self::HeldWriteOutbox => Some(
                 "a non-zero count is memory kept but not stored: the next write drains one record \
@@ -624,6 +652,9 @@ pub fn run_all() -> Vec<Check> {
         check_forward_intent_consent(),
         check_memory_mode(),
         check_index_fresh(config_home.as_deref()),
+        // #252: directly after the index row, because it is the same subject one step earlier —
+        // whether the index came into being at all, and how far that got.
+        check_index_migration(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
     ]
@@ -851,6 +882,12 @@ pub fn report_json(checks: &[Check]) -> Value {
 /// of the process environment, so it costs nothing, and a lane whose ceilings sit below the route's
 /// floor is inert for the whole session — the operator should hear it at startup rather than infer
 /// it from a reply that never arrived.
+///
+/// `index-migration` is here for the reason the row exists at all (#252): it is one small file read,
+/// and requirement 2's "at most one quiet line" is exactly this pass. `startup_line` stays silent on
+/// a `skip` or `pass` row, so a healthy install says nothing about the migration; it speaks only when
+/// the migration FAILED or was skipped for disk, which is when a user is being left on the slow
+/// store.
 #[must_use]
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn run_fast() -> Vec<Check> {
@@ -858,6 +895,7 @@ pub fn run_fast() -> Vec<Check> {
     vec![
         check_transcript_vectors(config_home.as_deref()),
         check_index_fresh(config_home.as_deref()),
+        check_index_migration(config_home.as_deref()),
         check_settings_profile(),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
@@ -1526,6 +1564,174 @@ pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
     )
 }
 
+/// #252: has the one-off migration onto the sqlite index progressed, finished, or stopped?
+///
+/// #252 switches the index on by default and migrates a user's store in the background, promising
+/// nobody notices. Progress and completion are the only evidence of that on any surface, so this
+/// row is the `jack vitals` half of "at most one quiet line, plus a vitals row showing progress and
+/// completion": it names `imported`/`total` while running, and the `migrated_by` version and count
+/// once the migration completed and verified. A `failed` or disk-skipped migration WARNS carrying
+/// the migration's own reason — that is requirement 3's "record why".
+///
+/// The lock is not consulted. A held `migration.lock` only says a process is inside the migration;
+/// the file says how far it got, which is the thing to report, and the two disagree for as long as
+/// a crashed run's stale lock lingers.
+pub(crate) fn check_index_migration(config_home: Option<&Path>) -> Check {
+    let Some(home) = config_home else {
+        return Check::skip(
+            Expectation::IndexMigration,
+            "no config home could be resolved",
+        );
+    };
+    migration_row(migration_file(&home.join("dynmem")).as_deref(), now_unix())
+}
+
+/// `migration.json`'s bytes, `None` for every way it can be absent — a directory that does not
+/// exist, a file that does not, or bytes that do not read as text.
+fn migration_file(dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read(dir.join("migration.json")).ok()
+}
+
+/// Unix seconds now, `None` when the clock is before the epoch (which a bad RTC can be).
+fn now_unix() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// The pure core of [`check_index_migration`]: the file's raw bytes arrive as a value (mirroring
+/// [`index_fresh`], which takes its backend as a bool) and the clock as another, so every arm is a
+/// unit test with nothing to race.
+///
+/// **Never fails.** The migration fails open by design — a run that cannot verify leaves the user on
+/// the working JSONL store — so a bad migration is a WARN, and only a state worth acting on is one.
+/// Nor may a bad FILE abort the report: unreadable bytes, broken JSON, a field of the wrong type and
+/// a state word from a newer build all read as a row, never as an error out of `run_all`.
+fn migration_row(raw: Option<&[u8]>, now: Option<u64>) -> Check {
+    let expectation = Expectation::IndexMigration;
+    // No file is the steady state: an install that never needed a migration, or whose migration
+    // finished and was committed by a later build, has nothing to say and must not warn forever.
+    let Some(raw) = raw else {
+        return Check::skip(
+            expectation,
+            "no migration has run — sqlite is the default store, and a store with nothing to \
+             migrate has no migration to report",
+        );
+    };
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text,
+        Err(_) => {
+            return Check::warn(
+                expectation,
+                "migration.json is not valid UTF-8, so its state could not be read",
+            )
+        }
+    };
+    let migration = match Migration::parse(text) {
+        Ok(migration) => migration,
+        Err(why) => {
+            return Check::warn(
+                expectation,
+                format!("migration.json could not be read: {why}"),
+            )
+        }
+    };
+    let Some(state) = migration.state else {
+        return Check::warn(
+            expectation,
+            "migration.json carries no `state`, so the migration's progress is unknown",
+        );
+    };
+    match state {
+        MigrationState::Running => {
+            // A count with no denominator is still progress; neither means the run has only just
+            // started, which is honest and is exactly what `running` says.
+            let progress = match (migration.imported, migration.total) {
+                (Some(done), Some(total)) => format!("{done}/{total} chunk(s)"),
+                (Some(done), None) => format!("{done} chunk(s)"),
+                _ => "no chunks imported yet".to_string(),
+            };
+            let age = migration
+                .started_at
+                .zip(now)
+                .map(|(started, now)| {
+                    format!(
+                        ", started {} ago",
+                        humanise(now.saturating_sub(started) / 60)
+                    )
+                })
+                .unwrap_or_default();
+            Check::pass(
+                expectation,
+                format!(
+                    "running: {progress}{age}; recall still answers from chunks.jsonl until it \
+                     completes and verifies"
+                ),
+            )
+        }
+        MigrationState::Complete if migration.verified => {
+            // This is the completion evidence an operator reads, so it names WHO migrated and HOW
+            // MANY rows were carried across — not merely that a file says `complete`.
+            let by = migration
+                .migrated_by
+                .map(|version| format!(" by {version}"))
+                .unwrap_or_default();
+            let count = migration
+                .count
+                .map(|count| format!(", {count} chunk(s) indexed"))
+                .unwrap_or_default();
+            // The index digest is what a later build re-checks before it drops chunks.jsonl, so
+            // echoing it is what lets an operator confirm the marker they will be trusted on.
+            let sha = migration
+                .index_sha
+                .as_deref()
+                .map(|sha| format!(", index {}", short_sha(sha)))
+                .unwrap_or_default();
+            Check::pass(
+                expectation,
+                format!("complete and verified{by}{count}{sha}; recall reads index.sqlite"),
+            )
+        }
+        // `complete` without `verified` is a run that claimed the end without proving parity. The
+        // reads only switch on verification (requirement 3), so this must not read as done.
+        MigrationState::Complete => Check::warn(
+            expectation,
+            "complete but not verified — recall is still on chunks.jsonl until a start verifies \
+             the index against it",
+        ),
+        MigrationState::Failed => Check::warn(
+            expectation,
+            format!(
+                "failed: {}; recall stays on chunks.jsonl and the next start retries",
+                reason_or(&migration)
+            ),
+        ),
+        MigrationState::SkippedLowDisk => Check::warn(
+            expectation,
+            format!(
+                "skipped for disk space: {}; recall stays on chunks.jsonl and the next start \
+                 retries",
+                reason_or(&migration)
+            ),
+        ),
+    }
+}
+
+/// The migration's own `reason`, or a stated absence — never an empty `: ;`.
+fn reason_or(migration: &Migration) -> String {
+    migration
+        .reason
+        .clone()
+        .unwrap_or_else(|| "no reason was recorded".to_string())
+}
+
+/// At most the first 12 characters of a digest: enough to tell two apart in a row, short enough
+/// that a full sha does not push the rest of the evidence off the line.
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
 /// The installed settings profile is in effect, with no switch differing from it (#88).
 ///
 /// It compares the ACTIVE profile's own pairs against the live environment, so a value the operator
@@ -1584,10 +1790,15 @@ pub(crate) fn check_settings_profile() -> Check {
 /// race the process environment to reach either arm.
 fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     let expectation = Expectation::IndexFresh;
+    // #252 makes sqlite the default, so being off it is no longer merely "the switch was never
+    // set" — it is the explicit `JACK_DYNMEM_STORE=jsonl` opt-out, and the flat store is then what
+    // recall reads. An index may still exist (built ahead, or left by a finished migration), but
+    // nothing depends on it, so there is nothing here to be fresh.
     if !on_sqlite {
         return Check::skip(
             expectation,
-            "JACK_DYNMEM_STORE is not sqlite, so there is no index to be fresh",
+            "JACK_DYNMEM_STORE selects the flat chunks.jsonl store, so recall reads that and there \
+             is no index it needs to be fresh",
         );
     }
     let Some(home) = config_home else {
@@ -1599,7 +1810,9 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         return Check::fail(
             expectation,
             format!(
-                "the switch says sqlite but there is no index at {} — every recall is falling                  back to chunks.jsonl",
+                "sqlite is the selected backend but there is no index at {} — every recall is \
+                 falling back to chunks.jsonl until the migration or `jack dynmem reindex` builds \
+                 one",
                 index.display()
             ),
         );
@@ -1624,7 +1837,7 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         return Check::fail(
             expectation,
             format!(
-                "the index at {} is empty while the switch says sqlite — recall cannot see the \
+                "the index at {} is empty while sqlite is selected — recall cannot see the \
                  transcripts",
                 index.display()
             ),
@@ -1687,6 +1900,89 @@ fn reindex_line(last: Option<u64>) -> String {
     match last {
         Some(secs) => format!("last reindex {secs} (unix seconds)"),
         None => "never reindexed".to_string(),
+    }
+}
+
+/// The migration's bare state word, as the store contract defines it.
+///
+/// Deliberately a typed read of only the `state` field: a file from a newer build may carry fields
+/// this one has never heard of, and an unrecognised state must not make the row vanish (see
+/// [`migration_row`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationState {
+    Running,
+    Complete,
+    Failed,
+    SkippedLowDisk,
+}
+
+impl MigrationState {
+    /// Read `state`, `None` for an unrecognised word.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "running" => Some(Self::Running),
+            "complete" => Some(Self::Complete),
+            "failed" => Some(Self::Failed),
+            "skipped_low_disk" => Some(Self::SkippedLowDisk),
+            _ => None,
+        }
+    }
+}
+
+/// The fields of `migration.json` this row renders, and only those.
+///
+/// Kept separate from the store's own type on purpose: the contract here is a FILE shape rendered
+/// defensively, so every field is optional and nothing is trusted to be present. A half-written
+/// file (the migration is killed mid-write) must still read as whatever it does have.
+#[derive(Debug, Clone, Default)]
+struct Migration {
+    state: Option<MigrationState>,
+    verified: bool,
+    reason: Option<String>,
+    imported: Option<u64>,
+    total: Option<u64>,
+    index_sha: Option<String>,
+    count: Option<u64>,
+    migrated_by: Option<String>,
+    started_at: Option<u64>,
+}
+
+impl Migration {
+    /// Parse a file's bytes. `Err` carries the parse failure for the row to state, never a panic.
+    fn parse(raw: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|err| format!("it is not JSON ({err})"))?;
+        let Some(object) = value.as_object() else {
+            return Err("it is valid JSON but not an object".to_string());
+        };
+        // An unrecognised `state` is the shape a NEWER build's file has. Reading the row as absent
+        // would be the quiet failure this row exists to break, so it is a hard parse error instead
+        // and the row names the word it could not use.
+        let state = match object.get("state").and_then(Value::as_str) {
+            Some(raw) => {
+                Some(MigrationState::parse(raw).ok_or_else(|| format!("its state is `{raw}`"))?)
+            }
+            None => None,
+        };
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+        };
+        let num = |key: &str| object.get(key).and_then(Value::as_u64);
+        Ok(Self {
+            state,
+            verified: object.get("verified").and_then(Value::as_bool) == Some(true),
+            reason: text("reason"),
+            imported: num("imported"),
+            total: num("total"),
+            index_sha: text("index_sha"),
+            count: num("count"),
+            migrated_by: text("migrated_by"),
+            started_at: num("started_at"),
+        })
     }
 }
 
@@ -3815,6 +4111,246 @@ mod tests {
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Fail);
         assert!(check.evidence.contains("empty"), "{}", check.evidence);
+    }
+
+    // ---- #252: the migration row ------------------------------------------------------------
+    //
+    // Every arm below is a FILE the migration may leave behind, and the contract is defensive: the
+    // file can be absent, half-written, unparseable or from a newer build, and none of those may
+    // fail the report. The state word decides the row, so each state is its own case.
+
+    /// The pure core is reached by bytes, so a fixture is just the file's text.
+    fn migration_check(text: &str) -> Check {
+        migration_row(Some(text.as_bytes()), Some(1_000_000))
+    }
+
+    /// The steady state: no file at all. It must SKIP — a permanent WARN on every healthy install is
+    /// the failure mode this row is built to avoid — and the skip must read as boring.
+    #[test]
+    fn a_missing_migration_file_skips_quietly() {
+        let check = migration_row(None, Some(1_000_000));
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::IndexMigration);
+        assert!(
+            check.evidence.contains("no migration has run"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A running migration reports its own progress and how long it has been going. A PASS, because
+    /// the run is doing the right thing — the figure is the point, not an alarm.
+    #[test]
+    fn a_running_migration_reports_progress_and_age() {
+        let check = migration_check(
+            r#"{"state":"running","verified":false,"imported":120,"total":900,"started_at":999940}"#,
+        );
+        assert_eq!(check.level, Level::Pass);
+        assert!(
+            check.evidence.contains("120/900 chunk(s)"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("started 1m ago"),
+            "the age is what tells a slow run from a stalled one: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("chunks.jsonl"),
+            "a running migration must say recall is still on the flat store: {}",
+            check.evidence
+        );
+    }
+
+    /// A running migration with no counters yet is still running, not "0/0".
+    #[test]
+    fn a_just_started_migration_still_reads_as_running() {
+        let check = migration_check(r#"{"state":"running"}"#);
+        assert_eq!(check.level, Level::Pass);
+        assert!(
+            check.evidence.contains("no chunks imported yet"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Completion is the evidence an operator reads: it must name the build that migrated and the
+    /// number of chunks indexed, not merely say "complete".
+    #[test]
+    fn a_verified_migration_completion_names_the_version_and_count() {
+        let check = migration_check(
+            r#"{"state":"complete","verified":true,"imported":900,"total":900,
+                "count":900,"migrated_by":"0.9.1","index_sha":"0123456789abcdef"}"#,
+        );
+        assert_eq!(check.level, Level::Pass);
+        assert!(
+            check.evidence.contains("by 0.9.1"),
+            "the version that migrated is the completion evidence: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("900 chunk(s) indexed"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("index 0123456789ab"),
+            "the digest is what a later build re-checks: {}",
+            check.evidence
+        );
+    }
+
+    /// Reads only switch over on verification (requirement 3), so a `complete` that never verified
+    /// must not read as done.
+    #[test]
+    fn a_migration_completion_that_did_not_verify_warns() {
+        let check = migration_check(r#"{"state":"complete","verified":false,"imported":900}"#);
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("not verified"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A failure WARNs — never FAILs, because the migration fails open onto the working JSONL store
+    /// — and carries the migration's own reason.
+    #[test]
+    fn a_failed_migration_warns_carrying_the_reason() {
+        let check = migration_check(
+            r#"{"state":"failed","verified":false,"reason":"index has 899 of 900 ids"}"#,
+        );
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("index has 899 of 900 ids"),
+            "the reason is the whole point of the row: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("chunks.jsonl"),
+            "it must say reads stayed on the flat store: {}",
+            check.evidence
+        );
+    }
+
+    /// Requirement 7: a disk skip is a WARN carrying its reason too, so an operator knows why the
+    /// index is not being built.
+    #[test]
+    fn a_low_disk_skipped_migration_warns_carrying_the_reason() {
+        let check = migration_check(
+            r#"{"state":"skipped_low_disk","reason":"1.2 GiB free, 2.4 GiB needed"}"#,
+        );
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("1.2 GiB free, 2.4 GiB needed"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("skipped for disk"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A state with no `reason` still names a skip rather than printing an empty clause.
+    #[test]
+    fn a_migration_failure_with_no_reason_says_so() {
+        let check = migration_check(r#"{"state":"failed"}"#);
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("no reason was recorded"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A half-written or empty file is not JSON: it WARNs, it never panics and never FAILs.
+    #[test]
+    fn a_corrupt_migration_file_warns_and_never_fails() {
+        for corrupt in ["", "{", "not json at all", "[]", "null"] {
+            let check = migration_check(corrupt);
+            assert_eq!(check.level, Level::Warn, "for {corrupt:?}");
+            assert_eq!(check.expectation, Expectation::IndexMigration);
+            assert!(
+                check.evidence.contains("could not be read"),
+                "for {corrupt:?}: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// Bytes that are not UTF-8 at all are the same shape as any other corruption.
+    #[test]
+    fn a_non_utf8_migration_file_warns() {
+        let check = migration_row(Some(&[0x7b, 0xff, 0xfe]), Some(1_000_000));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("not valid UTF-8"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A file from a NEWER build whose state word this one does not know must be visible, not
+    /// silently skipped — the row names the word rather than pretending there is no file.
+    #[test]
+    fn a_migration_state_from_a_newer_build_warns_naming_it() {
+        let check = migration_check(r#"{"state":"rebuilding_atomically","verified":true}"#);
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.evidence.contains("rebuilding_atomically"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// A file with no `state` at all is readable but says nothing — also a WARN.
+    #[test]
+    fn a_migration_file_with_no_state_warns() {
+        let check = migration_check(r#"{"imported":3}"#);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.evidence.contains("no `state`"), "{}", check.evidence);
+    }
+
+    /// The row is the one that must not depend on comments: a newer build's unknown fields are
+    /// ignored by the typed read, so they cannot turn a good file into a warning.
+    #[test]
+    fn migration_unknown_extra_fields_do_not_disturb_a_good_state() {
+        let check = migration_check(
+            r#"{"state":"complete","verified":true,"count":4,"migrated_by":"9.9.9",
+                "eta_seconds":30,"something_new":true}"#,
+        );
+        assert_eq!(check.level, Level::Pass);
+    }
+
+    /// No resolved config home is a SKIP, like the sibling index row.
+    #[test]
+    fn the_migration_row_skips_with_no_config_home() {
+        let check = check_index_migration(None);
+        assert_eq!(check.level, Level::Skip);
+        assert!(check.evidence.contains("config home"), "{}", check.evidence);
+    }
+
+    /// The same row through the real file reader: absent under an existing dir, corrupt under it.
+    #[test]
+    fn the_migration_row_reads_the_file_off_the_store_dir() {
+        let home = std::env::temp_dir().join(format!("jack-252-migration-{}", std::process::id()));
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let absent = check_index_migration(Some(&home));
+        assert_eq!(absent.level, Level::Skip, "{}", absent.evidence);
+        std::fs::write(dir.join("migration.json"), "{ half").unwrap();
+        let corrupt = check_index_migration(Some(&home));
+        assert_eq!(corrupt.level, Level::Warn, "{}", corrupt.evidence);
+        std::fs::write(
+            dir.join("migration.json"),
+            r#"{"state":"complete","verified":true,"count":7,"migrated_by":"1.0.0"}"#,
+        )
+        .unwrap();
+        let done = check_index_migration(Some(&home));
+        assert_eq!(done.level, Level::Pass, "{}", done.evidence);
     }
 
     #[test]

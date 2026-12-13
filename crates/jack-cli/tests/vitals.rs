@@ -54,7 +54,7 @@ const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 23] = [
+const CHECK_IDS: [&str; 24] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -91,6 +91,9 @@ const CHECK_IDS: [&str; 23] = [
     // #861: last, as `run_all` appends it, because it is the only row that answers whether the
     // DERIVED index behind the rows above is itself current.
     "dynmem-index",
+    // #252: directly after the index row, as `run_all` places it — it is the same subject one step
+    // earlier, whether the index came into being at all and how far that got.
+    "dynmem-migration",
     // #88: last, as `run_all` appends it — it names the installed settings profile the rows above
     // were resolved under, and SKIPs on an install that never installed one.
     "settings-profile",
@@ -827,12 +830,16 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // there are no consent counters to read.
     // `dynmem-index` (#861) skips for the same reason one step further out: this install leaves
     // `JACK_DYNMEM_STORE` unset, so the backend is jsonl and there is no index to be fresh.
-    // The count stays 17 of TWENTY (#859 added a row without adding a skip): `libgomp-present`
-    // joins `binary-not-replaced` and `memory-mode` as the third row that reports on an install
-    // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
-    // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
-    // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(19));
+    // `dynmem-migration` (#252) skips beside it because this install has run no migration at all —
+    // the row is quiet on a steady-state install by design, so a skip here is the required shape
+    // and not a warning.
+    // The count stays 17 of the rows that report (#859 added a row without adding a skip):
+    // `libgomp-present` joins `binary-not-replaced` and `memory-mode` as the third row that reports
+    // on an install which configured nothing — it PASSes where the host has the runtime, and WARNs
+    // where it does not, because `JACK_RERANK=skip` above has already declined the tier.
+    // `settings-profile` (#88) joins them: this install has no profile installed, which is the SKIP
+    // the row is built to give.
+    assert_eq!(report["skipped"], json!(20));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
