@@ -2914,9 +2914,7 @@ fn gate14_interleaved_text_and_table_render_in_order() {
         | a1 | b1 |\n\n\
         OUTRO_QQQ after the table.";
     let sess = boot_reply(TURN);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("OUTRO_QQQ")),
         "the closing text after the table never rendered (#189); grid:\n{}",
@@ -3008,9 +3006,7 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
     // 60 numbered lines so the pane (~35 rows) can only show the tail.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
     let sess = boot_reply(&reply);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the tail never rendered:\n{}",
@@ -3059,9 +3055,7 @@ fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
     // 60 numbered lines so the transcript is longer than any view and the tail anchors.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
     let sess = boot_reply(&reply);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the tail never rendered:\n{}",
@@ -4704,9 +4698,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
     //     #319 draws the call on its own card layer, headed by the command line (`$ <cmd>`), not
@@ -4827,9 +4819,7 @@ fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
         2. NUM_TWO_QQQ\n\n\
         > QUOTE_ZZZ\n";
     let sess = boot_reply(TURN);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("QUOTE_ZZZ")),
@@ -5195,9 +5185,7 @@ fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // (1) The first complete line renders as it streams.
     await_or_block!(
@@ -6436,9 +6424,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // #358: reasoning arrives COLLAPSED — one dim `▸ thought …` row above the answer, not a row
     // per `⋯` line. The answer is what the operator reads first.
@@ -6547,9 +6533,7 @@ fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The plan-exit ask renders the PLAN itself (the pre-fix dialog fell through to the generic
     // escaped `plan: "…"` body, so the human approved text they could not read).
@@ -6619,9 +6603,7 @@ fn gate50_a_denied_plan_exit_keeps_plan_mode_read_only() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PLANPROBE_DENIED_STEP_ONE")),
         "the plan was not previewed in the dialog (#263):\n{}",
@@ -6685,9 +6667,7 @@ fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PLANPROBE_PROSE_TURN_DONE")),
         "the turn never finished (#263):\n{}",
@@ -6748,9 +6728,7 @@ fn gate52_tool_results_render_per_kind() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PERKIND_TURN_DONE")),
@@ -9620,9 +9598,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PILL_ANSWER")),
@@ -10045,9 +10021,7 @@ fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G71_ANSWER")),
@@ -10127,9 +10101,7 @@ fn gate76_a_failed_call_is_visible_on_the_collapsed_run_summary() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G76_ANSWER")),
@@ -10232,9 +10204,7 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the first turn's tail never rendered:\n{}",
@@ -10310,9 +10280,7 @@ fn gate62_output_during_a_selection_does_not_move_the_view() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the first turn's tail never rendered:\n{}",
@@ -10406,9 +10374,7 @@ fn gate63_a_completed_selection_copies_its_text_with_osc52() {
         "a 'copied' hint is on screen before any selection (#343):\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("COPYTOKEN")),
         "the long token never rendered:\n{}",
@@ -10623,9 +10589,7 @@ fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     let call_header = "$ sleep 3";
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(call_header)),
@@ -12465,9 +12429,7 @@ fn gate79_ask_user_question_answers_the_model_from_the_tui() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The question dialog is drawn from the model's own call: the header chip, the question, both
     // options with their descriptions, and the observed footer.
@@ -12642,9 +12604,7 @@ fn gate94_a_named_lane_asks_in_plain_text_and_never_blocks_on_the_dialog() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // (1) the turn FINISHES. A lane parked on the dialog never requests again, so this assertion
     // would have failed on each of the four measured occurrences.
@@ -12722,9 +12682,7 @@ fn gate213_type_something_opens_an_inline_field_and_answers_with_it() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("Enter to select")),
@@ -12821,9 +12779,7 @@ fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("Enter to select")),
@@ -12951,9 +12907,7 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
     // plan (there is no plan yet) and not the generic escaped-args dump.
@@ -15304,9 +15258,7 @@ fn gate100_ctrl_t_draws_the_models_task_list() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("U7_TURN_DONE")),
@@ -21342,9 +21294,7 @@ fn gate154_a_question_never_covers_the_text_that_explains_it() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| {
