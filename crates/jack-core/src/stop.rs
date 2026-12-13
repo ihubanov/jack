@@ -96,7 +96,64 @@ pub enum TurnOutcome {
     Waiting {
         /// The runs being waited on, as the answering calls named them.
         runs: Vec<String>,
+        /// **#91**: WHO is being waited on. The variant used to say it with `runs.is_empty()`
+        /// alone, so the empty list carried two unrelated meanings — the turn that asked the
+        /// OPERATOR (#915) and a turn that named no run of its own — and the footer claimed the
+        /// operator for both. A lane with a monitor running and nothing asked of a person then ended
+        /// "waiting on the operator" and sat idle until a human nudged it.
+        on: WaitingOn,
     },
+}
+
+/// **#91**: who (or what) really ends the wait behind [`TurnOutcome::Waiting`].
+///
+/// Carried rather than inferred, because no downstream reader can tell these shapes apart from the
+/// run list: more than one of them arrives with it empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitingOn {
+    /// Something was **really put to the operator** — the reply ends by asking them, so their
+    /// answer is the only thing that moves the turn.
+    Operator,
+    /// CI runs are in flight and cited; the names are the run ids in
+    /// [`TurnOutcome::Waiting::runs`]. This is #833's shape and keeps its sentence verbatim.
+    Ci,
+    /// A watcher of ours or a live background child **will wake the session**; the names are the
+    /// ones in [`TurnOutcome::Waiting::runs`]. Nothing is asked of a person.
+    Watcher,
+    /// Neither: nothing was asked and nothing of ours is armed. The turn ended with work still
+    /// outstanding, and the next prompt is what resumes it — said plainly instead of promising a
+    /// wake that does not exist.
+    Outstanding,
+}
+
+/// **#91**: did this reply really **put something to the operator**?
+///
+/// The one question the footer must not guess. A reply can end "waiting" for the done-check's
+/// purposes without asking anybody anything — [`crate::verify::is_waiting_turn`] also fires on a
+/// reply that merely reports a failure — and the two used to be rendered identically, so lanes sat
+/// idle until a human read the pane and nudged them.
+///
+/// Two vocabularies, both already trusted for this job: the interrogative/offer rule the
+/// forward-intent nudge uses ([`crate::narration::asks_the_user`]) and the narrower
+/// operator-as-actor list the done-check uses ([`crate::verify::WAITING_PHRASES`] — the one that
+/// catches the `?`-less "please press Unlock"). Neither alone covers the reported shapes, so this
+/// asks both rather than picking one and missing the other.
+///
+/// Scope is the FINAL PARAGRAPH, the same scope both of those uses: an earlier "?" is settled, and
+/// a long report must not be classed as a question by its opening.
+#[must_use]
+pub fn waits_on_the_operator(reply: &str) -> bool {
+    let paragraph = crate::narration::last_paragraph(reply);
+    if paragraph.trim().is_empty() {
+        return false;
+    }
+    if crate::narration::asks_the_user(reply) {
+        return true;
+    }
+    let lower = paragraph.to_ascii_lowercase();
+    crate::verify::WAITING_PHRASES
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 impl TurnOutcome {
@@ -163,24 +220,58 @@ impl TurnOutcome {
                     .to_string(),
             ),
             // #833: the runs are named, so the reader can go and look. "Waiting" must not read as a
-            // failure of the work — the work was done; the pipeline simply has not finished.
+            // failure of the work — the work was done; whatever is being waited on simply has not
+            // finished.
             //
-            // #915: this variant ALSO carries the turn that ended waiting on the OPERATOR, with an
-            // empty list. Rendering those as "waiting on CI ()" claimed a CI wait with no run and
-            // hid the fact that the operator had to answer, so the empty list says what it is.
-            TurnOutcome::Waiting { runs } if runs.is_empty() => Some(
-                "the turn is waiting on the operator; the work is done as far as it can be until \
-                 they answer, and nothing is wrong"
-                    .to_string(),
-            ),
-            TurnOutcome::Waiting { runs } => {
-                Some(format!(
-                "the turn is waiting on CI ({}); the work is done as far as it can be until {} \
-                 conclude(s), and nothing is wrong",
-                runs.join(", "),
-                if runs.len() == 1 { "that run" } else { "those runs" }
-            ))
-            }
+            // #91: the operator is claimed ONLY where one is really being waited on. #915 read the
+            // empty run list as "the operator is the wait", which was right for the turn that ends
+            // by asking them and wrong for every other empty-list ending: a lane with a monitor
+            // running, nothing asked of a person, still ended "waiting on the operator" and then sat
+            // idle until a human nudged it. So the sentence branches on WHO is waited on, and the
+            // non-operator arms name the real wait or say honestly that nothing will wake the turn.
+            TurnOutcome::Waiting { runs, on } => match on {
+                WaitingOn::Operator => Some(
+                    "the turn is waiting on the operator; the work is done as far as it can be \
+                     until they answer, and nothing is wrong"
+                        .to_string(),
+                ),
+                // #833's own sentence, unchanged: the work was done, the pipeline has simply not
+                // concluded, and the runs are named so the reader can go and look.
+                WaitingOn::Ci => Some(format!(
+                    "the turn is waiting on CI ({}); the work is done as far as it can be until {} \
+                     conclude(s), and nothing is wrong",
+                    runs.join(", "),
+                    if runs.len() == 1 {
+                        "that run"
+                    } else {
+                        "those runs"
+                    }
+                )),
+                WaitingOn::Watcher if !runs.is_empty() => Some(format!(
+                    "the turn ended with {} still running; it will wake the session when it \
+                     reports, and nothing is wrong",
+                    if runs.len() == 1 {
+                        format!("a live watcher (`{}`)", runs[0])
+                    } else {
+                        format!("live watchers ({})", runs.join(", "))
+                    }
+                )),
+                // The armer may name no id (nothing armed yet, or an armer that only counts), but
+                // the child itself is still real, so the sentence stays true without a name.
+                WaitingOn::Watcher => Some(
+                    "the turn ended with a live watcher or background child still running; it will \
+                     wake the session when it reports, and nothing is wrong"
+                        .to_string(),
+                ),
+                // Nothing is asked and nothing of ours is armed: say so rather than promise a wake.
+                // The #381 overlay's rule is that whoever resumes must be named, so this arm names
+                // the next prompt as the resumer.
+                WaitingOn::Outstanding => Some(
+                    "the turn ended with work still outstanding; nothing was put to anyone and no \
+                     watcher is armed, so it resumes on the next prompt"
+                        .to_string(),
+                ),
+            },
         }
     }
 }
@@ -308,17 +399,23 @@ mod tests {
         }
     }
 
-    /// #915: the same variant carries the CI wait (with runs) and the operator wait (without), so
-    /// an empty list must not render as a CI wait with nothing in the brackets — that claimed a run
-    /// that did not exist and hid that the user had to answer.
+    /// #915: the CI wait must not render as `waiting on CI ()` — that claimed a run that did not
+    /// exist and hid who really had to answer.
+    ///
+    /// #91: and the operator must be claimed ONLY where one is genuinely being waited on. The list
+    /// is empty on both the operator turn and a watcher/outstanding turn, so an empty list alone
+    /// must no longer be read as "the operator".
     #[test]
-    fn an_empty_run_list_reads_as_waiting_on_the_operator() {
-        let operator = TurnOutcome::Waiting { runs: Vec::new() }
-            .failure_detail(1)
-            .expect("waiting is not a normal end");
+    fn the_sentence_claims_only_the_operator_who_is_really_being_waited_on() {
+        let operator = TurnOutcome::Waiting {
+            runs: Vec::new(),
+            on: WaitingOn::Operator,
+        }
+        .failure_detail(1)
+        .expect("waiting is not a normal end");
         assert!(
             operator.contains("waiting on the operator"),
-            "the empty list names who is being waited on: {operator}"
+            "the operator turn names who is being waited on: {operator}"
         );
         assert!(
             !operator.contains("CI"),
@@ -326,13 +423,85 @@ mod tests {
         );
         assert!(!operator.contains("()"), "no empty brackets: {operator}");
 
+        // An armed watcher with nothing asked of a person: NOT the operator, and it names the wait.
+        let watched = TurnOutcome::Waiting {
+            runs: vec!["Poll build5 (gate923)".to_string()],
+            on: WaitingOn::Watcher,
+        }
+        .failure_detail(1)
+        .expect("waiting is not a normal end");
+        assert!(
+            !watched.contains("the operator"),
+            "nothing was asked, so the operator must not be claimed: {watched}"
+        );
+        assert!(
+            watched.contains("Poll build5 (gate923)"),
+            "the live watcher is named: {watched}"
+        );
+        assert!(
+            watched.contains("wake the session"),
+            "it says what the wait will do: {watched}"
+        );
+
+        // Nothing asked and nothing armed: says so, and names what resumes it.
+        let outstanding = TurnOutcome::Waiting {
+            runs: Vec::new(),
+            on: WaitingOn::Outstanding,
+        }
+        .failure_detail(1)
+        .expect("waiting is not a normal end");
+        assert!(
+            !outstanding.contains("the operator"),
+            "the operator must not be claimed: {outstanding}"
+        );
+        assert!(
+            outstanding.contains("next prompt"),
+            "who resumes is named, as #381 requires: {outstanding}"
+        );
+
         // The CI arm is unchanged: the run is named, and it says which sort of wait this is.
         let ci = TurnOutcome::Waiting {
             runs: vec!["w1".to_string()],
+            on: WaitingOn::Ci,
         }
         .failure_detail(1)
         .expect("waiting is not a normal end");
         assert!(ci.contains("waiting on CI (w1)"), "{ci}");
         assert!(ci.contains("that run"), "one run is 'that run': {ci}");
+    }
+
+    /// #91: the predicate the operator claim is gated on. It must be TRUE for the shapes that
+    /// really hand the turn to a person and FALSE for the shapes that only REPORT — the reported
+    /// lane endings ("WebSearch failed: 429 rate limited", "no runner on the repo") told nobody to
+    /// wait for the model's own conclusion.
+    #[test]
+    fn only_a_real_hand_off_counts_as_waiting_on_the_operator() {
+        // TRUE: the interrogative form, with and without a `?` that closes the reply.
+        assert!(waits_on_the_operator("Want me to also run the suite?"));
+        assert!(waits_on_the_operator(
+            "Both files are read. Say the word and I'll dig into the causes."
+        ));
+        // TRUE: the ?-less operator-as-actor form the narrower list exists for.
+        assert!(waits_on_the_operator(
+            "The login form is behind the lock screen. Please press Unlock in the console."
+        ));
+
+        // FALSE: a plain report of a failure — the reported shape.
+        assert!(!waits_on_the_operator(
+            "WebSearch failed: 429 rate limited, no results came back, so the release notes are \
+             not in hand yet."
+        ));
+        assert!(!waits_on_the_operator(
+            "The repo has no self-hosted runner, so Actions will not start."
+        ));
+
+        // FALSE: the `?`/offer that streamed up in an EARLIER paragraph is settled; only the final
+        // paragraph, where a reply says what comes next, decides.
+        assert!(!waits_on_the_operator(
+            "I read both files. Would you like a summary?\n\n\
+             The suite already passed and nothing else is needed."
+        ));
+
+        assert!(!waits_on_the_operator(""));
     }
 }
