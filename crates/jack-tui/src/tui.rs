@@ -8039,11 +8039,18 @@ impl<B: Backend> TuiUi<B> {
                 // than guessed at (#253).
                 *self.slash_menu_page.lock().unwrap() = band;
                 let rows = end - start;
+                // The area is measured in VISUAL LINES, not in matches: the selected row also
+                // emits its `fitted` expansion lines, and a rect sized to the match count clipped
+                // them off the bottom — the usage line the expansion exists to show.
+                let lines_used = rows
+                    + if sel >= start && sel < end { fitted } else { 0 }
+                    + usize::from(above)
+                    + usize::from(below);
                 let area = Rect {
                     x: chunks[2].x,
-                    y: chunks[2].y + chunks[2].height.saturating_sub(rows as u16),
+                    y: chunks[2].y + chunks[2].height.saturating_sub(lines_used as u16),
                     width: chunks[2].width,
-                    height: rows as u16,
+                    height: lines_used as u16,
                 };
                 let mut lines: Vec<Line> = Vec::new();
                 if above {
@@ -8052,8 +8059,7 @@ impl<B: Backend> TuiUi<B> {
                         Style::default().fg(theme.resolve(Token::StatusText)),
                     )));
                 }
-                for i in start..end {
-                    let m = &matches[i];
+                for (i, m) in matches.iter().enumerate().take(end).skip(start) {
                     let is_sel = i == sel;
                     let style = if is_sel {
                         Style::default()

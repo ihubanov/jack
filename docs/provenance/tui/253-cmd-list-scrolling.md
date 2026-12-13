@@ -40,3 +40,21 @@ against a 20-row frame and asserts the last command (`/links`) is drawn with an 
 pre-change the drawn rows never move, so the highlight leaves the screen.
 `gate253b_the_highlighted_row_expands_and_collapses_on_move_away` and
 `gate253c_every_row_carries_a_description_and_a_new_filter_expands_its_first_match` pin the text.
+
+**Two reds this round, both caught by the check rather than by review.** Neither is a test
+adjustment — each was a real defect:
+
+1. **gate254 caught a clipped expansion.** The render set the overlay's `Rect.height` to the
+   number of MATCHES in the window, but the highlighted row also emits its expansion lines, and
+   ratatui drops whatever overflows the rect bottom. The result was the exact inverse of the
+   feature: on a short terminal the row showed its name and its one-line summary, and the usage
+   line that only exists for the selected row was the part cut off. The area is now sized in
+   VISUAL LINES — match rows plus `fitted`, plus the above/below hints — so what the expansion
+   adds is inside the rect it is drawn into.
+2. **clippy `needless_range_loop`** on `for i in start..end`, indexing `matches` only to read it.
+   Now `matches.iter().enumerate().take(end).skip(start)`; `i` still comes from the iterator, since
+   the selection comparison needs the absolute index rather than the window-relative one.
+
+Note that the first red was invisible in the initial report: the job printed one failing name and
+no text, and the repro that showed the screen had to be run before the shape of the bug was
+knowable — the row WAS drawn, so "the dropdown is closed" was the obvious and wrong reading.

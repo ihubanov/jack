@@ -23833,28 +23833,28 @@ fn gate253_the_menu_scrolls_to_keep_the_highlight_visible() {
 fn gate254_the_highlighted_row_expands_and_collapses_on_move_away() {
     let _serial = pty_lock();
     let sess = boot();
-    type_slow(&sess, "/model");
+    // `/re` matches SEVERAL commands (/rename, /resume, /rewind, ...), so Down genuinely moves off
+    // the first row. A filter matching only itself (`/model`) clamps on the same row and the
+    // expansion would rightly stay, which is what made the collapse look broken.
+    type_slow(&sess, "/re");
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("/model")),
-        "the dropdown never opened for `/model`:\n{}",
-        sess.grid_text()
-    );
-    // Selection starts on the first match, which is `/model` for this filter.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("/model [name]")),
+        sess.wait_until(|s| s.grid_text().contains("/rename [name]")),
         "the highlighted row did not expand into its usage (#253):\n{}",
         sess.grid_text()
     );
     // Move off it: the expansion collapses, and the usage line goes with it.
     sess.send(b"\x1b[B");
-    std::thread::sleep(Duration::from_millis(200));
-    if sess.grid_text().contains("/model") {
-        assert!(
-            !sess.grid_text().contains("/model [name]"),
-            "the expansion stayed after the highlight moved away (#253):\n{}",
-            sess.grid_text()
-        );
-    }
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("/rename [name]")),
+        "the expansion stayed after the highlight moved away (#253):\n{}",
+        sess.grid_text()
+    );
+    // The row itself is still listed — the collapse took the detail, not the row.
+    assert!(
+        sess.grid_text().contains("/rename"),
+        "the row vanished along with its expansion (#253):\n{}",
+        sess.grid_text()
+    );
     let _ = sess.wait_exit_code(20);
 }
 
