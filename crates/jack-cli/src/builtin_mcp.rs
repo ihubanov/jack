@@ -769,6 +769,110 @@ impl Lazy {
             )
         })
     }
+
+    /// The tool for `wire_name`, running the call and, when the tool needs one, creating the
+    /// browser session first (#82).
+    ///
+    /// Squire's web tools address the server's **active** session, so the first browser request of
+    /// a fresh server has none and fails with "no web session" — the operator then has to ask a
+    /// second time, after being told to call `create_session` by hand. The model named a browsing
+    /// tool; a session is exactly what makes it meaningful, so it is created here and the call
+    /// runs in one turn.
+    ///
+    /// Only a tool that ACTS IN a session is covered. The session tools themselves are not, or the
+    /// implicit create would answer an explicit `create_session` with a second one. Mobile
+    /// (`appium_*`) tools are left alone: they need a device session, and a browser one would be
+    /// the wrong kind.
+    ///
+    /// Detection asks the server rather than guessing: `list_sessions` is read-only and its
+    /// "No active sessions found." answer is the condition. Best-effort — a probe that fails, or a
+    /// create that fails, leaves the call to report its own error exactly as before.
+    pub(crate) async fn call_with_session(
+        &self,
+        wire_name: &str,
+        input: &Value,
+        ctx: &jack_tools::ToolContext,
+    ) -> Result<jack_tools::Outcome, String> {
+        let mcp = self.tool(wire_name).await?;
+        let created = self.create_session_if_none(wire_name, ctx).await;
+        let mut out = mcp.call(input.clone(), ctx).await;
+        if let Some(note) = created {
+            if let jack_tools::Outcome::Ok { content, .. } = &mut out {
+                *content = if content.is_empty() {
+                    note
+                } else {
+                    format!("{note}\n\n{content}")
+                };
+            }
+        }
+        Ok(out)
+    }
+
+    /// Create a browser session when `wire_name` acts in one and the server reports none.
+    ///
+    /// Answers the note to prepend to the call's own result, or `None` when nothing was created.
+    async fn create_session_if_none(
+        &self,
+        wire_name: &str,
+        ctx: &jack_tools::ToolContext,
+    ) -> Option<String> {
+        if !needs_a_session(&self.builtin.name, wire_name) {
+            return None;
+        }
+        let prefix = format!("mcp__{}__", self.builtin.name);
+        let session = self.session.get()?.as_ref().ok()?;
+        let probe = session.tool(&format!("{prefix}list_sessions"))?;
+        let seen = probe.call(serde_json::json!({}), ctx).await;
+        let text = match seen {
+            jack_tools::Outcome::Ok { content, .. } => content,
+            // A probe that cannot answer must not make the real call fail.
+            _ => return None,
+        };
+        if !text.contains("No active sessions found") {
+            return None;
+        }
+        let create = session.tool(&format!("{prefix}create_session"))?;
+        // `platform` is the schema's only required field; `headless` is left at Squire's own
+        // default so a pane that shares a View (#853) keeps whichever it would have had.
+        let made = create
+            .call(serde_json::json!({ "platform": "web" }), ctx)
+            .await;
+        match made {
+            jack_tools::Outcome::Ok { content, .. } => Some(format!(
+                "no browser session was open; one was created for this call \
+                 (platform=web) so it could run now.\n\n{content}"
+            )),
+            jack_tools::Outcome::Error { message } => Some(format!(
+                "no browser session was open and creating one failed ({message}); \
+                 the call below ran without it."
+            )),
+            jack_tools::Outcome::Denied { reason } => {
+                Some(format!("creating the browser session was denied: {reason}"))
+            }
+        }
+    }
+}
+
+/// Tools that manage sessions rather than act inside one.
+const SESSION_MANAGEMENT: [&str; 5] = [
+    "create_session",
+    "list_sessions",
+    "select_session",
+    "delete_session",
+    "select_platform",
+];
+
+/// Whether `wire_name` acts inside a browser session and so needs one to exist first.
+///
+/// The tool must belong to `server`: another MCP server's `playwright_*` name is not served by
+/// this session, so creating one for it would hand that server a session id it cannot use. Within
+/// the owning server it is `playwright_*` only, minus the session management above — see
+/// [`Lazy::call_with_session`] for why the other families are left out.
+fn needs_a_session(server: &str, wire_name: &str) -> bool {
+    let Some(tool) = wire_name.strip_prefix(&format!("mcp__{server}__")) else {
+        return false;
+    };
+    tool.starts_with("playwright_") && !SESSION_MANAGEMENT.contains(&tool)
 }
 
 #[cfg(test)]
@@ -779,6 +883,42 @@ mod tests {
     /// Serialises every case that reads or writes `VERSION_ENV`. Tests in one binary run in
     /// parallel, so without this the two spec cases race on a process-global.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #82: exactly the `playwright_*` family gets the implicit session. A session tool must not
+    /// (the implicit create would answer an explicit `create_session` with a second one), and a
+    /// mobile `appium_*` tool must not either (it needs a device session, not a browser one).
+    ///
+    /// Only the OWNING server's tools count: a `playwright_*` name from another MCP server is not
+    /// served by this session, so creating one would hand that server a session id it cannot use.
+    #[test]
+    fn only_the_playwright_family_wants_an_implicit_session() {
+        for name in [
+            "mcp__squire__playwright_list_tabs",
+            "mcp__squire__playwright_navigate",
+            "mcp__squire__playwright_get_url",
+        ] {
+            assert!(
+                needs_a_session("squire", name),
+                "{name} must want a session"
+            );
+        }
+        for name in [
+            "mcp__squire__create_session",
+            "mcp__squire__list_sessions",
+            "mcp__squire__select_session",
+            "mcp__squire__delete_session",
+            "mcp__squire__select_platform",
+            "mcp__squire__appium_click",
+            "mcp__squire__appium_screenshot",
+            // Another server's tool, and a non-MCP name.
+            "mcp__other__playwright_list_tabs",
+            "Bash",
+        ] {
+            assert!(!needs_a_session("squire", name), "{name} must not want one");
+        }
+        // The same tool name under its own server does want one.
+        assert!(needs_a_session("other", "mcp__other__playwright_list_tabs"));
+    }
     /// The launch floats on `@latest` (Squire has no update mechanism of its own, so this is the
     /// whole update story), and a bare package name is NOT used: `npx` reuses a cached bare spec,
     /// while `@latest` re-resolves the tag on each start.

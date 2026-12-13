@@ -201,11 +201,14 @@ impl SessionScope {
     ///    files there that Jack itself placed, out of the workspace by construction, so requiring
     ///    the operator's switch to read them back was the bug the reporter hit. This is the one
     ///    widening that does not depend on the switch at all;
-    /// 4. the gate is open, which needs the operator's switch AND an unprompted posture.
+    /// 4. the path is a browser's `DevToolsActivePort` discovery file (#82) — see
+    ///    [`is_devtools_endpoint`];
+    /// 5. the gate is open, which needs the operator's switch AND an unprompted posture.
     #[must_use]
     pub fn admits(&self, ctx: &ToolContext, target: &Path) -> bool {
         self.in_scope_explicitly(ctx, target)
             || ledger::created(&self.created, target)
+            || is_devtools_endpoint(target)
             || self.in_scratch(ctx, target)
             || self.gate.is_open()
     }
@@ -237,6 +240,26 @@ impl SessionScope {
         ctx.readable_roots()
             .any(|root| target.starts_with(crate::canonical_or_self(root)))
     }
+}
+
+/// Whether `target` is a browser's `DevToolsActivePort` discovery file (#82).
+///
+/// A DevTools attach is driven by this one two-line file: Chrome/chromium write it into the
+/// profile directory when they start with `--remote-debugging-port`, and the port it names is the
+/// only way to build the `ws://…` endpoint `cdpEndpoint` takes. Listing the browser's tabs means
+/// reading it, and it lives under the user's home — outside every workspace by construction — so
+/// without this rule the step failed with "restart with --add-dir" and the model went hunting the
+/// file with `Bash` instead.
+///
+/// Deliberately narrow: the file NAME is the whole test. It is distinctive enough that no
+/// workspace file is plausibly mistaken for one, and matching the name rather than a parent
+/// directory keeps it working for a profile wherever the operator put it (`~/.config/google-chrome`,
+/// a `--user-data-dir` of their own, or Jack's managed profile). Read-only by nature — Chrome
+/// rewrites it, this rule only lets it be read.
+pub fn is_devtools_endpoint(target: &Path) -> bool {
+    target
+        .file_name()
+        .is_some_and(|name| name == "DevToolsActivePort")
 }
 
 /// The absolute paths a shell command line names, for the created-path record (#680).
@@ -317,6 +340,35 @@ pub fn created_paths_named_by(command: &str, cwd: &Path) -> Vec<std::path::PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #82: the DevTools discovery file is admitted by NAME, wherever the profile lives — the
+    /// condition that made the browser-attach step send the model off hunting for it.
+    #[test]
+    fn a_devtools_endpoint_is_recognised_by_name_anywhere() {
+        for path in [
+            "/home/u/.config/google-chrome/DevToolsActivePort",
+            "/home/u/.config/chromium/DevToolsActivePort",
+            "/home/u/jack/browser-profile/DevToolsActivePort",
+            "/tmp/some-user-data-dir/DevToolsActivePort",
+        ] {
+            assert!(
+                is_devtools_endpoint(Path::new(path)),
+                "{path} must be admitted"
+            );
+        }
+        // Narrow: a sibling file in the same profile is not the endpoint, and a bare name in the
+        // workspace is not either — the caller still has the ordinary rules for those.
+        for path in [
+            "/home/u/.config/chromium/Preferences",
+            "/home/u/.config/chromium/DevToolsActivePorts",
+            "/home/u/.config/chromium/Local State",
+        ] {
+            assert!(
+                !is_devtools_endpoint(Path::new(path)),
+                "{path} must not be admitted"
+            );
+        }
+    }
 
     fn ctx(root: &Path) -> ToolContext {
         ToolContext {
