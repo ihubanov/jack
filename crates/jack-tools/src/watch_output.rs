@@ -1420,6 +1420,10 @@ impl WatchOutputTool {
         if let Some(existing) = registry
             .live()
             .into_iter()
+            // #915: a STOPPED watch is `live` until its supervisor reaches the flag, so `live`
+            // alone is not enough — it can no longer wake anyone, and handing it back would give
+            // the model an id that never reports. Reuse is for a watcher that can still speak.
+            .filter(|watch| !watch.is_stopped())
             .find(|watch| same_watch(watch, source, &target, ctx))
         {
             if same_target(&existing, source, &target, ctx) {
