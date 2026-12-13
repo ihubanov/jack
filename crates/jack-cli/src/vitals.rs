@@ -3928,7 +3928,11 @@ mod tests {
         std::fs::write(dir.join("chunks.jsonl"), "").unwrap();
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
-        assert!(check.evidence.contains("no chunks to index"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("no chunks to index"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Each migration state with no index yet. Only a `complete` marker whose index has gone is
