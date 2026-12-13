@@ -4122,7 +4122,7 @@ pub async fn run_interactive(
             // is a position in the inbox that only a relay turn advances, so this is true exactly
             // while something is owed one and false once the turn has been served.
             //
-            // Four wrong questions were tried before this one, each measured on the Jetson:
+            // Four wrong questions were tried before this one, each measured on a remote runner:
             //  - `!reports_inbox.is_empty()`: the mid-turn forward peeks, so the inbox stays full
             //    after a relay and the loop came straight back for a SECOND one — 5 requests where
             //    #306 wants 4.
