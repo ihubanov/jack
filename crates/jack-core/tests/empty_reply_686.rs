@@ -15,10 +15,11 @@ use std::io::{BufRead, Cursor};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use jack_core::{Agent, AgentConfig, EmptyTurn, TurnOutcome, TurnVerdict};
+use jack_core::{Agent, AgentConfig, EmptyTurn, TurnObserver, TurnOutcome, TurnVerdict};
 use jack_provider::{
     AnthropicWire, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
 };
+use serde_json::Value;
 
 /// The empty reply exactly as the wire delivers it: a healthy `message_start`, an `end_turn` stop,
 /// and no content block in between.
@@ -85,6 +86,47 @@ fn user(text: &str) -> Message {
 /// product side). Every count below derives from it, so a budget change moved in one place here
 /// cannot leave an arm pinning the old number.
 const TRIES: usize = 3;
+
+/// A [`TurnObserver`] that keeps only the harness's own plain-language notices.
+///
+/// The spent-ladder ending is a NOTICE, not transcript text: it belongs to the renderer rather than
+/// the model, so a test that looked in `messages` for it would find nothing and pass or fail for
+/// the wrong reason.
+#[derive(Default)]
+struct Notices {
+    notices: Mutex<Vec<String>>,
+}
+
+impl Notices {
+    /// Everything the harness said, in order.
+    fn all(&self) -> Vec<String> {
+        self.notices.lock().unwrap().clone()
+    }
+
+    /// The row that says the turn is over — the only one §3.4's clause hangs off.
+    fn ending_row(&self) -> Option<String> {
+        self.all()
+            .into_iter()
+            .find(|text| text.contains("stopping the turn"))
+    }
+}
+
+impl TurnObserver for Notices {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+    }
+    fn notice(&self, text: &str) {
+        self.notices.lock().unwrap().push(text.to_string());
+    }
+}
 
 /// The empty reply is retried, and the retry's answer is what the turn returns.
 ///
@@ -313,4 +355,138 @@ async fn an_attended_run_still_ends_at_the_fast_ladder() {
         "no escape is spent when a reader is present"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
+}
+
+/// #169 §3.4 / **E4**: an exhausted burst on an unattended run is SENT out of band, and the pane
+/// row says so.
+///
+/// The reported run idled 4h47m because the halt existed only where nobody was looking. The pane
+/// row alone is the same defect one layer down: with no reader, a notice in the transcript scrolls
+/// past unseen. Core cannot know which push an install has, so the channel is a command and this
+/// drives a real `/bin/sh` one that records its stdin — the stall, its model and its attempt count
+/// must reach it, and the row must claim the send only because one happened.
+#[tokio::test]
+async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    let previous_notify = std::env::var("JACK_STALL_NOTIFY_CMD").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+
+    // A real channel: whatever arrives on stdin lands in this file.
+    let sink = std::env::temp_dir().join(format!(
+        "jack-169-stall-{}-{}.txt",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let _ = std::fs::remove_file(&sink);
+    std::env::set_var(
+        "JACK_STALL_NOTIFY_CMD",
+        format!("cat > '{}'", sink.display()),
+    );
+
+    let (agent, _calls) = agent_over_config(
+        (0..=(TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    let observer = Notices::default();
+    let result = agent
+        .run_with(vec![user("say something")], Some(&observer))
+        .await
+        .expect("turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+
+    // The send is made BEFORE the row is written, so a claim in the row means a push landed: read
+    // the sink first and the claim second, never the other way round.
+    let sent = std::fs::read_to_string(&sink).unwrap_or_else(|err| {
+        panic!(
+            "no out-of-band send was observed at {}: {err}",
+            sink.display()
+        )
+    });
+    // What §3.4 names: the model, the attempt count and the cause.
+    assert!(
+        sent.contains("Qwen3.8-Flash-Next"),
+        "the push must name the model: {sent}"
+    );
+    assert!(
+        sent.contains("attempts="),
+        "the push must carry the attempt count: {sent}"
+    );
+    assert!(
+        sent.contains("stayed empty"),
+        "the push must carry the cause: {sent}"
+    );
+
+    // The row and the send are one decision: it must not claim an escalation it did not make.
+    let row = observer
+        .ending_row()
+        .unwrap_or_else(|| panic!("the ending row exists, got {:?}", observer.all()));
+    assert!(
+        row.contains("also sent out of band"),
+        "the row must say the send happened, not leave it to be inferred: {row}"
+    );
+
+    let _ = std::fs::remove_file(&sink);
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
+    restore("JACK_STALL_NOTIFY_CMD", previous_notify);
+}
+
+/// #169 §3.4: with NO channel configured the ending must not pretend it escalated.
+///
+/// §3.4 makes the pane row the floor, and the failure this pins is a run that says "notified" on a
+/// deployment that has nowhere to notify.
+#[tokio::test]
+async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    let previous_notify = std::env::var("JACK_STALL_NOTIFY_CMD").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+    std::env::remove_var("JACK_STALL_NOTIFY_CMD");
+
+    let (agent, _calls) = agent_over_config(
+        (0..=(TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    let observer = Notices::default();
+    let result = agent
+        .run_with(vec![user("say something")], Some(&observer))
+        .await
+        .expect("turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+
+    let row = observer
+        .ending_row()
+        .unwrap_or_else(|| panic!("the ending row exists, got {:?}", observer.all()));
+    assert!(
+        row.contains("no out-of-band channel is configured"),
+        "the ending must say the row is the floor: {row}"
+    );
+    assert!(
+        !row.contains("also sent out of band"),
+        "no channel is configured, so nothing was sent: {row}"
+    );
+
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
+    restore("JACK_STALL_NOTIFY_CMD", previous_notify);
+}
+
+/// Put an environment variable back the way the test found it.
+fn restore(key: &str, previous: Option<String>) {
+    match previous {
+        Some(value) => std::env::set_var(key, value),
+        None => std::env::remove_var(key),
+    }
+}
+
+/// A suffix that separates this test's sink file from a concurrent run of it in another process.
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
 }
