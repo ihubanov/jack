@@ -178,15 +178,26 @@ pub fn restamp(ledger: &ReadLedger, path: &std::path::Path) {
 ///
 /// A file already recorded [`License::Whole`] stays whole — the session has seen all of it, and
 /// demoting it to a window would narrow a licence that was wider.
+///
+/// The STAMP is refreshed on every recording, exactly as [`record`] does (#212). It used to be
+/// written only in the vacant arm, so a ranged re-read of a file that had been rewritten out of
+/// band widened the licence and left the stamp at its pre-rewrite value. The `#887` gate then
+/// compared against that old snapshot forever: the model re-read, was refused again with identical
+/// `now=` values, and no amount of ranging could clear it — the reported BB84 loop. A ranged read is
+/// still a read, so it is what makes the file unchanged again; the stamp and the licence travel
+/// together (see [`Entry`]) and this is the arm that was breaking that.
 pub fn record_lines(ledger: &ReadLedger, path: &std::path::Path, start: usize, end: usize) {
     if start == 0 || end < start {
         return;
     }
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let now = stamp(path);
     let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     match guard.entry(key) {
         hash_map::Entry::Occupied(mut seen) => {
-            if let License::Ranges(ranges) = &mut seen.get_mut().license {
+            let entry = seen.get_mut();
+            entry.stamp = now;
+            if let License::Ranges(ranges) = &mut entry.license {
                 if !ranges.contains(&(start, end)) {
                     ranges.push((start, end));
                 }
@@ -195,7 +206,7 @@ pub fn record_lines(ledger: &ReadLedger, path: &std::path::Path, start: usize, e
         hash_map::Entry::Vacant(slot) => {
             slot.insert(Entry {
                 license: License::Ranges(vec![(start, end)]),
-                stamp: stamp(path),
+                stamp: now,
             });
         }
     }

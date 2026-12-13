@@ -754,6 +754,119 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
     }
 
+    /// #212 acceptance: a RANGED re-read after an out-of-band change refreshes the freshness
+    /// record, so the edit the model re-read for proceeds.
+    ///
+    /// The reported BB84 loop: `Write`, a `Bash` python rewrite, then ranged reads at 03:21:59 and
+    /// 03:22:32 and a refusal at 03:22:28 and 03:22:56 with IDENTICAL `now=` values. The stamp was
+    /// written only by the vacant arm of `record_lines`, so a re-read of an existing entry widened
+    /// the licence and left the pre-rewrite stamp in place — the comparison never moved again. The
+    /// file is unchanged since the model's LATEST read, which is what the gate claims to measure.
+    #[tokio::test]
+    async fn a_ranged_reread_after_an_out_of_band_change_licenses_the_edit() {
+        let path = file("ranged-restamp", "one\ntwo\nthree\nfour\nfive\n");
+        let ledger = new_ledger();
+        crate::Read::new(ledger.clone())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
+            .await;
+        assert!(ledger::unchanged(&ledger, &path), "the fresh read is the baseline");
+
+        // The out-of-band rewrite, as the issue's `python3 -c … write_text(…)` did: same size, so
+        // only the mtime can distinguish it — the case the gate exists for. The mtime is then moved
+        // forward explicitly because on this filesystem a same-size rewrite lands inside one
+        // timestamp tick often enough to be a coin toss (measured: 13 of 20 iterations left it
+        // EQUAL), which would make the baseline assertion flaky rather than wrong.
+        std::fs::write(&*path, "one\ntwo\nTHREE\nfour\nfive\n").unwrap();
+        let moved = std::fs::metadata(&*path).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&*path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(moved))
+            .unwrap();
+        assert!(!ledger::unchanged(&ledger, &path), "the rewrite must read as stale");
+
+        let again = crate::Read::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 3, "limit": 1 }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(again, Outcome::Ok { .. }),
+            "ranged re-read failed: {again:?}"
+        );
+        assert!(
+            ledger::unchanged(&ledger, &path),
+            "a ranged re-read must refresh the stamp, or the refusal is permanent"
+        );
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "THREE", "new_string": "three" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the ranged re-read must license the edit, got {out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+    }
+
+    /// #212 acceptance, the third: a background `rsync` reading the file touches only its atime and
+    /// must never trip the gate. The stamp is mtime + size by design, so an atime move is invisible
+    /// to it — asserted rather than assumed, because the whole point of the guard is that unrelated
+    /// filesystem activity is not what it measures.
+    #[tokio::test]
+    async fn a_read_only_pass_that_moves_the_atime_does_not_trip_the_guard() {
+        let path = file("atime-pass", "present\n");
+        let ledger = new_ledger();
+        crate::Read::new(ledger.clone())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
+            .await;
+
+        // A read-only pass: read the bytes back, then push the ATIME a minute forward while leaving
+        // mtime and length exactly as they were — the shape of `rsync` walking the tree.
+        let _ = std::fs::read_to_string(&*path).unwrap();
+        let meta = std::fs::metadata(&*path).unwrap();
+        let mtime = meta.modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&*path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                    .set_modified(mtime),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&*path).unwrap().modified().unwrap(),
+            mtime,
+            "the pass must not have moved the mtime"
+        );
+        assert!(
+            ledger::unchanged(&ledger, &path),
+            "an atime-only pass must not read as stale"
+        );
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "an atime-only pass must not block the edit, got {out:?}"
+        );
+    }
+
     /// #895 acceptance, the reverse: a file changed on disk since the read is still refused, and
     /// with the STALE reason — the new arm must not swallow it.
     #[tokio::test]
