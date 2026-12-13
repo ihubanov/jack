@@ -16,6 +16,32 @@ over-long notice permanently cut at its head in a resumed session, under `ui.spl
 and under a NO_COLOR/irc rendition — three cases the issue's behaviour plainly covers. It is now
 ungated; the tick only advances a counter and the draw still decides for itself whether to paint.
 
+**Gap found after that landed: the RENDERER shipped without a DRIVER.** `marquee_tick` had no caller
+outside this file's own unit tests, so every row above passed while a real session painted frame 0
+forever and an over-long notice stayed cut — the issue's whole complaint. Observed by grepping the
+tree for `marquee` and finding hits only at the tick's definition and in `tui.rs` tests. The driver is
+now `marquee_scrolls()` (the decision: false on no notice, a fitting notice, a half-typed composer, an
+open dialog or list panel, a running splash, or reduced motion via `JACK_SPINNER=static`) plus
+`marquee_advance()` (a tick with no repaint), stepped from the turn loop's EXISTING ticker — halved,
+because that ticker is 60 Hz for the spinner's fade while the hold and pace constants are calibrated
+in the load animation's 30 fps. Covered at the seam by
+`tui::tests::the_driver_gate_stops_the_marquee_for_every_reason_to_hold_still` (every reason to hold,
+each asserted true-then-false so a gate stuck `false` cannot pass) and `the_footer_gate_is_not_a_constant`
+(one string that fits a 200-column bar and overflows a 40-column one), and end to end by
+`crates/jack-cli/tests/tui_pty.rs::accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable`
+and `accept_835_a_fitting_notice_stays_put`.
+
 **Non-coverage:** the animation is frame-indexed, not wall-clock, so a slow render slows the scroll
 rather than dropping columns; and the pace is asserted by the constants' derivation, not by a
 timed screen capture.
+
+**Harness lesson the pty rows taught (two red rounds, both the TEST's fault, feature correct both
+times).** A status row carries the spinner, which animates on its own frame clock whether the marquee
+runs or not, so a whole-row comparison fails on a correctly PAUSED marquee — the first red printed
+two rows identical but for `ᵒ°ᵒ` vs `°ᵒ∘`. Cutting the row at a separator was the next try and also
+wrong: the row is `<notice> · jack ▸ <spinner> Thinking…` when it OVERFLOWS but
+`jack ▸ <spinner> Thinking… · 1 monitor (…)` when it FITS, so no single boundary exists and the split
+handed back the whole row for the fitting case — the second red. `notice_part` now keeps only the
+ASCII, which is exactly "the row minus the animation" whatever its shape (every spinner glyph, `▸`,
+`·` and `…` is non-ASCII) and leaves the notice's own words, scrolled tail included. Anything
+measuring this row should compare through it rather than on the row.
