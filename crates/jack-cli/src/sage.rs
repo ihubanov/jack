@@ -2613,11 +2613,20 @@ pub(crate) struct SageDecisionRecall {
 /// admits at most one background refresh at a time. A request returns the cached list immediately;
 /// the wire call that fills it runs on its own thread, so a loaded or wedged node can never spend a
 /// request's wall clock.
+///
+/// #72: `last_key` is the cue the slot was filled for. A turn repeats its cue constantly, and
+/// without a key this adapter re-bought the identical ~2.4 s embed+hybrid answer on every turn:
+/// sampled from three lane logs, 1,568 of 1,635 refreshes returned the same five items. Serving the
+/// slot when the cue has not moved is what makes a rapid recall cheap — it is not a rate limit, so
+/// a cue that changes still refreshes at once.
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 #[derive(Default)]
 struct DecisionCache {
     items: std::sync::Mutex<Vec<jack_dynmem::RecalledItem>>,
     refreshing: std::sync::atomic::AtomicBool,
+    /// The cue whose answer is in `items`; cleared on a failed refresh so the next turn retries
+    /// rather than serving a lie.
+    last_key: std::sync::Mutex<Option<String>>,
 }
 
 /// #434: the decisions tier no longer puts a wall clock on the **request** thread at all. Before
@@ -2658,6 +2667,20 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
         if k == 0 || cues.trim().is_empty() {
             return Vec::new();
         }
+        // #72: a repeated cue is answered from the slot without touching the wire. A turn asks with
+        // the same cue over and over (`wait_for_decisions` re-asks while it polls), and the answer
+        // for it is already here — re-buying it costs ~2.4 s of node CPU each time. A cue that has
+        // MOVED falls through and refreshes at once, so this never delays a new question.
+        if let Ok(key) = self.cache.last_key.lock() {
+            if key.as_deref() == Some(cues) {
+                return self
+                    .cache
+                    .items
+                    .lock()
+                    .map(|slot| slot.iter().take(k).cloned().collect())
+                    .unwrap_or_default();
+            }
+        }
         // #434: never block the request. Kick at most ONE background refresh (a cue change while a
         // refresh is in flight is served by the answer that refresh returns), then hand back the
         // last successful list at once. A cold tier returns empty on its first request and fills
@@ -2684,6 +2707,11 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                             if let Ok(mut slot) = cache.items.lock() {
                                 *slot = items;
                             }
+                            // Record the cue AFTER the items, so a concurrent reader can never see
+                            // the new key against the old list.
+                            if let Ok(mut key) = cache.last_key.lock() {
+                                *key = Some(query.clone());
+                            }
                             // Measured on this side because it is the number that explains the
                             // timeouts: with one shared embedder, a lane's embed queues.
                             //
@@ -2703,9 +2731,17 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                                 started.elapsed().as_millis()
                             ));
                         }
-                        Err(err) => jack_provider::debug::log(&format!(
-                            "jack-sage-decisions: recall broken ({err}); keeping the last answer"
-                        )),
+                        Err(err) => {
+                            // #72: drop the key too, or the slot would keep answering this cue
+                            // from a list the failed refresh never replaced, and no later turn
+                            // would retry it.
+                            if let Ok(mut key) = cache.last_key.lock() {
+                                *key = None;
+                            }
+                            jack_provider::debug::log(&format!(
+                                "jack-sage-decisions: recall broken ({err}); keeping the last answer"
+                            ));
+                        }
                     }
                     cache
                         .refreshing
@@ -9138,6 +9174,103 @@ mod tests {
             "the background refresh must return the stored fact: {items:?}"
         );
         assert_eq!(items[0].text, "a durable fact");
+    }
+
+    /// #72: a repeated cue must not re-buy the answer it already holds.
+    ///
+    /// A turn re-asks `recall_decisions` with the same cue constantly (`wait_for_decisions`
+    /// re-asks while it polls), and each miss cost a ~2.4 s embed+hybrid round-trip on the node.
+    /// The first request here legitimately spends its embed+query pair; every request with that
+    /// same cue afterwards must be served from the slot, so the wire sees no further request.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    #[test]
+    fn a_repeated_cue_does_not_rebuy_the_answer() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let embed = http_json(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#);
+        let query = http_json(
+            r#"{"results":[{"memory_id":"m1","content":"a durable fact","memory_type":"fact",
+                "domain_tag":"d","confidence_score":0.9}],"total_count":1,
+                "filtered":{"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+        );
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            // Serve the embed/query pair for the FIRST refresh, then keep accepting so a second
+            // refresh would be visible as a deeper count.
+            for pair in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                read_full_request(&mut sock);
+                if pair == 0 {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                let _ = sock.write_all(embed.as_bytes());
+                let _ = sock.flush();
+                drop(sock);
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                read_full_request(&mut sock);
+                counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _ = sock.write_all(query.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        let live = HttpSageTransport::new(jack_sage::HttpSageConfig {
+            endpoint: base.clone(),
+            embed_endpoint: format!("{base}/v1/embeddings"),
+            embed_model: "gte-Qwen2-1.5B-instruct".into(),
+            embedder_configured: true,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+            replaces: false,
+            evidence: false,
+            federation: jack_sage::RecallScope::Local,
+            write_audit_path: None,
+            embed_api_key: None,
+            recall_timeout: std::time::Duration::from_secs(60),
+            outbox_path: None,
+        })
+        .unwrap();
+        let tier = SageDecisionRecall::new(SageSurface::wrap(CliTransport::new(
+            TransportMode::live(live),
+        )));
+
+        // Fill the slot for this cue.
+        let filled = wait_for_decisions(&tier, "a durable fact", 4);
+        assert_eq!(filled.len(), 1, "the first refresh must land: {filled:?}");
+        let after_fill = hits.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            after_fill, 2,
+            "the first refresh spends one embed + one query"
+        );
+
+        // Every repeat is identical and must be answered from the slot: give a would-be second
+        // refresh plenty of time to show itself if the key were not doing its job.
+        for _ in 0..20 {
+            let again = jack_dynmem::RecallDeps::recall_decisions(&tier, "a durable fact", 4);
+            assert_eq!(
+                again.len(),
+                1,
+                "the repeat is served the held answer: {again:?}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::Acquire),
+            after_fill,
+            "a repeated cue must not touch the wire"
+        );
     }
 
     /// #436 proof (1): a task create, advance and board read make **no node request at all**.
