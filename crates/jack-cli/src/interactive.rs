@@ -3956,13 +3956,14 @@ pub async fn run_interactive(
     // It lives beside `pending_child_notices` rather than inside the turn because the idle relay
     // branch decides whether a relay turn is owed BEFORE that turn runs.
     let mut relayed_upto = 0usize;
-    // #91: relay turns still owed for reports forwarded mid-turn. Forwarding is NOT relaying: the
-    // forward puts the report in `relay_reports` so the OPENING turn's own fold can deliver it
-    // (#91 row 1), and that fold then drains the channel — so by the time the turn ends both the
-    // channel and `relayed_upto` say "done" and no autonomous relay turn ever runs (306 saw 2
-    // requests where it wants 3+). This counter is what tells the two apart, and because the
-    // forward PEEKS, the report is still in the inbox for the owed relay turn to fold.
-    let mut relay_done = 0usize;
+    // #91: how far a relay TURN has carried the inbox. Forwarding is NOT relaying: the forward puts
+    // the report in `relay_reports` so the OPENING turn's own fold can deliver it (#91 row 1), and
+    // that fold drains the channel — so by the time the turn ends the channel is empty and
+    // `relayed_upto` alone would say "done", leaving no autonomous relay turn at all (#306 saw 2
+    // requests where it wants 3+). A second cursor, advanced only by a relay turn, is what keeps
+    // the obligation alive. Positional rather than a counter, so it cannot drift from the queue:
+    // the forward PEEKS, so every entry is still there for the owed turn to fold.
+    let mut relayed_by_turn = 0usize;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -4089,23 +4090,27 @@ pub async fn run_interactive(
                     }
                 }
             }
-        } else if reports_inbox.count() > relay_done {
-            // #91: the question is "is there a report no relay TURN has carried yet?" — one counter,
-            // compared against the inbox, rather than anything about delivery state.
+        } else if reports_inbox.count() > relayed_by_turn {
+            // #91: the question is "is there a report no relay TURN has carried yet?". `relayed_by_turn`
+            // is a position in the inbox that only a relay turn advances, so this is true exactly
+            // while something is owed one and false once the turn has been served.
             //
-            // Three wrong questions were tried before this one, each measured on the Jetson:
+            // Four wrong questions were tried before this one, each measured on the Jetson:
             //  - `!reports_inbox.is_empty()`: the mid-turn forward peeks, so the inbox stays full
             //    after a relay and the loop came straight back for a SECOND one — 5 requests where
             //    #306 wants 4.
-            //  - `count() > relayed_upto` (forwarded): the forward also pushes onto `relay_reports`,
-            //    so the OPENING turn's own fold delivered the report and the cursor said "done" —
-            //    no relay turn started at all, 2 requests, and #91 row 1's mid-turn delivery is
-            //    preserved by exactly that fold. Forwarding the report and relaying it are two
-            //    different events; only this counter distinguishes them.
-            //  - `!relay_reports.is_empty()`: cleared by the same fold, so it read false for the
+            //  - `count() > relayed_upto` (what was FORWARDED): the forward also pushes onto
+            //    `relay_reports`, so the OPENING turn's own fold delivered the report and the cursor
+            //    said "done" — no relay turn started at all, 2 requests, and #91 row 1's mid-turn
+            //    delivery is preserved by exactly that fold.
+            //  - `!relay_reports.is_empty()`: cleared by that same fold, so it read false for the
             //    same reason.
-            // A report is owed a turn until one has actually been served for it; the peek means it
-            // is still in the inbox for that turn to fold, so the two never race.
+            //  - `relay_owed > relay_done` (two counters): right in principle, but the counts track
+            //    the same queue `relayed_upto` already indexes, so the position carries the same
+            //    meaning with less state and no way to drift.
+            // Forwarding a report and relaying it are two different events; only a cursor advanced
+            // by the relay turn itself separates them. Because the forward peeks, the entry is
+            // still there for the owed turn to fold, so the two never race.
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
             match rx.try_recv() {
@@ -4124,7 +4129,15 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
-                                    for report in reports_inbox.pending_from(relayed_upto) {
+                                    for (i, report) in
+                                        reports_inbox.pending_from(relayed_by_turn).enumerate()
+                                    {
+                                        // #91: anything the mid-turn pass already forwarded is
+                                        // past `relayed_upto`; the relay turn's fold gets it from
+                                        // `relay_reports` and must not notify it twice (#331).
+                                        if relayed_by_turn + i < relayed_upto {
+                                            continue;
+                                        }
                                         relayed_upto += 1;
                                         // #331: a child's report must reach the USER, not only the
                                         // lead's model context. Until this, the only copy was the
@@ -4142,11 +4155,10 @@ pub async fn run_interactive(
                                         );
                                         relay_reports.notify(report);
                                     }
-                                    // #91: a relay TURN has now been served for everything
-                                    // forwarded so far — set to the cursor, not incremented, so a
-                                    // batch of two is carried by ONE turn and does not ask for a
-                                    // second (#306's whole point).
-                                    relay_done = relayed_upto;
+                                    // #91: the relay turn has now carried the whole inbox, so the
+                                    // turn cursor catches up in one step — assigned, not advanced per
+                                    // report, so a batch of two asks for ONE turn (#306's point).
+                                    relayed_by_turn = relayed_upto;
                                     // The request carries no user text; the folded report is the
                                     // turn's input.
                                     (
