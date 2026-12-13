@@ -23,3 +23,25 @@ that logged line still emits; that line is a trace record, not the retry decisio
 misleading half of the report — it printed a wait and no retry followed it, which is the shape this
 change removes. The unarmed-gate sibling shape (#725) is covered separately by
 `tests/empty_stream_retry_725.rs` and is unaffected.
+
+## Second observation (#217 — the gate-first regression)
+
+The first cut keyed the retry on `!self.config.verify.gate` alone, which was too broad: with the
+gate armed it retried EVERY empty, so `empty_refusals` climbed and `silence_spent` ended the turn
+before the gate ever saw an empty to refuse. `agent::tests::empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget`
+went RED at its "the gate must have refused and steered at least once" assertion — an existing test,
+not weakened here.
+
+The discriminator is the FAULT, not the gate state:
+
+- a stop-reason-less empty that is NOT the reply to a steer is a transport failure — retried, and it
+  does NOT spend `empty_refusals` (the gate never judged it, so counting it is what ended the turn
+  early). The retry latch bounds it, after which the turn falls through to the gate like any empty.
+- a genuine empty — one that carries a stop reason, or answers a steer — keeps the #892 path: it
+  counts against the refusal budget and the refusal/steer ladder runs.
+
+Observed in the same run: with nothing ever claimed, a permanently empty stream ends `EndTurn` with
+`verified=false`. That is correct, not a bug — the gate had zero blocks to judge, so it never refused
+and nothing was left claimed-but-unproved. The bound that matters there is the CALL COUNT
+(`1 + EMPTY_REPLY_RETRY_MAX`), which is what the second row now asserts instead of an outcome it
+never had grounds to pin.

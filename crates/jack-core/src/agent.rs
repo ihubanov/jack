@@ -7059,11 +7059,25 @@ impl Agent {
                 // silence, and only this arm sees it. #804's reasons for gating on a spent budget
                 // still hold: nothing ends on the first empty to a refusal.
                 let steer = is_verify_steer(&messages);
+                // **#216 / #217**: a TRANSPORT-failure empty — no stop reason at all, and not the
+                // reply to a steer — is re-sent by the retry arm below. It must NOT spend the
+                // refusal counter: the gate never judged it, so counting it here made
+                // `silence_spent` end the turn before the gate ever refused, and the refusal/steer
+                // path the empties are meant to feed never fired (that was #217's regression). The
+                // retry ladder bounds it instead — once `EMPTY_REPLY_RETRY_MAX` is spent the turn
+                // falls through to the gate like any other empty, so the steer path resumes and the
+                // budget can still be spent.
+                //
+                // A reply that CARRIES a stop reason, or that answers a steer, is a genuine empty:
+                // the gate has something to judge (a claim to refuse) and there the empty is a
+                // refusal's answer, so it counts and goes through the budget exactly as #892 built.
+                let transport_failure = last_turn.stop_reason.is_none() && !steer;
+                let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
                 // it — so counting only steers would let the run exceed the bound by exactly the
                 // turn that earns the refusal.
-                if steer || self.config.verify.gate {
+                if (steer || self.config.verify.gate) && !retried_here {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
@@ -7222,17 +7236,19 @@ impl Agent {
                 // The steer is the better nudge here for the reason #804 gives: it names what is
                 // unproved, where `[empty-reply]` only re-sends the instruction that was just not
                 // answered. An unarmed gate keeps the latch exactly as it was.
-                // **#216**: a TRANSPORT-failure empty (no stop reason) retries even under an armed
-                // gate. #892 sends an armed-gate empty back to the gate instead, and that is right
-                // for a reply the gate can JUDGE — it re-refuses in one call. A reply with no stop
-                // reason and no content has zero blocks, so the gate has nothing to judge: it
-                // answers `axis=U unreachable` and the turn ends on the FIRST blip. The operator's
-                // 6-hour autonomous loop stopped exactly there, `action=continue` in the trace and
-                // no retry ever sent. Nothing was refused, so re-sending is the whole answer.
-                let transport_failure = last_turn.stop_reason.is_none();
-                if !steer
-                    && (transport_failure || !self.config.verify.gate)
-                    && empty_retries < EMPTY_REPLY_RETRY_MAX
+                // **#216**: a TRANSPORT-failure empty retries even under an armed gate. #892 sends an
+                // armed-gate empty back to the gate instead, and that is right for a reply the gate
+                // can JUDGE — it re-refuses in one call. A reply with NO stop reason and no content
+                // has zero blocks, so the gate has nothing to judge: it answers `axis=U unreachable`
+                // and the turn ends on the FIRST blip. The operator's 6-hour autonomous loop stopped
+                // exactly there, `action=continue` in the trace and no retry ever sent. Nothing was
+                // refused, so re-sending is the whole answer.
+                //
+                // `retried_here` is the `transport_failure` computed above, which excludes a steer
+                // and is already bounded by the latch — the same condition the counter used, so the
+                // count and the retry cannot disagree (#217).
+                if retried_here
+                    || (!steer && !self.config.verify.gate && empty_retries < EMPTY_REPLY_RETRY_MAX)
                 {
                     // #725: counted where the retry is decided, so the number and the retry cannot
                     // disagree about whether one was spent.
@@ -19412,7 +19428,13 @@ mod tests {
         // ladder is allowed its own bound on top — the same run the reported session took, and the
         // exact path that used to end in silence. The ladder is bounded separately, so the whole
         // thing still terminates: budget + 1 here, then `EMPTY_ESCAPE_ROUNDS`.
-        let ceiling = budget as usize + 1 + EMPTY_ESCAPE_ROUNDS as usize;
+        //
+        // #216/#217: a stub's empty script emits NO frames, so each of these empties is also a
+        // stop-reason-less TRANSPORT empty and the retry latch may spend its own bound on them too.
+        // That ladder is per-run and bounded, so it is added rather than folded in — the run must
+        // still terminate, which is what this assertion is for.
+        let ceiling =
+            budget as usize + 1 + EMPTY_ESCAPE_ROUNDS as usize + EMPTY_REPLY_RETRY_MAX as usize;
         assert!(
             calls <= ceiling,
             "an empty reply to a refusal must spend the budget and then at most the escape bound, \
@@ -19420,8 +19442,9 @@ mod tests {
              {EMPTY_ESCAPE_ROUNDS})"
         );
         assert!(
-            result.turns <= budget + 1 + EMPTY_ESCAPE_ROUNDS,
-            "the same bound on turns, counted by the run itself (escapes included, #169): {}",
+            result.turns <= budget + 1 + EMPTY_ESCAPE_ROUNDS + EMPTY_REPLY_RETRY_MAX,
+            "the same bound on turns, counted by the run itself (escapes and transport retries \
+             included, #169/#216): {}",
             result.turns
         );
         // The refusal had to be VISIBLE and answerable, or this row would pass on a gate that
