@@ -44,6 +44,15 @@ unanswerable host must never cost a working embedder. `false` is only believed a
 `RESIDENCY_ATTEMPTS` (3) samples `RESIDENCY_RETRY` (150 ms) apart, since the driver registers a
 compute process after it starts and one early sample would demote a resident server.
 
+**Every test that starts a GPU tier injects the query.** The fake server is a shell script that no
+driver ever lists, so a test reaching the real `NvidiaSmi` is judged non-resident and its GPU tier
+is demoted — correctly, but not for the reason the test is about. Two call sites (`start_within`
+and `start_tiered_at`) both gained a `_with` sibling for exactly this, and `Resident` / `NotResident`
+/ `Unanswerable` carry the three answers. The consequence is a real trap found by running: the
+`an_unanswered_remote_falls_back_to_the_local_tier` test passed on the laptop, where no
+`nvidia-smi` exists and the check therefore fails open, and failed on the Jetson, where it exists and
+answers `false`. A test that only passes on a driverless host is worth naming as such.
+
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
 | 2026-12-12 | **A `gpu` embed tier the driver reports as holding no VRAM is rejected, and the order falls through to the CPU.** `embed_server::try_tier` asks `DeviceQuery::holds_vram(child.id())` on a GPU tier after its probe answers; `Some(false)` kills the child and returns "answered from the CPU: `-ngl 99` ignored, pid N holds no VRAM". `None` keeps the tier (fail open). | The three readings above: the 200/0.691 s/1536-dim remote probe, `EMBED_VRAM_MIB` 1948 with the 2026-10-28 fit behind it, `/props` lacking any offload field, and `nvidia-smi --query-compute-apps` reporting a real pid at 969 MiB | `docs/spec/sage/sage-memory-gate.md` | `embed_server::tests::{a_gpu_tier_that_holds_no_vram_is_rejected_for_the_cpu, an_unanswerable_host_keeps_the_gpu_tier, the_compute_process_listing_is_parsed_field_by_field}` (scripted queries, no driver) |

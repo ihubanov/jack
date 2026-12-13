@@ -658,6 +658,18 @@ fn start_tiered_at<P: EmbedProbe>(
     probe: &P,
     order: &[EmbedTier],
 ) -> Result<StartedTier, String> {
+    start_tiered_at_with(local, remote, probe, order, &NvidiaSmi)
+}
+
+/// [`start_tiered_at`] with the residency query injected (#48), so a test can decide what the
+/// host can say about a GPU launch instead of inheriting `nvidia-smi` from the runner.
+fn start_tiered_at_with<P: EmbedProbe>(
+    local: Result<ServerLocation, String>,
+    remote: Option<Candidate>,
+    probe: &P,
+    order: &[EmbedTier],
+    devices: &dyn DeviceQuery,
+) -> Result<StartedTier, String> {
     let mut skipped: Vec<String> = Vec::new();
     // #475: the configured remote is the FIRST candidate. The local GPU → CPU fallback below is
     // automatic — an absent, unreachable, wrong-width or too-slow remote is one more named skip.
@@ -678,10 +690,13 @@ fn start_tiered_at<P: EmbedProbe>(
         skipped.push("remote: not configured".to_string());
     }
     match local {
-        Ok(loc) => match LocalServer::start_within_order(&loc, probe, STARTUP_TIMEOUT, order) {
-            Ok(server) => return Ok(StartedTier::Local(server)),
-            Err(reason) => skipped.push(reason),
-        },
+        Ok(loc) => {
+            match LocalServer::start_within_order_with(&loc, probe, STARTUP_TIMEOUT, order, devices)
+            {
+                Ok(server) => return Ok(StartedTier::Local(server)),
+                Err(reason) => skipped.push(reason),
+            }
+        }
         Err(reason) => {
             // No installed server: every local tier in the chosen order is unavailable, for that
             // same reason. Name only the tiers this placement actually asked for (#505).
@@ -1028,14 +1043,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A host that cannot answer at all (no driver, non-Linux, or a failed `nvidia-smi`).
-    struct Unanswerable;
-    impl DeviceQuery for Unanswerable {
-        fn holds_vram(&self, _pid: u32) -> Option<bool> {
-            None
-        }
-    }
-
     #[test]
     fn gpu_argv_carries_the_measured_flags() {
         let args = launch_args(Path::new("/models/gte.gguf"), EmbedTier::Gpu, 9501);
@@ -1176,11 +1183,12 @@ mod tests {
             "http://127.0.0.1:1/v1/embeddings",
             "stub-model",
         );
-        let tier = start_tiered_at(
+        let tier = start_tiered_at_with(
             Ok(loc),
             Some(remote),
             &LocalWins,
             &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &Resident,
         )
         .unwrap_or_else(|e| panic!("the local GPU tier should have won: {e}"));
         assert_eq!(tier.tier(), "gpu");
