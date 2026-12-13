@@ -7783,6 +7783,12 @@ impl Agent {
                 // and was slow for a reason. Such a round must not advance the streak.
                 let mut stall_round_had_long_call = false;
                 let mut results = Vec::with_capacity(calls.len());
+                // #206: how wide this round is, read once before it runs, and how many of its calls
+                // had failed by the time each one did. The steer states both, because "one of three
+                // answered" and "one on its own" are different situations — the first says the work
+                // is mostly still standing — and only the round knows which of the two this is.
+                let round_calls = calls.len();
+                let mut round_failed: usize = 0;
                 // #640 stage 1: the recovery seam. `None` unless a call in THIS round failed and the
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
@@ -7988,6 +7994,12 @@ impl Agent {
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
                             let failure = crate::tool_failure::classify(&out.content).tag();
+                            // #206: this call is one of the round's failures, and whether it was
+                            // REFUSED rather than judged and failed is the distinction the steer
+                            // turns on — a refusal says nothing about the task, a failure is the
+                            // call's own verdict.
+                            round_failed = round_failed.saturating_add(1);
+                            let refused = crate::reasoning::is_refusal_tag(&failure);
                             let state = crate::reasoning::RecoveryState {
                                 tool: &name,
                                 failure: &out.content,
@@ -8003,6 +8015,9 @@ impl Agent {
                                 // How often this choice has ALREADY come up in this run, read before
                                 // this ask: the first failure reports 0.
                                 asked: recovery_asked,
+                                round_calls,
+                                round_failed,
+                                refused,
                             };
                             let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(consultation) = window.consult_recovery(seq, &state) {
@@ -8019,6 +8034,7 @@ impl Agent {
                                 recovery_line = crate::reasoning::recovery_steer(
                                     &consultation.record,
                                     window.settings().steer,
+                                    state.steer_scope(),
                                 );
                                 // #704: counted only when a line was ACTUALLY produced. The tally
                                 // rides the window's shared `Arc`, so the task-end summary reads the
@@ -18097,13 +18113,21 @@ mod tests {
         let renderers: [(&str, String); 4] = [
             (
                 "reasoning::recovery_steer(order)",
-                crate::reasoning::recovery_steer(&record, crate::reasoning::SteerMode::Order)
-                    .expect("a pick must steer"),
+                crate::reasoning::recovery_steer(
+                    &record,
+                    crate::reasoning::SteerMode::Order,
+                    crate::reasoning::SteerScope::default(),
+                )
+                .expect("a pick must steer"),
             ),
             (
                 "reasoning::recovery_steer(advise)",
-                crate::reasoning::recovery_steer(&record, crate::reasoning::SteerMode::Advise)
-                    .expect("a pick must steer"),
+                crate::reasoning::recovery_steer(
+                    &record,
+                    crate::reasoning::SteerMode::Advise,
+                    crate::reasoning::SteerScope::default(),
+                )
+                .expect("a pick must steer"),
             ),
             (
                 "malformed::corrective_note",
