@@ -1412,11 +1412,7 @@ fn an_unreachable_remote_turns_reranking_off_without_a_local_engine() {
         launched.is_empty(),
         "an unreachable remote must start no local engine; launches:\n{launched}"
     );
-    let calls = wait_for_call(
-        &calls,
-        "POST /v1/dashboard/settings/reranker",
-        &mut jack,
-    );
+    let calls = wait_for_call(&calls, "POST /v1/dashboard/settings/reranker", &mut jack);
     assert!(
         !calls.contains("POST /v1/dashboard/reranker/setup/start"),
         "an unreachable remote must never adopt the managed sidecar; calls:\n{calls}"
