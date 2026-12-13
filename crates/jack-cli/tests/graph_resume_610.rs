@@ -437,15 +437,19 @@ fn a_killed_session_resumes_from_the_persisted_graph() {
     // #120: the row must not come back reported as LIVE. `TodoWrite` wrote ITEM_TWO `in_progress`,
     // so the journal says `running` — and the process that wrote that is the one just SIGKILLed.
     // A `~` marker would tell the resumed model the subtask is being worked on right now, and the
-    // CAS would refuse it for the rest of a 90 s lease. The restore derives the stale state instead,
-    // so the row comes back `Open` and claimable.
+    // CAS would refuse it for the rest of a 90 s lease. The restore derives the stale state instead.
+    //
+    // #246: the derived state is `Paused` (marker `-`), not `Open` — listed to the model as
+    // pending, but deliberately NOT offered to the frontier so it cannot start behind a new brief.
+    // `an_interrupted_subtask_does_not_restart_until_resumed` is the arm that proves the second
+    // half; this one keeps proving it is not reported live.
     let note_line = first
         .lines()
         .find(|line| line.contains(ITEM_TWO))
         .expect("the note carries the second item");
     assert!(
-        note_line.contains("- [ ]"),
-        "the killed process's `in_progress` row came back as a live subtask; it must be Open. \
+        note_line.contains("- [-]"),
+        "the killed process's `in_progress` row came back as a live subtask; it must be Paused. \
          line: {note_line}"
     );
     // The note is a meta turn, so it must appear ONCE, not once per resume.
@@ -530,30 +534,126 @@ fn a_second_resume_still_reclaims_a_stale_subtask() {
     )
     .expect("write the stale lease");
 
-    // Count the records BEFORE the second resume. The live pool may legitimately re-claim the row
-    // moments after it is reclaimed, so neither "the state is Open" nor "the claim file is gone"
-    // stays true for long. The durable witness is a `state: open` RECORD for this subtask appearing
-    // after this point: the reclaim writes one, and a later claim can only add `running` beside it,
-    // never erase it.
+    // Count the records BEFORE the second resume. Neither "the state is paused" nor "the claim file
+    // is gone" stays true for long — but neither can a later record ERASE an earlier one, so the
+    // durable witness is a state RECORD for this subtask appearing after this point.
     let before = std::fs::read_to_string(&journal)
         .expect("journal")
         .lines()
         .count();
 
     // Second resume. The transcript already carries the note, so the guard fires; the reclaim must
-    // still run and return the row to `Open`.
+    // still run and take the row off `running`.
     let (_second, _rows2) = resume_and_capture_first_request(&home, session_id);
 
     let text = std::fs::read_to_string(&journal).expect("journal after");
-    let reopened = text
-        .lines()
-        .skip(before)
-        .any(|line| line.contains(&subtask) && line.contains("open"));
+    // #246: the reclaim derives `paused` now (the default; JACK_RESUME_PLAN would make it `open`).
+    // Either is a reclaim — what must NOT survive is `running`.
+    let reclaimed = text.lines().skip(before).any(|line| {
+        line.contains(&subtask) && (line.contains("paused") || line.contains("open"))
+    });
     assert!(
-        reopened,
+        reclaimed,
         "the second resume skipped the reclaim, so a dead worker's row stayed live. Nothing was \
          re-opened; records written after the second resume:\n{}",
         text.lines().skip(before).collect::<Vec<_>>().join("\n")
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Run a resume with a NEW brief and return every request body it sent.
+///
+/// `extra` is the env pin, so the same driver serves both arms below.
+fn resume_with_new_brief(home: &Path, session_id: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let (base_url, bodies) = serve(sse_text("GRAPH-610-RESUMED"), Duration::ZERO);
+    let out = spawn_print_env(
+        home,
+        &base_url,
+        &[
+            "--print",
+            RESUME_PROMPT,
+            "--resume",
+            session_id,
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-610",
+        ],
+        extra,
+    )
+    .wait_with_output()
+    .expect("run jack --print --resume");
+    assert!(
+        out.status.success(),
+        "the resumed run failed: {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Await the lead's body rather than snapshotting: the handler thread can still be between
+    // reading the socket and logging when the child exits.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let seen = bodies.lock().unwrap().clone();
+        if seen.iter().any(|body| body.contains(RESUME_PROMPT)) || Instant::now() >= deadline {
+            break seen;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// #246, the defect: after a resume the interrupted subtask must NOT run on its own.
+///
+/// The kill left ITEM_TWO `running`. Before this fix the reclaim returned it to `Open`, so the
+/// frontier handed it to the pool on the first loop iteration — the recovered plan restarted in
+/// the background AT THE SAME TIME as the brief the operator had just typed, and the two pushed
+/// conflicting commits to one branch. It now derives `Paused`, which the frontier skips.
+///
+/// A pool child's request is identified by the SUB-AGENT system prompt, not by the item content:
+/// the item content also rides the lead's own request inside the restored note, so content alone
+/// cannot tell them apart. `You are a sub-agent of Jack` is written only into a child's system
+/// block, so a body carrying it is a subtask that actually started.
+///
+/// Arm B is the control. Without it, arm A would pass just as well if the pool could never start
+/// here at all — the assertion has to be shown able to fire.
+#[test]
+fn an_interrupted_subtask_does_not_restart_until_resumed() {
+    fn children(rows: &[String]) -> usize {
+        // The sub-agent system prompt alone is not enough: the lead's own system prompt carries the
+        // same wording, so it would count the lead too. A child is the one that carries the
+        // sub-agent block and does NOT carry the prompt the operator typed.
+        rows.iter()
+            .filter(|b| b.contains("You are a sub-agent of Jack") && !b.contains(RESUME_PROMPT))
+            .count()
+    }
+
+    let home = scratch_home("arm-d");
+    let session_id = "55555555-5555-4555-8555-555555555555";
+    write_then_kill(&home, session_id);
+
+    // Arm A — the default: paused, so no child may speak.
+    let rows = resume_with_new_brief(&home, session_id, &[]);
+    assert_eq!(
+        children(&rows),
+        0,
+        "the interrupted subtask restarted on its own behind the new brief, so a recovered plan \
+         runs in parallel with what was just asked for"
+    );
+
+    // The lead itself must still have run — otherwise "no children" could just mean "nothing ran".
+    assert!(
+        rows.iter().any(|body| body.contains(RESUME_PROMPT)),
+        "the lead never made its first request, so the arm proves nothing: {rows:?}"
+    );
+
+    // Arm B — the control: `JACK_RESUME_PLAN=1` asks for the plan to be continued, and the row
+    // comes back `Open`, so a child must now appear.
+    let rows_b = resume_with_new_brief(&home, session_id, &[("JACK_RESUME_PLAN", "1")]);
+    assert!(
+        children(&rows_b) > 0,
+        "with JACK_RESUME_PLAN=1 the paused row was never resumed, so arm A could be passing on a \
+         pool that simply cannot run here: {:?}",
+        rows_b.iter().map(|b| &b[..b.len().min(160)]).collect::<Vec<_>>()
+    );
+
     let _ = std::fs::remove_dir_all(&home);
 }
