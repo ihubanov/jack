@@ -11,6 +11,37 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **37 proven feature switches ship default-ON (#76).** Every behaviour change ships opt-in, and
+  nothing promoted one after it proved itself, so "opt-in" decayed into "off forever": a fresh
+  install got none of the merged improvements, and only `JACK_THEME` matched the operator's own
+  build. The switches below have evidence and a measurement in `ops/feature-switches.tsv` (the
+  `proven` rows), so each is now **on when unset** and an explicit falsy spelling
+  (`0`/`false`/`no`/`off`, any case, trimmed) is the opt-out. An unset, empty or unrecognised value
+  stays on, so a typo never silently disarms a behaviour. Promoted: `JACK_BASH_OBSERVE`,
+  `JACK_COMPANION`, `JACK_COMPANION_INTERRUPT`, `JACK_COMPANION_MEMORY`, `JACK_COMPANION_STEER`,
+  `JACK_DELIVERABLE_CHECK`, `JACK_DIRECTIVE_NAME_MAP`, `JACK_DYN_MEM_CUELESS_BOUND`,
+  `JACK_EVIDENCE_TAG`, `JACK_LANGUAGE_DRIFT_REDO`, `JACK_MEMORY_HOTSET`, `JACK_MEMORY_PREFETCH`,
+  `JACK_MISSING_TOOL_HINT`, `JACK_POLL_BACKOFF`, `JACK_POLL_NUDGE`,
+  `JACK_REASONING_REWRITE_COUNT_FILL`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED`,
+  `JACK_REASONING_SITUATION_MATCH`, `JACK_REPEAT_NUDGE`, `JACK_REPEAT_SHRINK`, `JACK_ROUTE_ENFORCE`,
+  `JACK_SAGE_EVIDENCE`, `JACK_SAGE_OUTCOME_RANKING`, `JACK_SAGE_RECALL_DEDUPE`,
+  `JACK_SELF_CORRECTIONS`, `JACK_SELF_HEAL`, `JACK_SESSION_SETUP_OVERLAP`, `JACK_STAGNATION`,
+  `JACK_TAKEOVER_AGENTIC`, `JACK_TRANSCRIPT_DENSE`, `JACK_VERIFY_DONE_CHECK`,
+  `JACK_VERIFY_GOAL_KINDS`, `JACK_VERIFY_REFUSAL_EVIDENCE`, `JACK_VERIFY_SKIP_VERIFIED`,
+  `JACK_VERIFY_STOP_GATE_RELAY`, `JACK_WAIT_CONVERT`, `JACK_WEBSEARCH_HUNCH_PICK`.
+
+  Deliberately still off: the four A/B arms (`JACK_REASONING_INERT_DECISION_CALL`,
+  `JACK_REASONING_AGENT_PARTS`, `JACK_REASONING_AGENT_FIXED_RULE`, `JACK_REASONING_REWRITE_EFFORT`),
+  `JACK_STALL_TERMINATE` (it ends the run, which contradicts a budget never stopping the job), and
+  the rows the operator runs off on purpose — `JACK_GRAPH` (until the planner issues are cleaned
+  up), `JACK_REASONING_AGENT`, `JACK_REASONING_EXPLORE` and `JACK_DYN_MEM_SUFFICIENCY_GATE`.
+  `JACK_JUDGE_DEADLINE_MS` is value-only and still unset.
+
+  Three tests were stale rather than broken by this and are corrected here: the switch-truthiness
+  tests asserted unset == off, and the turn tests asserted an exact tool result that now carries
+  `poll_nudge`'s note — those tests disarm the nudge in their own settings instead of loosening the
+  assertion.
+
 - **`JACK_MAX_OUTPUT_TOKENS` declares the output token cap (#680).** Jack's `max_tokens` used to
   be the fixed `32000` the pinned gateway capture records, which is right for that model and wrong
   for any model that needs more room to think or less room to spend. A deployment can now declare

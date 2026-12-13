@@ -14273,13 +14273,23 @@ impl Agent {
                     st.in_flight = None;
                     st.in_flight_at = None;
                 }
-                if let Ok(items) = items {
-                    st.ready = Some(CompanionPrefetch {
-                        key,
-                        launched_at,
-                        at: finished_at,
-                        items,
-                    });
+                match items {
+                    Ok(items) => {
+                        st.ready = Some(CompanionPrefetch {
+                            key,
+                            launched_at,
+                            at: finished_at,
+                            items,
+                        })
+                    }
+                    Err(e) => {
+                        let why = e
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                            .unwrap_or_else(|| "non-string panic".to_string());
+                        jack_provider::debug::log(&format!("jack-prefetch: produce-failed {why}"));
+                    }
                 }
             });
         if spawned.is_err() {
@@ -22618,7 +22628,15 @@ mod tests {
     fn a_verification_dispatch_is_still_spawned_with_the_switch_off() {
         let agent = Agent::new(
             Box::new(StubProvider::new(Quirks::VANILLA)),
-            AgentConfig::default(),
+            AgentConfig {
+                // `VerificationSettings::default()` is ON since #824, so the off arm spells the
+                // flag out — a bare `..Default::default()` would now be the ON arm.
+                verify: crate::verify::VerificationSettings {
+                    skip_verified: false,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                ..Default::default()
+            },
         );
         let messages = vec![Message {
             role: Role::User,
@@ -24298,6 +24316,17 @@ mod tests {
             "the item is not re-presented round after round"
         );
         witness("WITNESS #876 mid_turn_message=presented as_own_block=true marked=NEW");
+    }
+
+    /// #824: both nudge switches default ON, so a `Bash` tool_result in a unit test is annotated
+    /// with [`crate::poll_nudge::POLL_NUDGE_NOTE`] (no wait-armer is wired here). A test that
+    /// asserts the result's exact bytes is not about the nudge, so it disarms it and keeps its
+    /// assertion tight instead of carrying the sentence in every expectation.
+    fn no_nudge() -> crate::poll_nudge::PollNudgeSettings {
+        crate::poll_nudge::PollNudgeSettings {
+            nudge: false,
+            convert: false,
+        }
     }
 
     fn agent(provider: SharedStub) -> Agent {
@@ -26159,6 +26188,9 @@ mod tests {
             ]);
 
         let result = agent(SharedStub::new(provider))
+            // The nudge switch defaults ON (#824) and would append a note to the `read_file`
+            // result; the assertion below is on the bare tool output.
+            .with_poll_nudge(no_nudge())
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -27546,6 +27578,9 @@ mod tests {
             },
         )
         .with_tools(vec![read_file_tool()], Box::new(runner))
+        // Both callers assert the tool_result's exact shape (an image/pdf block array, then a bare
+        // string) and are not about the nudge, which defaults ON since #824.
+        .with_poll_nudge(no_nudge())
     }
 
     #[tokio::test]
@@ -33009,6 +33044,9 @@ mod tests {
                 .with_script(text_turn("It says: line 1")),
         );
         let result = agent(provider.clone())
+            // Exact tool output is the subject here; the nudge defaults ON since #824 and would
+            // append its sentence to it.
+            .with_poll_nudge(no_nudge())
             .run(user_prompt("read a.rs"))
             .await
             .unwrap();
@@ -33415,6 +33453,9 @@ mod tests {
             vec![read_file_tool()],
             Box::new(StubToolRunner::returning(huge.clone())),
         )
+        // The whole-payload length below is asserted exactly, so the nudge (ON since #824) must not
+        // lengthen the stored result — a note here would be a fixture-dependent byte count.
+        .with_poll_nudge(no_nudge())
         .with_dynmem(Box::new(FixedRecall));
 
         let mut history = vec![Message {
@@ -39197,6 +39238,12 @@ mod tests {
             },
         )
         .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner))
+        // Both nudge switches default ON since #824 and BOTH annotate a tool_result here: the poll
+        // note lands on the first result and the repeat note on the identical second one, so the
+        // two texts differ and the observation count rises on a run that is not flat. The A/B
+        // under test is the stagnation switch, so both are disarmed.
+        .with_poll_nudge(no_nudge())
+        .with_repeat_nudge(crate::repeat_nudge::RepeatNudgeSettings { nudge: false })
         // #606's ONE switch: since the budget steer is gated on it, the armed arm must arm it.
         // This is what makes the pair below an A/B of the switch, not just of `--timeout`.
         .with_stagnation_settings(crate::planner::StagnationSettings { stagnation: true });

@@ -51,9 +51,9 @@
 //!
 //! ## The flag
 //!
-//! `JACK_TAKEOVER_AGENTIC` gates the WRITE. Off, the verb still plans — `--dry-run` prints the whole
-//! report and exits 0 — and a real run refuses naming the flag, so a merge is never a silent
-//! replacement for `config`.
+//! `JACK_TAKEOVER_AGENTIC` gates the WRITE and is **on by default** (#824); an explicit falsy value
+//! opts out. Off, the verb still plans — `--dry-run` prints the whole report and exits 0 — and a
+//! real run refuses naming the flag, so a merge is never a silent replacement for `config`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -66,7 +66,7 @@ use crate::takeover::ident;
 use crate::takeover::session;
 use crate::takeover::source;
 
-/// Jack's knob for this verb (`JACK_TAKEOVER_AGENTIC`), **default off**.
+/// Jack's knob for this verb (`JACK_TAKEOVER_AGENTIC`), **default on**.
 pub const AGENTIC_KEYS: &[&str] = &["JACK_TAKEOVER_AGENTIC"];
 
 /// The pristine base's directory, beside the plugin under `<project>/.jack` (stage 7).
@@ -82,14 +82,16 @@ pub fn armed() -> bool {
 }
 
 /// The pure core of [`armed`], so no test mutates the process environment.
+///
+/// The default is ON: an explicit falsy spelling is the opt-out, and an unset, empty or unrecognised
+/// value stays on.
 #[must_use]
 pub fn armed_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
-    get(AGENTIC_KEYS).is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    // #824: default ON, so an explicit falsy spelling is the opt-out. An unset, empty or
+    // unrecognised value stays on.
+    !get(AGENTIC_KEYS)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
 /// What stage 1 found for one item.
@@ -1537,9 +1539,28 @@ pub fn parse_blocks(answer: &str) -> Vec<Resolution> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, merge_units, parse_blocks, reconcile, Finding};
+    use super::{armed_from, classify, merge_units, parse_blocks, reconcile, Finding};
 
     const BASE: &str = "---\nname: a\n---\n\n## Keep\nshared\n\n## Loose\nold\n";
+
+    /// #793/#824: the gate is a pure function of the env value, default ON — an absent, empty or
+    /// unrecognised value arms the write, and only an explicit falsy one opts out.
+    #[test]
+    fn the_agentic_gate_defaults_on_and_reads_the_falsy_spellings() {
+        assert!(armed_from(|_| None), "an absent knob must arm the write");
+        for on in ["", "  ", "1", "true", "yes", "on", "unrecognised"] {
+            assert!(
+                armed_from(|_| Some(on.to_string())),
+                "{on:?} must arm the write"
+            );
+        }
+        for off in ["0", "false", "FALSE", "no", "off", " OFF "] {
+            assert!(
+                !armed_from(|_| Some(off.to_string())),
+                "{off:?} must opt the write out"
+            );
+        }
+    }
 
     #[test]
     fn presence_decides_before_content() {

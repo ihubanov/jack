@@ -1,6 +1,6 @@
 //! #592: the **deliverable check** — before the final answer, check the task's EXPLICIT
 //! deliverables against the workspace, and re-enter the loop ONCE naming what is missing. Behind
-//! `JACK_DELIVERABLE_CHECK`, DEFAULT OFF.
+//! `JACK_DELIVERABLE_CHECK`, DEFAULT ON; an explicit falsy value is the opt-out.
 //!
 //! ## The failure this exists for
 //!
@@ -49,17 +49,17 @@
 
 use std::path::{Path, PathBuf};
 
-/// The one switch. Polarity is the house default for a mechanism whose false-positive rate has not
-/// been measured (`#604` stages 1/2/3, `#606`): **unset means off**.
+/// The one switch. Polarity follows the #824 promotion convention: the merged default is ON, and an
+/// explicit falsy spelling (`0`, `false`, `no`, `off`) is the opt-out.
 pub const DELIVERABLE_CHECK_ENV: &str = "JACK_DELIVERABLE_CHECK";
 
 /// Whether this session checks the prompt's explicit deliverables before the final answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeliverableCheckSetting {
-    /// Nothing is extracted, nothing is checked, no line changes. **This is the default.**
-    #[default]
+    /// Nothing is extracted, nothing is checked, no line changes. The opt-out.
     Off,
-    /// An explicit truthy `JACK_DELIVERABLE_CHECK` turned the check on.
+    /// The check runs. Unset, empty and every unrecognised value land here. **This is the default.**
+    #[default]
     On,
 }
 
@@ -70,21 +70,22 @@ impl DeliverableCheckSetting {
         matches!(self, DeliverableCheckSetting::On)
     }
 
-    /// The setting's own truthiness rule, over any `JACK_DELIVERABLE_CHECK` value.
+    /// The setting's own polarity rule, over any `JACK_DELIVERABLE_CHECK` value.
     ///
-    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves
-    /// it off**. Pure, so the rule is unit-testable without mutating — or racing on — the process
+    /// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit
+    /// falsy spelling — `0`, `false`, `no`, `off`, case-insensitive and trimmed — is the opt-out.
+    /// Pure, so the rule is unit-testable without mutating — or racing on — the process
     /// environment.
     #[must_use]
     pub fn from_value(value: Option<&str>) -> Self {
-        let enabled = value
+        let off = value
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-        if enabled {
-            DeliverableCheckSetting::On
-        } else {
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
+        if off {
             DeliverableCheckSetting::Off
+        } else {
+            DeliverableCheckSetting::On
         }
     }
 
@@ -647,29 +648,38 @@ mod tests {
     }
 
     #[test]
-    fn unset_is_off_and_a_typo_is_off() {
+    fn unset_and_a_typo_are_on_and_an_explicit_falsy_is_off() {
         for value in [
             None,
             Some(""),
             Some("  "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
             Some("of"),
+            Some("nonsense"),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some(" yes "),
+            Some("on"),
+            Some("On"),
         ] {
             assert_eq!(
                 DeliverableCheckSetting::from_value(value),
-                DeliverableCheckSetting::Off,
-                "{value:?} must be Off"
-            );
-        }
-        for value in ["1", "true", "TRUE", " yes ", "on", "On"] {
-            assert_eq!(
-                DeliverableCheckSetting::from_value(Some(value)),
                 DeliverableCheckSetting::On,
                 "{value:?} must be On"
             );
         }
+        for value in ["0", "false", "no", "off", "FALSE", " Off "] {
+            assert_eq!(
+                DeliverableCheckSetting::from_value(Some(value)),
+                DeliverableCheckSetting::Off,
+                "{value:?} must be Off"
+            );
+        }
+        assert_eq!(
+            DeliverableCheckSetting::default(),
+            DeliverableCheckSetting::On,
+            "the shipped default is ON"
+        );
     }
 
     #[test]

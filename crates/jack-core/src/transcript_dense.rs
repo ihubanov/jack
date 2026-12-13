@@ -88,11 +88,11 @@ use crate::lesson_embed::{EmbedTransport, StdHttp, EMBED_TIMEOUT};
 use crate::redact::redact_for_log;
 use crate::MutexExt;
 
-/// Jack's own knob for the dense transcript tier (`JACK_TRANSCRIPT_DENSE`), **default off**.
+/// Jack's own knob for the dense transcript tier (`JACK_TRANSCRIPT_DENSE`), **default on** (#76).
 ///
-/// Jack's own name, never one shared with another product or tool (#153 class 2). The default is
-/// off because arming a dense tier changes what recall returns, and a change of that size ships
-/// behind a switch that an A/B can hold constant.
+/// Jack's own name, never one shared with another product or tool (#153 class 2). The tier is
+/// promoted because it has run on in the operator's sessions; an explicit falsy value (`0`, `false`,
+/// `no`, `off`) is the opt-out an A/B arm sets to hold the sparse path constant.
 pub const TRANSCRIPT_DENSE_KEYS: &[&str] = &["JACK_TRANSCRIPT_DENSE"];
 
 /// The most texts one backfill request carries.
@@ -148,21 +148,21 @@ pub fn bulk_timeout(inputs: usize) -> Duration {
 /// [`dense_enabled`], so no test mutates the process environment.
 #[must_use]
 pub fn dense_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
-    get(TRANSCRIPT_DENSE_KEYS).is_some_and(|value| truthy(&value))
+    get(TRANSCRIPT_DENSE_KEYS).is_none_or(|value| promoted(&value))
 }
 
-/// Whether the dense transcript tier is armed in this process. **Default off.**
+/// Whether the dense transcript tier is armed in this process. **Default on** (#76).
 #[must_use]
 pub fn dense_enabled() -> bool {
     dense_enabled_from(env_first_set)
 }
 
-/// The one truthiness spelling Jack's switches share: `1`, `true`, `yes`, `on`, case-insensitive and
-/// trimmed. Anything else — including an absent knob — is off.
-fn truthy(value: &str) -> bool {
-    matches!(
+/// Is the value ON? Only an explicit falsy spelling opts out, so an absent knob — and every
+/// unrecognised value — stays on (#76).
+fn promoted(value: &str) -> bool {
+    !matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -1288,9 +1288,9 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_default_off_and_reads_only_truthy_spellings() {
-        // Absent -> off. This is the shipping state.
-        assert!(!dense_enabled_from(|_| None));
+    fn the_switch_is_default_on_and_only_an_explicit_falsy_opts_out() {
+        // Absent -> ON. This is the shipping state (#76).
+        assert!(dense_enabled_from(|_| None));
         for on in ["1", "true", "TRUE", "yes", "on", " on "] {
             assert!(
                 dense_enabled_from(|keys| {
@@ -1299,12 +1299,21 @@ mod tests {
                 "{on:?} must arm the tier"
             );
         }
-        for off in ["0", "false", "no", "off", "", "  "] {
+        for off in ["0", "false", "no", "off"] {
             assert!(
                 !dense_enabled_from(|keys| {
                     (keys == TRANSCRIPT_DENSE_KEYS).then(|| off.to_string())
                 }),
                 "{off:?} must not arm the tier"
+            );
+        }
+        // Empty and every unrecognised value stay ON, like unset.
+        for other in ["", "  ", "nonsense"] {
+            assert!(
+                dense_enabled_from(|keys| {
+                    (keys == TRANSCRIPT_DENSE_KEYS).then(|| other.to_string())
+                }),
+                "{other:?} must leave the tier armed"
             );
         }
     }
@@ -1326,14 +1335,29 @@ mod tests {
     }
 
     #[test]
-    fn from_env_is_none_with_the_switch_off_even_when_the_embedder_is_configured() {
-        // Both embedder knobs present, but the switch absent: no tier. Default off means off.
+    fn from_env_is_none_with_the_switch_falsy_even_when_the_embedder_is_configured() {
+        // Both embedder knobs present, but the switch explicitly falsy: no tier.
+        let tier = TranscriptDense::from_env_with(|keys| match keys {
+            k if k == EMBED_URL_KEYS => Some("http://e/v1/embeddings".into()),
+            k if k == EMBED_MODEL_KEYS => Some("m".into()),
+            k if k == TRANSCRIPT_DENSE_KEYS => Some("0".into()),
+            _ => None,
+        });
+        assert!(
+            tier.is_none(),
+            "the explicit opt-out beats a configured embedder"
+        );
+    }
+
+    #[test]
+    fn from_env_is_a_tier_with_the_switch_unset_and_the_embedder_configured() {
+        // The shipped state since #76: unset is ON, so a configured embedder is a real tier.
         let tier = TranscriptDense::from_env_with(|keys| match keys {
             k if k == EMBED_URL_KEYS => Some("http://e/v1/embeddings".into()),
             k if k == EMBED_MODEL_KEYS => Some("m".into()),
             _ => None,
         });
-        assert!(tier.is_none(), "the switch is off by default");
+        assert!(tier.is_some(), "unset must arm the tier");
     }
 
     #[test]

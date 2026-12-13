@@ -45,9 +45,9 @@
 //! #515 one-redo bound is unchanged: a second drift ships MARKED with [`uncorrected_notice`], so
 //! the correction can never loop.
 //!
-//! It ships **OFF** ([`CorrectionSettings`]), because unlike the measurement it changes the
-//! REQUEST BYTES. With the switch off nothing extra is appended and a redo's request is
-//! byte-identical to the pre-#806 path.
+//! It ships **ON** ([`CorrectionSettings`]), and an explicit falsy value is the opt-out. With the
+//! switch off nothing extra is appended and a redo's request is byte-identical to the pre-#806
+//! path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,22 +61,30 @@ use serde_json::json;
 /// as the neighbouring gates `JACK_VERIFY_GATE` and `JACK_FORWARD_INTENT_CONTINUE`.
 pub const CORRECTION_ENV: &str = "JACK_LANGUAGE_DRIFT_REDO";
 
-/// Whether a caught drift is corrected (#806). Ships **OFF**; see the module note.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Whether a caught drift is corrected (#806). On by default (#76); see the module note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorrectionSettings {
     /// Whether a caught drift is regenerated with the directive restated at the request's end.
     pub correct: bool,
 }
 
+impl Default for CorrectionSettings {
+    /// The `Default` impl tracks the shipped policy (#76): a derived `Default` would have made it
+    /// the OFF value by accident, because the field is a bare `bool`.
+    fn default() -> Self {
+        Self::install_default()
+    }
+}
+
 impl CorrectionSettings {
-    /// The install policy: **OFF**.
+    /// The install policy: **ON** (#76).
     #[must_use]
     pub fn install_default() -> Self {
-        Self { correct: false }
+        Self { correct: true }
     }
 
-    /// Resolve the switch from the environment. Unset, or any falsy spelling (`0`, `false`, `no`,
-    /// `off`, `disabled`, empty), leaves it off.
+    /// Resolve the switch from the environment. An explicit falsy spelling (`0`, `false`, `no`,
+    /// `off`) is the opt-out; unset, empty and every unrecognised value stay on.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -87,7 +95,7 @@ impl CorrectionSettings {
     #[must_use]
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
         Self {
-            correct: get(CORRECTION_ENV).is_some_and(|value| truthy(&value)),
+            correct: get(CORRECTION_ENV).is_none_or(|value| promoted(&value)),
         }
     }
 
@@ -110,11 +118,12 @@ impl CorrectionSettings {
     }
 }
 
-/// Is `value` truthy? Unset never reaches here; any falsy spelling is the off switch.
-fn truthy(value: &str) -> bool {
+/// The #76 promotion rule: only an explicit falsy spelling — `0`, `false`, `no`, `off` — is the
+/// opt-out, so unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off" | "disabled"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -1202,29 +1211,33 @@ mod tests {
         );
     }
 
-    /// #806 item 5: the switch ships OFF and only a truthy spelling arms it — an unset variable, an
-    /// empty one, and every falsy word leave the request bytes exactly as main had them.
+    /// #806 item 5 / #76: the switch is ON by default and an explicit falsy spelling is the opt-out
+    /// — unset, empty and every unrecognised value all keep it on.
     #[test]
-    fn the_correction_switch_ships_off_and_only_truthy_arms_it() {
+    fn the_correction_switch_is_on_by_default_and_falsy_opts_out() {
         let off_lookup = |_: &str| None;
         assert!(
-            !CorrectionSettings::from_get(off_lookup).is_on(),
-            "unset is off"
+            CorrectionSettings::from_get(off_lookup).is_on(),
+            "unset is ON"
         );
-        for falsy in ["", "0", "false", "FALSE", " no ", "off", "disabled"] {
+        for falsy in ["0", "false", "FALSE", " no ", "off", " OFF "] {
             let settings = CorrectionSettings::from_get(|_| Some(falsy.to_string()));
-            assert!(!settings.is_on(), "{falsy:?} must not arm it");
+            assert!(!settings.is_on(), "{falsy:?} must opt out");
         }
-        for truthy_value in ["1", "true", "yes", "on", "TRUE"] {
+        for truthy_value in ["1", "true", "yes", "on", "TRUE", "nonsense"] {
             let settings = CorrectionSettings::from_get(|_| Some(truthy_value.to_string()));
-            assert!(settings.is_on(), "{truthy_value:?} must arm it");
+            assert!(settings.is_on(), "{truthy_value:?} must stay on");
         }
-        // The install default is the shipped policy, and it is the off one.
+        // The install default is the shipped policy, and it is now the ON one.
         assert_eq!(
             CorrectionSettings::install_default(),
-            CorrectionSettings::off()
+            CorrectionSettings::on()
         );
-        assert_eq!(CorrectionSettings::default(), CorrectionSettings::off());
+        assert_eq!(CorrectionSettings::default(), CorrectionSettings::on());
+        assert!(
+            !CorrectionSettings::off().is_on(),
+            "the opt-out still works"
+        );
     }
 
     /// #806 items 3 and 4: both notices open with the family prefix the issue names, name the

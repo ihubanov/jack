@@ -311,10 +311,12 @@ fn drive(label: &str, switch_on: bool, task_port: u16, curl_port: u16) -> (Strin
         // Keep the two always-on turn systems out of the request count.
         .env("JACK_GRAPH", "0")
         .env("JACK_VERIFY_GATE", "0");
+    // #76 promoted the switch, so `env_remove` is no longer the off arm — it would leave the
+    // promoted default ON and make the control arm a second treatment. Set it explicitly.
     if switch_on {
         command.env("JACK_VERIFY_SKIP_VERIFIED", "1");
     } else {
-        command.env_remove("JACK_VERIFY_SKIP_VERIFIED");
+        command.env("JACK_VERIFY_SKIP_VERIFIED", "0");
     }
 
     let out = command.output().expect("run the scripted session");

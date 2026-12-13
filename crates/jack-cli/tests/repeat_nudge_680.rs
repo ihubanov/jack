@@ -523,7 +523,8 @@ fn off_gets_no_note() {
             Turn::Repeat("toolu-680w1-o1"),
             Turn::Answer,
         ],
-        None,
+        // #76: the switch is on by default, so the off arm spells the opt-out.
+        Some("0"),
         "68000000-0000-4000-8000-000000000003",
     );
     assert_finished("off", &ran);

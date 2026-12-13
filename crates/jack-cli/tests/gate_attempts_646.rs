@@ -242,7 +242,12 @@ fn drive(label: &str, command: &str, session_id: &str) -> String {
         .env("HOME", &home.path)
         // The gate must stay at its shipped default, so nothing here may switch it off.
         .env_remove("JACK_VERIFY_GATE")
-        .env_remove("JACK_VERIFY_DONE_CHECK")
+        // ...but #76 promoted `done_check`, and since then UNSET means ON. This test is about the
+        // gate refusing, so it needs the refusal path: with the end-state check on, the exporting
+        // arm proves its end-state in fewer turns (5, the control's count) instead of spending the
+        // refusal budget the arms are compared on. `promoted()` reads only an explicit falsy
+        // spelling, so `env_remove` is the one thing that cannot decline it.
+        .env("JACK_VERIFY_DONE_CHECK", "0")
         .env_remove("JACK_VERIFY_CONFIRM")
         .env_remove("JACK_VERIFY_PREGATE_TOOLS")
         .current_dir(&home.path)

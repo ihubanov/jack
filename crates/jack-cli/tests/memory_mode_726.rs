@@ -454,6 +454,11 @@ fn vitals_reports_memory_off_by_request_not_broken() {
         .env("JACK_CONFIG_DIR", &home)
         .env("TMPDIR", &home)
         .env(MEMORY_KEY, "off")
+        // #76 promoted `JACK_TRANSCRIPT_DENSE`, and `dense-tier-engaged` FAILs on an armed tier
+        // with no embedder to build it from. This session is stated OFF with a cleared env, so
+        // every row here must be a SKIP or a PASS -- an outright FAIL is what the test pins as
+        // "reported as broken". Decline the tier so its absence stays a stated skip.
+        .env("JACK_TRANSCRIPT_DENSE", "0")
         .output()
         .expect("run jack vitals --json");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
