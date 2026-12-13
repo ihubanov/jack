@@ -3847,11 +3847,12 @@ async fn prepare(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
-    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
-        Arc::clone(&watch_tool),
-        watch_registry,
-        cwd.clone(),
-    ));
+    let wait_armer = Arc::new(
+        crate::wait_convert::WatchArmer::new(Arc::clone(&watch_tool), watch_registry, cwd.clone())
+            // #91: so a turn ending under a live monitor can name it — a monitor is not a
+            // `TaskRegistry` row, so the registry alone would call that wait "outstanding".
+            .with_monitors(monitor_sink.clone()),
+    );
     // #502: the `Skill` tool. The prompt carries a catalog of names + descriptions only, so the
     // model needs a way to load a body on demand. Registered before the final `disallow` below,
     // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
@@ -6228,7 +6229,21 @@ fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, 
         ),
         // #833: its own ending row, so a bench count separates "stopped for a pipeline" from "ran
         // out of budget" and "the gate blocked" — the three used to read the same.
-        TurnOutcome::Waiting { .. } => ("ci_waiting", outcome.failure_detail(0)),
+        //
+        // #91: the row is split the same way the sentence is. `ci_waiting` was the only token, so a
+        // turn that ended on the operator, or on nothing at all, still counted as a CI wait in the
+        // bench tally; `operator_waiting` and `wait_outstanding` now name those.
+        TurnOutcome::Waiting { on, .. } => (
+            match on {
+                jack_core::WaitingOn::Ci => "ci_waiting",
+                jack_core::WaitingOn::Operator => "operator_waiting",
+                // A live watcher/child of ours resumes the turn by itself; an outstanding ending
+                // has nothing armed, which is the fact a bench wants separated.
+                jack_core::WaitingOn::Watcher => "watcher_waiting",
+                jack_core::WaitingOn::Outstanding => "wait_outstanding",
+            },
+            outcome.failure_detail(0),
+        ),
     }
 }
 
