@@ -4083,7 +4083,11 @@ pub async fn run_interactive(
                     }
                 }
             }
-        } else if !reports_inbox.is_empty() {
+        } else if reports_inbox.count() > relayed_upto {
+            // #91: "unrelayed", not merely "non-empty". Peeking leaves the queue populated, so
+            // `!is_empty()` stays true after a relay turn and the loop came straight back round
+            // for a SECOND one (5 lead requests where #306 wants 4). The cursor is what knows
+            // the difference; anything at or below it has already been folded.
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
             match rx.try_recv() {
