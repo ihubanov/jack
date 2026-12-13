@@ -15578,6 +15578,316 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
     sess.quit();
 }
 
+/// `toxic` (`irc`) is the layout the whole issue is about: the `run:` chip and its `(^B)` are that
+/// theme's fields, and the default bar draws neither. Pinned per gate rather than set once, because
+/// an inherited `JACK_THEME` would otherwise decide whether these gates grade anything.
+const THEME_913: &[(&str, &str)] = &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_THEME", "toxic")];
+
+/// GATE 920 (#913 item 1a) — the `run:` footer chip NAMES the key that reaches the background list.
+///
+/// The reported failure is that nothing on screen led to a running shell: the viewer existed, the
+/// operator tried the keyboard and the mouse, and the one cell that said work was running named no
+/// key at all. `gate102` already proves the chord works once you guess it; this proves the SHIPPED
+/// BAR advertises it, through the real renderer and the real screen.
+///
+/// Why the idle arm specifically. The chip is drawn only when a live background job exists AND the
+/// turn has settled (`tui.rs:8043` is reached from the idle footer), so a heartbeat line here also
+/// witnesses that frame — a busy row draws no `run:` field and the needle could not appear.
+///
+/// Deliberately NOT asserted: that the drawn key is derived from the keymap rather than a literal,
+/// since that needs a rebind through `/keys` in the same gate; `irc`'s `act_field` unit tests hold
+/// the rebind (`(F9)`) and the unbound case, and the pty proves the value the shipped binary draws.
+#[test]
+fn gate920_the_run_chip_names_the_live_background_key() {
+    let _serial = pty_lock();
+    let home = private_home("913-chip-key");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913key",
+                "Bash",
+                &serde_json::json!({
+                    "command": "echo CHIP_KEY_MARK; sleep 300  # jack:allow-shell",
+                    "description": "the long build",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the long build in the background");
+
+    // The field AND its key, on the same row: `run: 1 sh (^B)`. Matched on the live label's literal
+    // form because that is the default binding this process resolved — an unbound action draws
+    // `run: 1 sh` with no paren at all, so the paren needle is what fails there.
+    let named = sess.wait_until(|s| {
+        let row = s.status_row();
+        row.contains("run: ") && row.contains("(^B)")
+    });
+    assert!(
+        named,
+        "the `run:` chip named no key while a shell was live (#913 item 1): the only cell that says \
+         work is running must say how to reach it, so the operator is not made to guess the chord \
+         `gate102` proves exists.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 921 (#913 item 1b) — a MOUSE CLICK on the `run:` chip opens the same background panel.
+///
+/// `gate102` proves the chord; `tui::tests::clicking_the_run_chip_opens_the_background_panel` proves
+/// the hit-test against a synthetic `TestBackend`. Neither puts a real press on the real cell: the
+/// rect is published from the painted row, so only a pty can show that what the renderer PUBLISHED
+/// is where the operator is actually looking, through the real cell geometry and a live job.
+///
+/// The click is aimed at the chip's own `run: ` characters, read off the status row rather than
+/// pinned, so a bar that re-lays out the field still hits it.
+#[test]
+fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
+    let _serial = pty_lock();
+    let home = private_home("913-chip-click");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913click",
+                "Bash",
+                &serde_json::json!({
+                    "command": "echo CHIP_CLICK_MARK; sleep 300  # jack:allow-shell",
+                    "description": "the long build",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the long build in the background");
+    assert!(
+        sess.wait_until(|s| s.status_row().contains("run: ")),
+        "precondition failed: no `run:` chip, so there is no cell to click.\nstatus row = {:?}",
+        sess.status_row()
+    );
+
+    // The press, on the chip's first character. The status row IS the grid's last row (the bar is
+    // pinned there), and `char_col` counts characters rather than bytes.
+    let rows = sess.grid_rows();
+    let row = rows.len() - 1;
+    let col = char_col(rows[row].as_str(), "run: ").expect("the chip text is not on the bar");
+    send_mouse(&sess, 0, col, row as u16, true);
+    send_mouse(&sess, 0, col, row as u16, false);
+
+    let opened = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("toclose")
+    });
+    assert!(
+        opened,
+        "a click on the `run:` chip did not open the background panel (#913 item 1): the chip is \
+         the mouse route the operator tried first.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    // The panel owns the frame, exactly as the chord's route does — so this is the same view, not a
+    // second one that happens to paint a marker.
+    assert!(
+        sess.composer_row_index().is_none(),
+        "the composer is still on screen under the panel a CLICK opened:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 922 (#913 item 2) — a shell printing a heartbeat line every second (the 90 s watchdog
+/// cadence, compressed to fit a pty) is NEVER shown as `stalled`, while a silent sibling still is.
+///
+/// The report was a watcher writing a line every 90 s and being labelled `stalled · 5m11s` with
+/// fresh output in its log: a shell makes no model call and no tool call, so nothing but its own
+/// output can stamp its clock. `bash.rs`'s sampler now reports log growth, `progressed` → `touch`
+/// clears the flag, and `tasks` holds the 90 s case against a fake clock. This is the runtime half:
+/// the real sampler, the real watcher and the real panel, where the budget has to be compressed or
+/// the gate would take five minutes. `JACK_STALL_SECS=2` against a one-second heartbeat keeps the
+/// ratio the report describes — the line always lands well inside one budget.
+///
+/// The silent sibling is what makes it non-vacuous: a panel that never drew `⚠` at all would
+/// satisfy "the heartbeat is never stalled" while proving nothing, so one row MUST trip after it
+/// goes quiet past the budget — and, crucially, is still RUNNING when it does, since a completed
+/// row is never flagged.
+#[test]
+fn gate922_a_heartbeat_shell_is_never_shown_as_stalled() {
+    let _serial = pty_lock();
+    let home = private_home("913-heartbeat");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            // The watcher: a line every second for longer than the whole assertion window.
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913beat",
+                "Bash",
+                &serde_json::json!({
+                    "command": "for i in $(seq 1 60); do echo \"BEAT_$i\"; sleep 1; done  # jack:allow-shell",
+                    "description": "heartbeat watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            // The control: silent AND still running, so it must be flagged. `echo` alone is not
+            // enough — it exits inside the second and a COMPLETED row is never `stalled`
+            // (`mark_stalled` only sweeps `Running` entries), so the control has to outlive the
+            // budget without printing.
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913quiet",
+                "Bash",
+                &serde_json::json!({
+                    "command": "sleep 300  # jack:allow-shell",
+                    "description": "quiet watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("Both watchers are running.")),
+        ],
+        children: vec![],
+    });
+    // A two-second stall budget with a one-second poll, so a false flag appears within the window
+    // the assertions watch rather than five minutes after it.
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_STALL_SECS", "2"),
+            ("JACK_THEME", "toxic"),
+        ],
+        &[],
+    );
+    submit(&sess, "start the two watchers");
+    assert!(
+        sess.wait_until(|s| {
+            let squashed: String = s
+                .status_row()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            squashed.contains("2sh")
+        }),
+        "precondition failed: both shells did not reach the bar, so there is nothing to label.\
+         \nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
+    sess.send(&[0x02]);
+    let panel = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    assert!(
+        sess.wait_until(|s| panel(s).contains("toclose")),
+        "precondition failed: `ctrl+b` did not open the panel.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The control first: the SILENT row must reach `⚠`, which also proves the compressed budget is
+    // live on this rig. Found by description, since the panel draws the row's label.
+    let quiet_flagged = sess.wait_until(|s| {
+        s.grid_text()
+            .lines()
+            .any(|l| l.contains("quiet watcher") && l.contains('\u{26a0}'))
+    });
+    assert!(
+        quiet_flagged,
+        "a shell that printed once and went silent was never flagged, so `JACK_STALL_SECS=2` is not \
+         in force here and the heartbeat half below would pass vacuously.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // Now every frame for a full budget, the heartbeat row must stay unmarked.
+    for _ in 0..40 {
+        let grid = sess.grid_text();
+        assert!(
+            !grid
+                .lines()
+                .any(|l| l.contains("heartbeat watcher") && l.contains('\u{26a0}')),
+            "a shell writing a line every second was shown as stalled (#913 item 2) — its log was \
+             growing, so the clock must have been reset by that output.\ngrid:\n{grid}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    sess.quit();
+}
+
+/// GATE 923 (#913 item 2, the noise half) — a shell that reprints ONE line does not spend the
+/// transcript on it: the completion report carries the line once, with its count.
+///
+/// The fold's own unit test covers `read_tail`, but only a pty shows the rows the operator actually
+/// reads. 40 identical echoes used to arrive as 40 transcript rows, and the report is what a later
+/// turn's lead reads back — so the measurement here is ROWS, not bytes.
+///
+/// Non-vacuity is the count marker: a report that folded nothing would show no `(\u{d7}40)`, and one
+/// that dropped the output entirely would show neither the marker nor a bare line.
+#[test]
+fn gate923_a_repeating_line_costs_one_transcript_row() {
+    let _serial = pty_lock();
+    let home = private_home("913-fold");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913fold",
+                "Bash",
+                &serde_json::json!({
+                    "command": "for i in $(seq 1 40); do echo HEARTBEAT_OK; done  # jack:allow-shell",
+                    "description": "the noisy watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the noisy watcher in the background");
+
+    let folded = sess.wait_until(|s| s.grid_text().contains("(\u{d7}40)"));
+    assert!(
+        folded,
+        "the completion report did not fold the 40 repeats (#913 item 2): a healthy shell's \
+         heartbeat must not cost the transcript forty rows.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The command row quotes the loop, so count only rows that are the line itself.
+    let bare = sess
+        .grid_text()
+        .lines()
+        .filter(|l| l.trim() == "HEARTBEAT_OK" || l.trim() == "-!- HEARTBEAT_OK")
+        .count();
+    assert!(
+        bare <= 2,
+        "40 repeats arrived as {bare} separate rows instead of one folded line (#913 item 2).\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// GATE 103 (#319) — Jack's answer opens with its own `[jack] <clock>` HEADER, alone on its row at
 /// column 0, and that header SURVIVES the answer body appearing beneath it.
 ///
