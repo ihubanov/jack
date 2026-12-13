@@ -5414,10 +5414,38 @@ pub async fn run_interactive(
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
                             // shown NOW, on the live row, instead of only after the turn ends.
-                            // The read is non-destructive (`newest_headline`), so the idle
-                            // loop's `drain` stays the only consumer and the fold the model
-                            // sees — and when — is exactly what it was before.
                             ui.set_live_notice(reports_inbox.newest_headline().as_deref());
+                            // #91 (row 1, the same defect class as #685): the ROW was only half
+                            // of it. The idle path is the one and only drain and a turn never
+                            // runs it, so a terminal report deposited mid-turn sat in
+                            // `reports_inbox` for the rest of the turn — the lead was never TOLD,
+                            // and answered by re-polling the same pipeline with `Bash` until the
+                            // stop gate ended it. Live proof: a monitor deposited
+                            // `terminal=true` at 07:45:33.560 into a turn that then ran 2m44s of
+                            // polling, and the report only surfaced at 07:48:19.089, after the
+                            // turn had ended.
+                            //
+                            // So a queued report is drained HERE and pushed onto the channel the
+                            // agent folds at its next round boundary (`relay_reports`, wired by
+                            // `with_background_reports`), which is what puts the failure in the
+                            // lead's own context while its turn is still live. The user-facing
+                            // rows ride `pending_child_notices`, emitted after this turn's
+                            // requests complete (the #331 ordering, unchanged). Draining — rather
+                            // than the non-destructive read above — is also what stops the idle
+                            // path relaying the same report a second time once the turn ends: an
+                            // emptied inbox takes no relay branch and fires no relay turn.
+                            //
+                            // The drain is a no-op on the overwhelming majority of ticks (a
+                            // mutex read of an empty queue), so it costs nothing when no report
+                            // is in flight.
+                            if !reports_inbox.is_empty() {
+                                for report in reports_inbox.drain() {
+                                    pending_child_notices.extend(
+                                        report.render().lines().map(|line| line.to_string()),
+                                    );
+                                    relay_reports.notify(report);
+                                }
+                            }
                             // #551: release an unanswered question from an unattended session
                             // into the plain-text path instead of waiting forever. The deadline is
                             // armed when the dialog opens, so an attended session — which never

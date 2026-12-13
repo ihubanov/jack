@@ -11967,8 +11967,96 @@ fn accept_552_a_finished_monitor_wakes_an_idle_lane() {
 }
 
 // ---------------------------------------------------------------------------
-// #491 — a spawned child shares its session's `Monitor` sink.
+// #91 row 1 — a monitor's terminal report reaches a lead whose OWN turn is still running.
 //
+// `accept_552` above pins the IDLE case: the dispatch turn ends, and only then is the lead woken
+// by the exit. Fixing that did not fix the reported hang, because the 4.5 h incident was the
+// other shape — the monitor finished while the lead was STILL MID-TURN, polling the same pipeline
+// with `Bash` (a `TIMED_OUT` window at 07:45:33.552, the `terminal=true` deposit seven
+// milliseconds later at 07:45:33.560, and 2m44s of further polling before the stop gate ended
+// the turn; the model only learned of the finish at 07:48:19.089, after the turn had ended).
+//
+// The idle-only drain made the report unreachable for the whole turn: the agent folds
+// `relay_reports` at each round boundary, and nothing fed it mid-turn, so the report sat in
+// `reports_inbox` and the model kept polling a pipeline that had already finished.
+//
+// This row reproduces it by shape, not by luck:
+//
+//   * the script is `true`, exactly as in #552 — it prints nothing and exits before the first
+//     sample, so the ONLY deposit is the terminal one (no window to ride in on);
+//   * the lead stays in its turn by POLLING: a `Bash sleep`, the reported behaviour, whose whole
+//     purpose is to give the sampler its look while the turn is unambiguously open;
+//   * a second `Bash` round follows, so with the fix the fold at the round boundary that follows
+//     the poll puts the report into the NEXT request's body while the turn is still live.
+//
+// The discriminating evidence is at the GATEWAY and it is the BODY of request 2, not a request
+// count: that is the first request made after the poll round, i.e. the first round boundary the
+// report exists at. With the fix its body carries the fold (`finished: exit code 0`); without it
+// the report is still queued, the body does not, and the report arrives only later as a relay
+// turn AFTER the turn ends. So the assertion on request 2's body is RED without the fix and GREEN
+// with it, and it cannot be satisfied by the post-turn relay path.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_91_a_finished_monitor_reaches_a_lead_whose_turn_is_still_running() {
+    let _serial = pty_lock();
+    let home = private_home("91-midturn-monitor");
+    let monitor_input = serde_json::json!({
+        "command": "true",
+        "description": "watch for the finish",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    // The poll. Longer than two 5 s sampler ticks, so the exit is certainly seen while this tool
+    // call is blocking the turn open — which is the reported behaviour.
+    let poll_input = serde_json::json!({
+        "command": "sleep 14; echo POLL-91",
+    })
+    .to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-91-monitor", "Monitor", &monitor_input)),
+            // The poll that keeps the turn open across the sampler's look (this is request 1).
+            GatewayReply::now(tool_use_turn_body("call-91-poll", "Bash", &poll_input)),
+            // Request 2: the first round boundary after the terminal report exists. Its body must
+            // carry the fold on a build with the fix.
+            GatewayReply::now(text_turn_body("MIDTURN-91: the watch finished.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that script and tell me the moment it finishes");
+
+    // Nothing else is typed after this point. Request 2 is the measure: by the time it is served,
+    // the poll round has completed and the sampler has had its look.
+    let reached = sess.wait_until(|_| {
+        let log = log.lock().unwrap();
+        log.lead_count() >= 3 && log.lead_body_text(2).contains("finished: exit code 0")
+    });
+    let leads = log.lock().unwrap().lead_count();
+    // The request made while the dispatch turn was still open — the fold this row is about.
+    let in_turn = log.lock().unwrap().lead_body_text(2);
+    let tail: String = {
+        let text = sess.grid_text();
+        let rows: Vec<&str> = text.lines().collect();
+        rows[rows.len().saturating_sub(24)..].join("\n")
+    };
+    sess.quit();
+
+    assert!(
+        reached,
+        "a monitor's finish did not reach the lead while its own turn was running (#91 row 1): \
+         lead requests={leads}, request 2 body carries the finish={}.\n\
+         The lead polled, so the turn was open when the watch exited; a build that drains \
+         `reports_inbox` only on the idle path leaves the report queued and the lead polling a \
+         pipeline that has already finished. If the report is present in a LATER request only, it \
+         arrived through the post-turn relay, not the mid-turn fold.\n\
+         request 2 body:\n{in_turn}\ngrid tail:\n{tail}",
+        in_turn.contains("finished: exit code 0")
+    );
+}
+
+
 // #431 proves the INTERACTIVE LEAD can arm a Monitor. The other half was broken: every spawned
 // child's tool set is rebuilt from `jack_tools::default_set()`, which carries the UNWIRED
 // `Monitor`, so a child (and every child it spawned in turn) refused with "this session has no
