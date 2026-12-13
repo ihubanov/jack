@@ -3963,7 +3963,11 @@ mod tests {
             jack_dynmem::migration::write(&dir, &marker).unwrap();
             let check = index_fresh(true, Some(&home));
             assert_eq!(check.level, want, "{word}: {}", check.evidence);
-            assert!(check.evidence.contains(needle), "{word}: {}", check.evidence);
+            assert!(
+                check.evidence.contains(needle),
+                "{word}: {}",
+                check.evidence
+            );
         }
     }
 
