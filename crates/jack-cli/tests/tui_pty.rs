@@ -10265,6 +10265,19 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
         "scrolling up never reached the head:\n{}",
         sess.grid_text()
     );
+    // #76 promoted `JACK_SESSION_SETUP_OVERLAP`, which delivers the startup notices (the `[note]
+    // vitals:` row among them) on a printer thread, so one can still land AFTER this scroll and
+    // raise the pill. Those are startup output, not the second turn's, so let the frame settle
+    // before asserting that no new output has arrived.
+    let mut last = String::new();
+    for _ in 0..20 {
+        let now = sess.grid_text();
+        if now == last {
+            break;
+        }
+        last = now;
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // ...and NO new output has arrived, so the pill must not be up yet.
     assert!(
         !sess.grid_text().contains("back to live"),
