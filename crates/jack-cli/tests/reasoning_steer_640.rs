@@ -249,6 +249,17 @@ fn seed_scope(home: &std::path::Path) -> (String, String) {
 
 /// Write the two-line seed the experiment installs by hand: one generation, then its pointer.
 fn write_seed(home: &std::path::Path) {
+    write_seed_preferring(home, "retry", "PREFER retry: retry once before changing approach");
+}
+
+/// The same seed with the lesson's declared kind chosen by the caller.
+///
+/// The kind has to agree with what the mock answers the DIRECTIVE call with: §7.3 check 2 drops a
+/// `PREFER` whose label's kind is not the one the lesson declares (`KindMismatch`), and a dropped
+/// directive leaves nothing standing — so the decision call is never asked, the record keeps no
+/// pick, and no steer is rendered at all. A seed that disagrees with its script therefore fails as
+/// an absence rather than as wrong words, which is the failure that is hard to read.
+fn write_seed_preferring(home: &std::path::Path, prefer: &str, lesson: &str) {
     let (project, role) = seed_scope(home);
     let dir = home.join("lessons");
     std::fs::create_dir_all(&dir).expect("lessons dir");
@@ -258,8 +269,8 @@ fn write_seed(home: &std::path::Path) {
         "lessons": [{
             "id": "l1",
             "when": "a call failed on the first ask with budget high",
-            "lesson": "PREFER retry: retry once before changing approach",
-            "prefer": "retry",
+            "lesson": lesson,
+            "prefer": prefer,
             "avoid": null,
             "stored_rank": 0,
         }],
@@ -584,7 +595,13 @@ fn serve_batch() -> (String, Arc<Mutex<Vec<String>>>) {
 #[test]
 fn a_failure_and_a_refusal_in_a_read_only_batch_do_not_end_the_turn() {
     let home = scratch_home("batch-206");
-    write_seed(&home.path);
+    // `stop` (label `D`), because the mock's directive answer below prefers `D`: a lesson declaring
+    // any other kind fails the §7.3 kind check and nothing would stand to steer by.
+    write_seed_preferring(
+        &home.path,
+        "stop",
+        "PREFER D: only this path closes - carry on with the rest",
+    );
     std::fs::write(home.path.join(GOOD_READ), GOOD_READ_BODY).expect("write the good read");
     let (base_url, bodies) = serve_batch();
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
