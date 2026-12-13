@@ -720,6 +720,7 @@ mod tests {
                 "fewer-permission-prompts",
                 "init",
                 "keybindings",
+                "no-local-builds",
                 "orchestrate",
                 "peers",
                 "remember",
@@ -731,7 +732,7 @@ mod tests {
                 "team",
                 "update-config"
             ],
-            "the compiled-in bundled set (#176, #302, #851, #852, #849)"
+            "the compiled-in bundled set (#176, #302, #851, #852, #849, #83)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -762,6 +763,7 @@ mod tests {
                 "fewer-permission-prompts",
                 "init",
                 "keybindings",
+                "no-local-builds",
                 "orchestrate",
                 "peers",
                 "remember",
@@ -901,7 +903,56 @@ mod tests {
         }
     }
 
-    /// #852: the two scope-bearing skill families have to keep the rule that decides whether the
+    /// #83 item 8: `no-local-builds` must be a BUILT-IN, not only a skill an operator happens to
+    /// have on disk. The tool-layer deny (`crates/jack-perm/src/no_local_build.rs`) already ships
+    /// and is gated on `JACK_LOCAL_BUILD` / `policy.local_build`; what was missing is the bundled
+    /// skill that tells the model where the build goes instead, so a fresh user who never had the
+    /// skill could never switch the policy on.
+    ///
+    /// The description has to carry the vocabulary a user's ask shares, for the same reason as
+    /// every other trigger test here: an unroutable description makes registration inert.
+    #[test]
+    fn the_no_local_builds_skill_is_listed_and_trigger() {
+        assert!(
+            bundled_names().contains(&"no-local-builds"),
+            "no-local-builds must be a registered bundled skill, not only a directory"
+        );
+        let set = discover_bundled();
+        let skill = set
+            .get("no-local-builds")
+            .expect("the bundled skill parses");
+        let description = skill.description.trim().to_lowercase();
+        assert!(!description.is_empty(), "an empty description never routes");
+        for axis in ["build", "compile", "test", "ci"] {
+            assert!(
+                description.contains(axis),
+                "the description lost the `{axis}` axis a user's ask shares: {description}"
+            );
+        }
+
+        // The opt-in has to be stated, or a model applies a host policy that is switched off.
+        assert!(
+            skill.body.contains("policy.local_build") && skill.body.contains("JACK_LOCAL_BUILD"),
+            "the body must name the setting that switches the rule on"
+        );
+        // ...and it must send the model somewhere, or the deny is just a refusal.
+        assert!(
+            skill.body.contains("ci-watch"),
+            "the body must point at the CI-watching half"
+        );
+        // The trap this rule exists for: `cargo check` reads as cheap and is a build.
+        assert!(
+            skill.body.contains("cargo check"),
+            "the body must name `cargo check`, the usual escape hatch"
+        );
+        // Generic product behaviour, not one operator's stack (#848 binding rule).
+        for foreign in ["gitlab.com", "github.com", "localhost", "/home/"] {
+            assert!(
+                !skill.body.contains(foreign),
+                "`{foreign}` is a host/project name; the skill should stay generic"
+            );
+        }
+    }
     /// change is safe — config names its layers and asks first; the allowlist skill keeps narrow
     /// over broad. Without these a skill rewrites into generic advice.
     #[test]

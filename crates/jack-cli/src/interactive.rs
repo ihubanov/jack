@@ -3446,6 +3446,17 @@ pub async fn run_interactive(
     // answers most turns for free; the judge is asked only about a reply that reaches the arm with
     // an offer the fast path does not know, and an outage makes it STOP rather than nudge.
     .with_consent_judge(Some(judges.transport()))
+    // #226: the reply-language guard rides the SAME Hunch child, exactly as the `-p` driver's chain
+    // arms it. The two drivers must arm it identically — a guard armed in one and not the other is
+    // how the TUI lane came to run its whole life with the guard `None`, so `check_reply` never ran
+    // and neither the correction nor even the `checked=` trace line was ever written. The `Arc` is
+    // taken before `with_session_judges` moves `judges`, for the same reason as the consent judge
+    // above. Sub-agents still leave it off; only the main lane is armed.
+    .with_language_guard(Some(judges.transport()))
+    // #806: the drift CORRECTION, resolved once from the process switch — again exactly as the `-p`
+    // chain does. Separate from the guard because it changes the request bytes; off (the default)
+    // and a redo's request is byte-identical to the pre-#806 path.
+    .with_language_correction(jack_core::language_guard::CorrectionSettings::from_env())
     .with_session_judges(
         judges,
         &config_home,
@@ -10335,5 +10346,75 @@ mod tests {
         ) -> jack_tui::QuestionOutcome {
             jack_tui::QuestionOutcome::Declined
         }
+    }
+
+    /// #226: the reply-language guard must be ARMED ON THE INTERACTIVE PATH.
+    ///
+    /// The bug was not in the guard — it was that only the `-p` driver's builder chain armed it.
+    /// The TUI lane's chain never did, so `language_judge` stayed `None`, the `if let Some(judge)`
+    /// arm in the agent loop short-circuited on EVERY turn, and neither the redo nor even the
+    /// `checked=` trace line was ever written. A session then reproduces #226 with the guard
+    /// present, tested and working: a CJK report with an English directive sitting right there in
+    /// the request.
+    ///
+    /// Asserted at the source of the two builders, because the whole defect is the ASYMMETRY
+    /// between them — a behavioural test in `jack-core` cannot see the arming, and arming the guard
+    /// by hand in a core test reproduces the pre-fix shape exactly, so it passes either way. Both
+    /// drivers are checked, so a future edit that drops the arm from EITHER one reds here.
+    #[test]
+    fn both_drivers_arm_the_reply_language_guard_and_its_correction() {
+        // `include_str!` on our own sources: the text is fixed at compile time, so this cannot
+        // quietly pass against a file the running build never saw.
+        for (driver, source) in [
+            ("interactive", include_str!("interactive.rs")),
+            ("-p (turn.rs)", include_str!("turn.rs")),
+        ] {
+            assert!(
+                source.contains(".with_language_guard("),
+                "{driver} must arm the reply-language guard — with it unarmed the agent's \
+                 `if let Some(judge)` arm short-circuits and #226 comes straight back"
+            );
+            assert!(
+                source.contains(".with_language_correction("),
+                "{driver} must resolve the #806 correction switch — the guard alone leaves the \
+                 redo unable to restate the directive"
+            );
+        }
+    }
+
+    /// #226, the other half: the guard those drivers arm really does catch a CJK final answer
+    /// under an English directive — the arm is armed, and what it arms convicts.
+    #[test]
+    fn a_cjk_final_answer_under_an_english_directive_is_a_catch() {
+        use jack_core::language_guard::{check_reply, Verdict};
+        // A judge that answers nothing: the deterministic script measure must carry it alone,
+        // which is also the fleet case where Hunch is unreachable.
+        struct Silent;
+        impl jack_dynmem::JudgeTransport for Silent {
+            fn judge(
+                &self,
+                _context: &serde_json::Value,
+                _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+                _effort: Option<jack_dynmem::Effort>,
+                _timeout_ms: u64,
+            ) -> Option<std::collections::BTreeMap<String, f64>> {
+                None
+            }
+        }
+        assert_eq!(
+            check_reply(&Silent, Some('L'), "Deploy the fix now.", "修复已部署。"),
+            Verdict::Mismatch,
+            "a mostly-CJK final answer must be caught so it gets its one redo"
+        );
+        assert_eq!(
+            check_reply(
+                &Silent,
+                Some('L'),
+                "Deploy the fix now.",
+                "The fix is deployed."
+            ),
+            Verdict::Skipped,
+            "an English answer in an English session stays on the free skip"
+        );
     }
 }
