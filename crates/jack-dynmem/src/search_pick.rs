@@ -49,10 +49,9 @@ use std::collections::BTreeSet;
 ///
 /// Jack's own name, in Jack's namespace, following the `JACK_DYN_MEM_*` convention (#153 class 2).
 ///
-/// **Default OFF**, and deliberately unlike the dynmem tier's default-ON switches: §10.2 says the
-/// plain path "is what ships", so absent means plain and only an explicit truthy value turns the
-/// picker on. §10.2 explicitly adds that a *provisioned* judge does not turn it on — this flag is
-/// the search integration's own, and it stays off even where Hunch is fully available.
+/// **Default ON** (#76): the picker has run on in the operator's sessions, so a fresh install gets
+/// it and an explicit falsy value is the opt-out. §10.2's note still holds where it matters — a
+/// *provisioned* judge does not turn it on — this flag is the search integration's own.
 pub const SEARCH_PICK_KEYS: &[&str] = &["JACK_WEBSEARCH_HUNCH_PICK"];
 
 /// The named constant prefix every §4.2 attempt record carries.
@@ -62,16 +61,20 @@ pub const SEARCH_PICK_KEYS: &[&str] = &["JACK_WEBSEARCH_HUNCH_PICK"];
 pub const SEARCH_RECORD_PREFIX: &str = "jack:websearch ";
 
 /// Resolve the search picker switch through a caller-supplied key getter — the pure, testable core
-/// of [`search_pick_enabled`]. **Default OFF**: only an explicit truthy value enables it (§10.2).
+/// of [`search_pick_enabled`]. **Default ON**: unset, empty and every unrecognised value stay on,
+/// and an explicit falsy value is the opt-out.
 #[must_use]
 pub fn search_pick_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
     match get(SEARCH_PICK_KEYS) {
-        Some(v) if !v.trim().is_empty() => crate::truthy(Some(v.as_str())),
-        _ => false,
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        None => true,
     }
 }
 
-/// Resolve the search picker switch from the process environment (**default OFF**, §10.2).
+/// Resolve the search picker switch from the process environment (**default ON**).
 #[must_use]
 pub fn search_pick_enabled() -> bool {
     search_pick_enabled_from(jack_config::env_first_set)
@@ -690,32 +693,27 @@ mod tests {
     // ---- §10.2 rule 1 / §9.1: "the picker is off unless its flag is set" -----------------------
 
     #[test]
-    fn the_picker_is_off_unless_its_flag_is_set() {
-        assert!(!search_pick_enabled_from(getter(&[])));
-        assert!(!search_pick_enabled_from(getter(&[(
+    fn the_picker_is_on_unless_its_flag_holds_a_falsy_value() {
+        assert!(search_pick_enabled_from(getter(&[])), "unset is ON");
+        assert!(search_pick_enabled_from(getter(&[(
             "JACK_WEBSEARCH_HUNCH_PICK",
             ""
         )])));
-        assert!(!search_pick_enabled_from(getter(&[(
-            "JACK_WEBSEARCH_HUNCH_PICK",
-            "0"
-        )])));
-        assert!(!search_pick_enabled_from(getter(&[(
-            "JACK_WEBSEARCH_HUNCH_PICK",
-            "no"
-        )])));
+        for falsy in ["0", "no", "false", "off", " OFF "] {
+            assert!(
+                !search_pick_enabled_from(getter(&[("JACK_WEBSEARCH_HUNCH_PICK", falsy)])),
+                "{falsy:?} must be off"
+            );
+        }
+        for on in ["1", "yes", "true", "on", "nonsense"] {
+            assert!(
+                search_pick_enabled_from(getter(&[("JACK_WEBSEARCH_HUNCH_PICK", on)])),
+                "{on:?} must be on"
+            );
+        }
+        // A different dynmem switch must not move this one: the flags are independent, and the
+        // picker is the search integration's own.
         assert!(search_pick_enabled_from(getter(&[(
-            "JACK_WEBSEARCH_HUNCH_PICK",
-            "1"
-        )])));
-        assert!(search_pick_enabled_from(getter(&[(
-            "JACK_WEBSEARCH_HUNCH_PICK",
-            "yes"
-        )])));
-        // A different dynmem switch must not turn this one on: the flags are independent, and
-        // §10.2 says the search integration's flag defaults off even where the judge is fully
-        // provisioned.
-        assert!(!search_pick_enabled_from(getter(&[(
             "JACK_DYN_MEM_THREAD",
             "1"
         )])));

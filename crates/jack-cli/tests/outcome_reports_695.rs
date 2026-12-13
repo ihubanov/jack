@@ -324,8 +324,9 @@ fn write_journal(home: &Path, with_witness: bool) {
 
 /// Run one `--print` turn over the stubs and return the requests the node received.
 ///
-/// `ranking` is the `JACK_SAGE_OUTCOME_RANKING` value: `Some("1")` is the arm under test, `None` is
-/// the shipped default and must be indistinguishable from "the wiring is not there".
+/// `ranking` is the `JACK_SAGE_OUTCOME_RANKING` value: `Some("1")` is the arm under test and a falsy
+/// spelling is the off arm — since #76 the switch is ON when the variable is absent, so the off arm
+/// names `"0"` rather than omitting it.
 ///
 /// `credit` is the `JACK_SAGE_OUTCOME_CREDIT` value: `None` leaves the switch unset, which must mean
 /// the shipped default `attempt`.
@@ -527,21 +528,21 @@ fn choice_credit_mode_credits_only_the_lesson_that_picked() {
     );
 }
 
-/// The negative arm: the shipped default sends nothing, in EITHER credit mode, so an ordinary launch
-/// is unchanged.
+/// The negative arm: the switch explicitly off sends nothing, in EITHER credit mode. Since #76 the
+/// switch is ON when the variable is absent, so an unset arm would be the treatment arm.
 #[test]
 fn the_switch_off_sends_no_outcome_report_in_either_credit_mode() {
     for credit in [None, Some("attempt"), Some("choice")] {
         let requests = drive(
             &format!("off-{}", credit.unwrap_or("unset")),
-            None,
+            Some("0"),
             credit,
             true,
         );
         let reports = outcome_reports(&requests);
         assert!(
             reports.is_empty(),
-            "with JACK_SAGE_OUTCOME_RANKING unset nothing may be sent (credit={credit:?}); got \
+            "with JACK_SAGE_OUTCOME_RANKING=0 nothing may be sent (credit={credit:?}); got \
              {reports:?}"
         );
     }

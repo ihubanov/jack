@@ -516,9 +516,9 @@ pub const DYN_MEM_SUFFICIENCY_GATE_KEYS: &[&str] = &["JACK_DYN_MEM_SUFFICIENCY_G
 ///
 /// Over budget with no cue to recall against, the request is exactly the history, so nothing bounds
 /// it and it grows to the window. Arming this caps the verbatim tail to the same token cap a fold
-/// uses and lets the older history out of the request **without** a recalled attachment. Default
-/// OFF: the flag changes what the model is shown — the oldest turns leave and nothing replaces them
-/// — so it wins an A/B before it is on for anyone, and an off build is byte-identical.
+/// uses and lets the older history out of the request **without** a recalled attachment. **ON by
+/// default** (#76); an explicit falsy value is the opt-out and restores the byte-identical pre-#707
+/// request.
 pub const DYN_MEM_CUELESS_BOUND_KEYS: &[&str] = &["JACK_DYN_MEM_CUELESS_BOUND"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
@@ -633,8 +633,8 @@ pub const DYNMEM_STORE_KEYS: &[&str] = &["JACK_DYNMEM_STORE"];
 pub const MAX_OUTPUT_TOKENS_KEYS: &[&str] = &["JACK_MAX_OUTPUT_TOKENS"];
 /// The env name for the **missing-tool hint** (#680 fix 2): `JACK_MISSING_TOOL_HINT`.
 ///
-/// **OFF by default.** One switch governs both halves of the fix, because they are one behaviour
-/// measured as one A/B cell:
+/// **ON by default**; an explicit falsy value is the opt-out. One switch governs both halves of
+/// the fix, because they are one behaviour measured as one A/B cell:
 ///
 /// - the `Bash` tool renders an `exit 127` whose own output names the command as
 ///   "`<tool>` is not installed in this environment" instead of a bare `Exit code 127`
@@ -649,7 +649,8 @@ pub const MISSING_TOOL_HINT_KEYS: &[&str] = &["JACK_MISSING_TOOL_HINT"];
 
 /// The env name for **repeat shrink** (#817): `JACK_REPEAT_SHRINK`.
 ///
-/// **OFF by default.** #817 measured 1,877 model calls — **3.33% of all model calls**, across 66
+/// **ON by default** (#76); an explicit falsy value is the opt-out. #817 measured 1,877 model calls
+/// — **3.33% of all model calls**, across 66
 /// sessions — that re-ran a command already in the agent's own transcript merely to re-learn what
 /// it already had: one identical `ssh ... 'hostname; uptime; ls ...'` re-issued 26 s and 50 s
 /// apart (`jack-1451235.txt:2573, 2604, 2908`), `date -u +%H:%M:%S; glab api ...` twice inside a
@@ -728,21 +729,17 @@ pub const THINK_POLICY_KEYS: &[&str] = &["JACK_THINK_POLICY"];
 /// Jack's own name (#153 class 2), like every other knob.
 pub const THINK_BUDGET_EFFORT_KEYS: &[&str] = &["JACK_THINK_BUDGET_EFFORT"];
 
-/// Whether an explicit `JACK_MISSING_TOOL_HINT` value turns the hint on.
+/// Whether a `JACK_MISSING_TOOL_HINT` value leaves the hint on.
 ///
-/// Only an explicit truthy value enables it: `1`, `true`, `yes` or `on`, case-insensitive and
-/// trimmed. Unset, empty, and **every malformed value** leave it off — a typo must never switch a
-/// behaviour on, which is the property the switch is graded on.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out.
 ///
 /// Pure, so the rule is unit-testable without mutating — or racing on — the process environment.
-/// The same rule `JACK_SANDBOX` and `JACK_CWD_SNAPSHOT` use, deliberately: one truthiness
-/// convention for Jack's own operating switches.
+/// The same rule `JACK_CWD_SNAPSHOT` and `JACK_CWD_JUDGE` use, deliberately: one promotion
+/// convention for Jack's own operating switches (#824).
 #[must_use]
 pub fn missing_tool_hint_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the missing-tool hint from the process environment (see [`MISSING_TOOL_HINT_KEYS`]).
@@ -768,21 +765,18 @@ pub fn missing_tool_hint_from_env() -> bool {
 /// Jack's own small judge, on the model route it is already configured with — whether to
 /// `continue`, `abort`, or `steer` the model. Code enforces the action; Hunch only picks it.
 ///
-/// Off (unset, empty, or not truthy) is the exact pre-#696 path: no tail is kept, no look is
-/// scheduled and no model is asked.
+/// Off (an explicit falsy value) is the exact pre-#696 path: no tail is kept, no look is
+/// scheduled and no model is asked. The default is ON.
 pub const BASH_OBSERVE_KEYS: &[&str] = &["JACK_BASH_OBSERVE"];
 
-/// Whether an explicit `JACK_BASH_OBSERVE` value turns output observation on.
+/// Whether a `JACK_BASH_OBSERVE` value leaves output observation on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn bash_observe_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve output observation from the process environment (see [`BASH_OBSERVE_KEYS`]).
@@ -807,36 +801,30 @@ pub fn bash_observe_from_env() -> bool {
 /// several, and is told the loop exists so it can stop polling by reflex. An explicit `force`
 /// (or any change to the command) opts a single call out.
 ///
-/// Off (unset, empty, or not truthy) is the exact pre-#816 path: no state is kept and nothing
-/// holds. The hold is bounded and interruptible — a hard cap, and the turn's own stop signal ends
-/// it, because a tool that blocks its thread cannot be reached by dropping its future.
+/// Off (an explicit falsy value) is the exact pre-#816 path: no state is kept and nothing
+/// holds. The default is ON. The hold is bounded and interruptible — a hard cap, and the turn's
+/// own stop signal ends it, because a tool that blocks its thread cannot be reached by dropping
+/// its future.
 pub const POLL_BACKOFF_KEYS: &[&str] = &["JACK_POLL_BACKOFF"];
 
-/// Whether an explicit `JACK_POLL_BACKOFF` value turns the hold on.
+/// Whether a `JACK_POLL_BACKOFF` value leaves the hold on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never make a command silently wait. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn poll_backoff_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
-/// Whether an explicit `JACK_REPEAT_SHRINK` value turns repeat shrink on (#817).
+/// Whether a `JACK_REPEAT_SHRINK` value leaves repeat shrink on (#817).
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on, and here the behaviour decides whether a command's own side effects
-/// are re-run. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn repeat_shrink_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve poll backoff from the process environment (see [`POLL_BACKOFF_KEYS`]).
@@ -1081,21 +1069,18 @@ pub fn tool_desc_cap_from_env() -> Option<usize> {
 /// threads alongside the work the request DOES need and are joined where their value is consumed,
 /// so the request leaves earlier and a slow tier is awaited only by the stage that reads it.
 ///
-/// Off (unset, empty, or not truthy) is the exact pre-#696 setup: same order, same threads, same
-/// notices at the same moment.
+/// Off (an explicit falsy value) is the exact pre-#696 setup: same order, same threads, same
+/// notices at the same moment. The default is ON.
 pub const SESSION_SETUP_OVERLAP_KEYS: &[&str] = &["JACK_SESSION_SETUP_OVERLAP"];
 
-/// Whether an explicit `JACK_SESSION_SETUP_OVERLAP` value turns the overlap on.
+/// Whether a `JACK_SESSION_SETUP_OVERLAP` value leaves the overlap on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn session_setup_overlap_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the setup overlap from the process environment (see [`SESSION_SETUP_OVERLAP_KEYS`]).
@@ -1113,23 +1098,20 @@ pub fn session_setup_overlap_from_env() -> bool {
 /// pass nor a timing figure; an A/B at S1 would measure noise, and S1's own read-out is coverage
 /// measured from its log (`docs/spec/dynmem/companion.md` §7-§9).
 ///
-/// Off is the shipped default and is the exact pre-#711 path: no bus is constructed, no thread is
-/// spawned, no tap is installed, and every observer chain is the one it was before this existed.
+/// Off is the exact pre-#711 path: no bus is constructed, no thread is spawned, no tap is
+/// installed, and every observer chain is the one it was before this existed. The default is ON.
 /// Read **once** at construction, never re-read mid-session (#304's stability rule) — a mid-session
 /// change would produce a run that is half-observed.
 pub const COMPANION_KEYS: &[&str] = &["JACK_COMPANION"];
 
-/// Whether an explicit `JACK_COMPANION` value turns the companion's observation bus on.
+/// Whether a `JACK_COMPANION` value leaves the companion's observation bus on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn companion_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the companion switch from the process environment (see [`COMPANION_KEYS`]).
@@ -1148,22 +1130,19 @@ pub fn companion_from_env() -> bool {
 /// observes and acts on nothing, so a session that turns S1 on must not silently acquire a duty
 /// that can change what the model is told. A stage's switch is the only thing that selects it.
 ///
-/// Off is the shipped default and is the exact pre-S2 path: the companion owns no hot set, nothing
-/// is re-scored, and the request is byte-identical to the prefetch/hot-set pair as it shipped.
-/// Read **once** at construction, never re-read mid-session (#304's stability rule).
+/// Off (an explicit falsy value) is the exact pre-S2 path: the companion owns no hot set, nothing
+/// is re-scored, and the request is byte-identical to the prefetch/hot-set pair as it shipped. The
+/// default is ON. Read **once** at construction, never re-read mid-session (#304's stability rule).
 pub const COMPANION_MEMORY_KEYS: &[&str] = &["JACK_COMPANION_MEMORY"];
 
-/// Whether an explicit `JACK_COMPANION_MEMORY` value turns the companion's memory duty on.
+/// Whether a `JACK_COMPANION_MEMORY` value leaves the companion's memory duty on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn companion_memory_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the companion's memory-duty switch from the process environment (see
@@ -1202,8 +1181,9 @@ pub const JUDGE_DEADLINE_KEYS: &[&str] = &["JACK_JUDGE_DEADLINE_MS"];
 /// invisibly. S3 is a switch of its own for exactly that reason: a stage's switch is the only thing
 /// that selects it (`docs/spec/dynmem/companion.md` §3, §7).
 ///
-/// Off is the shipped default and is the exact pre-S3 path: no desk is armed, nothing is drained,
+/// Off (an explicit falsy value) is the exact pre-S3 path: no desk is armed, nothing is drained,
 /// and every request is byte-identical to the one the turn would have sent without this existing.
+/// The default is ON.
 /// An explicit value is **not sufficient on its own**: the stage is a consumer of the bus and needs
 /// a bus to own, so the arm site ANDs this with [`companion_from_env`] — with S1 off it stays
 /// inert rather than becoming an armed arm with nowhere to write.
@@ -1212,18 +1192,14 @@ pub const JUDGE_DEADLINE_KEYS: &[&str] = &["JACK_JUDGE_DEADLINE_MS"];
 /// switch changed halfway through a session would be neither arm.
 pub const COMPANION_STEER_KEYS: &[&str] = &["JACK_COMPANION_STEER"];
 
-/// Whether an explicit `JACK_COMPANION_STEER` value turns the companion's steer stage on.
+/// Whether a `JACK_COMPANION_STEER` value leaves the companion's steer stage on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on, and a nearly-true value like `maybe` is a typo, not a yes. Pure, so
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
 /// the rule is tested without racing on process env.
 #[must_use]
 pub fn companion_steer_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the companion's steer switch from the process environment (see
@@ -1245,8 +1221,9 @@ pub fn companion_steer_from_env() -> bool {
 /// for that reason and only for that reason: a stage's switch is the only thing that selects it
 /// (`docs/spec/dynmem/companion.md` §3, §7, §8).
 ///
-/// Off is the shipped default and is the exact pre-S4 path: the desk's interrupt is never honoured,
-/// no `TaskRegistry::cancel` is called, and every turn ends exactly as it would have.
+/// Off (an explicit falsy value) is the exact pre-S4 path: the desk's interrupt is never honoured,
+/// no `TaskRegistry::cancel` is called, and every turn ends exactly as it would have. The
+/// default is ON.
 ///
 /// An explicit value is **not sufficient on its own**: the stage is a consumer of the bus and needs
 /// a bus to own, so the arm site ANDs this with [`companion_from_env`] — with S1 off the stage stays
@@ -1263,18 +1240,14 @@ pub fn companion_steer_from_env() -> bool {
 /// switch changed halfway through a session would be neither arm.
 pub const COMPANION_INTERRUPT_KEYS: &[&str] = &["JACK_COMPANION_INTERRUPT"];
 
-/// Whether an explicit `JACK_COMPANION_INTERRUPT` value turns the companion's interrupt stage on.
+/// Whether a `JACK_COMPANION_INTERRUPT` value leaves the companion's interrupt stage on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on, and a nearly-true value like `maybe` is a typo, not a yes. Pure, so
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
 /// the rule is tested without racing on process env.
 #[must_use]
 pub fn companion_interrupt_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the companion's interrupt switch from the process environment (see
@@ -1290,22 +1263,20 @@ pub fn companion_interrupt_from_env() -> bool {
 /// The switch for #699 stage 1, the **memory prefetch**: `JACK_MEMORY_PREFETCH`.
 ///
 /// The companion's stage 1 is a *latency-only* change — it moves the mid-turn recall off the
-/// request-assembly path without changing its answer — so it must be measurable as its own arm and
-/// must be inert until the A/B says otherwise. Off is the shipped default and is the exact
-/// pre-#699 path: no thread is spawned, no slot is read, and the request is byte-identical.
+/// request-assembly path without changing its answer — so it was measurable as its own arm and
+/// shipped inert until the A/B said otherwise. Off (an explicit falsy value) is the exact
+/// pre-#699 path: no thread is spawned, no slot is read, and the request is byte-identical. The
+/// default is ON.
 pub const MEMORY_PREFETCH_KEYS: &[&str] = &["JACK_MEMORY_PREFETCH"];
 
-/// Whether an explicit `JACK_MEMORY_PREFETCH` value turns the memory prefetch on.
+/// Whether a `JACK_MEMORY_PREFETCH` value leaves the memory prefetch on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn memory_prefetch_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the memory-prefetch switch from the process environment (see
@@ -1327,21 +1298,19 @@ pub fn memory_prefetch_from_env() -> bool {
 /// returned instead of paying the slow distinct search again. That is a quality change, not a
 /// latency one, so it ships behind its own switch and its A/B waits for stage 1's read-out.
 ///
-/// Off is the shipped default and is the exact pre-#699 path: no pool is filled, nothing is
-/// re-scored, the memo is built by the synchronous recall alone, and the request is byte-identical.
+/// Off (an explicit falsy value) is the exact pre-#699 path: no pool is filled, nothing is
+/// re-scored, the memo is built by the synchronous recall alone, and the request is
+/// byte-identical. The default is ON.
 pub const MEMORY_HOTSET_KEYS: &[&str] = &["JACK_MEMORY_HOTSET"];
 
-/// Whether an explicit `JACK_MEMORY_HOTSET` value turns the memory hot set on.
+/// Whether a `JACK_MEMORY_HOTSET` value leaves the memory hot set on.
 ///
-/// The same truthiness rule every Jack switch uses: only `1`/`true`/`yes`/`on`, case-insensitive
-/// and trimmed, enable it. Unset, empty, and **every malformed value** leave it off — a typo must
-/// never switch a behaviour on. Pure, so the rule is tested without racing on process env.
+/// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit falsy
+/// value — `0`, `false`, `no` or `off`, case-insensitive and trimmed — is the opt-out. Pure, so
+/// the rule is tested without racing on process env.
 #[must_use]
 pub fn memory_hotset_enabled(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    !is_falsey(value)
 }
 
 /// Resolve the memory-hot-set switch from the process environment (see [`MEMORY_HOTSET_KEYS`]).
@@ -1549,33 +1518,34 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// #680 fix 2: the switch is OFF unless explicitly truthy, so a typo can never enable a
-    /// behaviour. This is the property the switch is graded on, tested as a pure function so the
-    /// process environment is never mutated (and two tests can never race on it).
+    /// #680 fix 2: the switch is ON unless explicitly falsy (#76): the merged improvement is the
+    /// shipped default and an explicit `0`/`off` is the opt-out. Unset, empty and every typo stay
+    /// ON. Tested as a pure function so the process environment is never mutated (and two tests can
+    /// never race on it).
     #[test]
-    fn missing_tool_hint_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn missing_tool_hint_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
-            Some("nonsense"),
+            Some("1"),
+            Some("true"),
+            Some("YES"),
+            Some("On"),
+            Some(" on "),
             Some("maybe"),
             Some("2"),
             Some("true-ish"),
         ] {
             assert!(
-                !missing_tool_hint_enabled(off),
-                "{off:?} must leave the hint OFF"
+                missing_tool_hint_enabled(on),
+                "{on:?} must leave the hint ON"
             );
         }
-        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+        for off in ["0", "false", "no", "off", "FALSE", " Off "] {
             assert!(
-                missing_tool_hint_enabled(Some(on)),
-                "{on:?} must turn the hint ON"
+                !missing_tool_hint_enabled(Some(off)),
+                "{off:?} must turn the hint OFF"
             );
         }
     }
@@ -1599,92 +1569,85 @@ mod tests {
         );
     }
 
-    /// #696: output observation is OFF unless explicitly truthy, exactly like every other Jack
-    /// switch. A typo must never enable a behaviour that spends model calls. Pure, so no test
-    /// mutates (or races on) the process environment.
+    /// #696: output observation is ON unless explicitly falsy (#76). Unset, empty and every typo
+    /// stay ON; only an explicit `0`/`off` opts out. Pure, so no test mutates (or races on) the
+    /// process environment.
     #[test]
-    fn bash_observe_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn bash_observe_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("nonsense"),
             Some("2"),
             Some("30s"),
         ] {
             assert!(
-                !bash_observe_enabled(off),
-                "{off:?} must leave output observation OFF"
+                bash_observe_enabled(on),
+                "{on:?} must leave output observation ON"
             );
         }
-        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
             assert!(
-                bash_observe_enabled(Some(on)),
-                "{on:?} must turn output observation ON"
+                !bash_observe_enabled(Some(off)),
+                "{off:?} must leave output observation OFF"
             );
         }
     }
 
-    /// #816: poll backoff is OFF unless explicitly truthy, so a typo can never make a command
-    /// silently WAIT — the worst failure mode, because the model would sit in a call it thinks has
-    /// hung. Every malformed value leaves it off; `0`, `false`, `off` and "very true" included.
-    /// Pure, so no test mutates (or races on) the process environment.
+    /// #816: poll backoff is ON unless explicitly falsy (#76), so the hold ships and only a
+    /// deliberate `0`/`off` opts out. Unset, empty and every malformed value stay ON. Pure, so no
+    /// test mutates (or races on) the process environment.
     #[test]
-    fn poll_backoff_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn poll_backoff_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("nonsense"),
             Some("very true"),
         ] {
             assert!(
-                !poll_backoff_enabled(off),
-                "{off:?} must leave poll backoff OFF"
+                poll_backoff_enabled(on),
+                "{on:?} must leave poll backoff ON"
             );
         }
-        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
             assert!(
-                poll_backoff_enabled(Some(on)),
-                "{on:?} must turn poll backoff ON"
+                !poll_backoff_enabled(Some(off)),
+                "{off:?} must leave poll backoff OFF"
             );
         }
     }
 
-    /// #817: repeat shrink is OFF unless explicitly truthy, exactly like every other Jack switch.
-    /// A typo must never switch on a behaviour that decides whether a command's side effects are
-    /// re-run. Pure, so no test mutates (or races on) the process environment.
+    /// #817: repeat shrink is ON unless explicitly falsy (#76). Unset, empty and every typo stay
+    /// ON; only an explicit `0`/`off` opts out. Pure, so no test mutates (or races on) the process
+    /// environment.
     #[test]
-    fn repeat_shrink_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn repeat_shrink_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("nonsense"),
             Some("2"),
             Some("3"),
         ] {
             assert!(
-                !repeat_shrink_enabled(off),
-                "{off:?} must leave repeat shrink OFF"
+                repeat_shrink_enabled(on),
+                "{on:?} must leave repeat shrink ON"
             );
         }
-        for on in ["1", "true", "YES", "On", " on ", "TRUE"] {
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
             assert!(
-                repeat_shrink_enabled(Some(on)),
-                "{on:?} must turn repeat shrink ON"
+                !repeat_shrink_enabled(Some(off)),
+                "{off:?} must leave repeat shrink OFF"
             );
         }
     }
@@ -1846,153 +1809,137 @@ mod tests {
         assert_eq!(tool_desc_cap(Some("1")), Some(1));
     }
 
-    /// #699 stage 1: the memory prefetch is OFF unless explicitly truthy, exactly like every other
-    /// Jack switch. It is a *latency* arm, so a typo must never silently select it, and a
-    /// nearly-true value like `enabled` is a typo, not a yes. Pure, so no test mutates (or races
+    /// #699 stage 1: the memory prefetch is ON unless explicitly falsy (#76). Unset, empty and
+    /// every typo stay ON; only an explicit `0`/`off` opts out. Pure, so no test mutates (or races
     /// on) the process environment.
     #[test]
-    fn memory_prefetch_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn memory_prefetch_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("2"),
             Some("enabled"),
         ] {
             assert!(
-                !memory_prefetch_enabled(off),
+                memory_prefetch_enabled(on),
+                "{on:?} must leave the memory prefetch ON"
+            );
+        }
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
+            assert!(
+                !memory_prefetch_enabled(Some(off)),
                 "{off:?} must leave the memory prefetch OFF"
             );
         }
-        for on in ["1", "true", "yes", "on", "ON", " true "] {
-            assert!(
-                memory_prefetch_enabled(Some(on)),
-                "{on:?} must turn the memory prefetch ON"
-            );
-        }
     }
 
-    /// #699 stage 2: the memory hot set is OFF unless explicitly truthy, exactly like every other
-    /// Jack switch. Unlike the prefetch, this switch *can* change what the model is told, so a typo
-    /// must never silently select it and a nearly-true value like `enabled` is a typo, not a yes.
-    /// Pure, so no test mutates (or races on) the process environment.
+    /// #699 stage 2: the memory hot set is ON unless explicitly falsy (#76). Unset, empty and
+    /// every typo stay ON; only an explicit `0`/`off` opts out. Pure, so no test mutates (or races
+    /// on) the process environment.
     #[test]
-    fn memory_hotset_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn memory_hotset_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("2"),
             Some("enabled"),
         ] {
             assert!(
-                !memory_hotset_enabled(off),
+                memory_hotset_enabled(on),
+                "{on:?} must leave the memory hot set ON"
+            );
+        }
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
+            assert!(
+                !memory_hotset_enabled(Some(off)),
                 "{off:?} must leave the memory hot set OFF"
             );
         }
-        for on in ["1", "true", "yes", "on", "ON", " true "] {
-            assert!(
-                memory_hotset_enabled(Some(on)),
-                "{on:?} must turn the memory hot set ON"
-            );
-        }
     }
 
-    /// #711 S2: the companion's memory duty is OFF unless explicitly truthy, exactly like every
-    /// other Jack switch — and it is a switch of its OWN, so turning S1's `JACK_COMPANION` on must
-    /// never acquire a duty that can change what the model is told. Pure, so no test mutates (or
-    /// races on) the process environment.
+    /// #711 S2: the companion's memory duty is ON unless explicitly falsy (#76), and it is a
+    /// switch of its OWN, so turning S1's `JACK_COMPANION` off must never silently disarm it via
+    /// this helper. Pure, so no test mutates (or races on) the process environment.
     #[test]
-    fn companion_memory_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn companion_memory_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("2"),
             Some("enabled"),
         ] {
             assert!(
-                !companion_memory_enabled(off),
+                companion_memory_enabled(on),
+                "{on:?} must leave the companion's memory duty ON"
+            );
+        }
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
+            assert!(
+                !companion_memory_enabled(Some(off)),
                 "{off:?} must leave the companion's memory duty OFF"
             );
         }
-        for on in ["1", "true", "yes", "on", "ON", " true "] {
-            assert!(
-                companion_memory_enabled(Some(on)),
-                "{on:?} must turn the companion's memory duty ON"
-            );
-        }
     }
 
-    /// #711 S3: the companion's steer stage is OFF unless explicitly truthy, exactly like every
-    /// other Jack switch — and like S2 it is a switch of its OWN, so turning S1 or S2 on must never
-    /// acquire a stage that writes rows into what the model is told. A typo must never select it, so
-    /// `maybe` and `enabled` are typos, not yeses. Pure, so no test mutates (or races on) the
-    /// process environment.
+    /// #711 S3: the companion's steer stage is ON unless explicitly falsy (#76), and like S2 it is
+    /// a switch of its OWN. Pure, so no test mutates (or races on) the process environment.
     #[test]
-    fn companion_steer_is_off_unless_explicitly_truthy() {
-        for off in [
+    fn companion_steer_is_on_unless_explicitly_falsy() {
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("2"),
             Some("maybe"),
             Some("enabled"),
         ] {
             assert!(
-                !companion_steer_enabled(off),
+                companion_steer_enabled(on),
+                "{on:?} must leave the companion's steer stage ON"
+            );
+        }
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
+            assert!(
+                !companion_steer_enabled(Some(off)),
                 "{off:?} must leave the companion's steer stage OFF"
             );
         }
-        for on in ["1", "true", "yes", "on", "ON", " true "] {
-            assert!(
-                companion_steer_enabled(Some(on)),
-                "{on:?} must turn the companion's steer stage ON"
-            );
-        }
     }
 
     #[test]
-    fn companion_interrupt_is_off_unless_explicitly_truthy() {
+    fn companion_interrupt_is_on_unless_explicitly_falsy() {
         // The same table as S3's switch, and deliberately so: a stage switch that accepted a value
         // the neighbour's rejects would make one operator env file mean two different things.
-        for off in [
+        for on in [
             None,
             Some(""),
             Some("   "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
-            Some("off"),
+            Some("1"),
+            Some("true"),
             Some("2"),
             Some("maybe"),
             Some("enabled"),
         ] {
             assert!(
-                !companion_interrupt_enabled(off),
-                "{off:?} must leave the companion's interrupt stage OFF"
+                companion_interrupt_enabled(on),
+                "{on:?} must leave the companion's interrupt stage ON"
             );
         }
-        for on in ["1", "true", "yes", "on", "ON", " true "] {
+        for off in ["0", "false", "no", "off", "FALSE", " off "] {
             assert!(
-                companion_interrupt_enabled(Some(on)),
-                "{on:?} must turn the companion's interrupt stage ON"
+                !companion_interrupt_enabled(Some(off)),
+                "{off:?} must leave the companion's interrupt stage OFF"
             );
         }
     }

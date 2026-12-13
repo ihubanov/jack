@@ -1418,13 +1418,31 @@ mod tests {
 
     #[test]
     fn switch_truthiness_is_strict() {
-        for on in ["1", "true", "TRUE", " yes ", "on"] {
+        // #824 flipped this switch's default to ON, so the promotion rule is now "on unless
+        // explicitly falsy": unset, empty and an unrecognised value all arm. The falsy spelling is
+        // the opt-out, and it is the only thing that must disarm.
+        for on in [
+            None,
+            Some(""),
+            Some("maybe"),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some(" yes "),
+            Some("on"),
+        ] {
             assert!(
-                jack_config::companion_enabled(Some(on)),
-                "{on:?} should arm"
+                jack_config::companion_enabled(on),
+                "{on:?} should arm: the default is ON"
             );
         }
-        for off in [None, Some(""), Some("0"), Some("no"), Some("maybe")] {
+        for off in [
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some(" no "),
+            Some("off"),
+        ] {
             assert!(
                 !jack_config::companion_enabled(off),
                 "{off:?} must not arm a behaviour"

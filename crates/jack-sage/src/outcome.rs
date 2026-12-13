@@ -108,7 +108,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Jack's switch for the node's recall **outcome ranking** (#695), **default OFF**.
+/// Jack's switch for the node's recall **outcome ranking** (#695), **default ON**.
+///
+/// An explicit falsy value is the opt-out; an unset, empty or unrecognised value stays on.
 ///
 /// Defined HERE rather than in `jack-cli` because BOTH crates need it: `jack-cli` carries it to the
 /// node at spawn, and this crate decides whether to send reports. One constant, imported by both,
@@ -129,18 +131,21 @@ pub const OUTCOME_CREDIT_ENV: &str = "JACK_SAGE_OUTCOME_CREDIT";
 /// The outcome-ranking switch as a pure function of an env value, split out so it is testable
 /// without mutating the process environment.
 ///
-/// The accepted spellings are deliberately the SAME SET the node accepts — `1`/`true`/`on`/`yes`,
-/// any case, trimmed (`outcomeRankingEnabled` in the pinned source). An operator who reads the
-/// node's own docs may write `SAGE_RECALL_OUTCOME_RANKING=on`, and a Jack switch that silently read
-/// that as OFF would be the silent-misconfiguration shape this codebase rejects.
+/// The default is ON: an explicit falsy spelling (`0`/`false`/`no`/`off`, any case, trimmed) is the
+/// opt-out, and an unset, empty or unrecognised value stays on.
+///
+/// The accepted affirmative spellings are deliberately the SAME SET the node accepts —
+/// `1`/`true`/`on`/`yes`, any case, trimmed (`outcomeRankingEnabled` in the pinned source). An
+/// operator who reads the node's own docs may write `SAGE_RECALL_OUTCOME_RANKING=on`, and a Jack
+/// switch that silently read that as OFF would be the silent-misconfiguration shape this codebase
+/// rejects.
 #[must_use]
 pub fn outcome_ranking_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    // #824: default ON, so an explicit falsy spelling is the opt-out. An unset, empty or
+    // unrecognised value stays on.
+    !raw.map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
 /// Whether outcome feedback (and the ranking it feeds) is enabled in THIS process.
@@ -655,24 +660,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_default_off_and_reads_the_house_spellings() {
-        for off in [
+    fn the_switch_defaults_on_and_reads_the_house_spellings() {
+        // #824: the default is ON, and only an explicit falsy spelling turns it off — so an unset,
+        // empty, whitespace or unrecognised value stays on.
+        for on in [
             None,
             Some(""),
             Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some("on"),
+            Some(" ON "),
+            Some("Yes"),
+            Some("unrecognised"),
+        ] {
+            assert!(
+                outcome_ranking_enabled_from(on),
+                "{on:?} must keep the arm on"
+            );
+        }
+        for off in [
             Some("0"),
             Some("false"),
             Some("no"),
+            Some("off"),
+            Some("OFF"),
         ] {
             assert!(
                 !outcome_ranking_enabled_from(off),
-                "{off:?} must not enable the arm"
-            );
-        }
-        for on in ["1", "true", "TRUE", "yes", "on", " ON ", "Yes"] {
-            assert!(
-                outcome_ranking_enabled_from(Some(on)),
-                "{on:?} must enable the arm"
+                "{off:?} must opt the arm out"
             );
         }
     }
