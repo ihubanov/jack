@@ -4018,6 +4018,24 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
+        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
+        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
+        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/relay-91.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                reports_inbox.count(),
+                relayed_by_turn,
+                relayed_upto,
+                ui.composer_text().trim().is_empty(),
+            );
+        }
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
@@ -4091,6 +4109,15 @@ pub async fn run_interactive(
                 }
             }
         } else if reports_inbox.count() > relayed_by_turn {
+            // #91: temporary instrumentation — name every term the relay decision reads, so a gate
+            // run says which one is wrong instead of another guess. Remove once green.
+            jack_provider::debug::log(&format!(
+                "89-relay-guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                reports_inbox.count(),
+                relayed_by_turn,
+                relayed_upto,
+                ui.composer_text().trim().is_empty(),
+            ));
             // #91: the question is "is there a report no relay TURN has carried yet?". `relayed_by_turn`
             // is a position in the inbox that only a relay turn advances, so this is true exactly
             // while something is owed one and false once the turn has been served.
@@ -4129,8 +4156,10 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
-                                    for (i, report) in
-                                        reports_inbox.pending_from(relayed_by_turn).into_iter().enumerate()
+                                    for (i, report) in reports_inbox
+                                        .pending_from(relayed_by_turn)
+                                        .into_iter()
+                                        .enumerate()
                                     {
                                         // #91: anything the mid-turn pass already forwarded is
                                         // past `relayed_upto`; the relay turn's fold gets it from
