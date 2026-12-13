@@ -3954,9 +3954,15 @@ pub async fn run_interactive(
     let mut pending_child_notices: Vec<String> = Vec::new();
     // #91: how many of `reports_inbox`'s oldest entries have ALREADY been forwarded to the fold.
     // It lives beside `pending_child_notices` rather than inside the turn because the idle relay
-    // branch decides whether a relay turn is owed BEFORE that turn runs, and a mid-turn forward
-    // has already folded those entries — without this, the report would be folded twice.
+    // branch decides whether a relay turn is owed BEFORE that turn runs.
     let mut relayed_upto = 0usize;
+    // #91: relay turns still owed for reports forwarded mid-turn. Forwarding is NOT relaying: the
+    // forward puts the report in `relay_reports` so the OPENING turn's own fold can deliver it
+    // (#91 row 1), and that fold then drains the channel — so by the time the turn ends both the
+    // channel and `relayed_upto` say "done" and no autonomous relay turn ever runs (306 saw 2
+    // requests where it wants 3+). This counter is what tells the two apart, and because the
+    // forward PEEKS, the report is still in the inbox for the owed relay turn to fold.
+    let mut relay_done = 0usize;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -4083,20 +4089,23 @@ pub async fn run_interactive(
                     }
                 }
             }
-        } else if !relay_reports.is_empty() || reports_inbox.count() > relayed_upto {
-            // #91: "does the lead still owe a relay?", which is TWO terms because a report owes one
-            // right up until a fold takes it:
-            //  - `!relay_reports.is_empty()` — forwarded but NOT yet folded (a turn that ended
-            //    before its fold boundary leaves them here). This is the term that was missing when
-            //    the guard was the cursor: forwarding is not delivery, so those reports sat
-            //    undelivered with nothing to carry them (four arms wanted a turn that never started).
-            //  - `count() > relayed_upto` — arrived and not yet even forwarded, because a report can
-            //    land after the last ticker pass and would otherwise be stranded.
-            // `relay_reports` is the delivery queue and `fold_background_reports` DRAINS it, so the
-            // first term clears the instant the lead has been given the text.
-            // The three wrong questions: `!reports_inbox.is_empty()` alone is true even after
-            // delivery (the peek leaves the inbox full) and gave a SECOND relay, 5 where #306 wants
-            // 4; the cursor alone gave 2, losing the turn entirely. Both together are right.
+        } else if reports_inbox.count() > relay_done {
+            // #91: the question is "is there a report no relay TURN has carried yet?" — one counter,
+            // compared against the inbox, rather than anything about delivery state.
+            //
+            // Three wrong questions were tried before this one, each measured on the Jetson:
+            //  - `!reports_inbox.is_empty()`: the mid-turn forward peeks, so the inbox stays full
+            //    after a relay and the loop came straight back for a SECOND one — 5 requests where
+            //    #306 wants 4.
+            //  - `count() > relayed_upto` (forwarded): the forward also pushes onto `relay_reports`,
+            //    so the OPENING turn's own fold delivered the report and the cursor said "done" —
+            //    no relay turn started at all, 2 requests, and #91 row 1's mid-turn delivery is
+            //    preserved by exactly that fold. Forwarding the report and relaying it are two
+            //    different events; only this counter distinguishes them.
+            //  - `!relay_reports.is_empty()`: cleared by the same fold, so it read false for the
+            //    same reason.
+            // A report is owed a turn until one has actually been served for it; the peek means it
+            // is still in the inbox for that turn to fold, so the two never race.
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
             match rx.try_recv() {
@@ -4133,6 +4142,11 @@ pub async fn run_interactive(
                                         );
                                         relay_reports.notify(report);
                                     }
+                                    // #91: a relay TURN has now been served for everything
+                                    // forwarded so far — set to the cursor, not incremented, so a
+                                    // batch of two is carried by ONE turn and does not ask for a
+                                    // second (#306's whole point).
+                                    relay_done = relayed_upto;
                                     // The request carries no user text; the folded report is the
                                     // turn's input.
                                     (
