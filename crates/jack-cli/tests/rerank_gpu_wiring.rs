@@ -1141,6 +1141,28 @@ fn wait_for_rerank_off(dir: &Path, jack: &mut std::process::Child) -> serde_json
     }
 }
 
+/// Wait for a request line to land in the child's captured call log, then return the whole log.
+///
+/// The "not serving" line is emitted BEFORE the off save is sent (#676), so a bare read of the
+/// call log the instant that line appears races the save: it misses whenever the save has the
+/// node-operator key to check, the retry loop, or just a scheduling gap ahead of it. Grading the
+/// call log wants the call itself, not the log line that precedes it.
+fn wait_for_call(path: &Path, needle: &str, jack: &mut std::process::Child) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let calls = std::fs::read_to_string(path).unwrap_or_default();
+        if calls.contains(needle) {
+            return calls;
+        }
+        if Instant::now() >= deadline {
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!("{needle:?} was never called; calls:\n{calls}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Wait for a line to appear in the child's captured stderr, then return the whole log.
 /// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
 /// port selection uses).
@@ -1390,7 +1412,11 @@ fn an_unreachable_remote_turns_reranking_off_without_a_local_engine() {
         launched.is_empty(),
         "an unreachable remote must start no local engine; launches:\n{launched}"
     );
-    let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+    let calls = wait_for_call(
+        &calls,
+        "POST /v1/dashboard/settings/reranker",
+        &mut jack,
+    );
     assert!(
         !calls.contains("POST /v1/dashboard/reranker/setup/start"),
         "an unreachable remote must never adopt the managed sidecar; calls:\n{calls}"
