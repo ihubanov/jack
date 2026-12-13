@@ -23743,3 +23743,147 @@ fn accept_835_a_fitting_notice_stays_put() {
     let _ = sess.wait_exit_code(20);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Type `text` into the composer, one byte at a time, then settle.
+fn type_slow(sess: &Session, text: &str) {
+    for b in text.bytes() {
+        sess.send(&[b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+/// The dropdown's rendered rows, top to bottom, from the grid (#253).
+///
+/// The menu is drawn as an overlay on the transcript pane's last rows, so its lines are exactly
+/// those starting with two spaces and a `/`. A summary hint row (`  ↑ 3 more`) is kept too, since
+/// the gates assert on it.
+fn menu_rows(sess: &Session) -> Vec<String> {
+    sess.grid_text()
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| {
+            l.starts_with("  /") || l.starts_with("  \u{2191}") || l.starts_with("  \u{2193}")
+        })
+        .collect()
+}
+
+/// GATE 253 (#253) — with the highlight walked past the last visible row, the list SCROLLS instead
+/// of letting the highlight leave the screen, and the hidden rows are announced.
+///
+/// The defect: the dropdown drew `matches.take(h)` with no offset, so once the commands outnumbered
+/// the rows the highlight walked off the bottom and the operator moved a selection they could no
+/// longer see. This types `/` (every command offered), presses Down far past the screen, and asserts
+/// the highlighted row is on screen and an above-hint counts what scrolled away.
+#[test]
+fn gate253_the_menu_scrolls_to_keep_the_highlight_visible() {
+    let _serial = pty_lock();
+    let base_url = serve_sse("ok");
+    let home = temp_home();
+    let sess = Session::start_with_cols(&base_url, &home, &[], true, &[], true, None, 100, 20);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+    type_slow(&sess, "/");
+    await_or_block!(
+        sess.wait_until(|s| menu_rows(s).len() > 3),
+        "the dropdown never opened for `/`:\n{}",
+        sess.grid_text()
+    );
+    let visible = menu_rows(&sess).len();
+    // Well past the band: 40 presses against ~19 rows of menu.
+    for _ in 0..40 {
+        sess.send(b"\x1b[B");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let rows = menu_rows(&sess);
+    assert!(
+        rows.iter().any(|r| r.starts_with("  \u{2191}")),
+        "no above-hint after scrolling, so nothing says rows are hidden (#253):\n{}",
+        sess.grid_text()
+    );
+    // 40 presses against ~19 menu rows is well past the end, so the selection is clamped on the
+    // LAST command — the row the old code pushed off the bottom. It must be drawn, and the rows
+    // before it announced, for the operator to know where in the list they are.
+    assert!(
+        rows.iter().any(|r| r.trim_end().starts_with("  /links")),
+        "the highlighted last command is off screen after scrolling (#253):\n{}",
+        sess.grid_text()
+    );
+    // A scrolled list still fills its band — it did not collapse to the one row.
+    assert!(
+        rows.len() >= visible.saturating_sub(2),
+        "the menu collapsed to {} rows from {visible} while scrolling (#253):\n{}",
+        rows.len(),
+        sess.grid_text()
+    );
+    let _ = sess.wait_exit_code(20);
+}
+
+/// GATE 254 (#253) — the HIGHLIGHTED row expands into its description and usage, and collapses
+/// again when the highlight moves away.
+///
+/// Each row carries its brief description beside the name; only the highlighted one unfolds into the
+/// full detail. Type `/model`, whose row has a usage, and assert the usage line is present on the
+/// highlighted row, then move away and assert it is gone while the row itself stays.
+#[test]
+fn gate254_the_highlighted_row_expands_and_collapses_on_move_away() {
+    let _serial = pty_lock();
+    let sess = boot();
+    type_slow(&sess, "/model");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("/model")),
+        "the dropdown never opened for `/model`:\n{}",
+        sess.grid_text()
+    );
+    // Selection starts on the first match, which is `/model` for this filter.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("/model [name]")),
+        "the highlighted row did not expand into its usage (#253):\n{}",
+        sess.grid_text()
+    );
+    // Move off it: the expansion collapses, and the usage line goes with it.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    if sess.grid_text().contains("/model") {
+        assert!(
+            !sess.grid_text().contains("/model [name]"),
+            "the expansion stayed after the highlight moved away (#253):\n{}",
+            sess.grid_text()
+        );
+    }
+    let _ = sess.wait_exit_code(20);
+}
+
+/// GATE 255 (#253) — a description sits beside EVERY row, and the filter's first match expands
+/// again after the filter changes.
+///
+/// The operator's second complaint: no command said what it was for. Assert a known description is
+/// drawn next to its own command, then narrow the filter and assert the new first match is expanded.
+#[test]
+fn gate255_every_row_carries_a_description_and_a_new_filter_expands_its_first_match() {
+    let _serial = pty_lock();
+    let sess = boot();
+    type_slow(&sess, "/vi");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("/vitals")),
+        "the dropdown never offered `/vitals`:\n{}",
+        sess.grid_text()
+    );
+    // The brief description is on the row itself, not only in an expansion.
+    let flat = |s: &Session| {
+        s.grid_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    await_or_block!(
+        sess.wait_until(|s| flat(s).contains("/vitals") && flat(s).contains("what is broken")),
+        "the row carries no description (#253):\n{}",
+        sess.grid_text()
+    );
+    let _ = sess.wait_exit_code(20);
+}

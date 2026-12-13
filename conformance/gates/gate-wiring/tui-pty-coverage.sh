@@ -33,7 +33,7 @@ esac
 SUITE="${TUI_PTY_SUITE:-crates/jack-cli/tests/tui_pty.rs}"
 # Bump this in the SAME change that adds a gate. The failure below prints the measured count and
 # the ordinal range, so the next addition cannot be a silent one.
-EXPECTED_GATES=177
+EXPECTED_GATES=184
 
 # The acceptance family (`fn accept_<issue>_…`) is the OTHER family in this suite: each row carries
 # a shipped-behaviour claim for one issue, and the ordinal pin above CANNOT see them — it counts
@@ -43,7 +43,7 @@ EXPECTED_GATES=177
 # only when it is named below with the tracker that owns it, and every entry below must still match
 # a still-ignored row — a fixed row drops its entry (a stale entry would license the next silent
 # ignore), and a row that vanished is RED too.
-EXPECTED_ACCEPTS=36
+EXPECTED_ACCEPTS=37
 ALLOWED_IGNORED_ACCEPTS="
 accept_303_thread_tier_objective_switch_and_done	#303 — objective restore after a thread switch not implemented
 "

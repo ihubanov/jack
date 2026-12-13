@@ -234,10 +234,22 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
     // #866: an alias is advertised as `irc-name (plain)`, on one line, IRC name FIRST — the
     // rename is the point, so it goes first and the name it renames stays discoverable beside it.
     // The registry is ordered alias-then-target, so the pair renders in that order too.
-    let names: Vec<String> = jack_tui::slash_menu::names()
-        .map(|name| match jack_tui::slash_menu::canonical(name) {
-            Some(target) if target != name => format!("{name} ({target})"),
-            _ => name.to_string(),
+    //
+    // #253: a command that takes arguments advertises its USAGE, not the bare name, so `/help`
+    // alone says how to type it — the same string the menu's highlighted row shows. An ALIAS keeps
+    // the #866 name pair instead: it shares its target's handler and therefore its target's usage,
+    // which the target already printed one entry along.
+    let names: Vec<String> = jack_tui::slash_menu::COMMANDS
+        .iter()
+        .map(|command| {
+            let name = command.name;
+            match jack_tui::slash_menu::canonical(name) {
+                Some(target) if target != name => format!("{name} ({target})"),
+                _ => match command.usage {
+                    Some(usage) => usage.to_string(),
+                    None => name.to_string(),
+                },
+            }
         })
         .collect();
     // #535: the session's `--plugin-dir` commands, appended to the SAME list the menu renders
@@ -255,6 +267,16 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
          ctrl+left/ctrl+right move by word, Home/End jump to the start or end of the input.",
         all.join(", ")
     )
+}
+
+/// The `/help <command>` reply for one named command (#253), or `None` for a name the registry
+/// does not carry so a bare `/help` can still fall back to the whole list.
+///
+/// The usage and description come from the ONE registry, so what this prints and what the menu
+/// shows on the highlighted row are the same strings.
+#[cfg(any(test, feature = "tui"))]
+pub(crate) fn help_usage(name: &str) -> Option<String> {
+    jack_tui::slash_menu::usage_line(name)
 }
 
 /// The command names a `/help` reply advertises, parsed from the prose the user actually sees
@@ -279,7 +301,13 @@ pub(crate) fn advertised_commands(help: &str) -> std::collections::BTreeSet<Stri
                     alias.trim().to_string(),
                     plain.trim_end_matches(')').trim().to_string(),
                 ],
-                None => vec![entry.to_string()],
+                // A plain entry. #253: a command that takes arguments advertises its usage, so the
+                // entry is `/name <args>` and only the FIRST token is the name.
+                None => vec![entry
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()],
             }
         })
         .filter(|name| !name.is_empty())
