@@ -5917,8 +5917,10 @@ pub async fn run_interactive(
                         use std::io::Write as _;
                         let _ = writeln!(
                             f,
-                            "turn-end: autonomous=YES has_outcome={}",
-                            outcome.is_some()
+                            "turn-end: autonomous=YES outcome={:?} turns={} msgs={}",
+                            outcome.as_ref().map(|r| r.outcome.clone()),
+                            outcome.as_ref().map_or(0, |r| r.turns),
+                            outcome.as_ref().map_or(0, |r| r.messages.len()),
                         );
                     }
                 }
@@ -5933,7 +5935,10 @@ pub async fn run_interactive(
                                 .open("/tmp/relay-91.log")
                             {
                                 use std::io::Write as _;
-                                let _ = writeln!(f, "turn-end: autonomous YES, outcome = None (cancelled)");
+                                let _ = writeln!(
+                                    f,
+                                    "turn-end: autonomous YES, outcome = None (cancelled)"
+                                );
                             }
                         }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
