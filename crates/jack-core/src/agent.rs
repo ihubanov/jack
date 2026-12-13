@@ -14262,13 +14262,23 @@ impl Agent {
                     st.in_flight = None;
                     st.in_flight_at = None;
                 }
-                if let Ok(items) = items {
-                    st.ready = Some(CompanionPrefetch {
-                        key,
-                        launched_at,
-                        at: finished_at,
-                        items,
-                    });
+                match items {
+                    Ok(items) => {
+                        st.ready = Some(CompanionPrefetch {
+                            key,
+                            launched_at,
+                            at: finished_at,
+                            items,
+                        })
+                    }
+                    Err(e) => {
+                        let why = e
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                            .unwrap_or_else(|| "non-string panic".to_string());
+                        jack_provider::debug::log(&format!("jack-prefetch: produce-failed {why}"));
+                    }
                 }
             });
         if spawned.is_err() {
