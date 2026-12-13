@@ -3318,8 +3318,13 @@ fn selrow_frame_top_in(grid: &str) -> Option<usize> {
             .take_while(|k| row_of_in(grid, &format!("SELROW_{:02}", n + k)) == Some(top + k))
             .count();
         matched > 0
-            && (top + matched..=bottom)
-                .all(|row| !grid.lines().nth(row).unwrap_or_default().contains("SELROW_"))
+            && (top + matched..=bottom).all(|row| {
+                !grid
+                    .lines()
+                    .nth(row)
+                    .unwrap_or_default()
+                    .contains("SELROW_")
+            })
     })
 }
 
