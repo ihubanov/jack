@@ -5918,11 +5918,7 @@ pub async fn run_interactive(
                         let (what, turns, msgs) = match outcome.as_ref() {
                             None => ("cancelled".to_string(), 0, 0),
                             Some(Err(e)) => (format!("err: {e}"), 0, 0),
-                            Some(Ok(r)) => (
-                                format!("{:?}", r.outcome),
-                                r.turns,
-                                r.messages.len(),
-                            ),
+                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
                         };
                         let _ = writeln!(
                             f,
