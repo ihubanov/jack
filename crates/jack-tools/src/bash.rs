@@ -1793,7 +1793,32 @@ fn read_tail(path: &Path) -> String {
     let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines.len().saturating_sub(BACKGROUND_TAIL_LINES);
-    lines[skip..].join("\n")
+    fold_repeats(&lines[skip..])
+}
+
+/// #913: fold runs of IDENTICAL lines to one line carrying its count, so a heartbeat reprinting the
+/// same line cannot spend the whole tail saying it. The line cap alone cannot see this — a watcher
+/// can fill all 120 lines with one message — and this text is folded straight into the transcript,
+/// so every kept line costs a row the operator reads.
+///
+/// Runs only, never distinct lines: a busy build log still reads verbatim. The count is the
+/// information the folded lines held, so the fold states it rather than swallowing it silently.
+fn fold_repeats(lines: &[&str]) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let mut run = 1;
+        while i + run < lines.len() && lines[i + run] == lines[i] {
+            run += 1;
+        }
+        if run == 1 {
+            out.push(lines[i].to_string());
+        } else {
+            out.push(format!("{}  (\u{d7}{run})", lines[i]));
+        }
+        i += run;
+    }
+    out.join("\n")
 }
 
 /// #696: one look that has been handed to the observer and whose answer has not arrived yet.
@@ -4884,6 +4909,44 @@ mod tests {
         // No explicit teardown: `TailScratch::drop` removes the dir on the normal AND the
         // panicking path. A bare `remove_dir_all(&dir)` here would not even compile — `&TailScratch`
         // is not `AsRef<Path>`.
+    }
+
+    /// #913: a heartbeat reprinting one line must not spend the whole tail on it, and a busy log
+    /// must survive verbatim. Both halves in one test so the fold cannot pass by eating the build.
+    #[test]
+    fn a_repeating_line_is_folded_to_one_line_with_its_count() {
+        let dir =
+            TailScratch(std::env::temp_dir().join(format!("jack-913-fold-{}", std::process::id())));
+        std::fs::create_dir_all(&*dir).unwrap();
+        let path = dir.join("beat.log");
+        let mut text = String::from("PREAMBLE\n");
+        for _ in 0..40 {
+            text.push_str("heartbeat ok\n");
+        }
+        text.push_str("DISTINCT-A\nDISTINCT-B\n");
+        std::fs::write(&path, &text).unwrap();
+
+        let tail = read_tail(&path);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert!(
+            lines.contains(&"heartbeat ok  (\u{d7}40)"),
+            "the run is folded to one line stating its count: {tail:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("heartbeat ok"))
+                .count(),
+            1,
+            "the heartbeat costs exactly one row"
+        );
+        // Not a blanket dedupe: the lines that differed are all still there, in order.
+        let kept: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("DISTINCT-") || *l == "PREAMBLE")
+            .collect();
+        assert_eq!(kept, vec!["PREAMBLE", "DISTINCT-A", "DISTINCT-B"]);
     }
 
     /// #696: a scripted observer for these tests — answers from a fixed list in order, repeats the
