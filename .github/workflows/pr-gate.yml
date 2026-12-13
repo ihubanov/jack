@@ -1069,7 +1069,7 @@ jobs:
           classify "$last" "$rc"
 
   # ---------------------------------------------------------------------------------------------
-  # Linux arm64 (#691). Ported from the retired GitLab lane, which owned this and no longer runs.
+  # Linux arm64 (#691).
   #
   # WHY IT IS CHEAP HERE: the hosted `ubuntu-24.04-arm` runner IS arm64, so nothing is emulated
   # and no cross-compiler is involved — `musl-gcc` targets aarch64 natively and every `cargo build`

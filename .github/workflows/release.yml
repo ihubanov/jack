@@ -291,7 +291,7 @@ jobs:
 
   # ---------------------------------------------------------------------------------------------
   # ---------------------------------------------------------------------------------------------
-  # Linux arm64 (#691), ported from the retired GitLab lane. The hosted `ubuntu-24.04-arm` runner
+  # Linux arm64 (#691). The hosted `ubuntu-24.04-arm` runner
   # IS arm64, so the build is native — `musl-gcc` targets aarch64 and the result can be EXECUTED,
   # which is what the per-arch interpreter pin (PYTHON_RUNTIME_ARM64_*) and the smoke rely on.
   # ---------------------------------------------------------------------------------------------
