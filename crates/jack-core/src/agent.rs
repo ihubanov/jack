@@ -5914,11 +5914,12 @@ impl Agent {
         // every turn would let a model loop for the life of a session. A counter rather than a
         // latch because the issue asks for N rounds, not one.
         let mut malformed_rounds: u32 = 0;
-        // #392: how many times a direct call to each unloaded tool has been answered with the
-        // "loaded now, retry" promise this run. One retry is granted. A second call to the SAME
-        // tool that still finds it unadvertised is answered with the real state instead of
-        // another promise — a model cannot be left looping on a hint that never comes true.
-        // Reset per run, so the next user turn gets its own retry.
+        // #392 / #199: how many times a direct call to each unloaded tool has been answered with
+        // the load note this run. The FIRST is a load-and-run — the call executes and the note is
+        // prefixed to its result — so this count is what bounds the loop. A second call to the
+        // SAME tool that still finds it unadvertised means the load did not take, and is answered
+        // with the real state instead of another note: a model cannot be left looping on a load
+        // that never happens. Reset per run, so the next user turn gets its own attempt.
         let mut hinted: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         // #441: the first boundary at which a cap held, and whether the one write-up turn has been
         // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
@@ -10107,15 +10108,21 @@ impl Agent {
             );
         }
         // §7 / §6 item 3 (#305): a direct call to a pooled tool whose schema this turn did not
-        // send is refused as a validation error that names the fix. The selector loads the tool
-        // as it answers, so the model's retry on the next step succeeds — the safety net: the
-        // turn is corrected, never stalled.
+        // send is a LOAD, not a refusal (#199). The model named the tool, so it is obviously
+        // relevant and obviously wanted now; the selector loads it below and the call RUNS in
+        // this same step. Nothing is missing but the advertisement — the runner holds the whole
+        // catalogue and `run_tool_cancellable` does not consult the advertised set — so
+        // refusing only spent the round trip that calling the tool was going to save.
         //
         // #392: "did not send" is judged against the LIVE loaded set, not the turn-start
         // snapshot in `sel`. A tool loaded earlier in this same turn — by `find_tools`, or by
-        // this very hint — is advertised on the step that follows, so calling it must now run.
+        // this very call — is advertised on the step that follows, so calling it must now run.
         // `loaded_now` answers `None` for a selector that cannot report live state, and the
         // snapshot's answer is then used unchanged.
+        //
+        // The selector's note still rides back, prefixed to the result, so the model learns why
+        // the schema was absent; it is no longer an error — the call's own outcome decides that.
+        let mut loaded_note: Option<String> = None;
         if let (Some(selector), Some(sel)) = (self.selector.as_ref(), selection) {
             let live = selector.loaded_now();
             let is_loaded = match &live {
@@ -10124,10 +10131,10 @@ impl Agent {
             };
             if !is_loaded {
                 if let Some(hint) = selector.direct_call_hint(name) {
-                    // #392: one retry per tool per run. The first refusal promises a retry and
-                    // loads the tool; a second refusal on the SAME tool means the promise did
-                    // not come true, so repeating it would hand the model an endless loop.
-                    // Report the real state instead and stop promising.
+                    // #392: one load per tool per run. The first call loads the tool and RUNS
+                    // it (#199); a second refusal on the SAME name while it is still unloaded
+                    // means the load did not take — the failing-server case — so loading again
+                    // would hand the model an endless loop. Report the real state instead.
                     let grants = hinted.entry(name.to_string()).or_insert(0);
                     *grants += 1;
                     if *grants > 1 {
@@ -10153,16 +10160,9 @@ impl Agent {
                             Some(crate::tool_failure::FailureClass::InvalidArguments),
                         );
                     }
-                    return (
-                        ToolOutput {
-                            content: format!("InputValidationError: {hint}"),
-                            blocks: None,
-                            transcript: None,
-                            is_error: true,
-                            outcome: None,
-                        },
-                        Some(crate::tool_failure::FailureClass::InvalidArguments),
-                    );
+                    // The first call on this name: the selector has just loaded it, so it
+                    // executes below and only the note is carried back.
+                    loaded_note = Some(hint);
                 }
             }
         }
@@ -10170,11 +10170,16 @@ impl Agent {
         // the child stops before the tool's next step instead of running it to completion and only
         // then noticing the flag. A cancel seen before the call is refused here, so the two arms
         // (before, during) both produce the same paired `cancelled` result.
-        let out = self.run_tool_cancellable(id, name, input, cancel).await;
+        let mut out = self.run_tool_cancellable(id, name, input, cancel).await;
         if out.is_error && token_is_cancelled(cancel) {
             // A cancelled call is not a hand-off and must not teach the selector anything.
             // #680: the class is the loop's own — knowable here, not by matching the runner's text.
             return (out, Some(crate::tool_failure::FailureClass::Cancelled));
+        }
+        if let Some(note) = loaded_note {
+            // The call stood on its own merits; the note only says why the schema was missing.
+            // Prefixed, never substituted, and the result stays a success unless the call failed.
+            out.content = format!("{note}\n\n{}", out.content);
         }
         if let Some(selector) = &self.selector {
             selector.mark_used(name);
@@ -36810,7 +36815,7 @@ mod tests {
     struct ScriptedSelector {
         loaded: Vec<String>,
         /// The LIVE loaded set (#392). `begin_turn` freezes `loaded` into the snapshot the turn
-        /// starts with; `direct_call_hint` loads the tool it refuses, exactly as the real
+        /// starts with; `direct_call_hint` loads the tool it answers for, exactly as the real
         /// selector does, so a test can drive a load that happens mid-turn.
         live: Mutex<Vec<String>>,
         stubs: String,
@@ -36861,13 +36866,13 @@ mod tests {
         }
 
         fn direct_call_hint(&self, name: &str) -> Option<String> {
-            // The real selector loads the tool as it answers (#305), which is what makes the
-            // promised retry possible — and what #392 then has to make observable mid-turn.
+            // The real selector loads the tool as it answers (#305), and since #199 the call then
+            // runs with it — what #392 has to make observable mid-turn is that the load happened.
             if name == "web_search" {
                 if self.stubborn.as_deref() == Some(name) {
-                    // Refuse and promise, but never load: the promise cannot come true.
+                    // Answers, but records no load: the load can never take.
                     return Some(format!(
-                        "`{name}` is not loaded this turn — call find_tools, then retry"
+                        "`{name}` was not loaded in this turn; it has been loaded now."
                     ));
                 }
                 let mut live = self.live.lock_ok();
@@ -36875,7 +36880,7 @@ mod tests {
                     live.push(name.to_string());
                 }
                 return Some(format!(
-                    "`{name}` is not loaded this turn — call find_tools, then retry"
+                    "`{name}` was not loaded in this turn; it has been loaded now."
                 ));
             }
             None
@@ -37373,9 +37378,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unloaded_deferred_call_is_refused_with_a_load_first_hint() {
-        // §7: a direct call to a deferred tool the turn did not load is refused BEFORE the
-        // runner, and the hint tells the model to load it first.
+    async fn an_unloaded_deferred_call_is_loaded_and_runs_in_the_same_step() {
+        // §7 / #199: a direct call to a deferred tool the turn did not advertise is LOADED and
+        // RUN — in this same step, so no round trip is spent asking the model to retry. The
+        // selector's note still rides the result so the model learns why the schema was absent,
+        // and the result is a SUCCESS, not a validation error.
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(vec![
@@ -37419,9 +37426,11 @@ mod tests {
             }])
             .await;
 
-        assert!(
-            calls.lock_ok().is_empty(),
-            "refused call reached the runner"
+        // The call RAN: the first step is a load-and-run, not a refusal.
+        assert_eq!(
+            calls.lock_ok().as_slice(),
+            ["web_search"],
+            "the loaded call must reach the runner on its own step"
         );
         let requests = provider.requests();
         let result = requests
@@ -37429,15 +37438,16 @@ mod tests {
             .and_then(|r| r.messages.last())
             .map(|m| format!("{:?}", m.content))
             .unwrap_or_default();
-        assert!(result.contains("InputValidationError"), "{result}");
-        assert!(result.contains("find_tools"), "{result}");
+        // The note survives on the result, and the runner's own output is still there.
+        assert!(result.contains("not loaded"), "{result}");
+        assert!(result.contains("ok"), "{result}");
     }
 
     #[tokio::test]
     async fn tool_loaded_mid_turn_is_callable_on_the_next_step() {
-        // #392: the refused call loads `web_search` mid-turn (as `find_tools` does). The NEXT step
-        // of the SAME turn must call it — not be refused again off the snapshot — and its schema
-        // must reach that step's request.
+        // #392: a call to an unloaded pooled tool loads `web_search` mid-turn (as `find_tools`
+        // does) and runs it. A LATER step of the SAME turn must also run it — not be refused off
+        // the turn-start snapshot — and its schema must reach that step's request.
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(vec![
@@ -37499,17 +37509,18 @@ mod tests {
             }])
             .await;
 
-        // The first call was refused, the second went through: the load took effect in-turn.
+        // BOTH calls ran. The first loads the tool and executes (#199); the second is the case
+        // #392 exists for — it must not be re-judged off the stale snapshot and refused.
         assert_eq!(
             calls.lock_ok().as_slice(),
-            ["web_search"],
-            "the mid-turn load did not make the retry callable"
+            ["web_search", "web_search"],
+            "the second call must run off the live set, not the snapshot"
         );
 
-        // Step 1 (the refusal) advertises only the turn's snapshot; step 2 (the retry) advertises
-        // the newly loaded tool, so the model can actually call it.
+        // Step 1 advertises only the turn's snapshot; step 2 advertises the tool loaded mid-turn,
+        // so the model can actually call it. That advertisement is what #392 buys.
         let requests = provider.requests();
-        assert_eq!(requests.len(), 3, "expected refusal, retry, then end");
+        assert_eq!(requests.len(), 3, "expected call, call, then end");
         let names = |i: usize| -> Vec<String> {
             requests
                 .get(i)
@@ -37526,10 +37537,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_hint_that_never_loads_stops_promising_after_one_retry() {
-        // #392: bound the hint. A selector whose hint promises a retry but never actually loads
-        // the tool (the failing-server case) must not be able to loop the model. The first
-        // refusal promises; the second on the SAME tool reports the real state and refuses to
-        // promise again. No tool call ever reaches the runner.
+        // #392 / #199: bound the loop. A selector whose hint reports a load but never actually
+        // loads the tool (the failing-server case) must not be able to loop the model. The first
+        // call still RUNS (the runner holds the catalogue, so a stale advertisement is not a
+        // reason to withhold the call); a second call on the SAME name while it is still
+        // unloaded reports the real state instead of promising again.
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(vec![
@@ -37591,19 +37603,16 @@ mod tests {
             }])
             .await;
 
-        // Neither call ran: the tool never loaded, so neither attempt could succeed.
-        assert!(
-            calls.lock_ok().is_empty(),
-            "a never-loading hint must not let a call reach the runner, got {:?}",
-            calls.lock_ok()
+        // The FIRST call still runs — the load is only claimed, and the runner can serve it
+        // regardless of the advertisement. The SECOND is the one refused, on the real state.
+        assert_eq!(
+            calls.lock_ok().as_slice(),
+            ["web_search"],
+            "only the first call may run; the second is refused once the load is seen not to have taken"
         );
 
         let requests = provider.requests();
-        assert_eq!(
-            requests.len(),
-            3,
-            "expected refusal, bounded error, then end"
-        );
+        assert_eq!(requests.len(), 3, "expected run, bounded error, then end");
 
         let tool_text = |i: usize| -> String {
             requests
@@ -37613,17 +37622,22 @@ mod tests {
                 .unwrap_or_default()
         };
 
-        // Step 2 shows the first refusal: it offers the retry.
+        // Step 2 is the FIRST call's result: it ran, and the note rides it saying why the schema
+        // was missing. It is not an error — the runner answered.
+        let first = tool_text(1);
         assert!(
-            tool_text(1).contains("find_tools"),
-            "the first refusal should offer the retry, got {:?}",
-            tool_text(1)
+            !first.contains("is_error: true"),
+            "the loaded-and-run call must not be an error result, got {first:?}"
         );
-        // Step 3 shows the second refusal: no promise, and the real state named.
+        assert!(
+            first.contains("ok") && first.contains("not loaded"),
+            "the first result must carry the runner's own answer AND the load note, got {first:?}"
+        );
+        // Step 3 is the second call, refused on the real state: no note, no further attempt.
         let bounded = tool_text(2);
         assert!(
-            !bounded.contains("then retry"),
-            "the second refusal must not promise another retry, got {bounded:?}"
+            bounded.contains("InputValidationError") && bounded.contains("Do not retry"),
+            "the second call must be refused outright, not handed another note, got {bounded:?}"
         );
         assert!(
             bounded.contains("web_search") && bounded.contains("not loaded"),
