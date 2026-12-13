@@ -6856,8 +6856,10 @@ async fn stop_running_agents(
         }
     }
     // #471: a live monitor is a live child too, and neither `tasks.cancel` nor the registry sees
-    // it (a monitor is deliberately not a row — see `monitor_relay`). Stopping it here is what
-    // lets the same key end a `while :` watcher, and the count is what the notice reports.
+    // it (a monitor is not a `TaskRegistry` entry — see `monitor_relay`). Since #617 it IS a row
+    // of the background panel, so `ctrl+x` reaches one watch by name; this key stays the
+    // session-wide sweep. Stopping it here is what lets the same key end a `while :` watcher, and
+    // the count is what the notice reports.
     let monitors_stopped = monitors.stop_all();
     // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
     // blocked in. `tasks.cancel` alone therefore flipped a flag while a live `bash` child kept
