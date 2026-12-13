@@ -4083,11 +4083,20 @@ pub async fn run_interactive(
                     }
                 }
             }
-        } else if reports_inbox.count() > relayed_upto {
-            // #91: "unrelayed", not merely "non-empty". Peeking leaves the queue populated, so
-            // `!is_empty()` stays true after a relay turn and the loop came straight back round
-            // for a SECOND one (5 lead requests where #306 wants 4). The cursor is what knows
-            // the difference; anything at or below it has already been folded.
+        } else if !relay_reports.is_empty() || reports_inbox.count() > relayed_upto {
+            // #91: "does the lead still owe a relay?", which is TWO terms because a report owes one
+            // right up until a fold takes it:
+            //  - `!relay_reports.is_empty()` — forwarded but NOT yet folded (a turn that ended
+            //    before its fold boundary leaves them here). This is the term that was missing when
+            //    the guard was the cursor: forwarding is not delivery, so those reports sat
+            //    undelivered with nothing to carry them (four arms wanted a turn that never started).
+            //  - `count() > relayed_upto` — arrived and not yet even forwarded, because a report can
+            //    land after the last ticker pass and would otherwise be stranded.
+            // `relay_reports` is the delivery queue and `fold_background_reports` DRAINS it, so the
+            // first term clears the instant the lead has been given the text.
+            // The three wrong questions: `!reports_inbox.is_empty()` alone is true even after
+            // delivery (the peek leaves the inbox full) and gave a SECOND relay, 5 where #306 wants
+            // 4; the cursor alone gave 2, losing the turn entirely. Both together are right.
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
             match rx.try_recv() {
