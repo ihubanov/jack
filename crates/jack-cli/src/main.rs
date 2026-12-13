@@ -115,6 +115,10 @@ mod git;
 // composer to attach to, so this is compiled with that surface.
 #[cfg(feature = "tui")]
 mod clipboard;
+// `/brain` — open the node's own brain view in a browser (#89). The route is verified against the
+// live node at run time rather than hard-coded.
+#[cfg(feature = "tui")]
+mod brain;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
