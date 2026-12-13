@@ -24,8 +24,8 @@ The marketplace source is THIS tree, but a session loads the installed copy unde
 `~/.claude-local/plugins/cache/jack-local/jack-dev/<version>/`. That cache is keyed by the
 `version` in `.claude-plugin/plugin.json`; while the version does not move, a version-keyed refresh
 cannot notice that the content did. This actually happened: the cache served a 2026-09-30 snapshot
-for weeks after `ops/ci-watch.py` and the #477 work loop landed, so lanes kept watching the pipeline
-`status` and missed early blocking reds.
+for weeks after `ops/ci-watch.py` and the #477 work loop landed, so lanes kept watching the
+pipeline `status` and missed early blocking reds.
 
 ```
 python3 ops/jack-plugin-freshness.py --check     # non-zero on source/stamp/cache drift
