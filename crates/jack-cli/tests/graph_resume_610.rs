@@ -239,36 +239,26 @@ fn spawn_print_env(home: &Path, base_url: &str, args: &[&str], extra: &[(&str, &
     command.spawn().expect("spawn jack --print")
 }
 
-/// Replay a journal and return the content of every subtask in it, or `None` when the file does not
-/// replay (yet).
+/// Whether `path` replays to a graph where the in-progress item is actually **`Running`**.
 ///
-/// This is deliberately the SAME read the resume performs, not a byte scan. `TodoWrite` appends
-/// SEVERAL records per call (node, edge, state) and a `write_all` can be observed mid-line, so
-/// `text.contains(ITEM_TWO)` can be true while the line it matched is a torn final line — which
-/// `Journal::replay` deliberately DROPS. A poll on the raw bytes could therefore "see" the item,
-/// let the kill happen, and leave a journal the restore reads as empty, which fails later as a much
-/// more confusing message. Replaying makes "the poll succeeded" and "the restore will see it" the
-/// same fact.
-fn journalled_subtasks(path: &Path) -> Option<Vec<String>> {
-    let graph = jack_graph::Journal::new(path).replay().ok()?;
-    Some(
-        graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-            .map(|node| {
-                node.fields["content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-            .collect(),
-    )
-}
-
-/// Whether `path` replays to a graph holding BOTH witness items.
-fn has_both_items(path: &Path) -> bool {
-    journalled_subtasks(path).is_some_and(|items| {
-        items.iter().any(|c| c == ITEM_ONE) && items.iter().any(|c| c == ITEM_TWO)
+/// This is deliberately the SAME read the resume performs, not a byte scan: `TodoWrite` appends
+/// SEVERAL records per call and a `write_all` can be observed mid-line, so a substring test can be
+/// true while the line it matched is a torn final line, which `Journal::replay` DROPS.
+///
+/// #246: both items merely being present is NOT enough to make the kill meaningful either.
+/// `TodoWrite` appends the node records first and the `running` state after, so a kill in that
+/// window leaves a row that is legitimately `Open` — which the reclaim then (correctly) leaves
+/// alone, so the test failed for a race in the fixture rather than over the behaviour it pins.
+/// Waiting for the state closes the window: the append contract makes a returned write durable,
+/// and the state is what the reclaim keys off.
+fn item_two_is_running(path: &Path) -> bool {
+    let Ok(graph) = jack_graph::Journal::new(path).replay() else {
+        return false;
+    };
+    graph.nodes().any(|node| {
+        node.kind == jack_graph::NodeKind::Subtask
+            && node.fields["content"].as_str() == Some(ITEM_TWO)
+            && graph.state(&node.id) == Some(jack_graph::NodeState::Running)
     })
 }
 
@@ -292,13 +282,19 @@ fn write_then_kill(home: &Path, session_id: &str) {
         ],
     );
 
-    // Poll until the journal REPLAYS to a graph carrying both items, then kill immediately.
+    // Poll until the journal REPLAYS to a graph where the in-progress row is actually `Running`,
+    // then kill immediately.
     //
     // Neither a bare sleep nor a byte scan will do. `Journal::append` holds the
     // `write_all`/`flush`/`sync_data`-before-return contract (`crates/jack-graph/src/lib.rs`), so
     // once a record's append has RETURNED the SIGKILL cannot lose it — the remaining question is
     // only whether the append happened at all, and whether the file is readable as a graph. The
     // replay answers both, and it is the same read the resume side performs.
+    //
+    // #246: the wait is on the STATE, not merely on both item contents. `TodoWrite` writes the node
+    // records before the state, and a kill in that window leaves a row that is still legitimately
+    // `Open` — which the reclaim leaves alone, so the test would fail over a race in the fixture
+    // rather than over the behaviour it exists to pin.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut saw_item = false;
     while Instant::now() < deadline {
@@ -307,7 +303,7 @@ fn write_then_kill(home: &Path, session_id: &str) {
                 "process 1 exited before the kill ({child_status:?}); the test means to SIGKILL it"
             );
         }
-        if graph_journals(home).iter().any(|path| has_both_items(path)) {
+        if graph_journals(home).iter().any(|path| item_two_is_running(path)) {
             saw_item = true;
             break;
         }
