@@ -455,6 +455,37 @@ jobs:
           else
             echo "live-transport feature not declared yet — skipping"
           fi
+      - name: sage-node scopes (is a leaked managed node caught?) (#96)
+        id: gate_sage_node_leak
+        run: |
+          set -eu
+          # #903/#96. A test home with no `JACK_SAGE_URL` makes Jack start a REAL node, wrapped in
+          # its own `systemd-run --scope`; the unit is outside the test process tree, so the test
+          # exiting does not stop it. 1,650 such scopes once accumulated on a build host and their
+          # GPU probes wedged the driver. The tests stop their node through a `Drop` guard; this
+          # step is the half a later refactor cannot forget.
+          #
+          # Run the negative control FIRST and unconditionally, so a comparison that silently rotted
+          # cannot report green. It is synthetic, so it needs no manager and works everywhere.
+          # NOTE the path: `scripts/`, not `ops/`. The PUBLIC gate runs on the publish export,
+          # whose allowlist prunes `ops/` — and `conformance/` too — so a gate under either is
+          # "No such file or directory" on the public run while passing here (#205). `scripts/` is
+          # published and is already where this workflow keeps its other gates.
+          scripts/sage-node-leak-gate.sh --self-test
+          # A bare GitHub runner has NO user systemd manager, so no scope can be created there and
+          # `--around` bails with exit 3 BEFORE the command runs — measured, not assumed: wrapping
+          # `echo` under a stubbed `systemctl` printed nothing and exited 3. Taking 3 as a pass
+          # would therefore skip the suite entirely on exactly the runner this job uses, so branch
+          # on the manager instead: with one, the gate wraps the run and a leak REDs; without one,
+          # the suite still runs and a red test still fails the step.
+          SUITE="cargo test -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring"
+          if systemctl --user list-units --no-pager >/dev/null 2>&1; then
+            echo "user systemd manager present — wrapping the suite in the leak gate"
+            scripts/sage-node-leak-gate.sh --around -- $SUITE
+          else
+            echo "no user systemd manager here — no scope can leak on this runner; running the suite unwrapped"
+            $SUITE
+          fi
       - name: remote-transport (skipped when the feature is not declared)
         id: gate_mcp_remote
         if: env.REQ_MCP_REMOTE == '1'

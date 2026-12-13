@@ -535,8 +535,22 @@ async fn an_unbacked_all_pass_is_still_refused() {
                 "Write",
                 search("/work/project/report.html"),
             ))
-            // One per refusal the budget allows, plus the ending.
+            // One per refusal the budget allows, for every allowance: a claim plus its three
+            // refusals, and #103 hands a spent allowance back three times on a run with no declared
+            // clock, then the ending.
             .with_script(text_turn("Ran the tests and all pass."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done.")),
@@ -601,6 +615,20 @@ async fn a_refused_turn_keeps_a_fact_grounded_by_a_tool_result() {
                 "Ran the tests and all pass. The release notes are also rewritten and the \
                  changelog is committed.",
             ))
+            // Every allowance's worth of refusals (#103 hands a spent allowance back
+            // three times on a run with no declared clock), then the ending.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done.")),

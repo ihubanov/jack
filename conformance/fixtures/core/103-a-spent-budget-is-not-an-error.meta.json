@@ -1,0 +1,16 @@
+{
+  "name": "jack-103-a-spent-budget-is-not-an-error",
+  "kind": "budget",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/task-acceptance-surface.md §A.7",
+  "budget": {
+    "prompt": "Add a `--frobnicate` flag to the CLI and prove it parses.",
+    "reply_text": "",
+    "max_calls": 40,
+    "timeout_s": 180
+  },
+  "reason": "The run is driven to a SPENT empty-reply budget and the ending is graded on the `--output-format json` result record. The gate is armed by the install default and points at a closed loopback port, so the refusal budget is the allowance the run exhausts; The rung wait is the fixed `EMPTY_REPLY_SILENCE_BASE_MS` (2 s, doubling), NOT the escape ladder: `JACK_EMPTY_ESCAPE_BASE_MS` governs a different arm and does not shorten this one, so the two rungs the run actually waits on (4 s then 8 s) cost ~12 s of the `timeout_s` 180: the third empty returns before its wait. The assertion is TWO-fold and each arm names itself: `subtype` must be `evidence_gap` (never `error`), and `outcome` must still be `BudgetExhausted` carrying its `refusal budget` label. `subtype: error` alone is the defect — #193 made an empty turn an error, which is right for a model that answered nothing, but a run that spent its whole allowance did real work and must not be retried as a defect. A call-count floor of 2 keeps the case honest: a one-shot run never walked a ladder, so it would prove nothing about a budget (`max_calls` 40 is the other side, so a ladder that fails to terminate is a red rather than a timeout). `is_error` is deliberately unasserted — `ResultEvent::with_subtype` derives it from `subtype != \"success\"`, so an `evidence_gap` frame still carries `true`; the issue's 'never filed as an error' is about the subtype a consumer dispatches on. This is the conformance-tier evidence for the unit test `a_spent_verify_budget_reports_evidence_gap` (crates/jack-cli/src/turn.rs), taken through the real `-p` path rather than the constructor.",
+  "notes": "The stub answers every model call with a ZERO-BLOCK 200, and that exact shape is load-bearing: a whitespace-only reply is `BlankReply`, which earns ONE nudge and then falls through to `EndTurn`, so it cannot reach a spent budget at all. Dates the driver: `JACK_JUDGE_URL=http://127.0.0.1:1` is a closed loopback port on purpose, so the tier does not depend on an ambient judge service (#347) and only the memory write is held (#679) — the judge is not what ends this run. Full budget walk: 3 in-budget retries (`EMPTY_REPLY_SILENCES`), then `gate_silence_spent` returns `EmptyTurn::BudgetExhausted` before the nudge arm is reached."
+}

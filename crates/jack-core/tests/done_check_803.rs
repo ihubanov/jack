@@ -391,7 +391,22 @@ async fn an_uncited_real_criterion_still_refuses_alongside_the_absence_ones() {
             .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(text_turn("Done — the parser fix is in."))
-            // The steer lands and the run claims done again, still never running the suite.
+            // Every allowance's worth of refusals (#103: a spent allowance is handed back three
+            // times on a run with no declared clock), then the ending.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done.")),
     );
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![
@@ -437,7 +452,24 @@ async fn a_spent_budget_still_reports_rather_than_passing() {
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
-            .with_script(text_turn("Done — done in one thread, no fan-out.")),
+            .with_script(text_turn("Done — done in one thread, no fan-out."))
+            // Every allowance's worth of refusals (#103: a spent allowance is handed back three
+            // times on a run with no declared clock), then the ending.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done.")),
     );
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
         "Steps were executed sequentially rather than in parallel fan-out",
@@ -543,8 +575,17 @@ async fn a_not_found_error_for_a_present_goal_still_refuses() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Bash", bash("jack schedule list")))
-            // Every claim is refused on the same failing call, and both allowances must run out
-            // before the run can end — so the script carries a claim per refusal plus the ending.
+            // Every claim is refused on the same failing call, and every allowance must run out
+            // before the run can end (#103 hands a spent one back three times on a run with no
+            // declared clock) — so the script carries a claim per refusal plus the ending.
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
+            .with_script(text_turn("All done."))
             .with_script(text_turn("All done."))
             .with_script(text_turn("All done."))
             .with_script(text_turn("All done."))
@@ -584,11 +625,22 @@ async fn a_not_found_error_for_a_present_goal_still_refuses() {
 async fn a_spent_budget_ends_on_a_footer_that_names_the_budget_and_the_goal() {
     // #821 (3) and the operator's scope addition, together: the run may NOT end on the bare "a
     // budget this run needed was spent". The ending has to name the allowance and the goal, and it
-    // has to be reachable — a spent budget hands the allowance back once, then settles.
+    // has to be reachable — a spent budget hands the allowance back, and the run settles only
+    // once the re-armed allowances are spent too (#103: three, on a run with no declared clock).
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
-            // Both allowances' worth of claims (3 + regrant + 3 + the ending claim).
+            // Every allowance's worth of claims — a claim plus its three refusals, with #103
+            // handing the allowance back three times on a run that declared no clock — and the
+            // closing claim, so the run ends on the SPENT budget and not on an empty stream.
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
             .with_script(text_turn("Done."))
@@ -599,7 +651,7 @@ async fn a_spent_budget_ends_on_a_footer_that_names_the_budget_and_the_goal() {
             .with_script(text_turn("Done.")),
     );
     // An uncited engineering end-state: provable, but only if the suite is run, and the model never
-    // runs it. Every claim is refused until both allowances are gone.
+    // runs it. Every claim is refused until all four allowances are gone (#103).
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion("the tests pass", None)])]);
     let recorder = Recorder::default();
     let result = kinds_agent(provider, deriver.clone(), StubToolRunner::returning("ok"))
@@ -634,7 +686,7 @@ async fn a_spent_budget_ends_on_a_footer_that_names_the_budget_and_the_goal() {
         meta_feedback(&result.messages)
             .iter()
             .any(|text| text.contains("a spent budget does not end the job")),
-        "the spent budget re-armed the run once: {:?}",
+        "the spent budget re-armed the run rather than ending it: {:?}",
         meta_feedback(&result.messages)
     );
 }
