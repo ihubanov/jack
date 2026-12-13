@@ -7078,19 +7078,28 @@ impl Agent {
                 // silence, and only this arm sees it. #804's reasons for gating on a spent budget
                 // still hold: nothing ends on the first empty to a refusal.
                 let steer = is_verify_steer(&messages);
-                // **#216 / #217**: a TRANSPORT-failure empty — no stop reason at all, and not the
-                // reply to a steer — is re-sent by the retry arm below. It must NOT spend the
-                // refusal counter: the gate never judged it, so counting it here made
-                // `silence_spent` end the turn before the gate ever refused, and the refusal/steer
-                // path the empties are meant to feed never fired (that was #217's regression). The
-                // retry ladder bounds it instead — once `EMPTY_REPLY_RETRY_MAX` is spent the turn
-                // falls through to the gate like any other empty, so the steer path resumes and the
-                // budget can still be spent.
+                // **#216 / #217**: a TRANSPORT-failure empty — no stop reason at all — is re-sent by
+                // the retry arm below. It must NOT spend the refusal counter: the gate never judged
+                // it, so counting it here made `silence_spent` end the turn before the gate ever
+                // refused, and the refusal/steer path the empties are meant to feed never fired
+                // (that was #217's regression). The retry ladder bounds it instead — once
+                // `EMPTY_REPLY_RETRY_MAX` is spent the turn falls through to the gate like any other
+                // empty, so the steer path resumes and the budget can still be spent.
                 //
-                // A reply that CARRIES a stop reason, or that answers a steer, is a genuine empty:
-                // the gate has something to judge (a claim to refuse) and there the empty is a
-                // refusal's answer, so it counts and goes through the budget exactly as #892 built.
-                let transport_failure = last_turn.stop_reason.is_none() && !steer;
+                // A reply that CARRIES a stop reason is a genuine empty: the gate has something to
+                // judge (a claim to refuse) and there the empty is a refusal's answer, so it counts
+                // and goes through the budget exactly as #892 built.
+                //
+                // **#232**: the stop reason is the WHOLE test — whether or not the empty answers a
+                // steer. #217 spelled it `stop_reason.is_none() && !steer`, and that `!steer` half was
+                // its last hole: an INTERACTIVE turn spends most of its empties answering steers, so
+                // the case the operator kept losing turns on was the one the exclusion called a
+                // genuine empty. A steer whose stream ends with no stop reason is the *transport*
+                // fault — the model never spoke — so it takes the ladder like any other broken
+                // stream, and the ladder is the bound that still terminates a genuinely silent steer
+                // (spec lane pid 2606629, rounds 41 and 145: `continue`, `wait=4001ms`, then the
+                // ending with the retry the trace had just called for never sent).
+                let transport_failure = last_turn.stop_reason.is_none();
                 let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
@@ -7263,9 +7272,11 @@ impl Agent {
                 // exactly there, `action=continue` in the trace and no retry ever sent. Nothing was
                 // refused, so re-sending is the whole answer.
                 //
-                // `retried_here` is the `transport_failure` computed above, which excludes a steer
-                // and is already bounded by the latch — the same condition the counter used, so the
-                // count and the retry cannot disagree (#217).
+                // `retried_here` is the `transport_failure` computed above and is already bounded
+                // by the latch — the same condition the counter used, so the count and the retry
+                // cannot disagree (#217). Since #232 that condition no longer excludes a steer: a
+                // steer answered by a dropped stream is the same transport fault, and it is the one
+                // that killed the interactive turn.
                 if retried_here
                     || (!steer && !self.config.verify.gate && empty_retries < EMPTY_REPLY_RETRY_MAX)
                 {

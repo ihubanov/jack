@@ -213,7 +213,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-709-p2
-          key: clippy
+          # ONE shared key for every host-targeting gate (#15). These four jobs — clippy, test,
+          # feature-gates, feature-tui — compile the same linux-x64 HOST build of the same tree
+          # with different `cargo` verbs, so four private keys made each one a cold build of the
+          # whole dependency graph. `key:` is a PASS-THROUGH in Swatinem/rust-cache v2, not a
+          # cache dimension; only the key spelled `shared-key` joins a group. Job-name
+          # composition stays, so these still never collide with the `build` job's musl cache
+          # (that one is `build-musl` and is a different target dir).
+          shared-key: linux-x64-host
           # Only main writes: an MR pipeline never poisons the archive a later gate restores.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -263,7 +270,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-709-p2
-          key: test
+          shared-key: linux-x64-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The diff base, resolved to the MERGE BASE rather than the base tip: on a `pull_request`
@@ -426,7 +433,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-709-p2
-          key: feature-gates
+          shared-key: linux-x64-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: decide which gates this tree declares
         id: req
@@ -647,7 +654,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-709-p2
-          key: feature-tui
+          shared-key: linux-x64-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: real-pty TUI gates + the non-vacuity floor
         run: |
