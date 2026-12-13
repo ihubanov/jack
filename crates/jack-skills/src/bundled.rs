@@ -45,6 +45,10 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/keybindings/SKILL.md"),
     },
     BundledSkill {
+        name: "no-local-builds",
+        body: include_str!("../bundled/no-local-builds/SKILL.md"),
+    },
+    BundledSkill {
         name: "orchestrate",
         body: include_str!("../bundled/orchestrate/SKILL.md"),
     },
