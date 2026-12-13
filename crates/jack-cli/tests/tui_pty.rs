@@ -15578,6 +15578,316 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
     sess.quit();
 }
 
+/// `toxic` (`irc`) is the layout the whole issue is about: the `run:` chip and its `(^B)` are that
+/// theme's fields, and the default bar draws neither. Pinned per gate rather than set once, because
+/// an inherited `JACK_THEME` would otherwise decide whether these gates grade anything.
+const THEME_913: &[(&str, &str)] = &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_THEME", "toxic")];
+
+/// GATE 920 (#913 item 1a) — the `run:` footer chip NAMES the key that reaches the background list.
+///
+/// The reported failure is that nothing on screen led to a running shell: the viewer existed, the
+/// operator tried the keyboard and the mouse, and the one cell that said work was running named no
+/// key at all. `gate102` already proves the chord works once you guess it; this proves the SHIPPED
+/// BAR advertises it, through the real renderer and the real screen.
+///
+/// Why the idle arm specifically. The chip is drawn only when a live background job exists AND the
+/// turn has settled (`tui.rs:8043` is reached from the idle footer), so a heartbeat line here also
+/// witnesses that frame — a busy row draws no `run:` field and the needle could not appear.
+///
+/// Deliberately NOT asserted: that the drawn key is derived from the keymap rather than a literal,
+/// since that needs a rebind through `/keys` in the same gate; `irc`'s `act_field` unit tests hold
+/// the rebind (`(F9)`) and the unbound case, and the pty proves the value the shipped binary draws.
+#[test]
+fn gate920_the_run_chip_names_the_live_background_key() {
+    let _serial = pty_lock();
+    let home = private_home("913-chip-key");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913key",
+                "Bash",
+                &serde_json::json!({
+                    "command": "echo CHIP_KEY_MARK; sleep 300  # jack:allow-shell",
+                    "description": "the long build",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the long build in the background");
+
+    // The field AND its key, on the same row: `run: 1 sh (^B)`. Matched on the live label's literal
+    // form because that is the default binding this process resolved — an unbound action draws
+    // `run: 1 sh` with no paren at all, so the paren needle is what fails there.
+    let named = sess.wait_until(|s| {
+        let row = s.status_row();
+        row.contains("run: ") && row.contains("(^B)")
+    });
+    assert!(
+        named,
+        "the `run:` chip named no key while a shell was live (#913 item 1): the only cell that says \
+         work is running must say how to reach it, so the operator is not made to guess the chord \
+         `gate102` proves exists.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 921 (#913 item 1b) — a MOUSE CLICK on the `run:` chip opens the same background panel.
+///
+/// `gate102` proves the chord; `tui::tests::clicking_the_run_chip_opens_the_background_panel` proves
+/// the hit-test against a synthetic `TestBackend`. Neither puts a real press on the real cell: the
+/// rect is published from the painted row, so only a pty can show that what the renderer PUBLISHED
+/// is where the operator is actually looking, through the real cell geometry and a live job.
+///
+/// The click is aimed at the chip's own `run: ` characters, read off the status row rather than
+/// pinned, so a bar that re-lays out the field still hits it.
+#[test]
+fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
+    let _serial = pty_lock();
+    let home = private_home("913-chip-click");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913click",
+                "Bash",
+                &serde_json::json!({
+                    "command": "echo CHIP_CLICK_MARK; sleep 300  # jack:allow-shell",
+                    "description": "the long build",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the long build in the background");
+    assert!(
+        sess.wait_until(|s| s.status_row().contains("run: ")),
+        "precondition failed: no `run:` chip, so there is no cell to click.\nstatus row = {:?}",
+        sess.status_row()
+    );
+
+    // The press, on the chip's first character. The status row IS the grid's last row (the bar is
+    // pinned there), and `char_col` counts characters rather than bytes.
+    let rows = sess.grid_rows();
+    let row = rows.len() - 1;
+    let col = char_col(rows[row].as_str(), "run: ").expect("the chip text is not on the bar");
+    send_mouse(&sess, 0, col, row as u16, true);
+    send_mouse(&sess, 0, col, row as u16, false);
+
+    let opened = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("toclose")
+    });
+    assert!(
+        opened,
+        "a click on the `run:` chip did not open the background panel (#913 item 1): the chip is \
+         the mouse route the operator tried first.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    // The panel owns the frame, exactly as the chord's route does — so this is the same view, not a
+    // second one that happens to paint a marker.
+    assert!(
+        sess.composer_row_index().is_none(),
+        "the composer is still on screen under the panel a CLICK opened:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 922 (#913 item 2) — a shell printing a heartbeat line every second (the 90 s watchdog
+/// cadence, compressed to fit a pty) is NEVER shown as `stalled`, while a silent sibling still is.
+///
+/// The report was a watcher writing a line every 90 s and being labelled `stalled · 5m11s` with
+/// fresh output in its log: a shell makes no model call and no tool call, so nothing but its own
+/// output can stamp its clock. `bash.rs`'s sampler now reports log growth, `progressed` → `touch`
+/// clears the flag, and `tasks` holds the 90 s case against a fake clock. This is the runtime half:
+/// the real sampler, the real watcher and the real panel, where the budget has to be compressed or
+/// the gate would take five minutes. `JACK_STALL_SECS=2` against a one-second heartbeat keeps the
+/// ratio the report describes — the line always lands well inside one budget.
+///
+/// The silent sibling is what makes it non-vacuous: a panel that never drew `⚠` at all would
+/// satisfy "the heartbeat is never stalled" while proving nothing, so one row MUST trip after it
+/// goes quiet past the budget — and, crucially, is still RUNNING when it does, since a completed
+/// row is never flagged.
+#[test]
+fn gate922_a_heartbeat_shell_is_never_shown_as_stalled() {
+    let _serial = pty_lock();
+    let home = private_home("913-heartbeat");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            // The watcher: a line every second for longer than the whole assertion window.
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913beat",
+                "Bash",
+                &serde_json::json!({
+                    "command": "for i in $(seq 1 60); do echo \"BEAT_$i\"; sleep 1; done  # jack:allow-shell",
+                    "description": "heartbeat watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            // The control: silent AND still running, so it must be flagged. `echo` alone is not
+            // enough — it exits inside the second and a COMPLETED row is never `stalled`
+            // (`mark_stalled` only sweeps `Running` entries), so the control has to outlive the
+            // budget without printing.
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913quiet",
+                "Bash",
+                &serde_json::json!({
+                    "command": "sleep 300  # jack:allow-shell",
+                    "description": "quiet watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("Both watchers are running.")),
+        ],
+        children: vec![],
+    });
+    // A two-second stall budget with a one-second poll, so a false flag appears within the window
+    // the assertions watch rather than five minutes after it.
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_STALL_SECS", "2"),
+            ("JACK_THEME", "toxic"),
+        ],
+        &[],
+    );
+    submit(&sess, "start the two watchers");
+    assert!(
+        sess.wait_until(|s| {
+            let squashed: String = s
+                .status_row()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            squashed.contains("2sh")
+        }),
+        "precondition failed: both shells did not reach the bar, so there is nothing to label.\
+         \nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
+    sess.send(&[0x02]);
+    let panel = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    assert!(
+        sess.wait_until(|s| panel(s).contains("toclose")),
+        "precondition failed: `ctrl+b` did not open the panel.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The control first: the SILENT row must reach `⚠`, which also proves the compressed budget is
+    // live on this rig. Found by description, since the panel draws the row's label.
+    let quiet_flagged = sess.wait_until(|s| {
+        s.grid_text()
+            .lines()
+            .any(|l| l.contains("quiet watcher") && l.contains('\u{26a0}'))
+    });
+    assert!(
+        quiet_flagged,
+        "a shell that printed once and went silent was never flagged, so `JACK_STALL_SECS=2` is not \
+         in force here and the heartbeat half below would pass vacuously.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // Now every frame for a full budget, the heartbeat row must stay unmarked.
+    for _ in 0..40 {
+        let grid = sess.grid_text();
+        assert!(
+            !grid
+                .lines()
+                .any(|l| l.contains("heartbeat watcher") && l.contains('\u{26a0}')),
+            "a shell writing a line every second was shown as stalled (#913 item 2) — its log was \
+             growing, so the clock must have been reset by that output.\ngrid:\n{grid}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    sess.quit();
+}
+
+/// GATE 923 (#913 item 2, the noise half) — a shell that reprints ONE line does not spend the
+/// transcript on it: the completion report carries the line once, with its count.
+///
+/// The fold's own unit test covers `read_tail`, but only a pty shows the rows the operator actually
+/// reads. 40 identical echoes used to arrive as 40 transcript rows, and the report is what a later
+/// turn's lead reads back — so the measurement here is ROWS, not bytes.
+///
+/// Non-vacuity is the count marker: a report that folded nothing would show no `(\u{d7}40)`, and one
+/// that dropped the output entirely would show neither the marker nor a bare line.
+#[test]
+fn gate923_a_repeating_line_costs_one_transcript_row() {
+    let _serial = pty_lock();
+    let home = private_home("913-fold");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913fold",
+                "Bash",
+                &serde_json::json!({
+                    "command": "for i in $(seq 1 40); do echo HEARTBEAT_OK; done  # jack:allow-shell",
+                    "description": "the noisy watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the noisy watcher in the background");
+
+    let folded = sess.wait_until(|s| s.grid_text().contains("(\u{d7}40)"));
+    assert!(
+        folded,
+        "the completion report did not fold the 40 repeats (#913 item 2): a healthy shell's \
+         heartbeat must not cost the transcript forty rows.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The command row quotes the loop, so count only rows that are the line itself.
+    let bare = sess
+        .grid_text()
+        .lines()
+        .filter(|l| l.trim() == "HEARTBEAT_OK" || l.trim() == "-!- HEARTBEAT_OK")
+        .count();
+    assert!(
+        bare <= 2,
+        "40 repeats arrived as {bare} separate rows instead of one folded line (#913 item 2).\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// GATE 103 (#319) — Jack's answer opens with its own `[jack] <clock>` HEADER, alone on its row at
 /// column 0, and that header SURVIVES the answer body appearing beneath it.
 ///
@@ -21036,24 +21346,59 @@ fn gate153_a_reply_leaves_one_theme_spacer_and_keeps_its_inner_blank() {
             sess.grid_text()
         );
         sess.send(b"hi");
-        std::thread::sleep(Duration::from_millis(80));
+        // Wait for the typed text to reach the COMPOSER rather than napping before the Return
+        // (#199). The composer row is repainted from its own buffer, so that is the state the
+        // submit will read; an 80ms sleep only ever guessed when it got there.
+        if sess
+            .wait_settled(|grid| {
+                grid.lines()
+                    .filter(|l| l.contains("[zoe] > ") || l.contains('\u{276f}'))
+                    .any(|l| l.contains("hi"))
+            })
+            .is_none()
+        {
+            fail_blocked(&format!(
+                "the typed text never reached the composer under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            ));
+        }
         sess.send(b"\r"); // submit
 
-        // Under irc the composer is `[zoe] > `, not `❯`, so wait on the reply itself.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains(PARA_TWO)),
-            "the second paragraph never rendered under JACK_THEME={theme}; grid:\n{}",
-            sess.grid_text()
+        // Every wait below is on a SETTLED frame — the predicate satisfied for `FRAME_QUIET_MS`
+        // with the screen unchanged — because the reply arrives as a BURST: the prose, the tool row
+        // and the frame around them paint in separate ticks, so a predicate met on the first one
+        // hands back a frame whose neighbours are still moving. Under irc the composer is
+        // `[zoe] > `, not `❯`, so the reply itself is the signal.
+        let with_reply = match sess.wait_settled(|grid| grid.contains(PARA_TWO)) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the second paragraph never rendered under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            )),
+        };
+        // A settled frame carrying the SECOND paragraph but not the first is a draw-order bug, not
+        // lateness — worth failing differently from the race this gate is meant to catch.
+        assert!(
+            with_reply.contains(PARA_ONE),
+            "the reply settled with its second paragraph painted and the first still missing — the \
+             block is drawn out of order rather than late, under JACK_THEME={theme}; \
+             grid:\n{with_reply}"
         );
         // The tool row is the run's own collapsed badge, and it must be there before the gap is
         // meaningful — otherwise the row after the reply is whatever painted next.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains("echo GAP790")),
-            "the tool badge never rendered under JACK_THEME={theme}; grid:\n{}",
-            sess.grid_text()
-        );
+        let settled = match sess.wait_settled(|grid| grid.contains("echo GAP790")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the tool badge never rendered under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            )),
+        };
 
-        let rows = sess.grid_rows();
+        // The verdict is read from the SETTLED frame itself. `sess.grid_rows()` here was the bug
+        // (#199): it takes the grid lock a second time, so a frame landing between the wait and the
+        // read could hand back a pre-reply screen — the assertion then blames the layout for a
+        // sample taken too early.
+        let rows: Vec<String> = settled.lines().map(str::to_string).collect();
         let idx = |needle: &str| rows.iter().position(|r| r.contains(needle));
         // An EMPTY transcript row still carries the pane's column-0 `│ ` gutter (#319), so
         // `row_is_blank` — which trims the whole line — reads a perfectly empty row as content.
@@ -22171,7 +22516,37 @@ fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
         "the duplicate watch closed on its first poll, so a delayed duplicate could not have landed \
          inside it (#886)"
     );
+    // #95: let the child REALLY exit before the harness drops it.
+    //
+    // `Session::drop` disarms the pty with `SIGKILL`, and a `SIGKILL` runs no destructor -- so the
+    // session's own scratch-dir guard (`SessionScratchGuard`, a `Drop` in the child) never fires and
+    // its leaf `<TMPDIR>/jack-<uid>/s/<leaf>` is left behind. The skeleton that remains is
+    // product-correct: `scratch::discard` deliberately keeps the per-uid root and its `s` segment,
+    // and gate215 -- the acceptance gate for exactly this leak -- walks to the LEAF for that reason.
+    //
+    // Measured on origin/main, one run of this gate left 12324 bytes (the session's own leaf
+    // present). With this wait it leaves 8192, the empty skeleton, on the PASS path.
+    //
+    // The wait is on the suite's own EXIT OBSERVABLES, not `common::pid_alive`: nobody `waitpid`s
+    // this harness's forked child, so a zombie keeps `/proc/<pid>` alive forever and that helper
+    // never answers. gate215 waits on these same two before it drops its harness; this gate quit and
+    // dropped in the same breath, so it graded nothing about teardown and leaked on its own PASS.
     sess.quit();
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the session never gave the alternate screen back on quit, so its teardown was never \
+         observed; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    assert!(
+        wait_process_gone(sess.pid, 30),
+        "the session did not exit, so its teardown was never observed"
+    );
+    drop(sess);
 }
 
 /// GATE 163 (#893) — a cancel that lands after the turn has ALREADY finished is a NO-OP, and the
@@ -23044,6 +23419,179 @@ fn gate217_a_bundled_skill_is_listed_under_its_layer_with_its_description() {
             "the `{name}` row must carry its description, not a bare name: {row:?}"
         );
     }
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---------------------------------------------------------------------------
+// #835 — the footer notice SCROLLS when it does not fit.
+//
+// The reported state: `the model's reply was unusable … and its retry was unusable too; th…` was cut
+// at the terminal edge, so the rest of the sentence was unreachable. The renderer half (the window,
+// the ping-pong) shipped in `tui.rs` but NOTHING DROVE IT: `marquee_tick` had no caller outside the
+// renderer's own unit tests, so a real session painted frame 0 forever and the tail stayed lost.
+// These rows are that seam: a real forkpty session, a real turn held live, and the frame changing
+// on its own with nothing typed.
+//
+// The notice a running Monitor produces is `[background shell <id> ("<description>") update]`, so
+// the watch's own description is the message under test — long ones overflow, short ones do not.
+// ---------------------------------------------------------------------------
+
+/// A description comfortably past the bar, ending in a word that exists nowhere else so the tail
+/// can only be seen by scrolling. Well over 120 columns even after `notice::shorten`.
+const MARQUEE_LONG: &str = "watch the deploy while I keep working and report every ready line \
+                             that the script prints until it finally exits TAILWORD835";
+
+/// The row with the spinner's motion removed, so a comparison measures the MARQUEE and nothing else.
+///
+/// A whole-row compare cannot measure the marquee: the row also carries the spinner, which animates
+/// on its own frame clock whether the marquee runs or not (a real pair read `ᵒ°ᵒ` then `°ᵒ∘`), so it
+/// fails on a correctly PAUSED marquee and a leak would be lost in the glyph noise. Cutting at a
+/// separator is no good either: the row is `<notice> · jack <spinner> Thinking…` when the notice
+/// overflows and `jack <spinner> Thinking… · 1 monitor (…)` when it fits, so there is no one
+/// boundary. `·` and `…` are non-ASCII, so keeping the ASCII leaves "the row minus the
+/// animation" — the notice's own words stay in, including a scrolled tail.
+///
+/// The spinner cannot be removed that way, though: most of its glyphs are non-ASCII but three of
+/// the eight `wave3` frames (`crates/jack-tui/src/status.rs`) carry an ASCII `.`, so on those frames
+/// a surviving dot shifted the compare and this gate failed about one run in three — `jack  .
+/// Thinking` against `jack   Thinking`. A frame is exactly [`SPINNER_W`] cells drawn from
+/// [`SPINNER_CELLS`], and the live row puts it directly before a [`SPINNER_VERBS`] word, so a run
+/// is dropped only when that word follows. The notice's own `.` and `o` survive either way.
+const SPINNER_CELLS: [char; 5] = ['.', '\u{2092}', '\u{2218}', '\u{1d52}', '\u{b0}'];
+const SPINNER_W: usize = 3;
+
+fn notice_part(row: &str) -> String {
+    let chars: Vec<char> = row.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let run = chars[i..]
+            .iter()
+            .take_while(|c| SPINNER_CELLS.contains(c))
+            .count();
+        // `run` cells, then a space, then a verb: that is the live row's spinner and nothing else.
+        let after: String = chars[(i + run).min(chars.len())..].iter().collect();
+        if run == SPINNER_W
+            && after.starts_with(' ')
+            && jack_tui::status::SPINNER_VERBS
+                .iter()
+                .any(|v| after.trim_start().starts_with(v))
+        {
+            i += run;
+            continue;
+        }
+        if chars[i].is_ascii() {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
+    let _serial = pty_lock();
+    let home = private_home("835-marquee");
+    // The watch never ends, so the notice stays up for as long as the turn is held.
+    let monitor_input = serde_json::json!({
+        "command": "echo READY-835; sleep 300",
+        "description": MARQUEE_LONG,
+        "timeoutSeconds": 600,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-835", "Monitor", &monitor_input)),
+            // Held: the turn stays live for the whole gate, which is the state the notice rides.
+            GatewayReply::held(text_turn_body("watching it"), Duration::from_secs(120)),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that deploy for me");
+
+    // The notice reaches the row. Asserted before any scrolling claim, so a row that never showed
+    // it at all cannot pass on the tail assertion alone.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("background shell")),
+        "the live notice never reached the footer row; row = {:?}",
+        sess.status_row()
+    );
+    let first = sess.status_row();
+
+    // It must scroll: the tail word exists ONLY past the right edge, so its arrival is the proof.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("TAILWORD835")),
+        "the notice never scrolled to its tail (#835): the row was cut at the edge and stayed \
+         there. First row = {first:?}, now = {:?}",
+        sess.status_row()
+    );
+    assert_ne!(
+        notice_part(&first),
+        notice_part(&sess.status_row()),
+        "the notice changed, so the tail arriving is motion and not a wider row"
+    );
+
+    // Point 2: typing PAUSES it. With a character in the composer the window must hold still, or
+    // input is repainted under the operator's cursor. Sampled twice a second apart.
+    //
+    // The comparison is on the NOTICE only: the row also carries the spinner, which keeps animating
+    // whether the marquee runs or not (`ᵒ°ᵒ` vs `°ᵒ∘` on a real frame), so a whole-row compare fails
+    // on a correctly paused marquee.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the typed character never echoed, so the typing half is not being exercised"
+    );
+    let paused = notice_part(&sess.status_row());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        paused,
+        notice_part(&sess.status_row()),
+        "the marquee kept scrolling while the composer held text (#835 point 2)"
+    );
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn accept_835_a_fitting_notice_stays_put() {
+    let _serial = pty_lock();
+    let home = private_home("835-fits");
+    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    let monitor_input = serde_json::json!({
+        "command": "echo READY-835; sleep 300",
+        "description": "short watch",
+        "timeoutSeconds": 600,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-835b", "Monitor", &monitor_input)),
+            GatewayReply::held(text_turn_body("watching it"), Duration::from_secs(120)),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that deploy for me");
+
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("short watch")),
+        "the live notice never reached the footer row; row = {:?}",
+        sess.status_row()
+    );
+    let first = notice_part(&sess.status_row());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        first,
+        notice_part(&sess.status_row()),
+        "a notice that FITS must not scroll, but the notice moved"
+    );
 
     sess.quit();
     let _ = sess.wait_exit_code(20);

@@ -1,5 +1,5 @@
 {
-  "description": "Jack dev guards: clean-room enforcement, main-protection, provenance regen, MR auto-arm.",
+  "description": "Jack dev guards: clean-room enforcement, main-protection, provenance regen, PR label guard.",
   "hooks": {
     "PreToolUse": [
       {

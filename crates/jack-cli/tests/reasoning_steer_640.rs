@@ -25,6 +25,14 @@
 //! Both keep the `[recovery]` prefix, and both arms must actually reach a steer: an arm that
 //! produced no line at all would satisfy "does not contain the hard phrase" vacuously, so the
 //! `order` arm checks the positive sentence first and the pair is only compared once both are real.
+//!
+//! ## #206: the line's scope is the call, never the task
+//!
+//! The last test here is the one #206 added, and it is behavioural on purpose: a three-call
+//! read-only batch with one failure and one harness refusal then has to go on and make a planned
+//! edit. Words alone would not have caught the issue — the old sentence read fine and still ended a
+//! seven-item review round — so the run's continuation is asserted on disk as well as in the steer
+//! text.
 #![cfg(feature = "live-transport")]
 
 use std::io::{Read, Write};
@@ -50,8 +58,14 @@ const STEER_PREFIX: &str = "[recovery] The last call failed.";
 const HARD_ORDER_PHRASE: &str = "This is a hard instruction for the next call, not a suggestion.";
 
 /// The `order` arm's whole sentence, for the `retry` kind this fixture's decision call answers.
-const ORDER_SENTENCE: &str = "[recovery] The last call failed. Take the retry path: run the same \
-     call again once. This is a hard instruction for the next call, not a suggestion.";
+///
+/// #206 widened the line: the failure's scope is stated as the CALL's, and the tail says the round's
+/// other results stand and the task continues. Both clauses are part of the shipped sentence now, so
+/// they are pinned here too — the batch test below measures the same two clauses on a `stop` pick.
+const ORDER_SENTENCE: &str = "[recovery] The last call failed. That is the failed CALL's scope, \
+     never the task's. Take the retry path: run the same call again once. Whatever else the round \
+     answered still stands, and the task continues. This is a hard instruction for the next call, \
+     not a suggestion.";
 
 /// A path that is not there, so the `Read` FAILS and the recovery site is reached.
 const FAILING_READ: &str = "/nonexistent-640-steer/absent.txt";
@@ -235,6 +249,21 @@ fn seed_scope(home: &std::path::Path) -> (String, String) {
 
 /// Write the two-line seed the experiment installs by hand: one generation, then its pointer.
 fn write_seed(home: &std::path::Path) {
+    write_seed_preferring(
+        home,
+        "retry",
+        "PREFER retry: retry once before changing approach",
+    );
+}
+
+/// The same seed with the lesson's declared kind chosen by the caller.
+///
+/// The kind has to agree with what the mock answers the DIRECTIVE call with: §7.3 check 2 drops a
+/// `PREFER` whose label's kind is not the one the lesson declares (`KindMismatch`), and a dropped
+/// directive leaves nothing standing — so the decision call is never asked, the record keeps no
+/// pick, and no steer is rendered at all. A seed that disagrees with its script therefore fails as
+/// an absence rather than as wrong words, which is the failure that is hard to read.
+fn write_seed_preferring(home: &std::path::Path, prefer: &str, lesson: &str) {
     let (project, role) = seed_scope(home);
     let dir = home.join("lessons");
     std::fs::create_dir_all(&dir).expect("lessons dir");
@@ -244,8 +273,8 @@ fn write_seed(home: &std::path::Path) {
         "lessons": [{
             "id": "l1",
             "when": "a call failed on the first ask with budget high",
-            "lesson": "PREFER retry: retry once before changing approach",
-            "prefer": "retry",
+            "lesson": lesson,
+            "prefer": prefer,
             "avoid": null,
             "stored_rank": 0,
         }],
@@ -390,5 +419,309 @@ fn the_steer_switch_changes_what_the_model_is_sent_and_the_pick_it_names() {
             .iter()
             .any(|line| line.contains("Consider the retry path")),
         "the advise arm must word the pick as a recommendation.\nlines: {advise_lines:#?}"
+    );
+}
+
+// ---- #206: one ordinary failure in a read-only batch must not end the task --------------------
+//
+// The whole reason #206 exists: a lane was handed a 7-item review round, raised the recovery choice
+// on ONE guard-refused reconnaissance call out of a four-call batch, was told "Take the stop path:
+// stop attempting this path and report what is complete" — and abandoned the review round without a
+// single edit. The directive is a next-CALL hint; the task still had work and clock.
+//
+// "Batch" here means the calls of ONE model round, which is what the model emits and what a user
+// sees; the loop executes them one after another and the steer rides every call that failed. So the
+// fixture is one round with three `tool_use` blocks, and the recovery seam is reached on the first
+// failing one — the in-batch position is the whole point.
+//
+// So the measurement here is not the pick (D = `stop` is a fine pick for a refused call). It is:
+//
+// 1. the steer must say whose scope it is — the call's, never the task's — and must say that the
+//    batch's other results still stand;
+// 2. the run must go on and make a planned EDIT after the failure, proven on disk, not by a log
+//    line that a stopped run could also print.
+//
+// One call in the batch SUCCEEDS for the same reason: a steer that reads as a task stop is only
+// wrong here because most of the batch answered.
+
+/// The scope clause the directive must carry, in some wording: it names the call and denies the
+/// task.
+const SCOPE_DENIES_TASK: &str = "never the task";
+
+/// The clause that lets the model keep going at all.
+const TASK_CONTINUES: &str = "the task continues";
+
+/// The clause that keeps a batch's answered calls from being thrown away with the failed one.
+const BATCH_RESULTS_STAND: &str = "still stand";
+
+/// The `stop` reason as it must now read: the PATH closes, not the job.
+const STOP_PATH_SCOPED: &str = "only this path closes";
+
+/// The old `stop` reason, kept so the regression names what it is correcting.
+const STOP_READS_AS_TASK_END: &str = "report what is complete";
+
+/// The file the batch READS successfully. Its body is a marker the next request must carry, which
+/// is how "the other results still stand" is measured rather than assumed.
+const GOOD_READ: &str = "batch-206-read-me.txt";
+const GOOD_READ_BODY: &str = "BATCH-206-CONTENT: this read answered";
+
+/// The file the FOLLOW-UP round edits, to prove the turn survived the failure.
+const EDITED_FILE: &str = "batch-206-edited.txt";
+
+/// A tool name the session does not have, so the call is REFUSED by the harness
+/// (`No such tool available`) rather than failed by the tool — the BB84 false positive, and the case
+/// with no retry that can help. A constant so the assertions can look for it.
+const REFUSED_TOOL: &str = "Frobnicate206";
+
+/// One `tool_use` block's SSE frames. Split out because the batch below carries three of them and a
+/// hand-copied block per call is where an off-by-one id would hide.
+fn tool_use_frames(index: usize, id: &str, name: &str, input: &str) -> String {
+    let input_json = serde_json::to_string(input).expect("input is JSON-encodable");
+    format!(
+        "event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{{}}}},\"index\":{index}}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":{index}}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
+    )
+}
+
+/// A TOOL round carrying a THREE-call read-only batch, the shape the issue was filed on:
+///
+/// * call 1 — a `Read` of a path that is not there: an ordinary FAILURE;
+/// * call 2 — a tool the session does not have: a harness REFUSAL, which is the BB84 false positive
+///   and the case with no retry that can help;
+/// * call 3 — a `Read` that SUCCEEDS, so the round is a real batch and not three failures.
+fn read_batch_turn() -> String {
+    // RAW argument fragments: `tool_use_frames` JSON-encodes its argument once into
+    // `partial_json`, which is itself a JSON string. Encoding here as well would hand the tools a
+    // quoted string where they expect an object, and every call in the batch would fail.
+    let absent = serde_json::json!({ "file_path": FAILING_READ }).to_string();
+    let unknown = String::from("{}");
+    let good = serde_json::json!({ "file_path": GOOD_READ }).to_string();
+    let mut turn = String::from(
+        "event: message_start\n\
+         data: {\"type\":\"message_start\",\"message\":{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    );
+    turn.push_str(&tool_use_frames(0, "read-absent", "Read", &absent));
+    turn.push_str(&tool_use_frames(1, "refused-call", REFUSED_TOOL, &unknown));
+    turn.push_str(&tool_use_frames(2, "read-good", "Read", &good));
+    turn.push_str(
+        "event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":3}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    );
+    turn
+}
+
+/// The round AFTER the batch: one `Bash` that writes [`EDITED_FILE`].
+///
+/// `Bash` rather than `Edit` on purpose — `command` is the one argument the tool cannot be
+/// mis-scripted on, so a failure here is the RUN stopping and never a malformed fixture.
+fn planned_edit_turn() -> String {
+    let command = format!("printf 'edited-after-the-batch\\n' > {EDITED_FILE}");
+    // RAW fragment, for the same reason as `read_batch_turn`: `tool_use_frames` encodes once.
+    let input = serde_json::json!({ "command": command }).to_string();
+    let mut turn = String::from(
+        "event: message_start\n\
+         data: {\"type\":\"message_start\",\"message\":{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    );
+    turn.push_str(&tool_use_frames(0, "edit-1", "Bash", &input));
+    turn.push_str(
+        "event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n\
+         event: message_stop\n\
+         data: {\"type\":\"message_stop\"}\n\n",
+    );
+    turn
+}
+
+/// A gateway for the #206 session: the first LEAD call is the batch, the second is the planned edit,
+/// anything later is plain text so the run can end. A recovery consult (per-lesson directive, then
+/// the decision call) is answered by marker, and the decision call picks **D**, the `stop` kind —
+/// the pick that did the damage in the issue.
+///
+/// The counter is advanced only by a LEAD call. A consult rides the same session and would otherwise
+/// consume the planned-edit slot, and the run would be answered with text and end before ever
+/// getting to its edit.
+fn serve_batch() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&bodies);
+    std::thread::spawn(move || {
+        let lead_served = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let log = Arc::clone(&log);
+            let lead_served = Arc::clone(&lead_served);
+            std::thread::spawn(move || {
+                let raw = read_full_request(&mut sock);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let body = text
+                    .find("\r\n\r\n")
+                    .map(|i| text[i + 4..].to_string())
+                    .unwrap_or_default();
+                let consult = body.contains(DIRECTIVE_MARKER) || body.contains(DECISION_MARKER);
+                if !consult && text.contains("/v1/judge") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(response.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                let reply = if consult && body.contains(DIRECTIVE_MARKER) {
+                    // A learned lesson that prefers the stop path — the second half of #206: a store
+                    // that learned `stop` from earlier runs must not escalate to a task stop either.
+                    sse_text("PREFER D: this path is not worth another attempt")
+                } else if consult {
+                    // D is the `stop` kind (`RECOVERY_KINDS`'s fourth member, labelled `D`).
+                    sse_text("D")
+                } else {
+                    let n = lead_served.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        read_batch_turn()
+                    } else if n == 1 {
+                        planned_edit_turn()
+                    } else {
+                        sse_text("206-BATCH-ACK")
+                    }
+                };
+                log.lock().unwrap().push(body);
+                respond(&mut sock, &reply);
+            });
+        }
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+#[test]
+fn a_failure_and_a_refusal_in_a_read_only_batch_do_not_end_the_turn() {
+    let home = scratch_home("batch-206");
+    // `stop` (label `D`), because the mock's directive answer below prefers `D`: a lesson declaring
+    // any other kind fails the §7.3 kind check and nothing would stand to steer by.
+    write_seed_preferring(
+        &home.path,
+        "stop",
+        "PREFER D: only this path closes - carry on with the rest",
+    );
+    std::fs::write(home.path.join(GOOD_READ), GOOD_READ_BODY).expect("write the good read");
+    let (base_url, bodies) = serve_batch();
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "206-BATCH: a review round whose reconnaissance partly failed",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-206-batch",
+            "--max-turns",
+            "8",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_CONFIG_DIR", &home.path)
+        .env("HOME", &home.path)
+        .env("JACK_REASONING_AGENT", "1")
+        .env_remove("JACK_SAGE_ROLE")
+        .current_dir(&home.path)
+        .output()
+        .expect("run jack --print over the mock gateway");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let rows = bodies.lock().unwrap().clone();
+    // LEAD requests only. A consult rides the same session, so counting every body would let a run
+    // that stopped inside the batch still show two rows off the recovery consult alone — the count
+    // has to be of ROUNDS the model was actually handed.
+    let rounds: Vec<&String> = rows
+        .iter()
+        .filter(|row| !row.contains(DIRECTIVE_MARKER) && !row.contains(DECISION_MARKER))
+        .collect();
+    assert!(
+        rounds.len() >= 2,
+        "the run stopped inside the failed batch: it sent {} model round(s), so the round after it \
+         was never sent.\nstdout: {stdout}\nstderr: {}",
+        rounds.len(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The follow-up round ran: the planned edit is on disk. This is the behavioural half — a steer
+    // worded better but still ending the turn fails here.
+    let edited = std::fs::read_to_string(home.path.join(EDITED_FILE)).unwrap_or_default();
+    assert!(
+        edited.contains("edited-after-the-batch"),
+        "the turn must go on to its next planned edit after one failed and one refused call out of \
+         three. {EDITED_FILE} holds {edited:?}; stdout: {stdout}"
+    );
+    // And the run did not fall over on the way: a turn that ends on an empty or degenerate verdict
+    // exits 1 (#193, §4.4). This is the half `stdout` cannot carry — the `-p` surface prints plain
+    // text, so there is no "BLOCKED" banner to look for on it (that string belongs to libtest's own
+    // harness gate, not to jack).
+    assert!(
+        out.status.code() == Some(0),
+        "a turn that survived the batch and made its edit must end cleanly, not on a failure \
+         verdict; got {:?}\nstdout: {stdout}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The batch SUCCESS still stands in the transcript the model was sent: the failing call did
+    // not take the round's other results with it.
+    assert!(
+        rows.iter().any(|row| row.contains(GOOD_READ_BODY)),
+        "the successful read's result must survive in the next request's transcript.\nbodies: {}",
+        rows.len()
+    );
+
+    // Non-vacuity of the batch itself: the round really did carry the failure AND the refusal, so
+    // the recovery seam was reached by both shapes and not by some other call. Without this the
+    // run could pass on a batch of three good reads and still be called a regression test.
+    assert!(
+        rows.iter().any(|row| row.contains(FAILING_READ)),
+        "the batch's failed read must appear in the transcript.\nbodies: {}",
+        rows.len()
+    );
+    assert!(
+        rows.iter().any(|row| row.contains(REFUSED_TOOL)),
+        "the batch's refused call must appear in the transcript — the case with no retry that can \
+         help, which is what the issue was filed on.\nbodies: {}",
+        rows.len()
+    );
+
+    // The wording half. A steer WAS raised (the decision call answered D), and it is scoped to the
+    // call: it says the task continues, says the batch's other results still stand, and no longer
+    // gives `report what is complete` as the whole instruction.
+    let lines = steer_lines(&rows);
+    assert!(
+        !lines.is_empty(),
+        "the window must actually reach a steer here, or every assertion below is vacuous.\
+         \nbodies: {}",
+        rows.len()
+    );
+    let stop_line = lines
+        .iter()
+        .find(|line| line.contains(STOP_PATH_SCOPED) || line.contains(STOP_READS_AS_TASK_END))
+        .unwrap_or_else(|| panic!("no stop steer was sent.\nlines: {lines:#?}"));
+    // The old reason verbatim, so the find above cannot go looking for it and stop there: the pick
+    // must be worded as a PATH closing now, or this test would pass against the pre-#206 sentence.
+    assert!(
+        stop_line.contains(STOP_PATH_SCOPED),
+        "the `stop` pick must now say the PATH closes (`{STOP_PATH_SCOPED}`) rather than only \
+         `report what is complete`.\nline: {stop_line}"
+    );
+    assert!(
+        stop_line.contains(SCOPE_DENIES_TASK),
+        "the directive must say its scope is the call and never the task — #206 was filed because \
+         it read as the task.\nline: {stop_line}"
+    );
+    assert!(
+        stop_line.contains(TASK_CONTINUES),
+        "the directive must say the task continues, not merely stop being about the task.\n\
+         line: {stop_line}"
+    );
+    assert!(
+        stop_line.contains(BATCH_RESULTS_STAND),
+        "one refused call out of a batch is not the round: the steer must say the other results \
+         stand, or the model discards findings it already has.\nline: {stop_line}"
     );
 }

@@ -45,6 +45,10 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/keybindings/SKILL.md"),
     },
     BundledSkill {
+        name: "no-local-builds",
+        body: include_str!("../bundled/no-local-builds/SKILL.md"),
+    },
+    BundledSkill {
         name: "orchestrate",
         body: include_str!("../bundled/orchestrate/SKILL.md"),
     },
@@ -63,6 +67,10 @@ pub const BUNDLED: &[BundledSkill] = &[
     BundledSkill {
         name: "run",
         body: include_str!("../bundled/run/SKILL.md"),
+    },
+    BundledSkill {
+        name: "sage-federation",
+        body: include_str!("../bundled/sage-federation/SKILL.md"),
     },
     BundledSkill {
         name: "security-review",

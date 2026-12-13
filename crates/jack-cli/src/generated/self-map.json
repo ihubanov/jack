@@ -1447,6 +1447,7 @@
         "fewer-permission-prompts",
         "init",
         "keybindings",
+        "no-local-builds",
         "orchestrate",
         "peers",
         "remember",

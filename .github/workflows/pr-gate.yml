@@ -88,7 +88,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Only the PR path diffs; a push event returns before it reads git.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          #
+          # `0` IS FALSY (#93). The obvious `event == 'pull_request' && 0 || 1` evaluates to 1 on
+          # EVERY event, because the `&& 0` arm falls through to `|| 1` — so the PR checkout stayed
+          # at depth 1, the base was never fetched, and the diff died with "no merge base". Every
+          # public PR run logged `changed files (0)` and skipped the platform jobs on MRs that
+          # plainly touch `.rs`. `'0'` is a non-empty string, so it is truthy and the arm holds.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - name: decide from the changed paths
         id: filter
         run: |
@@ -99,10 +105,21 @@ jobs:
             echo "should=true" >> "$GITHUB_OUTPUT"; echo "matched=<not-a-PR>" >> "$GITHUB_OUTPUT"; exit 0
           fi
           base="${{ github.event.pull_request.base.sha }}"
-          git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1 || true
+          # NOT `--depth=1`: a shallow graft at the base truncates the very ancestry the merge base
+          # has to be found through, which is what produced the "no merge base" failures. The
+          # checkout above is now full-depth, so the base is ordinarily already present and this is
+          # only a top-up.
+          git fetch --no-tags origin "$base" >/dev/null 2>&1 || true
           # A merge-base diff, not two-dot: two-dot compares the TIP against base, so it reports
           # the BASE's own new commits as changed and would fire on every rebased MR.
-          changed=$(git diff --name-only "$base"...HEAD || true)
+          #
+          # FAIL OPEN (#93). An empty file list and an uncomputable diff are the same thing to the
+          # matcher below, so a broken diff silently read as "nothing relevant changed" and skipped
+          # the platform jobs on every MR. A diff that fails now says `true` outright.
+          if ! changed=$(git diff --name-only "$base"...HEAD); then
+            echo "diff against $base FAILED — failing OPEN, the platform jobs run"
+            echo "should=true" >> "$GITHUB_OUTPUT"; echo "matched=<diff-failed>" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           echo "changed files ($(printf '%s\n' "$changed" | grep -c . )):"
           printf '%s\n' "$changed" | sed 's/^/  /' | head -200
           # GENEROUS by design — see the comment above the job.
@@ -454,6 +471,37 @@ jobs:
             cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
           else
             echo "live-transport feature not declared yet — skipping"
+          fi
+      - name: sage-node scopes (is a leaked managed node caught?) (#96)
+        id: gate_sage_node_leak
+        run: |
+          set -eu
+          # #903/#96. A test home with no `JACK_SAGE_URL` makes Jack start a REAL node, wrapped in
+          # its own `systemd-run --scope`; the unit is outside the test process tree, so the test
+          # exiting does not stop it. 1,650 such scopes once accumulated on a build host and their
+          # GPU probes wedged the driver. The tests stop their node through a `Drop` guard; this
+          # step is the half a later refactor cannot forget.
+          #
+          # Run the negative control FIRST and unconditionally, so a comparison that silently rotted
+          # cannot report green. It is synthetic, so it needs no manager and works everywhere.
+          # NOTE the path: `scripts/`, not `ops/`. The PUBLIC gate runs on the publish export,
+          # whose allowlist prunes `ops/` — and `conformance/` too — so a gate under either is
+          # "No such file or directory" on the public run while passing here (#205). `scripts/` is
+          # published and is already where this workflow keeps its other gates.
+          scripts/sage-node-leak-gate.sh --self-test
+          # A bare GitHub runner has NO user systemd manager, so no scope can be created there and
+          # `--around` bails with exit 3 BEFORE the command runs — measured, not assumed: wrapping
+          # `echo` under a stubbed `systemctl` printed nothing and exited 3. Taking 3 as a pass
+          # would therefore skip the suite entirely on exactly the runner this job uses, so branch
+          # on the manager instead: with one, the gate wraps the run and a leak REDs; without one,
+          # the suite still runs and a red test still fails the step.
+          SUITE="cargo test -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring"
+          if systemctl --user list-units --no-pager >/dev/null 2>&1; then
+            echo "user systemd manager present — wrapping the suite in the leak gate"
+            scripts/sage-node-leak-gate.sh --around -- $SUITE
+          else
+            echo "no user systemd manager here — no scope can leak on this runner; running the suite unwrapped"
+            $SUITE
           fi
       - name: remote-transport (skipped when the feature is not declared)
         id: gate_mcp_remote

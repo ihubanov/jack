@@ -1173,6 +1173,18 @@ impl PlanGate {
             .min(100)
     }
 
+    /// Whether this run declared a wall-clock ceiling at all — distinct from
+    /// [`Self::budget_remains`], which answers `true` for a run that declared none "because nothing
+    /// is spent".
+    ///
+    /// #103: the caller needs the difference to know which bound applies. With a ceiling in force
+    /// the clock is the bound (the #147 rule); with none declared `budget_remains` is `true`
+    /// forever, so a caller unbinding its own counter on it would spin.
+    #[must_use]
+    pub fn budget_declared(&self) -> bool {
+        self.budget.is_some_and(|budget| !budget.is_zero())
+    }
+
     /// Record whether the **previous** model call was answered (#606 §4.2 counter-example 4).
     ///
     /// The loop sets `false` after a call whose failure was a transport fault. A dead provider is

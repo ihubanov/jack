@@ -105,21 +105,21 @@ pub const EAGER_CORE: &[&str] = &[
     "find_tools",
     "remember_fact",
     // #431: `Monitor` is eager because `descriptions/Bash.txt` points the model at it by name. A
-    // pooled Monitor would be advertised as a one-line stub, so the model's first call would be
-    // refused with a "load it and retry" hint — an extra turn spent reaching a tool the guidance
-    // it already read told it to call.
+    // pooled Monitor would be advertised as a one-line stub, so the model's first call would go
+    // with no schema it had never seen, behind a "not loaded in this turn" note — noise on a tool
+    // the guidance it already read told it to call.
     "Monitor",
     // #502: `Skill` is eager for the same reason. The `## Skills` section tells the model to call
-    // it by name to load a body on demand; pooling it would refuse that first call with a "load
-    // it and retry" hint, which is exactly the round trip on-demand loading exists to avoid.
+    // it by name to load a body on demand; pooled, that first call would carry the load note and a
+    // stub it never read, on a path whose whole point is to save a round trip.
     "Skill",
     // #545: `recall_shed` is eager for the same reason as `Monitor` and `Skill`, and it is
     // load-bearing rather than a convenience. Every shed stub names it in its own text, and the
     // contract requires the cited handle to be redeemable mid-turn
     // (`docs/spec/core/recall-by-id-handle.md` §2.4). Pooled, the model's first redemption would
-    // return "not loaded in this turn; retry with the same arguments" — a round trip that yields no
-    // bytes and spends the turn it was trying to save. It is the cheapest possible eager entry: one
-    // string property in the schema.
+    // come back carrying "not loaded in this turn" — noise on the one call the contract promises
+    // is already possible. It is the cheapest possible eager entry: one string property in the
+    // schema.
     "recall_shed",
     // #764: `WatchOutput` is eager for the same reason as `Monitor`, and more sharply. The
     // `builtin_redirect` guard REFUSES a foreground sleep-poll loop and names this tool as the way
@@ -1085,7 +1085,8 @@ impl DeferredState {
     /// Hint for a direct call to a pooled tool: load it and return the text to hand back.
     ///
     /// Calling a deferred tool without loading is the observed backstop, not an error: the
-    /// model asked for it by name, so it is obviously relevant.
+    /// model asked for it by name, so it is obviously relevant. Since #199 the call also RUNS,
+    /// so the text says the load took effect here rather than promising a retry.
     #[must_use]
     pub fn direct_call_hint(&self, name: &str) -> Option<String> {
         let mut inner = self.lock();
@@ -1097,8 +1098,8 @@ impl DeferredState {
         inner.loaded.insert(name.to_string());
         inner.idle.insert(name.to_string(), 0);
         Some(format!(
-            "{name} was not loaded in this turn; it has been loaded now and is available \
-             on the next call. Retry with the same arguments."
+            "`{name}` was not loaded in this turn; it has been loaded now and this call ran \
+             with its full schema."
         ))
     }
 
@@ -1111,7 +1112,7 @@ impl DeferredState {
         let mut out = String::from("<available-deferred-tools>\n");
         out.push_str(&format!(
             "{} tool(s) exist but are NOT loaded. Call {FIND_TOOLS} with keywords to load one, \
-             or call a tool by name and it will be loaded.\n",
+             or just call a tool by name: it is loaded and the call runs.\n",
             sel.stubs.len()
         ));
         for tool in &sel.stubs {
@@ -1477,12 +1478,13 @@ mod tests {
     /// #694: the cause this issue is about, pinned as a REGRESSION WITNESS.
     ///
     /// `EAGER_CORE` is a compile-time const and holds no `mcp__` name, so every MCP tool is pooled
-    /// and the first call is refused with a "not loaded … retry" hint. That is the defect, and a
-    /// test that asserted the opposite of the shipped behaviour would have to be deleted when the
-    /// fix landed — so it asserts the MECHANISM instead: a pooled MCP tool is refused on turn 1,
-    /// and an operator spec is what makes it callable.
+    /// and the first call arrives with no schema on the wire — since #199 it runs, but behind a
+    /// load note and a stub the model never saw. That is the defect, and a test that asserted the
+    /// opposite of the shipped behaviour would have to be deleted when the fix landed — so it
+    /// asserts the MECHANISM instead: an MCP tool is unadvertised on turn 1, and an operator spec
+    /// is what advertises it.
     #[test]
-    fn an_mcp_tool_is_refused_on_turn_one_until_a_spec_makes_it_eager() {
+    fn an_mcp_tool_is_unadvertised_on_turn_one_until_a_spec_makes_it_eager() {
         let tools = || {
             vec![
                 stub("Bash", "Run a shell command.", &["command"]),
@@ -1494,7 +1496,8 @@ mod tests {
             ]
         };
 
-        // Today's behaviour: pooled, so turn 1 carries a stub and a direct call is refused.
+        // Today's behaviour: pooled, so turn 1 carries a stub and a direct call runs unadvertised,
+        // with no schema the model has seen.
         //
         // The request must share NO token with the stub: relevance preload is a token-overlap
         // ranker, so "click the login button" would load this tool on turn 1 for the ordinary
@@ -1508,13 +1511,13 @@ mod tests {
         );
         let hint = unmarked
             .direct_call_hint("mcp__squire__click")
-            .expect("a pooled tool answers a direct call with a retry hint");
+            .expect("a pooled tool answers a direct call with a load note");
         assert!(
-            hint.contains("Retry with the same arguments"),
-            "the refusal is the wasted turn: {hint}"
+            hint.contains("has been loaded now"),
+            "the note must report the load: {hint}"
         );
 
-        // With the operator's family spec it is eager: turn 1 advertises it, no refusal.
+        // With the operator's family spec it is eager: turn 1 advertises it, no note.
         let mut policy = DeferredPolicy::default();
         policy.mark_eager("mcp__squire__*");
         let marked = DeferredState::new(policy, Arc::new(TokenOverlap), tools());
@@ -1525,7 +1528,7 @@ mod tests {
         );
         assert!(
             marked.direct_call_hint("mcp__squire__click").is_none(),
-            "an eager tool is not pooled, so no retry hint can be produced"
+            "an eager tool is not pooled, so no load note can be produced"
         );
     }
 

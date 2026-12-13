@@ -113,7 +113,7 @@ def parse_json(raw, what="response", want=None):
     reads as a bug in the caller. `want` pins the expected top-level type, because a dict read as a
     list is the same class of surprise and equally fatal a few lines later.
     """
-    if want is not None and not isinstance(raw, str):
+    if not isinstance(raw, str):
         raw = json.dumps(raw)
     text = _escape_raw_controls(raw if isinstance(raw, str) else str(raw))
     try:
@@ -233,8 +233,27 @@ class Gh:
 
     def commits(self, number, key="commits"):
         """Commit subjects. GitHub truncates at 100; the cap is reported, never silently assumed
-        complete."""
-        raw = self._pr_json(["pr", "view", str(number), "--json", "commits"], key, list)
+        complete.
+
+        Real `gh pr view --json commits` wraps the list as `{"commits": [...]}` even when `commits`
+        is the ONLY field asked for, but fixture mode serves the bare list — so the two modes
+        disagreed on the top-level type and `want=list` failed the moment this ran against a live
+        PR (found merging #194: "expected a JSON list, got dict"). Accept both shapes and unwrap.
+        The entries themselves are the same objects in either mode, so the subjects below are
+        unaffected.
+        """
+        raw = self._pr_json(["pr", "view", str(number), "--json", "commits"], key, None)
+        if isinstance(raw, dict):
+            # The key must BE there. Falling back to `[]` on any dict would read a payload that
+            # never carried commits as "this PR has none", which is a silent empty checklist.
+            if "commits" not in raw:
+                raise GhError("gh pr view %s --json commits: the object has no `commits` key "
+                              "(keys: %s)" % (number, ", ".join(sorted(raw)[:6]) or "none"))
+            raw = raw["commits"] or []
+        if not isinstance(raw, list):
+            raise GhError("gh pr view %s --json commits: expected a list or a "
+                          "{\"commits\": [...]} object, got %s"
+                          % (number, type(raw).__name__))
         return [((c.get("messageHeadline") or "")) for c in raw]
 
     def base_tip(self, pr, key="base_tip"):
