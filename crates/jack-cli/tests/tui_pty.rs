@@ -23758,6 +23758,10 @@ fn type_slow(sess: &Session, text: &str) {
 /// The menu is drawn as an overlay on the transcript pane's last rows, so its lines are exactly
 /// those starting with two spaces and a `/`. A summary hint row (`  ↑ 3 more`) is kept too, since
 /// the gates assert on it.
+///
+/// The highlighted row's EXPANSION lines are excluded on purpose: they indent four spaces, so a
+/// name-plus-summary assertion that matched one would pass without the row itself ever being
+/// drawn. Gates that need the expansion read `grid_text` directly.
 fn menu_rows(sess: &Session) -> Vec<String> {
     sess.grid_text()
         .lines()
@@ -23793,10 +23797,23 @@ fn gate253_the_menu_scrolls_to_keep_the_highlight_visible() {
         sess.grid_text()
     );
     let visible = menu_rows(&sess).len();
-    // Well past the band: 40 presses against ~19 rows of menu.
-    for _ in 0..40 {
+    // Walk to the END on a property, not a count: the below-hint disappears exactly when the
+    // window's bottom edge is the last command, which holds whatever the command set is (CI
+    // carries a different one than a `--features tui` build).
+    //
+    // Comparing `menu_rows` between presses does NOT work as the stop signal: those rows only
+    // change when the window scrolls, so moving the highlight within the visible band looks
+    // like a stall and the walk stops a few rows in.
+    let mut pressed = 0;
+    while sess.grid_text().contains("  \u{2193}") {
+        assert!(
+            pressed < 400,
+            "the list never reached its end (#253):\n{}",
+            sess.grid_text()
+        );
         sess.send(b"\x1b[B");
         std::thread::sleep(Duration::from_millis(12));
+        pressed += 1;
     }
     std::thread::sleep(Duration::from_millis(150));
     let rows = menu_rows(&sess);
@@ -23805,17 +23822,22 @@ fn gate253_the_menu_scrolls_to_keep_the_highlight_visible() {
         "no above-hint after scrolling, so nothing says rows are hidden (#253):\n{}",
         sess.grid_text()
     );
-    // 40 presses against ~19 menu rows is well past the end, so the selection is clamped on the
-    // LAST command — the row the old code pushed off the bottom. It must be drawn, and the rows
-    // before it announced, for the operator to know where in the list they are.
+    // Clamped on the LAST command, which is the row the old code pushed off the bottom. Only the
+    // SELECTION expands, so an expansion line (four-space indent) on screen is proof the
+    // highlighted row is drawn — read from the grid, since `menu_rows` excludes those lines.
+    let grid = sess.grid_text();
     assert!(
-        rows.iter().any(|r| r.trim_end().starts_with("  /links")),
-        "the highlighted last command is off screen after scrolling (#253):\n{}",
-        sess.grid_text()
+        grid.lines().any(|l| l.starts_with("    /")),
+        "the highlighted last command is off screen after scrolling (#253):\n{grid}"
     );
-    // A scrolled list still fills its band — it did not collapse to the one row.
     assert!(
-        rows.len() >= visible.saturating_sub(2),
+        !grid.lines().any(|l| l.starts_with("  \u{2193}")),
+        "the list is clamped at the end, so nothing may be announced below it (#253):\n{grid}"
+    );
+    // A scrolled list still fills its band — it did not collapse to the one row. The expansion and
+    // the hint legitimately take a few rows, so only a collapse to a handful fails.
+    assert!(
+        rows.len() >= 3,
         "the menu collapsed to {} rows from {visible} while scrolling (#253):\n{}",
         rows.len(),
         sess.grid_text()

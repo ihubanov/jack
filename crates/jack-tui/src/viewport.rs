@@ -70,10 +70,13 @@ pub fn window_expanded(
     // and on a window of one row the expansion simply is the window.
     let extra = sel_rows.saturating_sub(1);
     let sel_fitted = extra.min(height.saturating_sub(1)).min(extra);
-    // Reserve the rows the expansion adds, so the fitted expansion itself always fits.
-    let others = height.saturating_sub(1 + sel_fitted);
-    let total = 1 + sel_fitted + others;
-    let (start, end, above, below) = window(len, sel, total, prev);
+    // The budget `window` takes is in ROWS, so the expansion's lines and the hint lines come OUT
+    // of it — two hints, since both can be true at once (`above` and `below`). Handing `window`
+    // the band unchanged made it return a full band of rows AND the expansion on top, which is
+    // more lines than there is band: the overflow fell off the bottom and took the last rows with
+    // it, so scrolling to the end lost the very row it was scrolled to reach.
+    let row_budget = height.saturating_sub(sel_fitted).saturating_sub(2).max(1);
+    let (start, end, above, below) = window(len, sel, row_budget, prev);
     (start, end, above, below, sel_fitted)
 }
 

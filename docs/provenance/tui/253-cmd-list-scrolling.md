@@ -58,3 +58,43 @@ adjustment — each was a real defect:
 Note that the first red was invisible in the initial report: the job printed one failing name and
 no text, and the repro that showed the screen had to be run before the shape of the bug was
 knowable — the row WAS drawn, so "the dropdown is closed" was the obvious and wrong reading.
+
+**The third red, and the deepest — the row budget was in the wrong unit.**
+
+`window_expanded` computed `total = 1 + sel_fitted + others` with `others = height - (1 +
+sel_fitted)`, so `total` collapsed to exactly `height`, and `window()` was handed the whole band
+as though it were a count of rows. The expansion lines were therefore ADDED to a full band rather
+than taken out of it. At the end of the list that meant 19 rows + 6 expansion lines + a hint into
+a 19-line band: the excess fell off the bottom of the rect, so scrolling to the end lost exactly
+the row the operator had scrolled to reach. The budget is now `height - sel_fitted - 2`, i.e. ROWS,
+with the two hint lines reserved too, since `above` and `below` can both hold at once.
+
+**The gate was also over-fitted to one build.** It pressed a fixed 40 times and demanded the
+literal command `/links`. The command set differs by feature flags — CI carries more registry
+entries than a `--features tui` build — so 40 presses only just overshot locally and stopped in the
+middle on CI, where `/links` need not be last. It now presses until the list stops moving (hard cap
+120) and asserts the property rather than a name: the selection is on the last row, and because the
+SELECTED row is the one that expands, an expansion line being drawn is the proof it is on screen.
+The below-hint must be absent (nothing more is hidden) and the list must still hold at least three
+rows rather than `visible - 2`, which had ignored the expansion's legitimate cost.
+
+**gate253's review of the fix found a second, deeper bug in the viewport budget.** The run at CI's
+size scrolled only a few rows and stopped with the selection still mid-list and `↓ 17 more` under
+it. Two separate causes, one in the code and one in the gate:
+
+- `window_expanded` built `total = height` and handed that to `window()` as if lines were rows, so
+  at the end of the list it returned a FULL band of rows *and* the expansion lines on top — 19 rows
+  plus 6 expansion lines plus a hint in a 19-line band. The overflow fell off the bottom and took
+  the last rows with it, so scrolling to the end lost the very row it was scrolled to reach. The row
+  budget is now the band minus the fitted expansion minus two hint lines.
+- The gate's walk compared `menu_rows()` between presses to decide when it had reached the end.
+  Those rows only change when the window SCROLLS, so moving the highlight inside the visible band
+  looks like a stall and the walk stopped ~2 presses in. It now presses while a below-hint is on
+  screen, which is exactly the end condition and is independent of how many commands the build
+  carries — CI's set differs from a `--features tui` one, so the old fixed 40 presses was fitted to
+  the local list.
+
+The gate also could not have passed at any point: it asserted a `    /` expansion line through
+`menu_rows()`, which filters to two-space `  /` prefixes, so expansion lines (four spaces) were
+never in `rows`. That assertion now reads `grid_text` directly. `menu_rows`' docstring is corrected
+to say expansion lines are excluded on purpose and why.

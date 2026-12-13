@@ -274,7 +274,11 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
 ///
 /// The usage and description come from the ONE registry, so what this prints and what the menu
 /// shows on the highlighted row are the same strings.
-#[cfg(any(test, feature = "tui"))]
+///
+/// Feature-gated, not `test`-gated: the only caller is `interactive`, which is `#[cfg(feature =
+/// "tui")]`, so building the tests without the feature made this dead code that clippy (-D
+/// warnings, all targets) rejected.
+#[cfg(feature = "tui")]
 pub(crate) fn help_usage(name: &str) -> Option<String> {
     jack_tui::slash_menu::usage_line(name)
 }
