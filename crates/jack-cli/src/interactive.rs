@@ -5906,8 +5906,36 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
+                // #91: temporary instrumentation — an autonomous relay that ends with no request
+                // needs its outcome named. Remove once green.
+                if autonomous {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/relay-91.log")
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            f,
+                            "turn-end: autonomous=YES has_outcome={}",
+                            outcome.is_some()
+                        );
+                    }
+                }
                 match outcome {
                     None => {
+                        // #91: temporary instrumentation — an autonomous relay that ends with no
+                        // outcome never asked the lead. Remove once green.
+                        if autonomous {
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("/tmp/relay-91.log")
+                            {
+                                use std::io::Write as _;
+                                let _ = writeln!(f, "turn-end: autonomous YES, outcome = None (cancelled)");
+                            }
+                        }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
                         // and recorded via `record_prompt` — and a clearly-marked cancelled turn is
