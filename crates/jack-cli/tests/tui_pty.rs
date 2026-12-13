@@ -23449,12 +23449,46 @@ const MARQUEE_LONG: &str = "watch the deploy while I keep working and report eve
 /// A whole-row compare cannot measure the marquee: the row also carries the spinner, which animates
 /// on its own frame clock whether the marquee runs or not (a real pair read `ᵒ°ᵒ` then `°ᵒ∘`), so it
 /// fails on a correctly PAUSED marquee and a leak would be lost in the glyph noise. Cutting at a
-/// separator is no good either: the row is `<notice> · jack ▸ <spinner> Thinking…` when the notice
-/// overflows and `jack ▸ <spinner> Thinking… · 1 monitor (…)` when it fits, so there is no one
-/// boundary. Every spinner glyph, `▸`, `·` and `…` is non-ASCII, so keeping the ASCII is exactly
-/// "the row minus the animation" — the notice's own words stay in, including a scrolled tail.
+/// separator is no good either: the row is `<notice> · jack <spinner> Thinking…` when the notice
+/// overflows and `jack <spinner> Thinking… · 1 monitor (…)` when it fits, so there is no one
+/// boundary. `·` and `…` are non-ASCII, so keeping the ASCII leaves "the row minus the
+/// animation" — the notice's own words stay in, including a scrolled tail.
+///
+/// The spinner cannot be removed that way, though: most of its glyphs are non-ASCII but three of
+/// the eight `wave3` frames (`crates/jack-tui/src/status.rs`) carry an ASCII `.`, so on those frames
+/// a surviving dot shifted the compare and this gate failed about one run in three — `jack  .
+/// Thinking` against `jack   Thinking`. A frame is exactly [`SPINNER_W`] cells drawn from
+/// [`SPINNER_CELLS`], and the live row puts it directly before a [`SPINNER_VERBS`] word, so a run
+/// is dropped only when that word follows. The notice's own `.` and `o` survive either way.
+const SPINNER_CELLS: [char; 5] = ['.', '\u{2092}', '\u{2218}', '\u{1d52}', '\u{b0}'];
+const SPINNER_W: usize = 3;
+
 fn notice_part(row: &str) -> String {
-    row.chars().filter(char::is_ascii).collect()
+    let chars: Vec<char> = row.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let run = chars[i..]
+            .iter()
+            .take_while(|c| SPINNER_CELLS.contains(c))
+            .count();
+        // `run` cells, then a space, then a verb: that is the live row's spinner and nothing else.
+        let after: String = chars[(i + run).min(chars.len())..].iter().collect();
+        if run == SPINNER_W
+            && after.starts_with(' ')
+            && jack_tui::status::SPINNER_VERBS
+                .iter()
+                .any(|v| after.trim_start().starts_with(v))
+        {
+            i += run;
+            continue;
+        }
+        if chars[i].is_ascii() {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
 }
 
 #[test]
