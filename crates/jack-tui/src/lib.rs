@@ -457,11 +457,26 @@ pub const KIND_CHILD: &str = "child";
 /// has to appear on this surface under its own label and be stoppable from it.
 pub const KIND_MONITOR: &str = "monitor";
 
+/// A row for a live `WatchOutput` watcher (#242).
+///
+/// Distinct from [`KIND_MONITOR`] because the two are owned by DIFFERENT registries: a `Monitor`
+/// lives in the monitor relay, a watcher in the watch registry. Both used to publish
+/// [`KIND_MONITOR`], so the panel's stop key routed a watcher to the relay — which has never heard
+/// of it — and every watch stop reported "no longer live" while the watch ran on. The view is the
+/// same stdout tail, so only the stop target differs.
+pub const KIND_WATCH: &str = "watch";
+
 impl BackgroundTaskRow {
     /// Whether this row is a live `Monitor` watch (#617). An empty kind reads as a child.
     #[must_use]
     pub fn is_monitor(&self) -> bool {
         self.kind == KIND_MONITOR
+    }
+
+    /// Whether this row is a live `WatchOutput` watcher (#242), stopped through the watch registry.
+    #[must_use]
+    pub fn is_watch(&self) -> bool {
+        self.kind == KIND_WATCH
     }
 
     /// Whether this row is a sub-agent (#772), which opens in the #387 agent view.
@@ -1023,7 +1038,8 @@ pub enum InputEvent {
     StopBackgroundRow {
         /// The id of the selected row, as pushed by its producer.
         id: String,
-        /// [`KIND_MONITOR`] for a watch, [`KIND_CHILD`] (or empty) for a detached child.
+        /// [`KIND_WATCH`] or [`KIND_MONITOR`] for a watch, [`KIND_CHILD`] (or empty) for a detached
+        /// child.
         kind: String,
     },
     /// The user wants to quit.
@@ -1361,6 +1377,10 @@ mod tests {
         assert!(row(KIND_AGENT).is_agent() && !row(KIND_AGENT).is_shell());
         assert!(row(KIND_SHELL).is_shell() && !row(KIND_SHELL).is_agent());
         assert!(row(KIND_MONITOR).is_monitor());
+        // #242: a watch is its own kind — a `Monitor` and a watcher have different registries, so
+        // sharing `monitor` sent every watch stop to the relay that owns none of them.
+        assert!(row(KIND_WATCH).is_watch() && !row(KIND_WATCH).is_monitor());
+        assert!(!row(KIND_MONITOR).is_watch());
         assert!(!row(KIND_CHILD).is_agent() && !row(KIND_CHILD).is_shell());
         assert!(!row("").is_agent() && !row("").is_shell());
         // An omitted kind deserialises as the umbrella child, not as an agent or a shell.

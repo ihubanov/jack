@@ -1952,15 +1952,22 @@ pub async fn run_interactive(
                         } else {
                             "running".to_string()
                         },
-                        kind: jack_tui::KIND_MONITOR.to_string(),
+                        // #242: a watch row is `KIND_WATCH`, not `KIND_MONITOR`. Both used to
+                        // publish `monitor`, and the panel's stop key routes by kind — so every
+                        // watch stop was sent to the MONITOR relay, which has never heard of one,
+                        // and answered "no longer live" while the watch ran on.
+                        kind: jack_tui::KIND_WATCH.to_string(),
                         elapsed_secs: Some(watch.age_secs()),
                         output_path: Some(watch.output_path().to_path_buf()),
                     })
                     .collect();
-                let _ = watch_rows_tx.send(UiEvent::MonitorsChanged {
-                    count: rows.len(),
-                    rows,
-                });
+                // The count comes from the SAME live set the panel's stop path reads
+                // (`WatchRegistry::live`), not from the row list: the rows keep the finished ones
+                // so the operator can clear them, but the footer's `run:` figure is "what is
+                // running right now" and a derived-from-rows count left ended watchers on the bar
+                // for the session's life.
+                let count = watch_rows.live_count();
+                let _ = watch_rows_tx.send(UiEvent::MonitorsChanged { count, rows });
             }) as Arc<dyn Fn() + Send + Sync>
         }),
         Some(Arc::new(move || watch_wake.notify_one())),
@@ -1975,6 +1982,9 @@ pub async fn run_interactive(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
+    // #242: the background panel's stop key owns a watch row's stop, so the panel needs its own
+    // handle — the one below moves into the armer.
+    let watch_stop_registry = watch_registry.clone();
     let wait_armer = Arc::new(
         crate::wait_convert::WatchArmer::new(Arc::clone(&watch_tool), watch_registry, cwd.clone())
             // #91: so a turn ending under a live monitor can name it — a monitor is not a
@@ -5789,7 +5799,15 @@ pub async fn run_interactive(
                             // too — a key that only worked at the idle composer would be a key the
                             // operator cannot rely on.
                             Some(InputEvent::StopBackgroundRow { id, kind }) => {
-                                stop_background_row(&*ui, &tasks, &monitor_relay, &id, &kind).await;
+                                stop_background_row(
+                                    &*ui,
+                                    &tasks,
+                                    &monitor_relay,
+                                    &watch_stop_registry,
+                                    &id,
+                                    &kind,
+                                )
+                                .await;
                             }
                             // #247: the permission dialog was answered — release the asking turn.
                             Some(InputEvent::PermissionResolved { decision }) => {
@@ -6263,7 +6281,15 @@ pub async fn run_interactive(
             // #617: the background panel's stop key. It names ONE row rather than the whole
             // session, which is what the panel was missing — see `stop_background_row`.
             InputEvent::StopBackgroundRow { id, kind } => {
-                stop_background_row(&*ui, &tasks, &monitor_relay, &id, &kind).await;
+                stop_background_row(
+                    &*ui,
+                    &tasks,
+                    &monitor_relay,
+                    &watch_stop_registry,
+                    &id,
+                    &kind,
+                )
+                .await;
             }
             // #329/#829: `Quit` is "no more input" from either producer — the live reader's empty
             // queue (a real EOF, so the terminal is gone) and the headless runner's exhausted
@@ -6929,12 +6955,18 @@ fn background_row_kind(entry: &jack_core::tasks::TaskEntry) -> &'static str {
 /// when one of three armed pollers had wedged. Here the key reader names exactly one row, and the
 /// row's `kind` says which registry owns the stop:
 ///
+/// * [`jack_tui::KIND_WATCH`] — an armed `WatchOutput` watcher. Like a monitor it is not a
+///   [`jack_core::TaskRegistry`] entry, but it belongs to the WATCH registry, so it is stopped
+///   there through `WatchRegistry::stop_and_clear` (#242). It carries its own kind rather than
+///   sharing [`jack_tui::KIND_MONITOR`] — the two live in different registries, and a shared kind
+///   sent every watch stop to the relay, which owns none, answering "no longer live" while the
+///   watch ran on. A FINISHED watch is still a row, so this path clears it instead of failing.
 /// * [`jack_tui::KIND_MONITOR`] — a `Monitor` watch. It is deliberately not a
 ///   [`jack_core::TaskRegistry`] entry (see `monitor_relay`), so it is stopped by its own process
 ///   group through `MonitorRelay::stop_one`. The relay clears the entry itself, so the panel shrinks
 ///   at the key press rather than one sampler tick later.
-/// * anything else — a detached `run_in_background` shell or subagent, stopped through the
-///   registry's own `cancel`, which runs the stopper the shell registered (a process-group kill for
+/// * anything else — a detached `run_in_background` shell or subagent, stopped through
+///   the registry's own `cancel`, which runs the stopper the shell registered (a process-group kill for
 ///   a shell, a token for an agent). That covers [`jack_tui::KIND_AGENT`] and
 ///   [`jack_tui::KIND_SHELL`] alike (#772: the kind names the VIEW, it does not move the stop
 ///   path), and the umbrella [`jack_tui::KIND_CHILD`] or an empty kind from a runner that predates
@@ -6942,22 +6974,30 @@ fn background_row_kind(entry: &jack_core::tasks::TaskEntry) -> &'static str {
 ///
 /// The notice names the row, so the operator can tell WHICH one ended — a bare "stopped 1" would
 /// leave them unable to check that they stopped the wedged one and not a healthy one. A row that
-/// has already gone (a watch that exited under the open panel, a child that settled) reports that
-/// rather than pretending, because the alternative is a key that silently does nothing.
+/// has already gone (a child that settled, an unknown watch id) reports that rather than
+/// pretending, because the alternative is a key that silently does nothing.
 async fn stop_background_row(
     ui: &dyn Ui,
     tasks: &jack_core::TaskRegistry,
     monitors: &crate::monitor_relay::MonitorRelay,
+    watches: &jack_tools::WatchRegistry,
     id: &str,
     kind: &str,
 ) {
-    let monitor = kind == jack_tui::KIND_MONITOR;
-    let stopped = if monitor {
+    // #242: a watch row is stopped through the WATCH registry, and by `stop_and_clear` rather than
+    // `stop` — a finished watcher is still a row, so pressing stop on one must take it off the bar
+    // instead of answering "no longer live" and leaving it there. Routing this by `KIND_MONITOR`
+    // sent every watch stop to the relay, which owns no watches at all.
+    let stopped = if kind == jack_tui::KIND_WATCH {
+        watches.stop_and_clear(id)
+    } else if kind == jack_tui::KIND_MONITOR {
         monitors.stop_one(id)
     } else {
         tasks.cancel(id)
     };
-    let noun = if monitor {
+    let noun = if kind == jack_tui::KIND_WATCH {
+        "watch"
+    } else if kind == jack_tui::KIND_MONITOR {
         "monitor"
     } else {
         "background task"
