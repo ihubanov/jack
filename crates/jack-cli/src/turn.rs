@@ -6600,27 +6600,27 @@ impl ToolRunner for McpRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {
-                return match builtin.tool(tool).await {
-                    Ok(mcp) => {
-                        let ctx = ToolContext {
-                            workspace_root: self.permitted.cwd.clone(),
-                            cwd: self.permitted.cwd.clone(),
-                            call_id: call_id.to_string(),
-                            allowed_roots: self.permitted.allowed_roots.clone(),
-                            // #319: `McpRunner` carries no sink — the interactive runner is the
-                            // one that holds `live_output` and forwards it for built-in calls.
-                            output: None,
-                            background: None,
-                            interviewer: None,
-                            cancelled: cancel_signal(),
-                            // #604: the same session-start value `PermittedRunner` hands its own
-                            // context, so a built-in MCP call and a built-in tool call in one
-                            // session cannot see different temp dirs.
-                            scratch_tmpdir: jack_core::scratch::session_scratch(),
-                            shim_path: jack_perm::session_shim(),
-                        };
-                        tool_output(mcp.call(input.clone(), &ctx).await)
-                    }
+                let ctx = ToolContext {
+                    workspace_root: self.permitted.cwd.clone(),
+                    cwd: self.permitted.cwd.clone(),
+                    call_id: call_id.to_string(),
+                    allowed_roots: self.permitted.allowed_roots.clone(),
+                    // #319: `McpRunner` carries no sink — the interactive runner is the one
+                    // that holds `live_output` and forwards it for built-in calls.
+                    output: None,
+                    background: None,
+                    interviewer: None,
+                    cancelled: cancel_signal(),
+                    // #604: the same session-start value `PermittedRunner` hands its own
+                    // context, so a built-in MCP call and a built-in tool call in one session
+                    // cannot see different temp dirs.
+                    scratch_tmpdir: jack_core::scratch::session_scratch(),
+                    shim_path: jack_perm::session_shim(),
+                };
+                // #82: the call and the browser session it needs are ONE step, so the first
+                // request against a fresh server works without a second round trip.
+                return match builtin.call_with_session(tool, input, &ctx).await {
+                    Ok(out) => tool_output(out),
                     // A failed start is a normal tool error: the model sees the cause and the
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
