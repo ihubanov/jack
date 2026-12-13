@@ -1,5 +1,5 @@
-//! #232: a transport-failure empty that answers a verify steer is RETRIED, tagged as **attempt 2**,
-//! and the turn finishes — the interactive shape the `!steer` half of #217 used to skip.
+//! #232: a transport-failure empty that answers a verify steer is RETRIED and the turn finishes —
+//! the interactive shape the `!steer` half of #217 used to skip.
 //!
 //! The reported cell (interactive turn, build already carrying #217; spec lane pid 2606629, rounds
 //! 41 and 145): the gate refused, the steer went out, the transport dropped the stream its answer
@@ -8,11 +8,15 @@
 //! and the turn ended with the retry the trace had just logged never sent.
 //!
 //! The sibling file `transport_empty_216.rs` owns the same fault when it does NOT answer a steer,
-//! and both bound rows on the ladder. This file pins the one extra fact #232 adds to the retry:
-//! because the predicate no longer has a steer term, the re-send is an ordinary retry of the SAME
-//! logical call — **`attempt=2`**, not a fresh call starting back at 1 — and the turn finishes on
-//! it. A row that only counted the second `stream()` would pass on a loop that re-entered from the
-//! top; the attempt tag is what says the ladder, not a restart, is what served the try.
+//! and both bound rows on the ladder. This file pins the one extra fact #232 adds to the retry, and
+//! it is the one the first draft of this PR got WRONG: because the predicate no longer has a steer
+//! term the re-send is the ladder's ordinary retry, and that retry is a **fresh logical call** — the
+//! ladder lives in the turn loop (`agent.rs`, the `continue` in the retry arm), which is ABOVE the
+//! per-call retry wrapper that owns the #292 `attempt` counter. So the re-send re-enters that
+//! wrapper and the tag restarts at **1**: the observed tags are `[1, 1]`, not `[1, 2]`. The attempt
+//! tag is therefore *not* what tells the ladder from a restart (both restart it); the tag row pins
+//! the fact so a later move of the ladder BELOW the wrapper — which would make it `[1, 2]` — cannot
+//! pass silently.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Cursor};
@@ -160,18 +164,24 @@ fn steer(text: &str) -> Message {
     }
 }
 
-/// The regression: the steered empty is re-sent **as attempt 2 of the same call** and the turn
-/// finishes on the retry's answer.
+/// The regression: the steered empty is re-sent and the turn finishes on the retry's answer.
 ///
 /// Three observables, and the middle one is the reason this row exists beside the #216 sibling:
 ///
 /// - the second `stream()` call EXISTS — the retry #232 restores;
-/// - the retry carries `attempt=2`, so it is the empty ladder's second rung and not a fresh
-///   logical call restarted at 1 (which is what re-entering the loop from the top would look like);
-/// - the turn finishes clean on the retry's text, so the walk did not end where the old `!steer`
-///   classification ended it.
+/// - the retry is the LADDER's rung (logged `action=retry`), so it is a re-send of the same turn
+///   rather than the turn having ended and a new one started — the old `!steer` predicate ended the
+///   turn here instead;
+/// - the turn finishes clean on the retry's text, so the walk did not end where that classification
+///   ended it.
+///
+/// It also pins the tag shape `[1, 1]`. That is the CORRECT shape, not a defect: the ladder's
+/// `continue` is in the turn loop, ABOVE the per-call retry wrapper that owns the #292 counter, so
+/// the re-send re-enters the wrapper and `attempt` restarts at 1. The tag is asserted only so a
+/// later move of the ladder BELOW the wrapper (which would quietly make it `[1, 2]` and change what
+/// the operator's own trace reads) has to come here and say so.
 #[tokio::test]
-async fn a_steered_transport_empty_is_retried_as_attempt_two_and_finishes() {
+async fn a_steered_transport_empty_is_retried_and_finishes() {
     let (agent, calls, attempts) = agent_over([EMPTY_NOREASON.to_string(), TEXT_TURN.to_string()]);
 
     let result = agent
@@ -191,9 +201,11 @@ async fn a_steered_transport_empty_is_retried_as_attempt_two_and_finishes() {
     );
     assert_eq!(
         attempts.lock().unwrap().clone(),
-        vec![1, 2],
-        "the re-send must be the ladder's SECOND attempt of the same logical call, not a restart \
-         from attempt 1 — the filtered `!steer` predicate ended the turn here instead"
+        vec![1, 1],
+        "the re-send re-enters the per-call retry wrapper, whose #292 counter starts at 1 for every \
+         logical call — the ladder lives in the turn loop above it. A tag of 2 here would mean the \
+         ladder moved below the wrapper; the filtered `!steer` predicate would instead have ended \
+         the turn with no second call at all"
     );
     assert_eq!(
         result.outcome,
