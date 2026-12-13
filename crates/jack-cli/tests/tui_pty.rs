@@ -22171,7 +22171,37 @@ fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
         "the duplicate watch closed on its first poll, so a delayed duplicate could not have landed \
          inside it (#886)"
     );
+    // #95: let the child REALLY exit before the harness drops it.
+    //
+    // `Session::drop` disarms the pty with `SIGKILL`, and a `SIGKILL` runs no destructor -- so the
+    // session's own scratch-dir guard (`SessionScratchGuard`, a `Drop` in the child) never fires and
+    // its leaf `<TMPDIR>/jack-<uid>/s/<leaf>` is left behind. The skeleton that remains is
+    // product-correct: `scratch::discard` deliberately keeps the per-uid root and its `s` segment,
+    // and gate215 -- the acceptance gate for exactly this leak -- walks to the LEAF for that reason.
+    //
+    // Measured on origin/main, one run of this gate left 12324 bytes (the session's own leaf
+    // present). With this wait it leaves 8192, the empty skeleton, on the PASS path.
+    //
+    // The wait is on the suite's own EXIT OBSERVABLES, not `common::pid_alive`: nobody `waitpid`s
+    // this harness's forked child, so a zombie keeps `/proc/<pid>` alive forever and that helper
+    // never answers. gate215 waits on these same two before it drops its harness; this gate quit and
+    // dropped in the same breath, so it graded nothing about teardown and leaked on its own PASS.
     sess.quit();
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the session never gave the alternate screen back on quit, so its teardown was never \
+         observed; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    assert!(
+        wait_process_gone(sess.pid, 30),
+        "the session did not exit, so its teardown was never observed"
+    );
+    drop(sess);
 }
 
 /// GATE 163 (#893) — a cancel that lands after the turn has ALREADY finished is a NO-OP, and the
