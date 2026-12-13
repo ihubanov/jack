@@ -134,8 +134,8 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH";
 
 /// The sixth switch: **how the recovery steer is worded** when a consult produces a pick
-/// ([`recovery_steer`]). `advise` or `order`; **default `order`**, which is byte-identical to the
-/// sentence every run shipped before this switch existed.
+/// ([`recovery_steer`]). `advise` or `order`; **default `order`**, which states the pick as a hard
+/// instruction for the next call.
 ///
 /// An **instrument**, not an arm. The #640 9-trial A/B could not tell two causes apart (architect
 /// note 36788): the "agent on" arm passed 5/9 against the "off" arm's 8/9, and nothing in that run
@@ -145,19 +145,20 @@ pub const ENV_REASONING_SITUATION_MATCH: &str = "JACK_REASONING_SITUATION_MATCH"
 /// an A/B over it attributes the difference to the wording alone.
 ///
 /// The default is `order` because that is what has been measured: a run that says nothing keeps the
-/// wording every prior trial was run against. Only an operator launching a deliberate arm sets it.
+/// register every prior trial was run against. Only an operator launching a deliberate arm sets it.
 pub const ENV_REASONING_STEER: &str = "JACK_REASONING_STEER";
 
 /// The register [`recovery_steer`] renders a recovery pick in, from [`ENV_REASONING_STEER`].
 ///
-/// [`Self::Order`] is the default and reproduces the shipped sentence byte for byte;
+/// [`Self::Order`] is the default and states the pick as a hard instruction;
 /// [`Self::Advise`] says the same thing about the same pick as a recommendation the model may
 /// decline. Nothing else about the run changes between them: not what is picked, not when a consult
-/// fires, not what is recorded. That narrowness is the whole point — it is what makes a difference
-/// between the two arms attributable to the wording alone (see [`ENV_REASONING_STEER`]).
+/// fires, not what is recorded, and not the scope clauses — the line is about the failed call in
+/// both. That narrowness is the whole point — it is what makes a difference between the two arms
+/// attributable to the wording alone (see [`ENV_REASONING_STEER`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SteerMode {
-    /// The shipped wording: the pick is stated as a hard instruction for the next call.
+    /// The default register: the pick is stated as a hard instruction for the next call.
     #[default]
     Order,
     /// The pick is offered in Jack's own voice as a recommendation the model may decline when the
@@ -334,11 +335,12 @@ pub struct ReasoningSettings {
     pub situation_match: bool,
     /// The register the recovery steer is worded in ([`ENV_REASONING_STEER`]).
     ///
-    /// Defaults to [`SteerMode::Order`], which is the shipped sentence byte for byte, so a run that
-    /// sets nothing is unchanged. It is **not** an arm and not a switch that can silence anything:
-    /// it changes only how a pick that already happened is written down for the model, so it can
-    /// never arm the window and never stop one. Setting it to a value that does not parse leaves
-    /// the default in place rather than guessing, exactly as the two ceilings do.
+    /// Defaults to [`SteerMode::Order`], the register every prior trial was run against, so a run
+    /// that sets nothing is unchanged in the part #640 measures. It is **not** an arm and not a
+    /// switch that can silence anything: it changes only how a pick that already happened is
+    /// written down for the model, so it can never arm the window and never stop one. Setting it to
+    /// a value that does not parse leaves the default in place rather than guessing, exactly as the
+    /// two ceilings do.
     pub steer: SteerMode,
     /// The decision call's ceiling in milliseconds ([`ENV_REASONING_DECISION_MS`]).
     ///
@@ -1064,6 +1066,121 @@ pub const SITUATION_INVALID_TOOL_CALL: &str = "invalid tool call";
 /// killed at its deadline is the call-shaped form of a truncated reply (#825).
 pub const SITUATION_CUT_OFF: &str = "cut off";
 
+/// The clause that states whose failure this is, and that it is not the task's — the scope half of
+/// [`recovery_steer`]'s sentence, carried by both registers.
+///
+/// A named constant rather than a literal because the scope assertions read it rather than a copy,
+/// so a reword lands in the tests with it instead of leaving them asserting dead text.
+pub const STEER_SCOPE_CLAUSE: &str = "That is the failed CALL's scope, never the task's.";
+
+/// The clause that keeps the rest of the round alive: the other results still stand, and the task
+/// goes on. The second half of the scope, and the one that makes the sentence a next-call hint
+/// rather than a verdict.
+///
+/// Separate from [`STEER_SCOPE_CLAUSE`] because they answer different doubts — "whose failure" and
+/// "is the work over" — and the batch case needs the second even when the first is plain.
+pub const STEER_TAIL_CLAUSE: &str =
+    "Whatever else the round answered still stands, and the task continues.";
+
+/// The clause when the failed call sat in a **batch** and the rest of it answered (#206).
+///
+/// The batch case needs its own wording rather than the same sentence with a number in it: what the
+/// model is deciding is whether to re-do work it has already collected, and "the other two still
+/// stand" is the fact that answers it. `{}` is the count of calls in the round that did **not**
+/// fail.
+pub const STEER_BATCH_TAIL: &str =
+    "The other {} call(s) in this round still stand, and the task continues.";
+
+/// The clause a **refusal** adds: the call never got far enough to be judged, so its failure is
+/// evidence about the path only (#206).
+///
+/// This is the BB84 case exactly — a guard-refused reconnaissance call. The distinction matters
+/// because the two want opposite steers: a `Read` on a missing path is the call being judged (fix it
+/// and go again), while a fence that refused the call says nothing about the task and everything
+/// about the route taken to it.
+pub const STEER_REFUSAL_CLAUSE: &str =
+    "The call was refused before it ran, so how far the task got is not settled by it.";
+
+/// Whether a failure tag names a **refusal** — something stopped the call before it could do its
+/// work — rather than the call's own bad outcome (#206).
+///
+/// The steer says different things about the two. A nonzero exit or a timeout is the call's own
+/// result, and "run it again" is a real option; a refusal (a fence, a spent allowance, a tool that
+/// is not advertised) means the attempt never got far enough to be judged, so how far it got says
+/// nothing about the task — which is exactly the fact one refused reconnaissance call in a BB84
+/// review round was missing when the run was abandoned.
+///
+/// `cancelled` is deliberately **not** a refusal: the run was stopped on purpose, so the round's own
+/// shape says more than the class does. `invalid-arguments` and `file-not-found` are excluded for
+/// the mirror reason — both ARE the call being judged, and both are worth retrying once it is fixed.
+#[must_use]
+pub fn is_refusal_tag(failure_tag: &str) -> bool {
+    matches!(
+        failure_tag.trim(),
+        "permission"
+            | "confinement"
+            | "dispatch-refused"
+            | "hook-blocked"
+            | "unavailable"
+            | "child-bound"
+            | "read-budget"
+            | "verification-budget"
+    )
+}
+
+/// The batch and refusal facts [`recovery_steer`] renders — an ordinary single-call failure unless
+/// the caller knows better (#206).
+///
+/// This is [`RecoveryState`]'s batch half as a value, so a caller that has only a journal record
+/// (the harness-marker test, a replay) can still render the line exactly as the live loop does. The
+/// `Default` is the shape every prior #640 trial was measured against: one call, the call's own
+/// failure, no refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SteerScope {
+    /// How many calls the round carried. One for an ordinary single call.
+    pub round_calls: usize,
+    /// How many of them failed or were refused, this call included.
+    pub round_failed: usize,
+    /// Whether this call was refused rather than judged and failed.
+    pub refused: bool,
+}
+
+impl Default for SteerScope {
+    fn default() -> Self {
+        Self {
+            round_calls: 1,
+            round_failed: 1,
+            refused: false,
+        }
+    }
+}
+
+impl SteerScope {
+    /// The tail clause for this round: the batch form when other calls answered, the general form
+    /// otherwise.
+    #[must_use]
+    pub fn tail(&self) -> String {
+        // A steer is never rendered for a round with no failures, so a zero here is the caller
+        // leaving the field at its default and is read as this one call.
+        let answered = self.round_calls.saturating_sub(self.round_failed.max(1));
+        if self.round_calls > 1 && answered > 0 {
+            STEER_BATCH_TAIL.replacen("{}", &answered.to_string(), 1)
+        } else {
+            STEER_TAIL_CLAUSE.to_string()
+        }
+    }
+
+    /// The refusal clause with its leading space, or `""` for the call's own bad outcome.
+    #[must_use]
+    pub fn refusal(&self) -> String {
+        if self.refused {
+            format!(" {STEER_REFUSAL_CLAUSE}")
+        } else {
+            String::new()
+        }
+    }
+}
+
 /// The steer one recovery verdict becomes, or `None` when the verdict picks nothing.
 ///
 /// Built from the **journal record**, not from the live [`Choice`], so the line the model is handed
@@ -1077,14 +1194,24 @@ pub const SITUATION_CUT_OFF: &str = "cut off";
 ///
 /// **The wording is a switch and the pick is not.** [`SteerMode`] chooses between two sentences about
 /// one record; it cannot change which option is named, whether a consult ran, or what the journal
-/// holds. That is what makes it usable as an instrument: with `order` (the default, and the shipped
-/// wording byte for byte) the line tells the model what to do, and with `advise` it recommends the
-/// same thing in Jack's own voice and lets the model decline. Both keep the `[recovery]` prefix, so a
-/// downstream grep — and the tests that make it one — still matches either.
+/// holds. That is what makes it usable as an instrument: with `order` (the default) the line tells
+/// the model what to do, and with `advise` it recommends the same thing in Jack's own voice and lets
+/// the model decline. Both keep the `[recovery]` prefix, so a downstream grep — and the tests that
+/// make it one — still matches either.
+///
+/// **The scope of the line is the failed CALL, never the task.** Both registers carry
+/// [`STEER_SCOPE_CLAUSE`] before the pick and [`STEER_TAIL_CLAUSE`] after it, and every `why` is
+/// worded about the path. The reason is the case that filed this: one refused reconnaissance call
+/// in a four-call batch raised a `stop` pick, the line read "report what is complete" with nothing
+/// to say it was about a call, and a seven-item review round was abandoned with no edits made. The
+/// pick was fine; the sentence around it read as the task's verdict. So the scope is stated twice —
+/// once as a denial, once as the round's other results standing and the task continuing — because a
+/// steer the model reads as an ending is one it will act on as an ending.
 #[must_use]
 pub fn recovery_steer(
     record: &jack_graph::choice::ChoiceRecord,
     mode: SteerMode,
+    scope: SteerScope,
 ) -> Option<String> {
     let label = record.pick.as_deref()?;
     let kind = record
@@ -1093,27 +1220,36 @@ pub fn recovery_steer(
         .find(|option| option.label == label)?
         .kind
         .as_deref()?;
+    // Every reason is about the CALL or the PATH that failed, never about the task: a `stop` closes
+    // one way of getting there, and the task carries on by others.
     let why = match kind {
         "retry" => "run the same call again once",
         "narrow" => "reduce the call's scope so it can succeed",
-        "change-approach" => "stop repeating this attempt and reach the goal another way",
-        "stop" => "stop attempting this path and report what is complete",
+        "change-approach" => "drop this attempt and reach the same goal by another path",
+        "stop" => "only this path closes - stop attempting it and carry on with the rest",
         _ => "follow the option as described",
     };
+    // #206: the round's shape, off the caller's facts. At the default scope both render the clause
+    // every prior trial was run against, so the batch and refusal cases are the only ones that move.
+    let refusal = scope.refusal();
+    let tail = scope.tail();
     Some(match mode {
-        // The shipped sentence, unchanged to the byte: every prior trial was run against this one.
+        // Every prior trial was run against this shape, so only the scope clauses are added to it:
+        // the pick, the reason and the hard-order tail are the shipped words.
         SteerMode::Order => format!(
-            "[recovery] The last call failed. Take the {kind} path: {why}. This is a hard \
-             instruction for the next call, not a suggestion."
+            "[recovery] The last call failed. {STEER_SCOPE_CLAUSE}{refusal} Take the {kind} path: \
+             {why}. {tail} This is a hard instruction for the next call, not a suggestion."
         ),
         // The same pick, the same reason, one register softer: a recommendation Jack offers and the
         // model may decline. It names the path and leaves the decision in the model's hands, because
         // the alternative reading of the #640 trial is that the hard order — not the window — is
-        // what cost the five tasks.
+        // what cost the five tasks. The scope clauses are identical: the register is what the A/B
+        // varies, and the scope is a property of the domain, not of the wording.
         SteerMode::Advise => format!(
-            "[recovery] The last call failed. Consider the {kind} path: {why}. This is what I'd \
-             suggest from here, but you can see the round and I can't — if the evidence points \
-             somewhere else, take that instead."
+            "[recovery] The last call failed. {STEER_SCOPE_CLAUSE}{refusal} Consider the \
+             {kind} path: {why}. {tail} This is what I'd suggest from here, but you \
+             can see the round and I can't — if the evidence points somewhere else, take that \
+             instead."
         ),
     })
 }
@@ -1139,6 +1275,38 @@ pub struct RecoveryState<'a> {
     pub budget_share_left: u32,
     /// How many times this same choice has already come up in this run.
     pub asked: u32,
+    /// How many calls the round that failed carried (#206). One for an ordinary single call.
+    ///
+    /// A fact about the ROUND, not the call, and the one #206 is about: a failure among three
+    /// answers is a different situation from a failure on its own, and until this field the choice
+    /// could not say so — the model saw "a call failed" and a `stop` pick and read the two together
+    /// as "the task is done".
+    pub round_calls: usize,
+    /// How many of those calls had failed or been refused by the time this one did, this call
+    /// included (#206). Never zero on a live ask.
+    ///
+    /// The complement of [`Self::round_calls`] is the work that survived, which is what the steer
+    /// names back to the model so it does not throw that work away with the failed call.
+    pub round_failed: usize,
+    /// Whether THIS call was **refused** rather than failing on its own merits (#206) —
+    /// [`is_refusal_tag`] of its failure class.
+    ///
+    /// Held as a fact rather than re-derived from [`Self::failure`], which is raw result text on
+    /// this path: the class is known where the state is built, and a fifth consumer should not have
+    /// to classify the text again to learn something the producer already decided.
+    pub refused: bool,
+}
+
+impl RecoveryState<'_> {
+    /// The batch/refusal half of the steer this decision renders, off the same fields.
+    #[must_use]
+    pub fn steer_scope(&self) -> SteerScope {
+        SteerScope {
+            round_calls: self.round_calls,
+            round_failed: self.round_failed,
+            refused: self.refused,
+        }
+    }
 }
 
 /// Raise the recovery choice from the code-known state (§1.2, §1.3).
@@ -21116,6 +21284,11 @@ mod tests {
             current_situation: "repetition loop",
             budget_share_left: 70,
             asked: 0,
+            // #206: one call, the call's own failure — the shape every #640 trial was measured
+            // against, so the pinned sentences below describe what shipped.
+            round_calls: 1,
+            round_failed: 1,
+            refused: false,
         }
     }
 
@@ -21284,8 +21457,12 @@ mod tests {
             Some(RECOVERY_LABELS[0]),
             "the fixture must reach a pick, or the steer below is vacuous"
         );
-        let line =
-            recovery_steer(&consultation.record, SteerMode::Order).expect("a pick must steer");
+        let line = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
         assert!(
             line.contains(RECOVERY_KINDS[0]),
             "the line names the picked option's kind: {line}"
@@ -21296,18 +21473,21 @@ mod tests {
         );
     }
 
-    /// #640: the two steer registers are pinned word for word, because the A/B they exist for
+    /// #640/#206: the two steer registers are pinned word for word, because the A/B they exist for
     /// compares an arm that says `order` against one that says `advise` and nothing else.
     ///
-    /// Three claims, and each is the one a drifted string would break:
+    /// Four claims, and each is the one a drifted string would break:
     ///
-    /// 1. `order` is **the shipped sentence to the byte**. The literals below are written out
-    ///    rather than compared to the code, so an edit to either arm has to be made twice.
+    /// 1. `order` is **the whole shipped sentence**. The literals below are written out rather than
+    ///    compared to the code, so an edit to either arm has to be made twice.
     /// 2. `advise` recommends the **same pick** — same kind, same reason — in a register that
     ///    offers rather than orders.
     /// 3. `advise` cannot be mistaken for `order`: it does not carry the hard-order phrase, and it
     ///    is not equal to the order line. Without this the switch could be wired but inert, which
     ///    is the exact failure mode #640's first wiring shipped.
+    /// 4. #206: **both** registers scope the failure to the call and say the task continues. The
+    ///    scope belongs to the domain and the register to the switch, so an arm that dropped it
+    ///    would be measuring a different question than the one the A/B asks.
     #[test]
     fn the_steer_renders_either_a_hard_order_or_a_recommendation() {
         let provider = Arc::new(SideProvider::new(vec![
@@ -21324,17 +21504,28 @@ mod tests {
             "the fixture must reach the retry pick, or both wordings below are vacuous"
         );
 
-        let order =
-            recovery_steer(&consultation.record, SteerMode::Order).expect("a pick must steer");
-        let advise =
-            recovery_steer(&consultation.record, SteerMode::Advise).expect("a pick must steer");
+        let order = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
+        let advise = recovery_steer(
+            &consultation.record,
+            SteerMode::Advise,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
 
-        // (1) `order` is the wording every prior trial was run against, written out in full.
+        // (1) `order` in full: the sentence every prior #640 trial was run against, with the #206
+        // scope clauses added. Written whole so either half drifting shows up in the diff.
         assert_eq!(
             order,
-            "[recovery] The last call failed. Take the retry path: run the same call again once. \
-             This is a hard instruction for the next call, not a suggestion.",
-            "the default register must stay byte-identical to the shipped sentence"
+            "[recovery] The last call failed. That is the failed CALL's scope, never the task's. \
+             Take the retry path: run the same call again once. Whatever else the round answered \
+             still stands, and the task continues. This is a hard instruction for the next call, \
+             not a suggestion.",
+            "the default register must stay the shipped sentence"
         );
 
         // (2) `advise` names the same pick and the same reason, as a recommendation.
@@ -21368,6 +21559,121 @@ mod tests {
             !advise.contains("This is a hard instruction"),
             "the advise arm must not carry the hard-order phrasing at all: {advise}"
         );
+
+        // (4) #206: the scope is carried by both arms. A register is not a scope, nor the reverse.
+        for (name, line) in [("order", &order), ("advise", &advise)] {
+            assert!(
+                line.contains(STEER_SCOPE_CLAUSE),
+                "the {name} register must name the CALL as the failure's scope, never the task: \
+                 {line}"
+            );
+            assert!(
+                line.contains(STEER_TAIL_CLAUSE),
+                "the {name} register must say the round's other results stand and the task goes \
+                 on: {line}"
+            );
+        }
+    }
+
+    /// #206: the round's shape reaches the sentence. Each claim below is the one a wrong scope
+    /// would break: a batch names its SURVIVORS (not the round's width, which the model can
+    /// already see), a refusal adds the clause that the task is not settled, and the default
+    /// renders neither so every prior #640 trial stays exactly as measured.
+    #[test]
+    fn the_batch_scope_counts_the_survivors_and_a_refusal_adds_its_clause() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("PREFER A: run it again once")),
+            ("Your choice", Ok("A")),
+        ]));
+        let state = a_recovery_state();
+        let choice = recovery_choice(&state, on()).expect("a choice");
+        let lessons = vec![a_recovery_lesson("r0", "a call failed", "retry", None)];
+        let consultation = ask(53, &provider, &choice, &lessons, on()).expect("consulted");
+
+        let scope = |round_calls, round_failed, refused| SteerScope {
+            round_calls,
+            round_failed,
+            refused,
+        };
+
+        // The default: neither clause moves past the general forms.
+        let plain = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
+        assert!(plain.contains(STEER_TAIL_CLAUSE), "{plain}");
+        assert!(!plain.contains(STEER_REFUSAL_CLAUSE), "{plain}");
+
+        // One of four refused: the survivors are named, three of them, and the refusal clause says
+        // the task's progress is not settled by this call — the BB84 sentence.
+        let batch = recovery_steer(&consultation.record, SteerMode::Order, scope(4, 1, true))
+            .expect("a pick must steer");
+        assert!(
+            batch.contains("The other 3 call(s) in this round still stand"),
+            "the steer names the calls that ANSWERED, not the round's width: {batch}"
+        );
+        assert!(!batch.contains(STEER_TAIL_CLAUSE), "{batch}");
+        assert!(
+            batch.contains(STEER_REFUSAL_CLAUSE),
+            "a refused call must say how far the task got is not settled by it: {batch}"
+        );
+        // The scope clause and the pick survive the batch wording untouched.
+        assert!(batch.contains(STEER_SCOPE_CLAUSE), "{batch}");
+        assert!(batch.contains("Take the retry path"), "{batch}");
+
+        // A batch where every call failed has no survivors, so it gets the general tail rather than
+        // "the other 0 call(s) still stand".
+        let all_failed = recovery_steer(&consultation.record, SteerMode::Order, scope(2, 2, false))
+            .expect("a pick must steer");
+        assert!(all_failed.contains(STEER_TAIL_CLAUSE), "{all_failed}");
+        assert!(!all_failed.contains("0 call(s)"), "{all_failed}");
+
+        // An ordinary single failure is not a batch even when the refusal class is set.
+        let refused_only =
+            recovery_steer(&consultation.record, SteerMode::Order, scope(1, 1, true))
+                .expect("a pick must steer");
+        assert!(
+            refused_only.contains(STEER_REFUSAL_CLAUSE),
+            "{refused_only}"
+        );
+        assert!(refused_only.contains(STEER_TAIL_CLAUSE), "{refused_only}");
+
+        // The advise register carries the same scope: the register is the A/B's variable, not this.
+        let advised = recovery_steer(&consultation.record, SteerMode::Advise, scope(4, 1, true))
+            .expect("a pick must steer");
+        assert!(advised.contains("The other 3 call(s)"), "{advised}");
+        assert!(advised.contains(STEER_REFUSAL_CLAUSE), "{advised}");
+    }
+
+    /// Whether a tag names a refusal is the distinction the clause turns on: a fence or a spent
+    /// allowance never judged the call, while a bad argument or a missing file DID.
+    #[test]
+    fn a_refusal_tag_is_refused_and_a_judged_call_is_not() {
+        for refused in [
+            "permission",
+            "confinement",
+            "dispatch-refused",
+            "hook-blocked",
+            "unavailable",
+            "child-bound",
+            "read-budget",
+            "verification-budget",
+        ] {
+            assert!(is_refusal_tag(refused), "{refused} is a refusal");
+            assert!(is_refusal_tag(&format!(" {refused} ")), "{refused} trims");
+        }
+        for judged in [
+            "nonzero-exit:2",
+            "timeout",
+            "invalid-arguments",
+            "file-not-found",
+            "cancelled",
+            "other",
+        ] {
+            assert!(!is_refusal_tag(judged), "{judged} is the call being judged");
+        }
     }
 
     /// The switch itself: `order` by default, `advise` only when asked, and an unreadable value
