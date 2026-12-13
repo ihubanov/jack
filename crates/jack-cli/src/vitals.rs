@@ -1596,13 +1596,7 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     let dir = home.join("dynmem");
     let index = dir.join(jack_dynmem::sqlite::INDEX_FILE);
     if !index.is_file() {
-        return Check::fail(
-            expectation,
-            format!(
-                "the switch says sqlite but there is no index at {} — every recall is falling                  back to chunks.jsonl",
-                index.display()
-            ),
-        );
+        return no_index_yet(&dir, &index);
     }
     let db = match jack_dynmem::sqlite::open(&dir) {
         jack_dynmem::sqlite::Open::Ok(db) => db,
@@ -1678,6 +1672,81 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
             reindex_line(db.last_reindex().ok().flatten())
         ),
     )
+}
+
+/// No index at all, which since the store became sqlite-by-default is a STATE, not a fault.
+///
+/// The backend switch and the index's existence used to be the same fact: sqlite meant an index had
+/// been built. Now sqlite is simply the default, so "no index yet" is the ordinary state before the
+/// background migration finishes — and on a fresh install with no `chunks.jsonl` there is nothing to
+/// migrate, so no index is ever built. Failing on either reddens CI over a healthy install (#258).
+///
+/// This is the ONE `dynmem-index` row and it reads the migration's own marker rather than guessing,
+/// so progress, refusal and completion are named here instead of in a second row that could tell a
+/// different story. Only a genuinely broken index still FAILs, which is [`index_fresh`]'s other arms.
+fn no_index_yet(dir: &Path, index: &Path) -> Check {
+    let expectation = Expectation::IndexFresh;
+    let store = dir.join("chunks.jsonl");
+    // Nothing to index at all: clean, and the index may never be built.
+    if jack_dynmem::migration::jsonl_size(dir) == 0 {
+        return Check::pass(
+            expectation,
+            format!(
+                "no chunks to index yet, so recall is empty rather than degraded — no index until \
+                 something is stored ({} would hold it)",
+                index.display()
+            ),
+        );
+    }
+    let Some(state) = jack_dynmem::migration::read(dir) else {
+        // A store with chunks, no index and no marker: the migration has not started (the next
+        // start does it), so recall is served from the flat store in the meantime.
+        return Check::warn(
+            expectation,
+            format!(
+                "{} chunk(s) in {} are read from the flat store while the index is built; no \
+                 migration has started — the next jack start migrates them",
+                count_chunks(&std::fs::read_to_string(&store).unwrap_or_default()).0,
+                store.display()
+            ),
+        );
+    };
+    let reason = state.reason.clone().unwrap_or_else(|| "no reason was recorded".to_string());
+    match state.state.as_str() {
+        // Progress is a WARN on purpose: recall is degraded (flat store) until it is verified, and
+        // the row should stay visible while that lasts.
+        "running" => Check::warn(
+            expectation,
+            format!(
+                "migration in progress, {} of {} chunk(s) indexed so far; recall reads the flat \
+                 store until it completes and verifies",
+                state.imported, state.total
+            ),
+        ),
+        "skipped_low_disk" => Check::warn(
+            expectation,
+            format!("migration skipped for disk space: {reason}; the next start retries"),
+        ),
+        "failed" => Check::warn(
+            expectation,
+            format!("migration failed: {reason}; recall stays on the flat store and the next start retries"),
+        ),
+        // `complete` with no index file is the surprising one: the marker claims a finished run but
+        // the index it describes is gone, so this is the broken case.
+        "complete" => Check::fail(
+            expectation,
+            format!(
+                "the migration is marked complete but there is no index at {} — the file was removed \
+                 or never written; run `jack dynmem reindex`",
+                index.display()
+            ),
+        ),
+        // A state word from a newer build: unknown, not broken.
+        other => Check::warn(
+            expectation,
+            format!("no index at {}, and the migration's state is `{other}`", index.display()),
+        ),
+    }
 }
 
 /// The last rebuild in operator words. Never a pass — a rebuild that never ran is the state an
@@ -3815,6 +3884,97 @@ mod tests {
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Fail);
         assert!(check.evidence.contains("empty"), "{}", check.evidence);
+    }
+
+    /// A store with chunks, no index and no marker: the normal pre-migration state, so recall
+    /// works off the flat store and this must not gate. The #258 regression.
+    #[test]
+    fn a_store_with_no_index_and_no_marker_warns_and_never_fails() {
+        let home = temp_home("252-nomarker");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            "{\"id\":\"c1\",\"text\":\"one\",\"vec\":[0.5]}\n",
+        )
+        .unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(check.evidence.contains("flat store"), "{}", check.evidence);
+        assert!(check.evidence.contains("1 chunk"), "{}", check.evidence);
+    }
+
+    /// An empty store has nothing to index, ever: a PASS, not a WARN that never clears.
+    #[test]
+    fn an_empty_store_with_no_index_passes() {
+        let home = temp_home("252-empty-store");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chunks.jsonl"), "").unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(check.evidence.contains("nothing to index"), "{}", check.evidence);
+    }
+
+    /// Each migration state with no index yet, from bytes: only a `complete` marker whose index has
+    /// gone is broken. Written as raw JSON so the file shape is the store's, not this test's.
+    #[test]
+    fn the_no_index_arm_reads_the_migration_state() {
+        let cases = [
+            ("running", Level::Warn, "in progress"),
+            ("skipped_low_disk", Level::Warn, "disk space"),
+            ("failed", Level::Warn, "migration failed"),
+            ("complete", Level::Fail, "no index"),
+        ];
+        for (state, want, needle) in cases {
+            let home = temp_home(&format!("252-state-{state}"));
+            let dir = home.join("dynmem");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("chunks.jsonl"),
+                "{\"id\":\"c1\",\"text\":\"one\",\"vec\":[0.5]}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("migration.json"),
+                format!(
+                    "{{\"state\":\"{state}\",\"verified\":false,\"reason\":\"the stated why\",\
+                     \"imported\":1,\"total\":4,\"started_at\":1}}"
+                ),
+            )
+            .unwrap();
+            let check = index_fresh(true, Some(&home));
+            assert_eq!(check.level, want, "{state}: {}", check.evidence);
+            assert!(check.evidence.contains(needle), "{state}: {}", check.evidence);
+        }
+    }
+
+    /// A reason recorded by the migration reaches the operator; a missing one is said, not left as
+    /// a dangling `: ;`.
+    #[test]
+    fn a_failed_migration_carries_its_reason() {
+        let home = temp_home("252-failed-reason");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chunks.jsonl"), "{\"id\":\"c1\"}\n").unwrap();
+        std::fs::write(
+            dir.join("migration.json"),
+            "{\"state\":\"failed\",\"verified\":false,\"imported\":0,\"total\":1}",
+        )
+        .unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("no reason was recorded"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("jack-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        home
     }
 
     #[test]
