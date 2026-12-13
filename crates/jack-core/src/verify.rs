@@ -1837,7 +1837,9 @@ pub fn depends_on_outside_actor(text: &str) -> bool {
 /// list is tuned for the FORWARD-INTENT nudge, where a false positive costs one un-nudged turn. Here
 /// a false positive ends the refusal rounds, so the list is the narrower one — every entry names the
 /// operator as the actor of the next step ("over to you", "needs your"), never merely a hedge.
-const WAITING_PHRASES: &[&str] = &[
+/// #91: `pub(crate)` so the ending's operator check ([`crate::stop::waits_on_the_operator`]) reuses
+/// this vocabulary instead of keeping a second copy that could drift from it.
+pub(crate) const WAITING_PHRASES: &[&str] = &[
     "over to you",
     "needs your",
     "need your",
