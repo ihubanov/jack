@@ -13,6 +13,13 @@
 //! answer is to re-send — which this file pins.
 //!
 //! The sibling file `empty_stream_retry_725.rs` covers the same stream shape on an UNARMED gate.
+//!
+//! **#232**: #217 fixed this only for an empty that did NOT answer a verify steer, because
+//! `transport_failure` was `stop_reason.is_none() && !steer`. That exclusion is the shape an
+//! INTERACTIVE turn keeps producing: the gate refuses, the steer goes out, and the transport drops
+//! the stream the steer's answer would have arrived on. `!steer` then called it a genuine empty,
+//! skipped the ladder, spent the refusal counter and ended the turn with the retry the trace had
+//! just logged never sent. The last row here pins the steer case.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Cursor};
@@ -119,6 +126,19 @@ fn user(text: &str) -> Message {
     }
 }
 
+/// The harness's own verify steer (#804): a META user turn carrying `VERIFY_STEER_TAIL`, which is
+/// the one stable marker `is_verify_steer` matches. Built here rather than derived by a real
+/// refusal so the row runs on the exact wire shape and does not depend on a judge.
+fn steer(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_string(),
+        }],
+        is_meta: true,
+    }
+}
+
 /// The bug: with the gate armed, one transport-failure empty ended the turn with nothing sent.
 ///
 /// The observable is the CALL COUNT — the second call is the retry, and it must exist at all — plus
@@ -193,5 +213,82 @@ async fn a_persistent_transport_empty_still_ends_after_the_retries() {
     // computed from the turn SHAPE, not from the gate ever having judged anything — so an all-empty
     // run that ends is still `verified: true` with `verified_reason: None`. Pinning that here would
     // pin a verify-semantics question this row is not about; the bound below is what it is about.
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+}
+
+// --- #232: the SAME fault when the empty answers a verify steer ------------------------------
+
+/// The interactive shape: the gate refused, the steer went out on a META turn, and the transport
+/// dropped the stream the answer would have arrived on.
+///
+/// `!steer` classified this as a genuine empty, so #217's ladder was skipped, `empty_refusals` was
+/// spent and the turn ended with no retry — `action=continue` then `action=wait` in the trace and
+/// nothing on the wire, which is exactly rounds 41 and 145 of the report. The retried call is the
+/// whole observable: the second `stream()` must exist.
+#[tokio::test]
+async fn a_transport_empty_answering_a_steer_is_retried_and_recovers() {
+    let (agent, calls) = agent_over([EMPTY_NOREASON.to_string(), TEXT_TURN.to_string()]);
+
+    let result = agent
+        .run(vec![
+            user("check the opener change"),
+            // The steer's own marker, so `is_verify_steer` matches this as harness feedback.
+            steer("Not verified yet: the opener still hard-codes the URL. The turn continues."),
+        ])
+        .await
+        .expect("turn runs");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "a steer whose stream dropped with no stop reason is a TRANSPORT failure, not a silent \
+         model: it must be re-sent, and the turn must finish on the retry's answer"
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the retry answered, so the turn ends cleanly rather than on the empty"
+    );
+    assert_eq!(
+        result.verdict("org/DeepSeek-V4.1-Flash"),
+        TurnVerdict::Success,
+        "the retry answered, so the turn is a real success"
+    );
+    let last = result
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .expect("an assistant message");
+    match &last.content[0] {
+        ContentBlock::Text { text } => assert_eq!(text, "ok"),
+        other => panic!("expected the retry's text, got {other:?}"),
+    }
+}
+
+/// The ladder still bounds the steer case, so the fix is not a loop: every attempt is a dropped
+/// stream and the turn must still terminate inside `EMPTY_REPLY_RETRY_MAX` retries.
+#[tokio::test]
+async fn a_steered_transport_empty_still_ends_after_the_retries() {
+    let (agent, calls) =
+        agent_over((0..=jack_core::EMPTY_REPLY_RETRY_MAX).map(|_| EMPTY_NOREASON.to_string()));
+
+    let result = agent
+        .run(vec![
+            user("check the opener change"),
+            steer("Not verified yet: nothing proved it. The turn continues."),
+        ])
+        .await
+        .expect("turn runs");
+
+    let calls = calls.load(Ordering::SeqCst);
+    let ceiling = 1 + jack_core::EMPTY_REPLY_RETRY_MAX as usize;
+    assert!(
+        calls > 1 && calls <= ceiling,
+        "the steer ladder is retried but still bounded: {calls} call(s) against a ceiling of \
+         {ceiling}"
+    );
+    // The gate had nothing to judge on any round (zero blocks), so a clean end with nothing proving
+    // the steer is the right ending and not a silent stop.
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 }

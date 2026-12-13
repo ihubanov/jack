@@ -24,8 +24,10 @@
 //!
 //! It registers nothing on [`TaskRegistry`]. `StopWorker` stops a *worker* by setting a token its
 //! agent polls at loop boundaries, and a monitor is a detached shell that never polls one — an
-//! entry here would show a row that the stop key cannot stop. It would also make `-p`'s end-of-run
-//! wait (the inline loop in `crates/jack-cli/src/turn.rs`, which turns over while
+//! entry here would be addressed by a key that cancels the wrong thing. The row a watch *does*
+//! get is published on this sink instead (#617, [`KIND_MONITOR`]), which is what lets `ctrl+x`
+//! stop one by name while `tasks.cancel` stays the child path. It would also make `-p`'s
+//! end-of-run wait (the inline loop in `crates/jack-cli/src/turn.rs`, which turns over while
 //! `TaskRegistry::running() > 0`) hold the process open for the script's whole life, up to
 //! `timeoutSeconds`. A monitor is bounded by [`MonitorTool`]'s own `timeoutSeconds`, which is the
 //! control the capture documents.
