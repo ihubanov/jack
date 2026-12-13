@@ -264,11 +264,21 @@ Two limits, stated rather than implied:
   jack-tui/tui` and never enables `jack-cli/live-transport`, so a witness behind that feature would
   compile out and a green job would prove nothing.
   No reference-binary run of a monitor was recorded for this page.
-- **The background tasks indicator is not driven by a monitor.** The description says the label is
-  "shown in the background tasks indicator"; #431 does not register a `TaskRegistry` entry (§5), so
-  the label appears in the folded report and, from the tool result, in the transcript — not in the
-  live activity pane. This is a known divergence, recorded rather than claimed.
-- **No per-watch stop from the TUI.** #471 added the session-wide stop (Ctrl-K → `stop_all`) and
-  the live count on the status row; there is still no picker for stopping one named watch from the
-  keyboard. The model-facing per-watch path is the duplicate rule (re-arming the same command
-  replaces it).
+- ~~The background tasks indicator is not driven by a monitor.~~ **Established (#617).** The
+  description's claim that the label is "shown in the background tasks indicator" is now true. A
+  live watch is a row of the `ctrl+b` surface, labelled with the `description` it was armed with,
+  and the status row names the live labels beside its count rather than a bare figure. The
+  `TaskRegistry` reasoning in §5 still holds and is untouched: the row is not a registry entry, it
+  is published on the monitor sink's own event (`KIND_MONITOR`), which is why the stop differs
+  (see the next bullet). Witness:
+  `crates/jack-cli/tests/tui_pty.rs::gate117_a_live_monitor_is_listed_and_stoppable_from_the_background_surface`,
+  which asserts the label on the status row and in the open panel, so several live watches are
+  distinguishable by label.
+- ~~No per-watch stop from the TUI.~~ **Established (#617).** One named watch is stopped without
+  stopping the others: `ctrl+x` ends the row the open panel has selected (`monitors.stop_one` by
+  process group, never `tasks.cancel`), and the panel teaches that chord from the live keymap, so a
+  rebind is named under its new key and an unbind drops the hint (T-50). The session-wide `ctrl+k`
+  → `stop_all` (#471) is unchanged and remains the other instrument: `ctrl+k` ends everything,
+  `ctrl+x` ends the one row. The model-facing duplicate rule (re-arming the same command replaces
+  it) is likewise unchanged. The same witness asserts the stop, that only the selected watch ends,
+  and that the pane names what it stopped.
