@@ -4933,7 +4933,10 @@ mod tests {
             "the run is folded to one line stating its count: {tail:?}"
         );
         assert_eq!(
-            lines.iter().filter(|l| l.starts_with("heartbeat ok")).count(),
+            lines
+                .iter()
+                .filter(|l| l.starts_with("heartbeat ok"))
+                .count(),
             1,
             "the heartbeat costs exactly one row"
         );

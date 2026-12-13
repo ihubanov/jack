@@ -15686,7 +15686,11 @@ fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
     send_mouse(&sess, 0, col, row as u16, false);
 
     let opened = sess.wait_until(|s| {
-        let squashed: String = s.grid_text().chars().filter(|c| !c.is_whitespace()).collect();
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         squashed.contains("toclose")
     });
     assert!(
@@ -15773,7 +15777,11 @@ fn gate922_a_heartbeat_shell_is_never_shown_as_stalled() {
     submit(&sess, "start the two watchers");
     assert!(
         sess.wait_until(|s| {
-            let squashed: String = s.status_row().chars().filter(|c| !c.is_whitespace()).collect();
+            let squashed: String = s
+                .status_row()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
             squashed.contains("2sh")
         }),
         "precondition failed: both shells did not reach the bar, so there is nothing to label.\
@@ -15783,8 +15791,12 @@ fn gate922_a_heartbeat_shell_is_never_shown_as_stalled() {
     );
 
     sess.send(&[0x02]);
-    let panel =
-        |s: &Session| -> String { s.grid_text().chars().filter(|c| !c.is_whitespace()).collect() };
+    let panel = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
     assert!(
         sess.wait_until(|s| panel(s).contains("toclose")),
         "precondition failed: `ctrl+b` did not open the panel.\ngrid:\n{}",
