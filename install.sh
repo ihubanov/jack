@@ -588,6 +588,47 @@ cuda_runtime_resolvable() {
     ldconfig -p 2>/dev/null | grep -q 'libcublas\.so\.12'
 }
 
+# libgomp_resolvable — can the dynamic loader find the OpenMP runtime the reranker links? — #859
+# The pinned llama.cpp prebuilt links `libgomp.so.1` (GCC's OpenMP runtime); a minimal image does
+# not ship it, and the only symptom is the engine dying at launch with "libgomp.so.1: cannot open
+# shared object file" in rerankd.log — a log nobody opens. `ldconfig -p` is a cache lookup, which
+# is why it is only a WARNING here: the tier is optional, so a miss must never abort an install.
+libgomp_resolvable() {
+    command -v ldconfig >/dev/null 2>&1 || return 1
+    ldconfig -p 2>/dev/null | grep -q 'libgomp\.so'
+}
+
+# libgomp_package_line — the install command for THIS host's package manager, else the generic
+# name. Detected from a manager actually on PATH so the printed line is copy-pasteable. `apk` is
+# spelled first-class rather than folded into the generic tail: Alpine (and the WSL2/container
+# images that inherit it) is exactly the minimal-distro case this guard exists for.
+libgomp_package_line() {
+    if command -v apt >/dev/null 2>&1; then
+        printf '%s' 'sudo apt install libgomp1'
+    elif command -v dnf >/dev/null 2>&1; then
+        printf '%s' 'sudo dnf install libgomp'
+    elif command -v apk >/dev/null 2>&1; then
+        printf '%s' 'sudo apk add libgomp'
+    elif command -v pacman >/dev/null 2>&1; then
+        printf '%s' 'sudo pacman -S libgomp'
+    else
+        printf '%s' "install your distro's OpenMP runtime (package libgomp1 / libgomp)"
+    fi
+}
+
+# libgomp_note — warn up front when the local reranker would fail to start. Called only when the
+# reranker is actually being installed, and only where the runtime is a separate package (Linux;
+# macOS carries its own OpenMP path). Never fatal: the reranker is marked degraded and the install
+# carries on, because everything else it installed is still good.
+libgomp_note() {
+    [ "$(uname -s)" = "Linux" ] || return 0
+    libgomp_resolvable && return 0
+    say "$PROG install: WARNING: the OpenMP runtime (libgomp.so.1) is missing."
+    say "$PROG install: the local reranker links it and will fail to start without it."
+    say "$PROG install: install it with: $(libgomp_package_line)"
+    say "$PROG install: continuing — the reranker is DEGRADED, not failed; nothing else is affected."
+}
+
 # rerank_cuda_wanted — is the pinned CUDA reranker engine enabled? JACK_RERANK_CUDA=skip (also
 # 0/no/off/false) skips it entirely and keeps the Vulkan/CPU engine; auto (default), fetch, and
 # 1/yes/on/true keep the normal linux-x64 + NVIDIA gating. Same spelling set as JACK_EMBED_LOCAL.
@@ -1562,6 +1603,10 @@ if [ "$_do_rerank" = 0 ]; then
     rerank_absent_note "skipping the local reranker (JACK_RERANK=${JACK_RERANK:-auto})"
     say "$PROG install: set JACK_RERANK=fetch to install the pinned GGUF and the shared engines."
 fi
+
+# #859: say it BEFORE the multi-GB fetch, so an operator on a minimal image sees the remedy while
+# they can still act on it rather than digging in rerankd.log after the engine dies.
+if [ "$_do_rerank" = 1 ]; then libgomp_note; fi
 
 if [ "$_do_local" = 1 ] || [ "$_do_rerank" = 1 ]; then
     _tiers="the local embedder"
