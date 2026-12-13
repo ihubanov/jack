@@ -1975,11 +1975,12 @@ pub async fn run_interactive(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
-    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
-        Arc::clone(&watch_tool),
-        watch_registry,
-        cwd.clone(),
-    ));
+    let wait_armer = Arc::new(
+        crate::wait_convert::WatchArmer::new(Arc::clone(&watch_tool), watch_registry, cwd.clone())
+            // #91: so a turn ending under a live monitor can name it — a monitor is not a
+            // `TaskRegistry` row, so the registry alone would call that wait "outstanding".
+            .with_monitors(monitor_sink.clone()),
+    );
     // #502: the `Skill` tool — the prompt carries a catalog of names + descriptions only, so the
     // body is loaded on demand. Registered before the `--disallowed-tools` removal below, so a
     // session that removes `Skill` still loses it (#348 ordering rule).
@@ -3952,6 +3953,18 @@ pub async fn run_interactive(
     // emitted after this turn's model requests complete, which is the first instant both facts
     // are true: the lead was asked AND the user can see what it was told.
     let mut pending_child_notices: Vec<String> = Vec::new();
+    // #91: how many of `reports_inbox`'s oldest entries have ALREADY been forwarded to the fold.
+    // It lives beside `pending_child_notices` rather than inside the turn because the idle relay
+    // branch decides whether a relay turn is owed BEFORE that turn runs.
+    let mut relayed_upto = 0usize;
+    // #91: how far a relay TURN has carried the inbox. Forwarding is NOT relaying: the forward puts
+    // the report in `relay_reports` so the OPENING turn's own fold can deliver it (#91 row 1), and
+    // that fold drains the channel — so by the time the turn ends the channel is empty and
+    // `relayed_upto` alone would say "done", leaving no autonomous relay turn at all (#306 saw 2
+    // requests where it wants 3+). A second cursor, advanced only by a relay turn, is what keeps
+    // the obligation alive. Positional rather than a counter, so it cannot drift from the queue:
+    // the forward PEEKS, so every entry is still there for the owed turn to fold.
+    let mut relayed_by_turn = 0usize;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -4006,6 +4019,24 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
+        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
+        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
+        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/relay-91.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                reports_inbox.count(),
+                relayed_by_turn,
+                relayed_upto,
+                ui.composer_text().trim().is_empty(),
+            );
+        }
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
@@ -4078,7 +4109,36 @@ pub async fn run_interactive(
                     }
                 }
             }
-        } else if !reports_inbox.is_empty() {
+        } else if reports_inbox.count() > relayed_by_turn {
+            // #91: temporary instrumentation — name every term the relay decision reads, so a gate
+            // run says which one is wrong instead of another guess. Remove once green.
+            jack_provider::debug::log(&format!(
+                "89-relay-guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                reports_inbox.count(),
+                relayed_by_turn,
+                relayed_upto,
+                ui.composer_text().trim().is_empty(),
+            ));
+            // #91: the question is "is there a report no relay TURN has carried yet?". `relayed_by_turn`
+            // is a position in the inbox that only a relay turn advances, so this is true exactly
+            // while something is owed one and false once the turn has been served.
+            //
+            // Four wrong questions were tried before this one, each measured on a remote runner:
+            //  - `!reports_inbox.is_empty()`: the mid-turn forward peeks, so the inbox stays full
+            //    after a relay and the loop came straight back for a SECOND one — 5 requests where
+            //    #306 wants 4.
+            //  - `count() > relayed_upto` (what was FORWARDED): the forward also pushes onto
+            //    `relay_reports`, so the OPENING turn's own fold delivered the report and the cursor
+            //    said "done" — no relay turn started at all, 2 requests, and #91 row 1's mid-turn
+            //    delivery is preserved by exactly that fold.
+            //  - `!relay_reports.is_empty()`: cleared by that same fold, so it read false for the
+            //    same reason.
+            //  - `relay_owed > relay_done` (two counters): right in principle, but the counts track
+            //    the same queue `relayed_upto` already indexes, so the position carries the same
+            //    meaning with less state and no way to drift.
+            // Forwarding a report and relaying it are two different events; only a cursor advanced
+            // by the relay turn itself separates them. Because the forward peeks, the entry is
+            // still there for the owed turn to fold, so the two never race.
             // A submit already queued in the input channel outranks a relay, so the user's own
             // turn is never reordered behind an autonomous one.
             match rx.try_recv() {
@@ -4097,23 +4157,54 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
-                                    for report in reports_inbox.drain() {
+                                    for (i, report) in reports_inbox
+                                        .pending_from(relayed_by_turn)
+                                        .into_iter()
+                                        .enumerate()
+                                    {
+                                        // #91: a report the mid-turn pass already forwarded is past
+                                        // `relayed_upto`, so it must not advance that cursor again —
+                                        // but it must still be notified onto `relay_reports` HERE,
+                                        // because the opening turn's own fold already drained that
+                                        // channel. Skipping the notify too left the relay turn
+                                        // hollow: it ran with an empty fold, made no request, and
+                                        // the lead count stayed at 2 (the guard instrumented
+                                        // `inbox=2 by_turn=2` for 19 passes while the gates still
+                                        // said "the lead made 2 request(s)").
+                                        //
+                                        // #91: the NOTICE, though, belongs to the relay turn even
+                                        // for an already-forwarded report. Queueing it at forward
+                                        // time attached it to the turn that merely FORWARDED the
+                                        // report, so it rendered at THAT turn's end while the lead
+                                        // count was still 2 — the grid showed the result and the
+                                        // relay turn never ran. `accept_306_report_is_relayed_with
+                                        // _no_user_input` asserts the count for exactly this
+                                        // reason: a notice is not a relay. Collected here and
+                                        // emitted after the relay turn asks the lead.
+                                        let already_noticed = relayed_by_turn + i < relayed_upto;
+                                        if !already_noticed {
+                                            relayed_upto += 1;
+                                        }
                                         // #331: a child's report must reach the USER, not only the
-                                        // lead's model context. Until this, the only copy was the
-                                        // one `fold_background_reports` injected for the relay turn,
-                                        // so a milestone the child sent (`SendMessage`) or a
-                                        // completion it produced was invisible on the pane unless
-                                        // the model happened to repeat it. The #306 S2 contract
-                                        // names the surface: harness notices render through
-                                        // `UiEvent::Notice`, and a child's content milestone is
-                                        // relayed as-is. One event per line — the renderer welds
-                                        // an embedded `\n` into a single row (#186). Collected now
-                                        // and emitted after the relay turn asks the lead.
+                                        // lead's model context. Until this, the only copy was the one
+                                        // `fold_background_reports` injected for the relay turn, so a
+                                        // milestone the child sent (`SendMessage`) or a completion it
+                                        // produced was invisible on the pane unless the model
+                                        // happened to repeat it. The #306 S2 contract names the
+                                        // surface: harness notices render through `UiEvent::Notice`,
+                                        // and a child's content milestone is relayed as-is. One event
+                                        // per line — the renderer welds an embedded `\n` into a
+                                        // single row (#186).
                                         pending_child_notices.extend(
                                             report.render().lines().map(|line| line.to_string()),
                                         );
+                                        // Always: this is what the relay turn's fold reads.
                                         relay_reports.notify(report);
                                     }
+                                    // #91: the relay turn has now carried the whole inbox, so the
+                                    // turn cursor catches up in one step — assigned, not advanced per
+                                    // report, so a batch of two asks for ONE turn (#306's point).
+                                    relayed_by_turn = relayed_upto;
                                     // The request carries no user text; the folded report is the
                                     // turn's input.
                                     (
@@ -4252,6 +4343,22 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
+                // #91: temporary instrumentation — the relay branch fires but the lead count stays
+                // at 2, so name what the turn STARTS with. Remove once green.
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/relay-91.log")
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        f,
+                        "turn-start: autonomous={} fold_empty={} text_empty={}",
+                        autonomous,
+                        relay_reports.is_empty(),
+                        text.trim().is_empty(),
+                    );
+                }
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -5386,6 +5493,12 @@ pub async fn run_interactive(
                 // would scroll and expire both holds at twice the rate the issue asks for, so the
                 // marquee advances on every OTHER pass and keeps its ~9 cols/s.
                 let mut marquee_divider = 0u8;
+                // #91: how many of `reports_inbox`'s oldest entries this turn has already
+                // forwarded to the fold. The turn PEEKS rather than drains, because two other
+                // readers own what the queue itself decides: the idle relay branch keys its
+                // whole `is_empty` test on it (#306's one relay turn), and `newest_headline`
+                // paints the live row from its tail (#835's notice). Draining here emptied it
+                // under both — the relay turn vanished and the notice blanked.
                 let outcome = loop {
                     tokio::select! {
                         finished = done_rx.recv() => break finished,
@@ -5425,10 +5538,39 @@ pub async fn run_interactive(
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
                             // shown NOW, on the live row, instead of only after the turn ends.
-                            // The read is non-destructive (`newest_headline`), so the idle
-                            // loop's `drain` stays the only consumer and the fold the model
-                            // sees — and when — is exactly what it was before.
                             ui.set_live_notice(reports_inbox.newest_headline().as_deref());
+                            // #91 (row 1, the same defect class as #685): the ROW was only half
+                            // of it. The idle path is the one and only drain and a turn never
+                            // runs it, so a terminal report deposited mid-turn sat in
+                            // `reports_inbox` for the rest of the turn — the lead was never TOLD,
+                            // and answered by re-polling the same pipeline with `Bash` until the
+                            // stop gate ended it. Live proof: a monitor deposited
+                            // `terminal=true` at 07:45:33.560 into a turn that then ran 2m44s of
+                            // polling, and the report only surfaced at 07:48:19.089, after the
+                            // turn had ended.
+                            //
+                            // So a queued report is drained HERE and pushed onto the channel the
+                            // agent folds at its next round boundary (`relay_reports`, wired by
+                            // `with_background_reports`), which is what puts the failure in the
+                            // lead's own context while its turn is still live. The user-facing
+                            // rows belong to the RELAY turn, though, not to this one: the notice
+                            // is queued where the relay turn collects it, so a result never
+                            // renders at this turn's end while the count says no relay ran.
+                            // Draining — rather
+                            // than the non-destructive read above — is also what stops the idle
+                            // path relaying the same report a second time once the turn ends: an
+                            // emptied inbox takes no relay branch and fires no relay turn.
+                            //
+                            // The drain is a no-op on the overwhelming majority of ticks (a
+                            // mutex read of an empty queue), so it costs nothing when no report
+                            // is in flight.
+                            //
+                            // PEEK, not drain: the queue stays for the two consumers above.
+                            let fresh = reports_inbox.pending_from(relayed_upto);
+                            for report in fresh {
+                                relayed_upto += 1;
+                                relay_reports.notify(report);
+                            }
                             // #551: release an unanswered question from an unattended session
                             // into the plain-text path instead of waiting forever. The deadline is
                             // armed when the dialog opens, so an attended session — which never
@@ -5769,8 +5911,43 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
+                // #91: temporary instrumentation — an autonomous relay that ends with no request
+                // needs its outcome named. Remove once green.
+                if autonomous {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/relay-91.log")
+                    {
+                        use std::io::Write as _;
+                        let (what, turns, msgs) = match outcome.as_ref() {
+                            None => ("cancelled".to_string(), 0, 0),
+                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
+                        };
+                        let _ = writeln!(
+                            f,
+                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
+                        );
+                    }
+                }
                 match outcome {
                     None => {
+                        // #91: temporary instrumentation — an autonomous relay that ends with no
+                        // outcome never asked the lead. Remove once green.
+                        if autonomous {
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("/tmp/relay-91.log")
+                            {
+                                use std::io::Write as _;
+                                let _ = writeln!(
+                                    f,
+                                    "turn-end: autonomous YES, outcome = None (cancelled)"
+                                );
+                            }
+                        }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
                         // and recorded via `record_prompt` — and a clearly-marked cancelled turn is

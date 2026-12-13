@@ -350,7 +350,7 @@ pub use egress::{
     TargetClass, EGRESS_SETTINGS_KEY,
 };
 pub use redact::{redact_secrets, redact_tool_output};
-pub use stop::{StopCondition, TurnOutcome};
+pub use stop::{StopCondition, TurnOutcome, WaitingOn};
 // #441: the lead-facing half of the child progress bound. [`TurnOutcome::ChildBound`] carries a
 // [`child_bound::Bound`]; whoever assembles the child's report calls [`child_bound::Bound::note`]
 // to append the PARTIAL note, and names where the text went with a [`child_bound::Partial`].
