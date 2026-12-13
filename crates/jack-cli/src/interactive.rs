@@ -4163,36 +4163,41 @@ pub async fn run_interactive(
                                         .enumerate()
                                     {
                                         // #91: a report the mid-turn pass already forwarded is past
-                                        // `relayed_upto`. Its #331 NOTICE was queued then and must
-                                        // not be said twice — but it must still be notified onto
-                                        // `relay_reports` HERE, because the opening turn's own fold
-                                        // already drained that channel. Skipping the notify too left
-                                        // the relay turn hollow: it ran with an empty fold, made no
-                                        // request, and the lead count stayed at 2 (the guard
-                                        // instrumented `inbox=2 by_turn=2` for 19 passes while the
-                                        // gates still said "the lead made 2 request(s)").
+                                        // `relayed_upto`, so it must not advance that cursor again —
+                                        // but it must still be notified onto `relay_reports` HERE,
+                                        // because the opening turn's own fold already drained that
+                                        // channel. Skipping the notify too left the relay turn
+                                        // hollow: it ran with an empty fold, made no request, and
+                                        // the lead count stayed at 2 (the guard instrumented
+                                        // `inbox=2 by_turn=2` for 19 passes while the gates still
+                                        // said "the lead made 2 request(s)").
+                                        //
+                                        // #91: the NOTICE, though, belongs to the relay turn even
+                                        // for an already-forwarded report. Queueing it at forward
+                                        // time attached it to the turn that merely FORWARDED the
+                                        // report, so it rendered at THAT turn's end while the lead
+                                        // count was still 2 — the grid showed the result and the
+                                        // relay turn never ran. `accept_306_report_is_relayed_with
+                                        // _no_user_input` asserts the count for exactly this
+                                        // reason: a notice is not a relay. Collected here and
+                                        // emitted after the relay turn asks the lead.
                                         let already_noticed = relayed_by_turn + i < relayed_upto;
                                         if !already_noticed {
                                             relayed_upto += 1;
-                                            // #331: a child's report must reach the USER, not only
-                                            // the lead's model context. Until this, the only copy
-                                            // was the one `fold_background_reports` injected for the
-                                            // relay turn, so a milestone the child sent
-                                            // (`SendMessage`) or a completion it produced was
-                                            // invisible on the pane unless the model happened to
-                                            // repeat it. The #306 S2 contract names the surface:
-                                            // harness notices render through `UiEvent::Notice`, and
-                                            // a child's content milestone is relayed as-is. One
-                                            // event per line — the renderer welds an embedded `\n`
-                                            // into a single row (#186). Collected now and emitted
-                                            // after the relay turn asks the lead.
-                                            pending_child_notices.extend(
-                                                report
-                                                    .render()
-                                                    .lines()
-                                                    .map(|line| line.to_string()),
-                                            );
                                         }
+                                        // #331: a child's report must reach the USER, not only the
+                                        // lead's model context. Until this, the only copy was the one
+                                        // `fold_background_reports` injected for the relay turn, so a
+                                        // milestone the child sent (`SendMessage`) or a completion it
+                                        // produced was invisible on the pane unless the model
+                                        // happened to repeat it. The #306 S2 contract names the
+                                        // surface: harness notices render through `UiEvent::Notice`,
+                                        // and a child's content milestone is relayed as-is. One event
+                                        // per line — the renderer welds an embedded `\n` into a
+                                        // single row (#186).
+                                        pending_child_notices.extend(
+                                            report.render().lines().map(|line| line.to_string()),
+                                        );
                                         // Always: this is what the relay turn's fold reads.
                                         relay_reports.notify(report);
                                     }
@@ -5548,8 +5553,10 @@ pub async fn run_interactive(
                             // agent folds at its next round boundary (`relay_reports`, wired by
                             // `with_background_reports`), which is what puts the failure in the
                             // lead's own context while its turn is still live. The user-facing
-                            // rows ride `pending_child_notices`, emitted after this turn's
-                            // requests complete (the #331 ordering, unchanged). Draining — rather
+                            // rows belong to the RELAY turn, though, not to this one: the notice
+                            // is queued where the relay turn collects it, so a result never
+                            // renders at this turn's end while the count says no relay ran.
+                            // Draining — rather
                             // than the non-destructive read above — is also what stops the idle
                             // path relaying the same report a second time once the turn ends: an
                             // emptied inbox takes no relay branch and fires no relay turn.
@@ -5562,9 +5569,6 @@ pub async fn run_interactive(
                             let fresh = reports_inbox.pending_from(relayed_upto);
                             for report in fresh {
                                 relayed_upto += 1;
-                                pending_child_notices.extend(
-                                    report.render().lines().map(|line| line.to_string()),
-                                );
                                 relay_reports.notify(report);
                             }
                             // #551: release an unanswered question from an unattended session
