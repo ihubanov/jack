@@ -5915,12 +5915,18 @@ pub async fn run_interactive(
                         .open("/tmp/relay-91.log")
                     {
                         use std::io::Write as _;
+                        let (what, turns, msgs) = match outcome.as_ref() {
+                            None => ("cancelled".to_string(), 0, 0),
+                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                            Some(Ok(r)) => (
+                                format!("{:?}", r.outcome),
+                                r.turns,
+                                r.messages.len(),
+                            ),
+                        };
                         let _ = writeln!(
                             f,
-                            "turn-end: autonomous=YES outcome={:?} turns={} msgs={}",
-                            outcome.as_ref().map(|r| r.outcome.clone()),
-                            outcome.as_ref().map_or(0, |r| r.turns),
-                            outcome.as_ref().map_or(0, |r| r.messages.len()),
+                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
                         );
                     }
                 }
