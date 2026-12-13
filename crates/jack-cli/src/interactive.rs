@@ -82,6 +82,13 @@ use serde_json::Value;
 /// "within a short window (~800 ms)"). Shared with the key reader.
 const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
 
+/// #247: the row that marks the END of startup (see the sink at the startup-notice block below).
+///
+/// Deliberately not a new vocabulary: it is an ordinary `[note]` / `-!-` row, so it renders through
+/// exactly the paths the other startup rows do and cannot be lost to an unusual theme. A gate looks
+/// for `jack ready` - the prefix belongs to the theme, not to the gate.
+const READY_ROW: &str = "jack ready";
+
 /// The most a SINGLE-LINE paste may carry before it is stored out of band behind a placeholder
 /// (**T-15**, spec §3.4). The spec's example keys on the line COUNT (`[pasted #id, N lines]`); a
 /// single very long line (minified JSON, a bundled URL) is just as unreadable in a one-row
@@ -3848,6 +3855,10 @@ pub async fn run_interactive(
     // appear twice verbatim (#870). Dedupe is per launch: the set lives only for this call.
     // The layer-2 vital is first: it is computed already, and it is the line most likely to be a
     // fault, so it must not wait behind a node that may be slow to answer.
+    // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
+    // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
+    // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
+    let startup_row = startup_vital.is_some();
     if let Some(vital) = startup_vital {
         let _ = tree_tx.send(UiEvent::Notice {
             level: if startup_notice_is_fault(&vital) {
@@ -3861,6 +3872,7 @@ pub async fn run_interactive(
     {
         let ui = Arc::clone(&ui);
         let notice_tx = tree_tx.clone();
+        let ready_tx = tree_tx.clone();
         // A `Mutex` rather than a bare set: `deliver_then` takes an `Fn`, and the thread it may run
         // on needs `Send`, so the set is shared rather than captured mutably.
         let seen: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::new(HashSet::new());
@@ -3888,8 +3900,30 @@ pub async fn run_interactive(
                 message: line,
             });
         };
+        // #247: THE STARTUP BOUNDARY, as one visible row. The printer thread is what makes it
+        // possible for a startup row to land at any moment, including just after a gate scrolled and
+        // just before it read - the reported flakes. There is otherwise no *end* to find: the rows
+        // are an unordered burst with no terminator, so a gate can only look for a particular one
+        // and hope it has already landed.
+        //
+        // Emitted by the SINK, so it is ordered by the very thread the flake comes from: whichever
+        // gate's row ran, it is below the ready row, and everything below the ready row is finished
+        // startup. A gate that waits for this before it acts cannot be overtaken.
+        //
+        // On by default because it is one row and that boundary is useful outside the harness too.
+        // The wordmark theme makes it `-!- jack ready` where the default gives `[note] jack ready`;
+        // a gate must look for `jack ready`, not for either prefix.
         deferred_notices.deliver_then(deliver, move || {
-            ui.set_memory_health(crate::vitals::memory_health_line())
+            ui.set_memory_health(crate::vitals::memory_health_line());
+            // Emitted from the SETTLE hook, not per line: `deliver` runs once per startup
+            // notice, so a row placed in it repeated for every one of them (a launch with two
+            // notices printed `jack ready` twice). The settle hook runs after all of them.
+            if startup_row {
+                let _ = ready_tx.send(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Info,
+                    message: READY_ROW.to_string(),
+                });
+            }
         });
     }
 
