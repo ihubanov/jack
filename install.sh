@@ -57,6 +57,13 @@
 #   JACK_RERANK_CUDA  fetch|skip the pinned CUDA reranker engine (#505). Default: fetch on
 #                     linux-x64 when an NVIDIA device is visible; =skip keeps the Vulkan/CPU
 #                     fallback and pays none of the CUDA download/disk.
+#   JACK_SQUIRE_WARM  fetch|skip warming the built-in Squire's npx cache (#842). The browser MCP
+#                     server launches through `npx`, and the unpack it needs is a one-time cost
+#                     that would otherwise land on the first session call that uses it. Default:
+#                     fetch on the network path, skip on an offline/tarball install. It is an
+#                     OPTIMISATION: a missing Node, a blackholed registry or an expired bound
+#                     (90s) leaves the install green and only prints a line — the session then
+#                     pays the fetch itself, exactly as before.
 #
 # Exit 0 on a verified install; non-zero (with a message on stderr) otherwise.
 
@@ -414,6 +421,187 @@ fetch() {
         return 1
     fi
 }
+
+# --- built-in Squire warm-up (#842 / #918) — pay the npx unpack at INSTALL time -------------
+# The built-in browser MCP server is launched through `npx -y @sniffski/squire@latest`, so the
+# FIRST call of a session that uses it pays an npm resolve and unpack. Nothing in the bundle can
+# skip that — no release is vendored (the only Squire file in the tree is the compiled-in roster)
+# — but the unpack can be paid HERE instead of in the operator's first turn. `npx <spec>
+# --version` resolves and unpacks into the npx cache and exits before any server starts, so the
+# warm-up is exactly the work the session would otherwise do, minus the server.
+#
+# NON-FATAL by construction: this is an OPTIMISATION. A missing Node, a blackholed registry or a
+# slow line must never fail an install that has already put a working binary on disk. Every
+# failure is one named line, and the session's own launch is unchanged.
+#
+#   JACK_SQUIRE_WARM=skip (also 0/no/off/false)  never warm it.
+#   unset / auto / fetch                          warm it on a NETWORK install.
+# An offline/tarball install touches no network, so it is not warmed there — the session pays then.
+SQUIRE_PIN="@sniffski/squire@latest"
+# Bound the resolve so a blackholed registry cannot hang the installer. `timeout` is coreutils and
+# may be absent (busybox): the call is then unbounded, which is still non-fatal, just slower.
+SQUIRE_WARM_SECS=90
+
+# squire_warm_wanted — should this install warm the cache at all?
+squire_warm_wanted() {
+    case "${JACK_SQUIRE_WARM:-auto}" in
+        skip|0|no|off|false) return 1 ;;
+        auto|"")
+            [ "${NETWORK_INSTALL:-0}" = 1 ] && return 0
+            return 1 ;;
+        fetch|1|yes|on|true) return 0 ;;
+        *)
+            say "$PROG install: ignoring unknown JACK_SQUIRE_WARM=$JACK_SQUIRE_WARM (use fetch or skip)"
+            return 1 ;;
+    esac
+}
+
+# warm_squire_cache — best-effort; ALWAYS returns 0, so the caller can run it unconditionally.
+# The work line is printed BEFORE the resolve (the same order the pinned tiers use), so a slow
+# npm is visible rather than looking like a hang.
+warm_squire_cache() {
+    if ! squire_warm_wanted; then
+        say "$PROG install: not warming the built-in Squire cache — its first session call pays the npm fetch"
+        return 0
+    fi
+    _ws_missing=""
+    command -v node >/dev/null 2>&1 || _ws_missing="node"
+    command -v npx >/dev/null 2>&1 || _ws_missing="${_ws_missing:+$_ws_missing and }npx"
+    if [ -n "$_ws_missing" ]; then
+        say "$PROG install: no $_ws_missing on PATH — the built-in Squire (browser tools) starts on its first session call and pays the npm fetch then"
+        return 0
+    fi
+    say "$PROG install: warming the built-in Squire cache ($SQUIRE_PIN, bound ${SQUIRE_WARM_SECS}s) so its first session call needs no npm fetch"
+    _ws_out=$(mktemp) || _ws_out=""
+    # The `if` is LOAD-BEARING, not decoration: the script runs under `set -e`, so a bare `npx`
+    # that fails (or `timeout` that expires) would abort the whole install before the non-fatal
+    # branch below could be reached — the exact opposite of the promise. It also means the exit
+    # status is captured for `_ws_rc` without `|| true` swallowing which failure it was.
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$SQUIRE_WARM_SECS" npx -y "$SQUIRE_PIN" --version >"$_ws_out" 2>&1
+    else
+        npx -y "$SQUIRE_PIN" --version >"$_ws_out" 2>&1
+    fi >/dev/null 2>&1 || _ws_rc=$?
+    _ws_rc=${_ws_rc:-0}
+    if [ "$_ws_rc" -eq 0 ]; then
+        _ws_ver=$(tail -n 1 "$_ws_out" 2>/dev/null)
+        say "$PROG install: Squire ${_ws_ver:-unknown version} is unpacked in the npx cache"
+    else
+        say "$PROG install: the built-in Squire warm-up did not complete (exit $_ws_rc) — not fatal; the first session call retries it"
+    fi
+    [ -n "$_ws_out" ] && rm -f "$_ws_out"
+    return 0
+}
+
+# `--self-test-squire-warm`: grade the warm-up contract with no network and no real node/npx. The
+# arms are the promises that matter: the switch spellings, the `auto` gating on a NETWORK install,
+# the loud-but-non-fatal missing-node path, and — the one that cannot be seen from a green run of
+# the real thing — that a FAILING npx still returns 0 and names itself.
+if [ "${1:-}" = "--self-test-squire-warm" ]; then
+    _sw_fail=0
+    _sw_bad() { printf 'install-squire-warm-self-test: FAIL %s\n' "$1" >&2; _sw_fail=1; }
+    _sw_ok()  { printf 'install-squire-warm-self-test: ok   %s\n' "$1"; }
+    _sw_dir=$(mktemp -d) || exit 1
+    mkdir -p "$_sw_dir/bin"
+    # A stubbed PATH hides the host's real node/npx, so the utilities the code under test shells
+    # out to are symlinked into that same directory; `grep` and `chmod` serve this self-test.
+    for _sw_t in mktemp mkdir tail rm grep chmod; do
+        _sw_p=$(command -v "$_sw_t" 2>/dev/null) && ln -s "$_sw_p" "$_sw_dir/bin/$_sw_t"
+    done
+    _sw_saved_path=$PATH
+
+    # (a) The switch: every false-y spelling refuses; unset/auto refuse on an OFFLINE install and
+    # allow on a network one; every true-y spelling allows regardless.
+    NETWORK_INSTALL=1
+    for _sw_v in skip 0 no off false; do
+        JACK_SQUIRE_WARM=$_sw_v
+        if squire_warm_wanted; then _sw_bad "JACK_SQUIRE_WARM=$_sw_v still warmed"; else _sw_ok "JACK_SQUIRE_WARM=$_sw_v skipped the warm-up"; fi
+    done
+    for _sw_v in fetch 1 yes on true; do
+        JACK_SQUIRE_WARM=$_sw_v
+        if squire_warm_wanted; then _sw_ok "JACK_SQUIRE_WARM=$_sw_v warmed"; else _sw_bad "JACK_SQUIRE_WARM=$_sw_v wrongly skipped"; fi
+    done
+    unset JACK_SQUIRE_WARM
+    if squire_warm_wanted; then _sw_ok "unset warmed a network install"; else _sw_bad "unset wrongly skipped a network install"; fi
+    NETWORK_INSTALL=0
+    if squire_warm_wanted; then _sw_bad "unset wrongly warmed an OFFLINE install"; else _sw_ok "unset skipped an offline install (no network to warm from)"; fi
+    JACK_SQUIRE_WARM=fetch
+    if squire_warm_wanted; then _sw_ok "an explicit fetch warmed even offline"; else _sw_bad "an explicit fetch was ignored offline"; fi
+    unset JACK_SQUIRE_WARM
+    JACK_SQUIRE_WARM=bogus
+    if squire_warm_wanted; then _sw_bad "an unknown value warmed"; else _sw_ok "an unknown value skipped (named above, like JACK_RERANK)"; fi
+    unset JACK_SQUIRE_WARM
+
+    # (b) No node/npx on PATH: loud, named, and a zero exit — never a failed install.
+    NETWORK_INSTALL=1
+    PATH="$_sw_dir/bin"
+    if warm_squire_cache >"$_sw_dir/nonode.out" 2>&1; then
+        _sw_ok "a host with no node/npx still returned 0"
+    else
+        _sw_bad "a host with no node/npx failed the install"
+    fi
+    if grep -q 'no node and npx on PATH' "$_sw_dir/nonode.out"; then
+        _sw_ok "the missing Node is named, not silent"
+    else
+        _sw_bad "the missing Node was silent"
+    fi
+
+    # (c) A WORKING npx: the version is echoed back and the exit is 0.
+    printf '#!/bin/sh\nprintf "1.34.19\\n"\n' >"$_sw_dir/bin/npx"
+    printf '#!/bin/sh\n' >"$_sw_dir/bin/node"
+    # The stub `timeout` drops the bound and execs the rest, so the arm exercises the real
+    # `timeout`-present branch without waiting on a clock.
+    printf '#!/bin/sh\nshift\nexec "$@"\n' >"$_sw_dir/bin/timeout"
+    chmod +x "$_sw_dir/bin/npx" "$_sw_dir/bin/node" "$_sw_dir/bin/timeout"
+    if warm_squire_cache >"$_sw_dir/ok.out" 2>&1; then
+        _sw_ok "a working npx returned 0"
+    else
+        _sw_bad "a working npx failed"
+    fi
+    if grep -q 'is unpacked in the npx cache' "$_sw_dir/ok.out"; then
+        _sw_ok "the warmed release is named"
+    else
+        _sw_bad "the warmed release was not named"
+    fi
+
+    # (d) A FAILING npx (a blackholed registry): still 0, and the failure is named as non-fatal.
+    printf '#!/bin/sh\nexit 7\n' >"$_sw_dir/bin/npx"
+    chmod +x "$_sw_dir/bin/npx"
+    if warm_squire_cache >"$_sw_dir/fail.out" 2>&1; then
+        _sw_ok "a failing npx still returned 0 (the install is not lost)"
+    else
+        _sw_bad "a failing npx failed the install"
+    fi
+    if grep -q 'did not complete (exit 7) — not fatal' "$_sw_dir/fail.out"; then
+        _sw_ok "the failure is named and marked non-fatal"
+    else
+        _sw_bad "the failure was silent"
+    fi
+
+    # (e) A BARE call under `set -e` — the shape the real install uses. Every arm above runs the
+    # function in an `if`, which switches errexit OFF inside it, so all of them stay green even if
+    # the internal call is unguarded. The real install calls it bare, where an unguarded failing
+    # `npx` aborts the script. The subshell re-arms `set -e` to make exactly that reproducible;
+    # the failing stub from (d) is still installed.
+    if ( set -e; NETWORK_INSTALL=1; warm_squire_cache >"$_sw_dir/bare.out" 2>&1 ); then
+        _sw_ok "a bare call on a FAILING npx survived set -e (the real call shape)"
+    else
+        _sw_bad "a bare call died under set -e — the non-fatal branch is unreachable"
+    fi
+    if grep -q 'did not complete (exit 7) — not fatal' "$_sw_dir/bare.out"; then
+        _sw_ok "the bare call still reported non-fatally"
+    else
+        _sw_bad "the bare call reported nothing"
+    fi
+
+    PATH=$_sw_saved_path
+    rm -rf "$_sw_dir"
+    if [ "$_sw_fail" = 0 ]; then
+        printf 'install-squire-warm-self-test: OK\n'
+        exit 0
+    fi
+    exit 1
+fi
 
 # --- pinned local embedder (#226 / #227) — measured pins, never guessed -----------------
 # The GGUF full sha256 is the HuggingFace LFS oid for second-state's Q8_0 file; it matches
@@ -1812,6 +2000,12 @@ if [ -n "$BUNDLE_LOCK" ]; then
     PREFIX="$PREFIX" bash "$HEALTH_CHK" --prefix "$PREFIX" ||
         die "bundle health check FAILED — the failing component is named above; refusing to call this install healthy"
 fi
+
+# --- 2e. warm the built-in Squire cache (#842) -----------------------------------------
+# The binary is on disk and the bundle has verified, so this is the safest point to spend the
+# one-time npm unpack: before it, a failure could still be about the bundle; after it, the run
+# only has the summary left. `warm_squire_cache` never fails, so it cannot change the exit code.
+warm_squire_cache
 
 # --- 3. verify it runs (no toolchain needed) ------------------------------------------
 VER=$("$DESTDIR/$PROG" --version 2>/dev/null) || die "installed binary failed to run: $DESTDIR/$PROG"
