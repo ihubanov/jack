@@ -1,0 +1,23 @@
+{
+  "name": "dump-agents-jack-guide",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/agents/skills-subagents-teams.md \u00a72.2",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-agents", "--json", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "json_subset",
+      "value": "[{\"agent_type\":\"jack-guide\",\"own_prompt\":true}]"
+    }
+  },
+  "notes": "Jack-internal acceptance for the #849 guide agent (part of #848): the roster a session can actually spawn a `subagent_type` from must carry `jack-guide` WITH its own prompt. `json_subset` over the array is the whole point and cannot pass vacuously on a name alone: `own_prompt` is `d.system.is_some()`, so a registered type that had no prompt (and would get the general-purpose fallback) fails here, and an unregistered name never appears at all. NOT reference parity: `jack-guide` is Jack-authored, and `--dump-agents` is Jack's own surface (#304)."
+}
