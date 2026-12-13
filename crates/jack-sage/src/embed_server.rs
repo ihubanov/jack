@@ -89,6 +89,73 @@ pub const GPU_LAYERS: &str = "99";
 /// `-ngl` for the CPU tier: keep every layer on the CPU.
 pub const CPU_LAYERS: &str = "0";
 
+/// How many times the residency check asks the driver before it believes a `false` (#48).
+///
+/// The driver registers a compute process a moment after it starts, and the check runs the
+/// instant the probe has answered. A single sample can therefore read `false` for a server that
+/// is in fact resident, which would demote a working GPU tier to the CPU for nothing.
+pub const RESIDENCY_ATTEMPTS: usize = 3;
+
+/// The gap between those attempts.
+pub const RESIDENCY_RETRY: Duration = Duration::from_millis(150);
+
+/// What the host can say about where a process's memory actually lives (#48).
+///
+/// The `gpu` label is otherwise only a claim about the **argv**: a CPU-only engine ignores
+/// `-ngl` with a warning and serves the probe from the CPU, so the profile that answered is not
+/// evidence of residency. `Some(true)`/`Some(false)` are a measurement; `None` means the host
+/// could not say (no `nvidia-smi`, a non-Linux target, or a failed run) and the check **fails
+/// open** — an unanswerable host must never cost a working tier.
+pub trait DeviceQuery {
+    /// Does `pid` hold VRAM on any device? `None` when this host cannot tell.
+    fn holds_vram(&self, pid: u32) -> Option<bool>;
+}
+
+/// The real query: the driver's own list of compute processes.
+pub struct NvidiaSmi;
+
+impl DeviceQuery for NvidiaSmi {
+    fn holds_vram(&self, pid: u32) -> Option<bool> {
+        if cfg!(not(target_os = "linux")) {
+            return None;
+        }
+        let out = Command::new("nvidia-smi")
+            .args(["--query-compute-apps=pid", "--format=csv,noheader"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+        Some(pid_listed(&listed, pid))
+    }
+}
+
+/// Is `pid` one of the pids in an `nvidia-smi` compute-process listing? (pure, so it is testable
+/// without a driver — the listing is one pid per line, sometimes with a trailing comma.)
+#[must_use]
+pub fn pid_listed(listing: &str, pid: u32) -> bool {
+    let wanted = pid.to_string();
+    listing
+        .split_whitespace()
+        .any(|field| field.trim_end_matches(',') == wanted)
+}
+
+/// Ask until the answer is `true`, the host says it cannot tell, or the attempts run out (#48).
+///
+/// A `false` only after every attempt is the finding worth acting on: the tier answered from
+/// somewhere other than the device it claims.
+fn confirmed_resident(query: &dyn DeviceQuery, pid: u32) -> Option<bool> {
+    for attempt in 0..RESIDENCY_ATTEMPTS {
+        match query.holds_vram(pid) {
+            Some(true) => return Some(true),
+            Some(false) if attempt + 1 < RESIDENCY_ATTEMPTS => std::thread::sleep(RESIDENCY_RETRY),
+            other => return other,
+        }
+    }
+    Some(false)
+}
+
 /// `-c` for every tier: the context the server allocates. `llama-server` defaults to 32768,
 /// which no 2 GB GPU can hold — the operator's MX130 run failed with
 /// `ErrorOutOfDeviceMemory` before the model answered. The 2026-10-28 hand run fit the model
@@ -353,9 +420,26 @@ impl LocalServer {
         timeout: Duration,
         order: &[EmbedTier],
     ) -> Result<Self, String> {
+        Self::start_within_order_with(loc, probe, timeout, order, &NvidiaSmi)
+    }
+
+    /// [`Self::start_within_order`] with the residency check's host query injected (#48).
+    ///
+    /// Tests use this to make a host's GPU residency answerable, or unanswerable, without a driver.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn start_within_order_with<P: EmbedProbe>(
+        loc: &ServerLocation,
+        probe: &P,
+        timeout: Duration,
+        order: &[EmbedTier],
+        devices: &dyn DeviceQuery,
+    ) -> Result<Self, String> {
         let mut skipped: Vec<Skipped> = Vec::new();
         for &tier in order {
-            match try_tier(loc, tier, probe, timeout) {
+            match try_tier(loc, tier, probe, timeout, devices) {
                 Ok((child, candidate, startup)) => {
                     return Ok(Self {
                         child: Some(child),
@@ -618,6 +702,7 @@ fn try_tier<P: EmbedProbe>(
     tier: EmbedTier,
     probe: &P,
     timeout: Duration,
+    devices: &dyn DeviceQuery,
 ) -> Result<(Child, Candidate, Duration), String> {
     let port = free_port()?;
     let candidate = Candidate::new(
@@ -626,14 +711,30 @@ fn try_tier<P: EmbedProbe>(
         EMBED_MODEL_NAME,
     );
     let mut child = spawn(loc, tier, port)?;
-    match wait_ready(&mut child, &candidate, probe, timeout) {
-        Ok(startup) => Ok((child, candidate, startup)),
+    let startup = match wait_ready(&mut child, &candidate, probe, timeout) {
+        Ok(startup) => startup,
         Err(reason) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(reason)
+            return Err(reason);
+        }
+    };
+    // #48: an answered probe proves the engine SERVES, not where it serves from. A CPU-only
+    // engine ignores `-ngl` and still answers, so the `gpu` profile alone would label a CPU
+    // residency as `gpu`. Reject that here and let the caller's order fall through to the CPU
+    // tier, which then labels itself honestly. `None` (host cannot tell) keeps the tier as it
+    // was: an unanswerable host must never cost a working embedder.
+    if tier == EmbedTier::Gpu {
+        let pid = child.id();
+        if let Some(false) = confirmed_resident(devices, pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "answered from the CPU: `-ngl {GPU_LAYERS}` ignored, pid {pid} holds no VRAM"
+            ));
         }
     }
+    Ok((child, candidate, startup))
 }
 
 /// The argv this module launches, minus the program itself. Split out so the load-bearing
@@ -827,6 +928,113 @@ pub(crate) fn resolve(base: &Path, path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that answers the residency query every time (#48). The fake server is a shell
+    /// script, so no driver ever lists it: without this every GPU-free test would be demoted to
+    /// the CPU tier and prove something other than what it means to.
+    struct Resident;
+    impl DeviceQuery for Resident {
+        fn holds_vram(&self, _pid: u32) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    /// A host that says every GPU launch actually landed on the CPU (#48).
+    struct NotResident;
+    impl DeviceQuery for NotResident {
+        fn holds_vram(&self, _pid: u32) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    /// A host that cannot tell where anything is (#48): no driver, or not Linux.
+    struct Unanswerable;
+    impl DeviceQuery for Unanswerable {
+        fn holds_vram(&self, _pid: u32) -> Option<bool> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_compute_process_listing_is_parsed_field_by_field() {
+        // The listing is one pid per line, and a query asking for more columns separates them with
+        // commas. A substring match would let pid 1234 answer for 123.
+        assert!(pid_listed("1234\n", 1234));
+        assert!(pid_listed("2478791, 969 MiB\n", 2478791));
+        assert!(!pid_listed("1234\n", 123), "a prefix must not match");
+        assert!(
+            !pid_listed("123\n", 1234),
+            "a longer wanted pid must not match"
+        );
+        assert!(!pid_listed("", 1), "an empty listing lists nothing");
+    }
+
+    /// #48: the tier that answered is rejected when the driver says it holds no VRAM, and the
+    /// order falls through to the CPU — so the label the node records matches where the work
+    /// really happened.
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_tier_that_holds_no_vram_is_rejected_for_the_cpu() {
+        let dir = unique_scratch("not-resident");
+        let server = fake_server(&dir);
+        let loc = ServerLocation::new(server, dir.join("unused.gguf"));
+        let probe = Scripted {
+            gpu: Ok(EMBED_DIM),
+            cpu: Ok(EMBED_DIM),
+            remote: Err("not scripted"),
+        };
+        let running = LocalServer::start_within_order_with(
+            &loc,
+            &probe,
+            Duration::from_millis(300),
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &NotResident,
+        )
+        .unwrap_or_else(|e| panic!("the CPU tier should have won: {e}"));
+        assert_eq!(running.tier(), "cpu");
+        let report = running.report();
+        assert!(
+            report.contains("holds no VRAM"),
+            "the skip must name the residency, not the probe: {report}"
+        );
+        assert!(report.contains("cpu: answered"), "{report}");
+        running.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #48: an unanswerable host keeps the tier. A machine with no `nvidia-smi` must not lose a
+    /// working GPU embedder to a check that could not run.
+    #[cfg(unix)]
+    #[test]
+    fn an_unanswerable_host_keeps_the_gpu_tier() {
+        let dir = unique_scratch("unanswerable");
+        let server = fake_server(&dir);
+        let loc = ServerLocation::new(server, dir.join("unused.gguf"));
+        let probe = Scripted {
+            gpu: Ok(EMBED_DIM),
+            cpu: Err("the CPU tier must not be needed"),
+            remote: Err("not scripted"),
+        };
+        let running = LocalServer::start_within_order_with(
+            &loc,
+            &probe,
+            Duration::from_millis(300),
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &Unanswerable,
+        )
+        .unwrap_or_else(|e| panic!("the GPU tier should have been kept: {e}"));
+        assert_eq!(running.tier(), "gpu");
+        running.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host that cannot answer at all (no driver, non-Linux, or a failed `nvidia-smi`).
+    struct Unanswerable;
+    impl DeviceQuery for Unanswerable {
+        fn holds_vram(&self, _pid: u32) -> Option<bool> {
+            None
+        }
+    }
 
     #[test]
     fn gpu_argv_carries_the_measured_flags() {
@@ -1065,8 +1273,14 @@ mod tests {
             cpu: Ok(EMBED_DIM),
             remote: Err("not scripted"),
         };
-        let running = LocalServer::start_within(&loc, &probe, Duration::from_millis(300))
-            .unwrap_or_else(|e| panic!("CPU tier should have won: {e}"));
+        let running = LocalServer::start_within_order_with(
+            &loc,
+            &probe,
+            Duration::from_millis(300),
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &Resident,
+        )
+        .unwrap_or_else(|e| panic!("CPU tier should have won: {e}"));
         assert_eq!(running.tier(), "cpu");
         assert!(running.report().contains("cpu"), "{}", running.report());
         assert!(running.report().contains("gpu"), "{}", running.report());
@@ -1090,7 +1304,14 @@ mod tests {
             cpu: Err("connect refused (scripted)"),
             remote: Err("not scripted"),
         };
-        let err = LocalServer::start_within(&loc, &probe, Duration::from_millis(250)).unwrap_err();
+        let err = LocalServer::start_within_order_with(
+            &loc,
+            &probe,
+            Duration::from_millis(250),
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &Resident,
+        )
+        .unwrap_err();
         assert!(err.contains("gpu:"), "{err}");
         assert!(err.contains("cpu:"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1117,8 +1338,14 @@ mod tests {
             }
         }
 
-        let running = LocalServer::start_within(&loc, &GpuOrPanic, Duration::from_millis(300))
-            .unwrap_or_else(|e| panic!("the GPU tier should have won: {e}"));
+        let running = LocalServer::start_within_order_with(
+            &loc,
+            &GpuOrPanic,
+            Duration::from_millis(300),
+            &[EmbedTier::Gpu, EmbedTier::Cpu],
+            &Resident,
+        )
+        .unwrap_or_else(|e| panic!("the GPU tier should have won: {e}"));
         assert_eq!(running.tier(), "gpu");
         running.stop();
         let _ = std::fs::remove_dir_all(&dir);
