@@ -1958,7 +1958,11 @@ pub async fn run_interactive(
                     })
                     .collect();
                 let _ = watch_rows_tx.send(UiEvent::MonitorsChanged {
-                    count: rows.len(),
+                    // #242: the count is LIVE watches only. The rows keep the finished ones (the
+                    // panel's `finished` mark is how the operator sees a watch ended), but the
+                    // footer's `run:` figure is "what is running right now" — counting the rows
+                    // left three ended watchers on the bar after every one of them had stopped.
+                    count: rows.iter().filter(|row| row.status == "running").count(),
                     rows,
                 });
             }) as Arc<dyn Fn() + Send + Sync>

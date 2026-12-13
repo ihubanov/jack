@@ -1369,28 +1369,56 @@ impl WatchOutputTool {
         // `command` whose text is `deploy` are different resources. `file` handles both the model's
         // relative spelling and the resolved path in `same_watch`, so `./run.log` and `run.log`
         // are one watcher.
-        let replaced = match registry
+        // #242: an armed watch on the SAME target is REUSED rather than replaced — stopping it to
+        // start an identical poller costs the looks it had already made, resets its age, and shows
+        // the model a second id for one wait. The reuse path must NOT call `stop`, because the
+        // supervisor breaks out with a `stopped` verdict at its next tick — a stopped watcher is
+        // ended, not paused.
+        //
+        // A watch on only a RELATED target (see `same_watch`) is replaced instead, and the result
+        // names the one it replaced. The key is `(source, target)`, not the target alone: a `job`
+        // named `deploy` and a `command` whose text is `deploy` are different resources. `file`
+        // handles both the model's relative spelling and the resolved path, so `./run.log` and
+        // `run.log` are one watcher.
+        let mut replaced = None;
+        if let Some(existing) = registry
             .live()
             .into_iter()
             .find(|watch| same_watch(watch, source, &target, ctx))
         {
-            None => None,
-            Some(existing) => {
-                if registry.stop(existing.id()) {
-                    Some(existing)
-                } else {
-                    return Outcome::error(format!(
-                        "WatchOutput: `{}` is already live on this target ({}, \"{}\") and this \
-                         session cannot stop it — stop it yourself (`action: stop`, id `{}`), or \
-                         wait for a terminal verdict.",
+            if same_target(&existing, source, &target, ctx) {
+                return Outcome::ok_with_data(
+                    format!(
+                        "WatchOutput: `{}` is already watching exactly this target ({}, \"{}\") — \
+                         reused it, nothing was re-armed. Read its verdicts with `status`.",
                         existing.id(),
                         existing.status_line(),
-                        existing.description(),
-                        existing.id()
-                    ));
-                }
+                        existing.description()
+                    ),
+                    json!({
+                        "id": existing.id(),
+                        "source": source.as_str(),
+                        "target": target,
+                        "goal": existing.goal(),
+                        "status": "reused",
+                        "path": existing.output_path().display().to_string(),
+                        "reused": existing.id(),
+                    }),
+                );
             }
-        };
+            if !registry.stop(existing.id()) {
+                return Outcome::error(format!(
+                    "WatchOutput: `{}` is already live on this target ({}, \"{}\") and this \
+                     session cannot stop it — stop it yourself (`action: stop`, id `{}`), or \
+                     wait for a terminal verdict.",
+                    existing.id(),
+                    existing.status_line(),
+                    existing.description(),
+                    existing.id()
+                ));
+            }
+            replaced = Some(existing);
+        }
 
         let record = Arc::new(Watch {
             id: id.clone(),
@@ -1564,15 +1592,88 @@ fn next_id() -> String {
 /// `Monitor::same_watch` uses). A `file` compares the model's spelling AND the resolved path, so
 /// `./run.log` and `run.log` are one log whichever way the second call spells it.
 fn same_watch(watch: &Watch, source: Source, target: &str, ctx: &ToolContext) -> bool {
+    if same_target(watch, source, target, ctx) {
+        return true;
+    }
     if watch.source() != source {
         return false;
     }
-    let norm = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match source {
-        Source::Command => norm(watch.target()) == norm(target),
+        // #242: a poller RE-TYPED to watch the same thing — one `curl` of a pipeline's status and
+        // another that also reads its jobs are one wait on one pipeline, and arming both wakes the
+        // session twice for one event. Folding on `(source, target)` alone missed every such pair,
+        // which is how three watchers came to sit on pipeline 14146.
+        //
+        // Only an INTERSECTION of the named resources folds them: a command naming nothing
+        // recognizable keeps the old target-only rule, so an unrelated poller is never stopped for
+        // a call that watches something else.
+        Source::Command => {
+            let theirs = resources_of(target);
+            !theirs.is_empty()
+                && resources_of(watch.target())
+                    .iter()
+                    .any(|mine| theirs.contains(mine))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the live watcher and this call name the very same target — the reuse case (#242).
+///
+/// Deliberately stricter than [`same_watch`]: two `curl`s on one pipeline differ in what they
+/// print but are the same target's status, while `run.log` and `./run.log` are one file.
+fn same_target(watch: &Watch, source: Source, target: &str, ctx: &ToolContext) -> bool {
+    if watch.source() != source {
+        return false;
+    }
+    match source {
+        Source::Command => normalise(watch.target()) == normalise(target),
         Source::File => watch.target() == target || watch.output_path() == ctx.cwd.join(target),
         Source::Job => watch.target() == target,
     }
+}
+
+/// A command's text with runs of whitespace collapsed — the comparison form for a `command`.
+fn normalise(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The remote resources a poll command names, as `<kind>:<project>:<id>` (#242).
+///
+/// Deliberately narrow: only the token shapes a REST path states unambiguously —
+/// `projects/<n>/pipelines/<id>` and `projects/<n>/merge_requests/<iid>`. A poller is recognised by
+/// the resource it reaches, so two different spellings of one pipeline fold together, while the
+/// tail of the path (`/jobs?per_page=40`) and the surrounding shell are ignored. Anything else —
+/// `git ls-remote`, a `glab ci list --ref` sweep — names no resource and is left to the
+/// target comparison.
+fn resources_of(command: &str) -> Vec<String> {
+    let segments: Vec<&str> = command.split('/').collect();
+    let mut found = Vec::new();
+    for (at, segment) in segments.iter().enumerate() {
+        if *segment != "projects" {
+            continue;
+        }
+        let (Some(project), Some(kind), Some(id)) = (
+            segments.get(at + 1).copied(),
+            segments.get(at + 2).copied(),
+            segments.get(at + 3).copied(),
+        ) else {
+            continue;
+        };
+        let noun = match kind {
+            "pipelines" => "pipeline",
+            "merge_requests" => "mr",
+            _ => continue,
+        };
+        let digits = |text: &str| -> Option<String> {
+            let len = text.chars().take_while(char::is_ascii_digit).count();
+            (len > 0).then(|| text[..len].to_string())
+        };
+        if let (Some(project), Some(id)) = (digits(project), digits(id)) {
+            found.push(format!("{noun}:{project}:{id}"));
+        }
+    }
+    found
 }
 
 fn epoch_secs() -> u64 {
@@ -2834,11 +2935,11 @@ mod tests {
         );
     }
 
-    /// #915: a second watcher on the SAME `(source, target)` REPLACES the first instead of doubling
-    /// it, and the result names the watch it replaced. The reported failure was seven near-copies of
-    /// one watch, each running a remote probe twice a cycle.
+    /// #242: re-arming a target that is ALREADY watched exactly reuses that watcher instead of
+    /// stopping it and starting an identical one — the looks it has made and its age survive, and
+    /// the model is shown the existing id rather than a second one for the same wait.
     #[tokio::test]
-    async fn arming_the_same_target_replaces_the_live_watch() {
+    async fn arming_the_same_target_again_reuses_the_live_watch() {
         let dir = fixture("dup");
         std::fs::write(dir.join("run.log"), "x\n").unwrap();
         let registry = WatchRegistry::new(dir.path(), "dup");
@@ -2861,53 +2962,117 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // The same log, spelled relatively and with different whitespace-free noise: same watcher.
+        // The same log, spelled another way: the same watcher, so it is reused.
         let second = tool
             .call(
-                json!({"action": "arm", "source": "file", "target": "run.log",
-                       "goal": "the run finishes", "description": "the replacement"}),
+                json!({"action": "arm", "source": "file", "target": "./run.log",
+                       "goal": "the run finishes", "description": "the same wait again"}),
                 &ctx,
             )
             .await;
         let Outcome::Ok { content, data } = second else {
-            panic!("the replacement arms: {second:?}");
+            panic!("the second arm succeeds: {second:?}");
         };
-        let data = data.expect("the replacement carries data");
-        assert_ne!(data["id"], json!(first_id), "a NEW watcher is armed");
+        let data = data.expect("the reuse carries data");
+        assert_eq!(data["id"], json!(first_id), "the SAME watcher is handed back");
+        assert_eq!(data["status"], json!("reused"), "and says so");
         assert_eq!(
-            data["replaced"],
+            data["reused"],
             json!(first_id),
-            "the replaced watch is named in the data"
+            "the reused watch is named in the data"
+        );
+        assert!(
+            content.contains("already watching exactly this target"),
+            "the reuse is stated: {content}"
+        );
+        assert!(
+            content.contains(&first_id),
+            "and the existing watcher is named: {content}"
+        );
+        assert_eq!(registry.all().len(), 1, "no second row was created");
+        assert_eq!(registry.live_count(), 1, "the one watcher is still live");
+        assert!(
+            registry.live().iter().any(|watch| watch.id() == first_id),
+            "the reused watcher is the live one — it was never stopped"
+        );
+    }
+
+    /// #242: a command RE-TYPED to poll the same pipeline is a second watcher on one resource, so it
+    /// replaces the live one. The reported failure was three watchers on pipeline 14146 — a status
+    /// `curl`, a jobs `curl` and a converted nap — each waking the session for one event.
+    #[tokio::test]
+    async fn re_typed_pollers_on_one_pipeline_do_not_double() {
+        let dir = fixture("retype");
+        let registry = WatchRegistry::new(dir.path(), "retype");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_secs(30));
+        let ctx = ctx(&dir);
+        let status_poll =
+            "curl -sS \"https://host/api/v4/projects/4/pipelines/14146\" | grep status";
+        let jobs_poll = "curl -sS \"https://host/api/v4/projects/4/pipelines/14146/jobs\" | cat";
+
+        let first = tool
+            .call(
+                json!({"action": "arm", "source": "command", "target": status_poll,
+                       "goal": "the pipeline finishes", "description": "status"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = first else {
+            panic!("the first arm succeeds: {first:?}");
+        };
+        let first_id = data.expect("arm carries data")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let second = tool
+            .call(
+                json!({"action": "arm", "source": "command", "target": jobs_poll,
+                       "goal": "the pipeline finishes", "description": "jobs"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { content, data } = second else {
+            panic!("the second arm succeeds: {second:?}");
+        };
+        assert_eq!(
+            data.expect("the replacement carries data")["replaced"],
+            json!(first_id),
+            "the same pipeline is one wait: the old watcher is replaced"
         );
         assert!(
             content.contains("Replaced the previous watch on the same target"),
             "the replacement is stated: {content}"
         );
         assert!(
-            content.contains(&first_id),
-            "and the old watcher is named: {content}"
+            until(|| registry.live_count() == 1),
+            "exactly one poller on the pipeline, not two"
         );
+    }
 
-        assert!(
-            until(|| {
-                registry
-                    .all()
-                    .iter()
-                    .find(|watch| watch.id() == first_id)
-                    .is_some_and(|watch| watch.is_finished())
-            }),
-            "the first watcher was stopped"
-        );
-        assert_eq!(
-            registry.live_count(),
-            1,
-            "exactly one watcher on the target, not two"
-        );
-        assert_eq!(
-            registry.all().len(),
-            2,
-            "the stopped row is kept for status"
-        );
+    /// #242: two commands naming DIFFERENT resources are still two waits — folding must not be so
+    /// eager that an unrelated poller is stopped for one that watches something else.
+    #[tokio::test]
+    async fn pollers_on_different_pipelines_are_two_watchers() {
+        let dir = fixture("distinct");
+        let registry = WatchRegistry::new(dir.path(), "distinct");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_secs(30));
+        let ctx = ctx(&dir);
+
+        for pipeline in ["14146", "14147"] {
+            let armed = tool
+                .call(
+                    json!({"action": "arm", "source": "command",
+                           "target": format!("curl -sS https://host/api/v4/projects/4/pipelines/{pipeline}"),
+                           "goal": "the pipeline finishes"}),
+                    &ctx,
+                )
+                .await;
+            assert!(matches!(armed, Outcome::Ok { .. }), "arm: {armed:?}");
+        }
+        assert_eq!(registry.live_count(), 2, "two pipelines, two watchers");
     }
 
     /// #91 shape 6, the defect: the row's READER (`vitals`) is compiled in the default build while
