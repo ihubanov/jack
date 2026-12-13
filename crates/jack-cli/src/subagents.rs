@@ -425,6 +425,14 @@ impl Completion {
         // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
         // reversing these two would let the driver wake, find nothing, and sleep past the
         // report until the next unrelated event.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/relay-91.log")
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "deposit: id={} terminal=true", self.handle.id);
+        }
         self.channel.notify(CompletionNotification {
             handle: self.handle.clone(),
             report,
