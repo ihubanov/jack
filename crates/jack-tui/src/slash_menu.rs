@@ -183,6 +183,19 @@ pub const COMMANDS: &[Command] = &[
         description: "list the MCP servers this session resolved, with reconnect and disable",
         alias_of: None,
     },
+    // #89: the node's own brain view (with its MRI mode), and the federation connections page
+    // behind the IRC `/links` name (#866). Both open a browser, so both are SERVED rather than
+    // advertised-and-dead.
+    Command {
+        name: "/brain",
+        description: "open the node's brain view (MRI mode) in a browser",
+        alias_of: None,
+    },
+    Command {
+        name: "/links",
+        description: "open the node's federation connections page (alias of /brain)",
+        alias_of: Some("/brain"),
+    },
 ];
 
 /// The command names in registry order, leading `/` included.
