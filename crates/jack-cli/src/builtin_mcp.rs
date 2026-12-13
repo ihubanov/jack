@@ -816,7 +816,7 @@ impl Lazy {
         wire_name: &str,
         ctx: &jack_tools::ToolContext,
     ) -> Option<String> {
-        if !needs_a_session(wire_name) {
+        if !needs_a_session(&self.builtin.name, wire_name) {
             return None;
         }
         let prefix = format!("mcp__{}__", self.builtin.name);
@@ -864,13 +864,12 @@ const SESSION_MANAGEMENT: [&str; 5] = [
 
 /// Whether `wire_name` acts inside a browser session and so needs one to exist first.
 ///
-/// `playwright_*` only, minus the session management above — see
+/// The tool must belong to `server`: another MCP server's `playwright_*` name is not served by
+/// this session, so creating one for it would hand that server a session id it cannot use. Within
+/// the owning server it is `playwright_*` only, minus the session management above — see
 /// [`Lazy::call_with_session`] for why the other families are left out.
-fn needs_a_session(wire_name: &str) -> bool {
-    let Some(rest) = wire_name.strip_prefix("mcp__") else {
-        return false;
-    };
-    let Some((_, tool)) = rest.split_once("__") else {
+fn needs_a_session(server: &str, wire_name: &str) -> bool {
+    let Some(tool) = wire_name.strip_prefix(&format!("mcp__{server}__")) else {
         return false;
     };
     tool.starts_with("playwright_") && !SESSION_MANAGEMENT.contains(&tool)
@@ -888,6 +887,9 @@ mod tests {
     /// #82: exactly the `playwright_*` family gets the implicit session. A session tool must not
     /// (the implicit create would answer an explicit `create_session` with a second one), and a
     /// mobile `appium_*` tool must not either (it needs a device session, not a browser one).
+    ///
+    /// Only the OWNING server's tools count: a `playwright_*` name from another MCP server is not
+    /// served by this session, so creating one would hand that server a session id it cannot use.
     #[test]
     fn only_the_playwright_family_wants_an_implicit_session() {
         for name in [
@@ -895,7 +897,7 @@ mod tests {
             "mcp__squire__playwright_navigate",
             "mcp__squire__playwright_get_url",
         ] {
-            assert!(needs_a_session(name), "{name} must want a session");
+            assert!(needs_a_session("squire", name), "{name} must want a session");
         }
         for name in [
             "mcp__squire__create_session",
@@ -909,8 +911,10 @@ mod tests {
             "mcp__other__playwright_list_tabs",
             "Bash",
         ] {
-            assert!(!needs_a_session(name), "{name} must not want one");
+            assert!(!needs_a_session("squire", name), "{name} must not want one");
         }
+        // The same tool name under its own server does want one.
+        assert!(needs_a_session("other", "mcp__other__playwright_list_tabs"));
     }
     /// The launch floats on `@latest` (Squire has no update mechanism of its own, so this is the
     /// whole update story), and a bare package name is NOT used: `npx` reuses a cached bare spec,
