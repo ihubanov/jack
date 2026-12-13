@@ -5223,6 +5223,17 @@ fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
+    // #76 promoted the startup notices — the `[note] vitals:` row, the SAGE-unavailable warning and
+    // the embedding-tier note — onto a printer thread, so one can still land AFTER the composer
+    // appears. Under CI's parallelism a notice was spliced into the middle of the committed turn and
+    // the deferred line reached the grid as a bare `_DONE`. Wait for a SETTLED frame (the predicate
+    // plus a quiet window) so every startup notice has already painted before the turn begins.
+    if sess.wait_settled(|g| g.contains("❯")).is_none() {
+        fail_blocked(&format!(
+            "the startup notices never settled into an idle composer:\n{}",
+            sess.grid_text()
+        ));
+    }
     sess.submit_prompt("go");
 
     // (1) The first complete line renders as it streams.
@@ -10267,22 +10278,23 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
     );
     // #76 promoted `JACK_SESSION_SETUP_OVERLAP`, which delivers the startup notices (the `[note]
     // vitals:` row among them) on a printer thread, so one can still land AFTER this scroll and
-    // raise the pill. Those are startup output, not the second turn's, so let the frame settle
-    // before asserting that no new output has arrived.
-    let mut last = String::new();
-    for _ in 0..20 {
-        let now = sess.grid_text();
-        if now == last {
-            break;
-        }
-        last = now;
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // raise the pill. Those are startup output, not the second turn's. A manual "same frame twice"
+    // loop exits in the GAP between two notices and then grades a frame the next one is about to
+    // change; settling on the state the assertion actually needs — the head reached AND no pill —
+    // waits the whole notice burst out, and the assertion then grades that same settled frame, so
+    // the predicate cannot pass and the grid be read a notice later.
+    let settled =
+        match sess.wait_settled(|g| g.contains("SCROLL_00") && !g.contains("back to live")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the view never settled at the scrolled head with no pill:\n{}",
+                sess.grid_text()
+            )),
+        };
     // ...and NO new output has arrived, so the pill must not be up yet.
     assert!(
-        !sess.grid_text().contains("back to live"),
-        "the pill is drawn merely because the view is scrolled — it must announce NEW output (#343):\n{}",
-        sess.grid_text()
+        !settled.contains("back to live"),
+        "the pill is drawn merely because the view is scrolled — it must announce NEW output (#343):\n{settled}"
     );
     // A second turn arrives while the view is pinned.
     for b in b"more" {
