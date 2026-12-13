@@ -18,7 +18,12 @@
 //! would drift — a shape the floor refuses but the nudge stays silent about is the model being told
 //! off with no route out. Reusing it also inherits its `# jack:allow-shell` decision for free, so
 //! the two agree there too: a tagged LOOP is still refused (and so still nudged), while a tagged
-//! bare one-shot sleep is admitted by the floor — and therefore not converted or nudged either.
+//! bare one-shot sleep is admitted by the floor.
+//!
+//! **#90 — admission is not exemption.** A tagged bare sleep is where the model could opt out: the
+//! marker once stopped a sub-floor nap being COUNTED, so every nap could be marked and the repeat
+//! threshold never reached, and the turn was held against the clock. It is now counted like any
+//! other; the tag still escapes a refusal, which is all it ever claimed to do.
 //!
 //! ## The bound: once per run, and only on a call that actually ran
 //!
@@ -164,21 +169,32 @@ impl Convertibility {
             // there is no wait here to convert — the denial's own advice is the right answer.
             jack_perm::RedirectRule::Browser => None,
             jack_perm::RedirectRule::BareSleepWait => {
-                // Split on the top-level separators and look at the tail. Approximate by design: a
-                // nested `;` (inside `$()` or a quoted string) can only make the split finer, never
-                // wrong, and an operand is never separated from its `sleep` by a top-level one.
+                // Split on the top-level separators and find the segment that IS the nap. Assuming
+                // the LAST segment instead (the first reading) holds only while the nap is the
+                // last thing written — `glab api …; sleep 590`. The incident's own shape puts the
+                // nap FIRST (`sleep 590; glab api …`) and a `timeout` guard keeps it there, so the
+                // last segment was the CHECK; reading it as a nap found no operand and the wait
+                // converted to nothing, handing the model a bare denial with the turn still held.
+                // Approximate by design: a nested `;` (inside `$()` or a quoted string) can only
+                // make the split finer, never wrong, and an operand is never separated from its
+                // `sleep` by a top-level one.
                 let segments: Vec<&str> = command
                     .split([';', '\n'])
                     .map(str::trim)
                     .filter(|segment| !segment.is_empty())
                     .collect();
-                let (last, head) = segments.split_last()?;
-                let seconds = sleep_operand(last)?;
-                let check = head.join("; ");
-                if check.is_empty() {
-                    Some(Self::BareNap { seconds })
+                let (index, seconds) =
+                    segments.iter().enumerate().find_map(|(index, segment)| {
+                        sleep_operand(segment).map(|secs| (index, secs))
+                    })?;
+                let after = segments[index + 1..].join("; ");
+                let before = segments[..index].join("; ");
+                if !after.is_empty() {
+                    Some(Self::HeadNap { check: after })
+                } else if !before.is_empty() {
+                    Some(Self::TailNap { check: before })
                 } else {
-                    Some(Self::TailNap { check })
+                    Some(Self::BareNap { seconds })
                 }
             }
         }
@@ -245,8 +261,24 @@ fn unrefused_shape(command: &str) -> Option<Convertibility> {
 }
 
 /// A whole sleep operand — `sleep 30`, or `sleep 30s` — as seconds.
+///
+/// **#90**: a nap is also commonly written under a `timeout` guard (`timeout 900 sleep 590; gh pr
+/// view`), which is how a model bounds a foreground poll so it cannot hang forever. The wrapper's
+/// duration is a CAP, not the nap — the wait is still the sleep's — so it is skipped (with any
+/// leading option flags and their operands) and the scan lands on the `sleep` itself. Without this
+/// the whole command read as "not a nap" and a refused `timeout … sleep …` converted to nothing,
+/// leaving the model a bare denial and the turn still held.
 fn sleep_operand(segment: &str) -> Option<u64> {
-    let mut words = segment.split_whitespace();
+    let mut words = segment.split_whitespace().peekable();
+    while words.peek() == Some(&"timeout") {
+        words.next();
+        // `-k 5`, `-s TERM`, `--signal=TERM` sit between the wrapper and its duration.
+        while words.peek().is_some_and(|word| word.starts_with('-')) {
+            words.next();
+        }
+        // ...and the duration itself.
+        words.next()?;
+    }
     if words.next()? != "sleep" {
         return None;
     }
@@ -520,16 +552,12 @@ impl PollNudge {
                 self.note_once_or_none()
             };
         }
-        // `# jack:allow-shell` exempts the UNREFUSED arm only. The refused arm above already took
-        // the marker's decision from `refused_rule`, and #915 keeps the tag off the POLL rule: a
-        // marked loop still holds the turn open, so it is still refused and nudged. Checking the
-        // marker before that arm silenced the loop too (main red after #154 + #158). Here it stops
-        // a marked sub-floor nap from being counted and converted against the operator's wishes.
-        if command.contains(jack_perm::ALLOW_SHELL_MARKER) {
-            self.repeat_naps = 0;
-            return NapAction::None;
-        }
-        // #90: a nap the floor let through, counted across calls. Sub-floor napping was invisible to
+        // #90: the marker no longer blanks this arm. Its promise is "do not REFUSE this", and a
+        // sub-floor nap is never refused anyway — it was only ever silenced, so a model could hold
+        // the turn for hours against the clock by marking every nap. A refused call is still
+        // excluded (it returned above, or `unrefused_nap` answers `None`), so nothing is counted
+        // twice and the tag keeps its real job: escaping the floor's refusals.
+        // A nap the floor let through, counted across calls. Sub-floor napping was invisible to
         // every rule above — `holds_the_turn`'s bar is a single call, so `sleep 45` never reached
         // one and the lanes looped it for hours. The SECOND in a row is a loop, and a loop is what
         // the conversion exists for; the first is still a pause and stays inline.
@@ -623,12 +651,49 @@ mod tests {
     }
 
     #[test]
-    fn a_short_sleep_is_not_a_wait_and_the_marker_now_excuses_a_long_one() {
+    fn a_short_sleep_is_not_a_wait_and_a_marked_long_one_still_is() {
         assert!(WaitConversion::for_command("sleep 5").is_none());
         assert!(WaitConversion::for_command("sleep 590").is_some());
-        // #915: the marker still escapes the one-shot sleep rule, so the floor ADMITS a tagged
-        // sleep — there is nothing left to convert, because the caller chose to hold the turn.
-        assert!(WaitConversion::for_command("sleep 590 # jack:allow-shell").is_none());
+        // #90: the marker used to answer `None` here — the floor admits a tagged sleep, so the
+        // conversion looked like it had nothing to do. But "admitted" is not "awaited": the call
+        // still holds the turn for ten minutes, which is the thing being fixed. It converts now.
+        let tagged = WaitConversion::for_command("sleep 590 # jack:allow-shell")
+            .expect("a tagged long nap is still a wait");
+        assert_eq!(tagged.what, "sleep");
+    }
+
+    /// **#90**: the shape the supervisor's own calls used — `timeout N sleep M; check`, the nap in
+    /// front. `timeout` is a cap on the poll, not the poll.
+    #[test]
+    fn a_nap_under_a_timeout_guard_still_converts() {
+        let command = "timeout 130 sleep 120; gh pr view 219 --json status";
+        let conversion = WaitConversion::for_command(command).expect("a guarded nap is a wait");
+        assert_eq!(conversion.what, "gh");
+        // The nap is already paid, so the CHECK is watched on our pace rather than the nap's.
+        assert!(conversion.command.contains("gh pr view 219"));
+        assert!(!conversion.command.contains("sleep 120"));
+    }
+
+    /// ...and with the nap last, where the older "last segment is the nap" reading already worked —
+    /// kept so the segment scan cannot regress into "only the first segment is ever a nap".
+    #[test]
+    fn a_guarded_nap_at_the_tail_also_converts() {
+        let conversion = WaitConversion::for_command("gh pr view 219; timeout 130 sleep 120")
+            .expect("a guarded nap is a wait");
+        assert!(conversion.command.contains("gh pr view 219"));
+    }
+
+    /// **#90**: the opt-out. A model that marks every nap must still be steered, otherwise the very
+    /// escape this issue is about reopens: the turn is held as long as the marking continues.
+    #[test]
+    fn the_marker_cannot_opt_a_nap_out_of_the_repeat_count() {
+        let mut nudge = converting();
+        let call = json!({"command": "sleep 45; gh pr view 9 # jack:allow-shell"});
+        assert_eq!(
+            nudge.observe("Bash", &call, false),
+            NapAction::Note(REPEAT_NAP_NOTE)
+        );
+        assert_eq!(nudge.observe("Bash", &call, false), NapAction::Convert);
     }
 
     /// The marker does NOT excuse a LOOP, so the exact shape a lane sat 24 minutes in is still
