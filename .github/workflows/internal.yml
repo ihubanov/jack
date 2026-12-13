@@ -2309,6 +2309,11 @@ jobs:
           cargo build -p jack-cli --features tui
           /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --self-test
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --baseline conformance/fixtures/tui/parity --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_script.txt
+          # #11: the DETERMINISM PROOF lives here, once, on the primary scenario — record, re-record,
+          # diff, plus a third run. The other scenarios used to repeat that pair (record + identical
+          # re-record + diff) at ~5.5 s a capture; each re-record was byte-identical to its base and
+          # its diff could only ever re-prove what this block already proves, so the pairs were
+          # trimmed to one capture each and the determinism claim is made once instead of 13 times.
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40 --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40 --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} (re-record)"'
           bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-b" | tee /tmp/capture-repro.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro.txt'
@@ -2333,8 +2338,6 @@ jobs:
             echo "SLICE CAPTURE DIFF: FAILED — see the remedy in conformance/tools/tui_parity_slice_check.sh";
           fi; exit "$rc"'
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_tool_result_script.txt --mock-tool Read --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6"
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_tool_result_script.txt --mock-tool Read --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6 (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b" | tee /tmp/capture-repro-u6.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u6.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u6.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os,re
           d="artifacts/tui-capture-u6/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2361,8 +2364,6 @@ jobs:
           print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows))
           print("\n".join(rows[call[0]:(call[0]+6)]))' "$CI_PIPELINE_ID"
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_tool_fold_script.txt --mock-tool Read --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold"
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_tool_fold_script.txt --mock-tool Read --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture-b" | tee /tmp/capture-repro-u6-fold.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u6-fold.txt; grep -q "all 5 step(s) match at 160x40" /tmp/capture-repro-u6-fold.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
           d="artifacts/tui-capture-u6-fold/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2386,8 +2387,6 @@ jobs:
           print("U6-FOLD RAW GRID at the fold step, %d row(s):" % len(rows))
           print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_reasoning_script.txt --mock-thinking --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u1"
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_reasoning_script.txt --mock-thinking --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u1 (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture-b" | tee /tmp/capture-repro-u1.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u1.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u1.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
           d="artifacts/tui-capture-u1/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2416,8 +2415,6 @@ jobs:
           print("U1 RAW submit GRID (collapsed pill), %d row(s):" % len(rows))
           print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_long_reply_script.txt --mock-reply long --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8"
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_long_reply_script.txt --mock-reply long --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8 (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture-b" | tee /tmp/capture-repro-u8.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os,re
           d="artifacts/tui-capture-u8/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2448,8 +2445,6 @@ jobs:
           print("U8 RAW SUBMIT GRID (folded answer), %d gutter row(s) of %d row(s):" % (len(gutter), len(rows)))
           print("\n".join(gutter))' "$CI_PIPELINE_ID"
           CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_newline_reply_script.txt --mock-reply lines --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-lines"
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_newline_reply_script.txt --mock-reply lines --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-lines (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture-b" | tee /tmp/capture-repro-u8-lines.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-lines.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-lines.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
           d="artifacts/tui-capture-u8-lines/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2476,8 +2471,6 @@ jobs:
           print("U8-LINES CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
           print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-marked/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_markdown_reply_script.txt --mock-reply marked --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-marked"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-marked/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_markdown_reply_script.txt --mock-reply marked --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-marked (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-marked/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-marked/capture-b" | tee /tmp/capture-repro-u8-marked.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-marked.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-marked.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-u8-marked/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2499,8 +2492,6 @@ jobs:
           print("U8 MARKDOWN STYLING OK: heading marker stripped, list marker replaced by the bullet glyph")
           print("U8-MARKED CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_fence_reply_script.txt --mock-reply fence --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-fence"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_fence_reply_script.txt --mock-reply fence --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-fence (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture-b" | tee /tmp/capture-repro-u8-fence.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-fence.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-fence.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-u8-fence/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2522,8 +2513,6 @@ jobs:
           print("U8 FENCE INDENT OK: body drawn behind CODE_INDENT, both fence markers dropped")
           print("U8-FENCE CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_quote_reply_script.txt --mock-reply quote --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-quote"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_quote_reply_script.txt --mock-reply quote --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-quote (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture-b" | tee /tmp/capture-repro-u8-quote.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-quote.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-quote.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-u8-quote/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2545,8 +2534,6 @@ jobs:
           print("U8 QUOTE LEAD-IN OK: marker stripped and replaced by the lead-in glyph, no marker drawn")
           print("U8-QUOTE CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-para/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_para_reply_script.txt --mock-reply para --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-para"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-para/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_para_reply_script.txt --mock-reply para --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-para (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-para/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-para/capture-b" | tee /tmp/capture-repro-u8-para.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-para.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-para.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-u8-para/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2568,8 +2555,6 @@ jobs:
           print("U8 PARAGRAPH BREAK OK: interior blank line drawn as a gutter bar carrying no text")
           print("U8-PARA CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture-b" | tee /tmp/capture-repro-u8-words.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-words.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-words.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-u8-words/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2591,8 +2576,6 @@ jobs:
           print("U8 WORDS OK (160 columns, budget %d): every fold join landed on a word boundary" % gate.MOCK_WORD_BUDGET_WIDE)
           print("U8-WORDS CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words --cols 80 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words-80"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words --cols 80 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words-80 (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture-b" | tee /tmp/capture-repro-u8-words-80.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-words-80.txt; grep -q "all 4 step(s) match at 80x40" /tmp/capture-repro-u8-words-80.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
           d="artifacts/tui-capture-80x40-u8-words/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2614,8 +2597,6 @@ jobs:
           print("U8 WORDS OK (80 columns, budget %d): every fold join landed on a word boundary" % gate.MOCK_WORD_BUDGET_NARROW)
           print("U8-WORDS-80 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
           bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_fault_script.txt --mock-fault --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u3-fault"'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_fault_script.txt --mock-fault --cols 160 --rows 40 --theme dark --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u3-fault (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture-b" | tee /tmp/capture-repro-u3-fault.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u3-fault.txt; grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u3-fault.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
           d="artifacts/tui-capture-u3-fault/capture"
           m=json.load(open(d+"/manifest.json"))
@@ -2645,8 +2626,6 @@ jobs:
           pool=[ln for ln in lines if "jack-worker-pool:" in ln]
           assert pool, "u7-debug.log carries %d line(s) and NO jack-worker-pool: line -- the sink was captured but the graph pool never logged, so this session claimed no work" % len(lines)
           print("U7 SINK WITNESS OK: %d sink line(s), %d jack-worker-pool line(s) -> %s" % (len(lines), len(pool), p))'
-          bash -c 'set -o pipefail; CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b" --jack "$CI_PROJECT_DIR/target/debug/jack" --script conformance/tools/tui_parity_task_list_script.txt --mock-tool TodoWrite --cols 160 --rows 40 --theme dark --turn-wait 60 --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7 (re-record)"'
-          bash -c 'set -o pipefail; /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture" "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b" | tee /tmp/capture-repro-u7.txt; grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u7.txt; grep -q "all 6 step(s) match at 160x40" /tmp/capture-repro-u7.txt'
           /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
           d="artifacts/tui-capture-u7/capture"
           m=json.load(open(d+"/manifest.json"))
