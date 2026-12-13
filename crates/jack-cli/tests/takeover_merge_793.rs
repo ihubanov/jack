@@ -329,7 +329,8 @@ fn no_plugin_is_a_named_refusal() {
     );
 }
 
-/// The flag off still plans, and says so rather than silently writing.
+/// The flag off (an explicit falsy value, since the gate is ON by default) still plans, and says so
+/// rather than silently writing.
 #[test]
 fn without_the_flag_the_plan_still_prints() {
     let scratch = Scratch::new("flagoff");
@@ -340,7 +341,7 @@ fn without_the_flag_the_plan_still_prints() {
         .arg("--root")
         .arg(scratch.project())
         .env("JACK_CONFIG_DIR", scratch.home())
-        .env_remove("JACK_TAKEOVER_AGENTIC")
+        .env("JACK_TAKEOVER_AGENTIC", "0")
         .current_dir(scratch.project());
     let out = cmd.output().expect("run jack");
     assert!(out.status.success(), "exits 0: {}", stderr_of(&out));

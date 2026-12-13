@@ -92,7 +92,18 @@ async fn agent_completes_a_streamed_turn_and_calls_a_tool() {
         other => panic!("expected tool_use, got {other:?}"),
     }
     match &result.messages[2].content[0] {
-        ContentBlock::ToolResult { content, .. } => assert_eq!(content, "echo wire-probe"),
+        // #76 made the poll nudge ON by default, so the result now carries its note: `echo
+        // wire-probe` parses as a wait shape, the note is appended once, and the two are split by
+        // a blank line (`repeat_nudge::append_note`). The assertion is built from the published
+        // constant rather than a copy of the sentence, and still proves the tool's own output is
+        // what precedes it.
+        ContentBlock::ToolResult { content, .. } => assert_eq!(
+            content,
+            &format!(
+                "echo wire-probe\n\n{}",
+                jack_core::poll_nudge::POLL_NUDGE_NOTE
+            )
+        ),
         other => panic!("expected tool_result, got {other:?}"),
     }
     match &result.messages[3].content[0] {

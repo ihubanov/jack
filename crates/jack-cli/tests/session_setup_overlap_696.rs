@@ -246,7 +246,10 @@ fn reap(home: &std::path::Path) {
         .status();
 }
 
-/// The switch value parser keeps its ordinary truthiness rule.
+/// The switch value parser keeps its ordinary truthiness rule — but #76 promoted the switch, so the
+/// rule now starts from ON: the resolver is `!is_falsey`, and only an explicit falsy spelling is the
+/// opt-out. `""` and `"maybe"` moved sides when it was promoted (both are unrecognised, and the
+/// resolver's own doc says unset, empty and every unrecognised value leave it on).
 #[test]
 fn the_switch_accepts_only_truthy_values() {
     for on in ["1", "true", "yes", "on", " TRUE ", "On"] {
@@ -255,13 +258,23 @@ fn the_switch_accepts_only_truthy_values() {
             "{on:?} must enable the overlap"
         );
     }
-    for off in ["", "0", "false", "no", "off", "maybe"] {
+    // The promoted DEFAULT, not an opt-out: unset, empty, and any unrecognised spelling.
+    assert!(
+        jack_config::session_setup_overlap_enabled(None),
+        "unset is the promoted default and must leave the overlap on"
+    );
+    for default in ["", "maybe"] {
+        assert!(
+            jack_config::session_setup_overlap_enabled(Some(default)),
+            "{default:?} is not a falsy spelling, so it must leave the overlap on"
+        );
+    }
+    for off in ["0", "false", "no", "off"] {
         assert!(
             !jack_config::session_setup_overlap_enabled(Some(off)),
             "{off:?} must leave the overlap off"
         );
     }
-    assert!(!jack_config::session_setup_overlap_enabled(None));
 }
 
 /// Deferring the notices must not LOSE them.
