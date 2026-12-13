@@ -43,7 +43,7 @@ EXPECTED_GATES=177
 # only when it is named below with the tracker that owns it, and every entry below must still match
 # a still-ignored row — a fixed row drops its entry (a stale entry would license the next silent
 # ignore), and a row that vanished is RED too.
-EXPECTED_ACCEPTS=34
+EXPECTED_ACCEPTS=36
 ALLOWED_IGNORED_ACCEPTS="
 accept_303_thread_tier_objective_switch_and_done	#303 — objective restore after a thread switch not implemented
 "
