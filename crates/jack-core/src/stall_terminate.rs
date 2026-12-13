@@ -990,9 +990,13 @@ mod tests {
 
     /// The two switches must agree about falsy strings, or an operator setting `JACK_STAGNATION=off`
     /// would reasonably expect the same word to work here.
+    ///
+    /// #76 split them on everything else: the planner switch is promoted (default ON, so empty and
+    /// unrecognised values stay on) while this run-ending switch stays opt-in (default OFF), so only
+    /// the four explicit falsy spellings are shared.
     #[test]
     fn falsy_parsing_agrees_with_the_planner_switch() {
-        for value in ["0", "false", "no", "off", "disabled", "", "TRUE", "Yes"] {
+        for value in ["0", "false", "no", "off"] {
             assert_eq!(
                 truthy(value),
                 crate::planner::StagnationSettings::from_get(|_| Some(value.to_string()))
@@ -1000,5 +1004,20 @@ mod tests {
                 "{value:?} must parse the same way in both switches"
             );
         }
+        // `disabled` and empty are the old rule's falsy words; promoted, the planner switch keeps
+        // them ON while this run-ending switch stays OFF — that is the gap, not a disagreement.
+        for value in ["disabled", ""] {
+            assert!(
+                meanwhile_off_here_but_on_there(value),
+                "{value:?}: this switch stays opt-in, the planner switch is promoted"
+            );
+        }
+    }
+
+    /// `false` here and `true` there — the promotion gap between the two switches, pinned so a
+    /// later change to either rule has to face it.
+    fn meanwhile_off_here_but_on_there(value: &str) -> bool {
+        !truthy(value)
+            && crate::planner::StagnationSettings::from_get(|_| Some(value.to_string())).stagnation
     }
 }

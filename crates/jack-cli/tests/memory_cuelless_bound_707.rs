@@ -347,7 +347,8 @@ fn earliest_round(body: &[u8]) -> Option<usize> {
 /// sent; with the switch the tail is capped and only the recent rounds survive.
 #[test]
 fn an_over_budget_cue_less_request_is_sent_whole_until_the_switch_caps_it() {
-    let (control_bodies, control_log) = run_once("control", None);
+    // #76: the switch is on by default, so the control arm spells the opt-out rather than omitting it.
+    let (control_bodies, control_log) = run_once("control", Some("0"));
     let (armed_bodies, armed_log) = run_once("armed", Some("1"));
 
     // (1) The switch is the only difference, and each arm names its own outcome.

@@ -385,17 +385,39 @@ fn run_arm(label: &str, stagnation: Option<&str>, timeout: Option<u32>, session:
     .env_remove("JACK_SAGE_URL")
     .env_remove("JACK_EMBED_URL")
     .env_remove("JACK_SAGE_ROLE")
-    // Neighbouring stages, removed in EVERY arm including the treatment: a stray companion switch
-    // would append rows of its own and could be read as the fold this file grades.
-    .env_remove("JACK_COMPANION")
-    .env_remove("JACK_COMPANION_MEMORY")
-    .env_remove("JACK_COMPANION_STEER")
-    .env_remove("JACK_COMPANION_INTERRUPT")
-    .env_remove("JACK_MEMORY_PREFETCH")
-    .env_remove("JACK_MEMORY_HOTSET")
+    // Neighbouring stages, off in EVERY arm including the treatment: a stray companion switch would
+    // append rows of its own and could be read as the fold this file grades. Set to `0` rather than
+    // removed — since #76 every one of them is promoted, so absent would mean ON.
+    .env("JACK_COMPANION", "0")
+    .env("JACK_COMPANION_MEMORY", "0")
+    .env("JACK_COMPANION_STEER", "0")
+    .env("JACK_COMPANION_INTERRUPT", "0")
+    .env("JACK_MEMORY_PREFETCH", "0")
+    .env("JACK_MEMORY_HOTSET", "0")
     .env_remove("JACK_REASONING_AGENT")
     // #680's own terminator would end the run for a different reason, before the marker.
     .env_remove("JACK_STALL_TERMINATE")
+    // #76: the poll nudge is promoted, and its note is LATCHED (once per run) — so the first
+    // `Bash` round's result carries it and the identical second round does not. That makes the
+    // repeat score as NEW evidence (`evidence_rose`), and Mechanism B stands down on exactly the
+    // stalled shape this file exists to prove. Disarmed so both rounds' results are the same bytes.
+    .env("JACK_POLL_NUDGE", "0")
+    // #817 is the bigger half of the same problem: its repeat cache ANSWERS the second identical
+    // read and appends `(unchanged, cached from round 1; …)`, so the result text is 168 bytes
+    // instead of 2 and `action_evidence` reads a fresh observation. Promotion made a repeated
+    // action look different from itself, which is the one thing a stagnation test depends on.
+    .env("JACK_REPEAT_SHRINK", "0")
+    // #816 HOLDS a repeated unchanged poll inside the call — it sleeps on a backoff and blocks
+    // until the output differs or the cap expires. That is a third way the repeat stops being a
+    // plain round: the second round never returns on schedule, so the run burns its ceiling inside
+    // one tool call (`stop_reason: interrupted`, 20.1 s, two requests) and the steer never gets a
+    // request to ride. Disarmed so a repeat round is a round again.
+    .env("JACK_POLL_BACKOFF", "0")
+    // #680's repeat nudge is the fourth and last appender — it rewrites the repeated call's result
+    // to `identical to call 1 with nothing changed since; …`. It lives on the agent loop
+    // (`agent.rs` `RepeatNudgeSettings::from_env`), not on the tool, and is default-ON. With the
+    // other three off this was the only thing left making an identical repeat look different.
+    .env("JACK_REPEAT_NUDGE", "0")
     .current_dir(&home.path)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -532,7 +554,8 @@ fn held_driver_fires_the_deliver_steer_through_the_shipped_binary() {
 fn held_driver_with_the_switch_off_sends_no_deliver_steer() {
     let ran = run_arm(
         "switch-off",
-        None,
+        // #76: the switch is on by default, so the control arm spells the opt-out.
+        Some("0"),
         Some(TIME_LIMIT_SECS),
         "60600002-0000-4000-8000-000000000002",
     );

@@ -1,4 +1,4 @@
-//! #807 — the **self-correction** switch, DEFAULT OFF.
+//! #807 — the **self-correction** switch, DEFAULT ON.
 //!
 //! The bug (#807, and the lesson behind it #752): a long session produced the same class of
 //! self-correction over and over — "a harness monitor isn't an OS process", "size queries go
@@ -16,26 +16,25 @@
 //! - **off** — no scan, no section, no extra wire field, no judge call. The turn path is byte-identical
 //!   to today; `self_corrections_is_inert_when_off` pins that at the fold seam.
 //!
-//! The polarity and the truthiness rule are [`crate::CWD_JUDGE_ENV`](crate::cwd_deliverable)'s,
-//! copied rather than re-derived: one env const, read once at session start, and **unset means
-//! off**. That polarity is the right one here too — this mechanism writes to the memory store on the
-//! model's behalf, and its false-positive rate has never been measured.
+//! The polarity and the rule are [`crate::CWD_JUDGE_ENV`](crate::cwd_deliverable)'s, copied rather
+//! than re-derived: one env const, read once at session start, and **unset means on** since the
+//! #824 promotion — an explicit falsy spelling is the opt-out.
 
 /// The environment variable that turns self-correction persistence on (#807).
 ///
-/// One setting, read once at session start, a pure truthiness function over the raw value — the same
-/// shape as `JACK_CWD_JUDGE` (#604), `JACK_SANDBOX` (#428) and `JACK_CWD_SNAPSHOT`. Polarity is
-/// theirs: **unset means off**, because this half stages writes on the model's behalf and has never
-/// been A/B'd.
+/// One setting, read once at session start, a pure function over the raw value — the same shape as
+/// `JACK_CWD_JUDGE` (#604) and `JACK_CWD_SNAPSHOT`, which both promoted to default-ON the same way.
+/// Polarity is theirs: **the default is ON**, and an explicit falsy value is the opt-out.
 pub const SELF_CORRECTIONS_ENV: &str = "JACK_SELF_CORRECTIONS";
 
 /// Whether this session persists self-corrections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelfCorrections {
-    /// No scan, no supersede, no section, no judge call. **This is the default.**
-    #[default]
+    /// No scan, no supersede, no section, no judge call. The opt-out.
     Off,
-    /// An explicit truthy `JACK_SELF_CORRECTIONS` turned the mechanism on.
+    /// The mechanism runs. Unset, empty and every unrecognised value land here. **This is the
+    /// default.**
+    #[default]
     On,
 }
 
@@ -46,21 +45,22 @@ impl SelfCorrections {
         matches!(self, SelfCorrections::On)
     }
 
-    /// The setting's own truthiness rule, over any `JACK_SELF_CORRECTIONS` value.
+    /// The setting's own polarity rule, over any `JACK_SELF_CORRECTIONS` value.
     ///
-    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves
-    /// it off**. Pure, so the rule is unit-testable without mutating — or racing on — the process
+    /// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit
+    /// falsy spelling — `0`, `false`, `no`, `off`, case-insensitive and trimmed — is the opt-out.
+    /// Pure, so the rule is unit-testable without mutating — or racing on — the process
     /// environment.
     #[must_use]
     pub fn from_value(value: Option<&str>) -> Self {
-        let enabled = value
+        let off = value
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-        if enabled {
-            SelfCorrections::On
-        } else {
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
+        if off {
             SelfCorrections::Off
+        } else {
+            SelfCorrections::On
         }
     }
 
@@ -82,33 +82,35 @@ pub const SELF_CORRECTIONS_MAX_PER_TURN: usize = 3;
 mod tests {
     use super::*;
 
-    /// The rule is exactly `JACK_CWD_JUDGE`'s: the four truthy spellings in any case, nothing else.
+    /// The established falsy spellings opt out, in any case; nothing else does.
     #[test]
-    fn truthy_matches_the_established_set() {
-        for v in ["1", "true", "TRUE", " True ", "yes", "on", "ON"] {
-            assert_eq!(
-                SelfCorrections::from_value(Some(v)),
-                SelfCorrections::On,
-                "{v:?}"
-            );
-        }
-        for v in ["0", "false", "no", "off", "", "  ", "x", "2"] {
+    fn falsy_matches_the_established_set() {
+        for v in ["0", "false", "FALSE", " False ", "no", "off", "OFF"] {
             assert_eq!(
                 SelfCorrections::from_value(Some(v)),
                 SelfCorrections::Off,
                 "{v:?}"
             );
         }
+        for v in [
+            "1", "true", "TRUE", " True ", "yes", "on", "ON", "", "  ", "x", "2",
+        ] {
+            assert_eq!(
+                SelfCorrections::from_value(Some(v)),
+                SelfCorrections::On,
+                "{v:?}"
+            );
+        }
     }
 
-    /// The default is OFF and an unset variable is off — the polarity that keeps the shipped default
-    /// byte-identical.
+    /// The default is ON and an unset variable is on — the promotion this issue is about. An
+    /// explicit falsy value is the opt-out.
     #[test]
-    fn unset_is_off_and_off_is_the_default() {
-        assert_eq!(SelfCorrections::from_value(None), SelfCorrections::Off);
-        assert_eq!(SelfCorrections::default(), SelfCorrections::Off);
-        assert!(!SelfCorrections::default().is_on());
-        assert!(SelfCorrections::On.is_on());
+    fn unset_is_on_and_on_is_the_default() {
+        assert_eq!(SelfCorrections::from_value(None), SelfCorrections::On);
+        assert_eq!(SelfCorrections::default(), SelfCorrections::On);
+        assert!(SelfCorrections::default().is_on());
+        assert!(!SelfCorrections::Off.is_on());
     }
 
     /// The env NAME is the contract: a rename would silently leave an operator's export inert.

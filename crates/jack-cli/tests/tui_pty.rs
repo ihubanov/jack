@@ -2914,9 +2914,7 @@ fn gate14_interleaved_text_and_table_render_in_order() {
         | a1 | b1 |\n\n\
         OUTRO_QQQ after the table.";
     let sess = boot_reply(TURN);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("OUTRO_QQQ")),
         "the closing text after the table never rendered (#189); grid:\n{}",
@@ -3008,9 +3006,7 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
     // 60 numbered lines so the pane (~35 rows) can only show the tail.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
     let sess = boot_reply(&reply);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the tail never rendered:\n{}",
@@ -3059,9 +3055,7 @@ fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
     // 60 numbered lines so the transcript is longer than any view and the tail anchors.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
     let sess = boot_reply(&reply);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the tail never rendered:\n{}",
@@ -3313,11 +3307,24 @@ fn selrow_frame_top_in(grid: &str) -> Option<usize> {
     if text_rows == 0 {
         return None;
     }
-    (0..=SEL_ROWS.checked_sub(text_rows)?).find(|n| {
-        (0..text_rows).all(|k| {
-            let label = format!("SELROW_{:02}", n + k);
-            row_of_in(grid, &label) == Some(top + k)
-        })
+    // The run must start at the pane top and stay consecutive, but it may END EARLY: a session with
+    // no SAGE node draws a `SAGE node unavailable` warning and a `no embedding tier answered` note
+    // BELOW the transcript and inside the pane, so the last rows are prose rather than labels
+    // (#76). The tear this shape exists to catch is still caught — the labels are consecutive from
+    // the top, so a paint straddling the scroll offset fails on a non-consecutive pair, and any
+    // prose other than in the tail does too.
+    (0..SEL_ROWS).find(|n| {
+        let matched = (0..text_rows)
+            .take_while(|k| row_of_in(grid, &format!("SELROW_{:02}", n + k)) == Some(top + k))
+            .count();
+        matched > 0
+            && (top + matched..=bottom).all(|row| {
+                !grid
+                    .lines()
+                    .nth(row)
+                    .unwrap_or_default()
+                    .contains("SELROW_")
+            })
     })
 }
 
@@ -3526,6 +3533,12 @@ fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
     );
 }
 
+/// Rows for gate66's frame. The startup notes are drawn INSIDE the pane, so they both shorten the
+/// readable run and inflate `text_rows` — the frame helper then wants the whole pane to be one
+/// contiguous SELROW run. Too short and no index fits; too tall and less than `WHEEL_LINES` is left
+/// above the top to reveal. 60 leaves the run complete with exactly enough history above it.
+const ROWS_PROBE66: u16 = 60;
+
 /// GATE 66 (#351c) — the wheel during a held drag EXTENDS the selection: it scrolls the pinned
 /// view and the moving end rides the edge, so the copy gains lines that were above the pane when
 /// the drag began.
@@ -3555,7 +3568,14 @@ fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
 #[test]
 fn gate66_wheel_during_a_drag_extends_the_selection() {
     let _serial = pty_lock();
-    let sess = boot_reply(&sel_reply());
+    // A TALLER frame than `boot_reply`'s default: a session with no SAGE node prints a ~7-row
+    // `SAGE node unavailable` warning and a ~5-row `no embedding tier answered` note between the
+    // SELROW lines, and on the default rows they left the pane too short for one complete frame —
+    // `selrow_frame_top_in` looks for every label in a contiguous run, so it never resolved.
+    let base = serve_sse(&sel_reply());
+    let home = temp_home();
+    let sess = Session::start_at(&base, &home, &[], true, &[], true, None, 100, ROWS_PROBE66);
+    let sess = sess.keeping_home(home);
     submit_sel_turn(&sess);
     // The pane top and the press row MUST come from one frame: an anchor measured across two
     // samples can name the row above the one the press actually hits (#442, #614).
@@ -3574,9 +3594,9 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
         top_before >= WHEEL_LINES,
         "the pane top is only {top_before} rows from SELROW_00 — the wheel would reveal nothing"
     );
-    sess.send(&sgr(0, 41, start, false)); // grid col 40: past the label — the bottom end
+    sess.send(&sgr(0, 41, start, false)); // grid col 40: past the label, so the trim keeps it whole
     tick(60);
-    sess.send(&sgr(32, 3, start + 1, false)); // grid col 2: the label's first text cell
+    sess.send(&sgr(32, 3, start + 1, false)); // grid col 2: on the revealed row's first text cell
     tick(60);
     for _ in 0..2 {
         sess.send(&sgr(64, 10, start + 1, false));
@@ -3601,7 +3621,15 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
         start + WHEEL_LINES,
         "two wheel events scroll three lines each, so the anchored row moves exactly six:\n{after}"
     );
-    sess.send(&sgr(0, 10, ROWS as usize - 1, true));
+    // Release on the pane's TOP row, which after the wheel holds the revealed history: the anchor
+    // is the selection's bottom end and the drag end its top, so releasing at the bottom instead
+    // would copy the anchor downward and leave the revealed rows out of the copy entirely. Derived
+    // from the frame rather than a literal, as the pane height varies with the runner.
+    let release = pane_bounds_in(&after).map_or(0, |(top, _)| top);
+    // Column 2 is the pane's FIRST text cell: the copy's trim column comes from this end (the
+    // release is the earlier end of the selection), so a column inside the label would shave the
+    // leading characters off every copied line and "SELROW_00" would arrive as "00".
+    sess.send(&sgr(0, 2, release, true));
     let copied = await_copy(&sess);
     assert!(
         copied.lines().count() >= 8,
@@ -3611,7 +3639,11 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
     let anchor_line = copied
         .lines()
         .find(|line| line.contains("SELROW_30"))
-        .unwrap_or_else(|| panic!("the anchored line is missing from the copy: {copied:?}"));
+        .unwrap_or_else(|| {
+            panic!(
+                "the anchored line is missing from the copy: {copied:?}\n--before--\n{before}\n--after--\n{after}"
+            )
+        });
     assert!(
         anchor_line.trim_end().ends_with("SELROW_30"),
         "the anchored line is truncated — the anchor column cut its text: {copied:?}"
@@ -4704,9 +4736,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
     //     #319 draws the call on its own card layer, headed by the command line (`$ <cmd>`), not
@@ -4827,9 +4857,7 @@ fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
         2. NUM_TWO_QQQ\n\n\
         > QUOTE_ZZZ\n";
     let sess = boot_reply(TURN);
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("QUOTE_ZZZ")),
@@ -5195,9 +5223,18 @@ fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    // #76 promoted the startup notices — the `[note] vitals:` row, the SAGE-unavailable warning and
+    // the embedding-tier note — onto a printer thread, so one can still land AFTER the composer
+    // appears. Under CI's parallelism a notice was spliced into the middle of the committed turn and
+    // the deferred line reached the grid as a bare `_DONE`. Wait for a SETTLED frame (the predicate
+    // plus a quiet window) so every startup notice has already painted before the turn begins.
+    if sess.wait_settled(|g| g.contains("❯")).is_none() {
+        fail_blocked(&format!(
+            "the startup notices never settled into an idle composer:\n{}",
+            sess.grid_text()
+        ));
+    }
+    sess.submit_prompt("go");
 
     // (1) The first complete line renders as it streams.
     await_or_block!(
@@ -6436,9 +6473,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // #358: reasoning arrives COLLAPSED — one dim `▸ thought …` row above the answer, not a row
     // per `⋯` line. The answer is what the operator reads first.
@@ -6547,9 +6582,7 @@ fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The plan-exit ask renders the PLAN itself (the pre-fix dialog fell through to the generic
     // escaped `plan: "…"` body, so the human approved text they could not read).
@@ -6619,9 +6652,7 @@ fn gate50_a_denied_plan_exit_keeps_plan_mode_read_only() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PLANPROBE_DENIED_STEP_ONE")),
         "the plan was not previewed in the dialog (#263):\n{}",
@@ -6685,9 +6716,7 @@ fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PLANPROBE_PROSE_TURN_DONE")),
         "the turn never finished (#263):\n{}",
@@ -6748,9 +6777,7 @@ fn gate52_tool_results_render_per_kind() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PERKIND_TURN_DONE")),
@@ -9620,9 +9647,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("PILL_ANSWER")),
@@ -10045,9 +10070,7 @@ fn gate71_eight_calls_with_reasoning_are_one_summary_row() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G71_ANSWER")),
@@ -10127,9 +10150,7 @@ fn gate76_a_failed_call_is_visible_on_the_collapsed_run_summary() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G76_ANSWER")),
@@ -10232,9 +10253,7 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the first turn's tail never rendered:\n{}",
@@ -10257,11 +10276,25 @@ fn gate61_a_jump_to_live_pill_appears_for_output_while_scrolled_up() {
         "scrolling up never reached the head:\n{}",
         sess.grid_text()
     );
+    // #76 promoted `JACK_SESSION_SETUP_OVERLAP`, which delivers the startup notices (the `[note]
+    // vitals:` row among them) on a printer thread, so one can still land AFTER this scroll and
+    // raise the pill. Those are startup output, not the second turn's. A manual "same frame twice"
+    // loop exits in the GAP between two notices and then grades a frame the next one is about to
+    // change; settling on the state the assertion actually needs — the head reached AND no pill —
+    // waits the whole notice burst out, and the assertion then grades that same settled frame, so
+    // the predicate cannot pass and the grid be read a notice later.
+    let settled =
+        match sess.wait_settled(|g| g.contains("SCROLL_00") && !g.contains("back to live")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the view never settled at the scrolled head with no pill:\n{}",
+                sess.grid_text()
+            )),
+        };
     // ...and NO new output has arrived, so the pill must not be up yet.
     assert!(
-        !sess.grid_text().contains("back to live"),
-        "the pill is drawn merely because the view is scrolled — it must announce NEW output (#343):\n{}",
-        sess.grid_text()
+        !settled.contains("back to live"),
+        "the pill is drawn merely because the view is scrolled — it must announce NEW output (#343):\n{settled}"
     );
     // A second turn arrives while the view is pinned.
     for b in b"more" {
@@ -10310,9 +10343,7 @@ fn gate62_output_during_a_selection_does_not_move_the_view() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the first turn's tail never rendered:\n{}",
@@ -10406,9 +10437,7 @@ fn gate63_a_completed_selection_copies_its_text_with_osc52() {
         "a 'copied' hint is on screen before any selection (#343):\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("COPYTOKEN")),
         "the long token never rendered:\n{}",
@@ -10623,9 +10652,7 @@ fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("go");
     let call_header = "$ sleep 3";
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(call_header)),
@@ -12465,9 +12492,7 @@ fn gate79_ask_user_question_answers_the_model_from_the_tui() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The question dialog is drawn from the model's own call: the header chip, the question, both
     // options with their descriptions, and the observed footer.
@@ -12642,9 +12667,7 @@ fn gate94_a_named_lane_asks_in_plain_text_and_never_blocks_on_the_dialog() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // (1) the turn FINISHES. A lane parked on the dialog never requests again, so this assertion
     // would have failed on each of the four measured occurrences.
@@ -12722,9 +12745,7 @@ fn gate213_type_something_opens_an_inline_field_and_answers_with_it() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("Enter to select")),
@@ -12821,9 +12842,7 @@ fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("Enter to select")),
@@ -12951,9 +12970,7 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
     // plan (there is no plan yet) and not the generic escaped-args dump.
@@ -13855,6 +13872,17 @@ fn gate84_the_debug_sink_writes_the_turn_after_a_stop_gate_turn_end() {
         &[
             ("JACK_DYN_MEM_THREAD", "0"),
             ("JACK_VERIFY_GATE", "1"),
+            // #76 promoted the evidence rule to default-ON: the scripted block cites no failing
+            // check, so it is downgraded to a noop and `decision=ok` — the line this test waits
+            // for — is never written. Declining it restores the block-then-confirm shape measured
+            // here; the evidence rule has its own coverage.
+            ("JACK_VERIFY_REFUSAL_EVIDENCE", "0"),
+            // The done-check runs the turn's OWN goal pass, which re-frames the correction turn
+            // (#800's conversational skip then applies to it) and it is promoted ON by #76 — at
+            // main, where it is off, the gate re-judges the correction and answers `ok`. The
+            // debug sink is what this test measures, so the pre-promotion judgement shape is
+            // restored rather than the expectation rewritten.
+            ("JACK_VERIFY_DONE_CHECK", "0"),
             ("JACK_JUDGE_URL", judge.as_str()),
             ("JACK_JUDGE_MODE", "http"),
         ],
@@ -15293,9 +15321,7 @@ fn gate100_ctrl_t_draws_the_models_task_list() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("U7_TURN_DONE")),
@@ -20632,7 +20658,15 @@ fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
             ))],
         )],
     });
-    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    // `JACK_WAIT_CONVERT` is declined explicitly: #76 promoted it to default-ON, so the bare
+    // `sleep` Monitor above is converted into a WAIT and the status row reads "waiting on CI"
+    // instead of counting a monitor — which is the row this precondition is about.
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_WAIT_CONVERT", "0")],
+        &[],
+    );
     submit(
         &sess,
         "start the build, watch it, and survey in the background",
@@ -21312,17 +21346,18 @@ fn gate154_a_question_never_covers_the_text_that_explains_it() {
         "DONE_792",
     );
     let home = temp_home();
-    // 100x40: the frame the issue was reported at, and roomy enough that the pre-fix dialog would
-    // fit in the middle of the screen ON TOP of the text rather than pushing it anywhere.
-    let sess = Session::start_at(&base, &home, &[], false, &[], true, None, 100, 40);
+    // 56 rows, not the 40 the issue was reported at: a session with no SAGE node now prints a
+    // ~7-row `SAGE node unavailable` warning AND a ~5-row `no embedding tier answered` note above
+    // the transcript, and on 40 rows those pushed EXPLAIN_01..04 off the top -- so the "every line
+    // is drawn" assertion failed on a SCROLL rather than on a cover. The room still leaves the
+    // dialog its own region below the transcript, which is what this gate measures.
+    let sess = Session::start_at(&base, &home, &[], false, &[], true, None, 100, 56);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r"); // submit
+    sess.submit_prompt("go");
 
     await_or_block!(
         sess.wait_until(|s| {
@@ -22170,7 +22205,24 @@ fn gate162_vitals_is_a_named_table_of_one_row_per_check() {
     let _serial = pty_lock();
     let home = private_home("vitals-796");
     let base = serve_sse("unused");
-    let sess = Session::start_with_cols(&base, &home, &[], true, &[], true, None, 80, ROWS);
+    // A fresh home has no embedder, so an armed transcript tier makes `dense-tier-engaged` FAIL
+    // (#714) and `/vitals` gates before painting — and #76 armed that tier by default. The table
+    // shape under test is unaffected by it, so the tier is declined to isolate the row layout.
+    let sess = Session::start_with_cols(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_TRANSCRIPT_DENSE", "0")],
+        true,
+        None,
+        80,
+        // Taller than the default ROWS: the vitals table is one row per check and a session with no
+        // SAGE node prints a ~7-row `SAGE node unavailable` warning plus a ~5-row `no embedding tier
+        // answered` note above it, which pushed the LEVEL heading and the first rows off the top —
+        // so the "the heading rendered" wait timed out on a table that was in fact drawn.
+        ROWS + 16,
+    );
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }

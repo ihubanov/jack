@@ -57,9 +57,9 @@
 //! extractor ([`Criterion`], [`TaskStatement::from_text`]) survives only as a **hint** passed to the
 //! deriver: once the done-check is on, it must not block on its own.
 //!
-//! The whole check sits behind [`VerificationSettings::done_check`], **off by default**: it changes
-//! what "done" means, so it has to win an A/B (the Terminal-Bench Flash cell plus a hold-out set
-//! that was not used to diagnose #600) before it becomes the default.
+//! The whole check sits behind [`VerificationSettings::done_check`], **on by default** (#76) with an
+//! explicit falsy value as the opt-out: it changes what "done" means, so an install has to get the
+//! checked arm and an A/B sets `0` to measure the regex end-state rule against it.
 //!
 //! **#609 §4 — evidence-gated termination (`prove_goal`).** The citation rules above answer *is the
 //! cited call real, successful and current?* They do not answer *is it evidence at all?* — a
@@ -163,10 +163,9 @@ pub struct VerificationSettings {
     /// verify judge from the request plus the run's log, and grounded in the run's own cited tool
     /// calls, rather than the endpoint/artifact shapes a regex can see.
     ///
-    /// **Off by default** and shipped that way on purpose: it changes what "done" means at the
-    /// turn end, so it has to win an A/B (the Terminal-Bench Flash cell **plus** a hold-out set
-    /// that was not used to diagnose #600) before it becomes the default. With this off the turn
-    /// path is unchanged and the regex end-state check still blocks as before.
+    /// **On by default** (#76): unset, empty and every unrecognised value leave it on, and an
+    /// explicit falsy spelling — `JACK_VERIFY_DONE_CHECK=0` — restores the regex end-state check as
+    /// the control arm.
     pub done_check: bool,
     /// #647: how many turn-end refusals this run may hand back to the model before it stops.
     ///
@@ -180,7 +179,8 @@ pub struct VerificationSettings {
     /// Never zero in effect: a value of zero is treated as one, so every run is at least offered
     /// its single correction turn.
     pub max_refusals: u32,
-    /// **#661 (B): the stop-gate relay fix.** `JACK_VERIFY_STOP_GATE_RELAY`, **OFF by default**.
+    /// **#661 (B): the stop-gate relay fix.** `JACK_VERIFY_STOP_GATE_RELAY`, **ON by default** —
+    /// an explicit falsy value restores the pre-#661 path as the control arm.
     ///
     /// One switch for two changes that only make sense together, because both are the same defect:
     /// the gate judges the wrong text. With it on:
@@ -194,12 +194,13 @@ pub struct VerificationSettings {
     ///    hold that releases into a relay instruction no longer re-judges a finished task against
     ///    the relay text.
     ///
-    /// **Off (the default) is byte-identical to the pre-#661 behaviour**: the same criteria, the
+    /// **Off is byte-identical to the pre-#661 behaviour**, and it is the A/B control arm now that
+    /// the default is ON (#76): the same criteria, the
     /// same judge payload, the same verdict. That is a test, not a claim — see
     /// `stop_gate_relay_off_is_byte_identical`.
     pub stop_gate_relay: bool,
     /// **#814: a derived goal is judged by the KIND of claim it makes.**
-    /// `JACK_VERIFY_GOAL_KINDS`, **OFF by default**.
+    /// `JACK_VERIFY_GOAL_KINDS`, **ON by default** (an explicit falsy value is the opt-out).
     ///
     /// With it on, [`goal_kind`] classifies each criterion by code and the matching rule applies: an
     /// **event** ("the file was read") closes on the call that performed it and is never refused for
@@ -212,7 +213,7 @@ pub struct VerificationSettings {
     /// that is a test (`goal_kinds_off_is_byte_identical`), not a claim.
     pub goal_kinds: bool,
     /// **#680 lever 2 (1): an evidence-free refusal is a no-op.** `JACK_VERIFY_REFUSAL_EVIDENCE`,
-    /// **OFF by default**.
+    /// **ON by default** (#76) — an explicit falsy value is the opt-out.
     ///
     /// A refusal must name the failing check — the command and the output it observed. A block that
     /// names none is not a finding about the work, so with this on it does not refuse: the turn is
@@ -230,12 +231,13 @@ pub struct VerificationSettings {
     /// reports a missing authority, does not. When in doubt the marker stays on the refusing side,
     /// because a wrongly suppressed refusal costs more than a redundant one.
     ///
-    /// **Off (the default) is byte-identical to the pre-#680 behaviour**: every block refuses as it
+    /// **Off is byte-identical to the pre-#680 behaviour** and is the A/B control arm now that the
+    /// default is ON (#76): every block refuses as it
     /// did. The `reason=` field added to the two `stop-gate-refusal` trace lines is NOT gated by
     /// this flag — it is a trace fix and lands with the switch off too.
     pub refusal_evidence: bool,
     /// **#680 lever 2 (2): skip the verification sub-agent when a decisive check already passed.**
-    /// `JACK_VERIFY_SKIP_VERIFIED`, **OFF by default**.
+    /// `JACK_VERIFY_SKIP_VERIFIED`, **ON by default** (#76) — an explicit falsy value is the opt-out.
     ///
     /// The verification specialist's own prompt says "reading is not verification. Run it." When
     /// this run's log already shows the task's named end-state reached, a verifier can only re-run
@@ -348,12 +350,14 @@ impl Default for VerificationSettings {
             gate: false,
             confirm: true,
             pregate_tools: Vec::new(),
-            done_check: false,
+            // #76: promoted. These five are ON wherever the settings are built — the bare
+            // `Default` included — and their falsy spellings are the opt-outs.
+            done_check: true,
             max_refusals: DEFAULT_MAX_REFUSALS,
-            stop_gate_relay: false,
-            goal_kinds: false,
-            refusal_evidence: false,
-            skip_verified: false,
+            stop_gate_relay: true,
+            goal_kinds: true,
+            refusal_evidence: true,
+            skip_verified: true,
             maintenance_paths: Vec::new(),
             ci_waiting: false,
             waiting_end: false,
@@ -367,10 +371,28 @@ impl VerificationSettings {
     /// The **install policy** (#445): the gate is ON, so a normal install enforces the turn-end
     /// check without any launcher opting in. `JACK_VERIFY_GATE=0` (or any other falsy spelling) is
     /// the operator's off switch.
+    ///
+    /// #76: every switch below that has run in the operator's sessions is ON here for the same
+    /// reason, and each one's falsy spelling is its opt-out — so an install gets the merged
+    /// behaviour and an A/B arm still gets the old one by setting `0`.
     #[must_use]
     pub fn install_default() -> Self {
         Self {
             gate: true,
+            // #600: ON in an install. It changes what "done" means, so it has to be the default a
+            // real install enforces; `JACK_VERIFY_DONE_CHECK=0` restores the regex end-state check.
+            done_check: true,
+            // #661 (B): ON in an install. `JACK_VERIFY_STOP_GATE_RELAY=0` is the control arm.
+            stop_gate_relay: true,
+            // #814: ON in an install, same rule. `JACK_VERIFY_GOAL_KINDS=0` restores the strict
+            // rules for every criterion.
+            goal_kinds: true,
+            // #680 lever 2 (1): ON in an install. `JACK_VERIFY_REFUSAL_EVIDENCE=0` makes every
+            // evidence-free block refuse again.
+            refusal_evidence: true,
+            // #680 lever 2 (2): ON in an install. `JACK_VERIFY_SKIP_VERIFIED=0` spawns the verifier
+            // every time.
+            skip_verified: true,
             // #833: ON in an install. The defect is the gate refusing real evidence until the
             // refusal budget ends the turn, so an arm that stays opt-in leaves it in place; the
             // A/B still exists because `JACK_VERIFY_CI_WAITING=0` restores the old verdict exactly.
@@ -398,14 +420,9 @@ impl VerificationSettings {
     /// truthy value (`1`, `true`, …) keeps it ON, so existing launchers that set either value are
     /// unchanged. Only an **unset** variable takes [`Self::install_default`] (ON).
     ///
-    /// The done-check is the one switch whose **unset** value is OFF (#600): it changes what "done"
-    /// means, so it stays opt-in until it wins its A/B. An explicit truthy value enables it for the
-    /// benchmark cell; a falsy one leaves it off.
-    ///
-    /// **`JACK_VERIFY_STOP_GATE_RELAY` (#661 B)** follows the done-check's rule rather than the
-    /// gate's: unset is OFF, and only an explicit truthy spelling turns it on. It is a stacked
-    /// change awaiting its A/B, so the A/B is what can make it a default — an install policy that
-    /// switched it on would run the comparison against itself.
+    /// The done-check is promoted along with the #661/#680/#814 levers below (#76): unset, empty
+    /// and every unrecognised value leave them ON, and an explicit falsy spelling is the opt-out an
+    /// A/B arm sets.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -430,31 +447,22 @@ impl VerificationSettings {
                 .map(str::to_string)
                 .collect();
         }
+        // #600/#661/#814/#680: promoted to default-ON (#76). Unset, empty and every unrecognised
+        // value stay ON; an explicit falsy spelling is the opt-out an A/B arm sets.
         if let Some(done) = get("JACK_VERIFY_DONE_CHECK") {
-            settings.done_check = truthy(&done);
+            settings.done_check = promoted(&done);
         }
-        // #661 (B): the relay fix. Unset is OFF — only an explicit truthy spelling arms it, so the
-        // A/B can flip one variable and be sure the other path was the shipped one.
         if let Some(relay) = get("JACK_VERIFY_STOP_GATE_RELAY") {
-            settings.stop_gate_relay = truthy(&relay);
+            settings.stop_gate_relay = promoted(&relay);
         }
-        // #814: per-kind goal judgement. The relay fix's rule — unset is OFF, so only an explicit
-        // truthy spelling arms it and the A/B flips one variable with the shipped verdict as the
-        // other arm.
         if let Some(kinds) = get("JACK_VERIFY_GOAL_KINDS") {
-            settings.goal_kinds = truthy(&kinds);
+            settings.goal_kinds = promoted(&kinds);
         }
-        // #680 lever 2 (1): the evidence requirement on a refusal. Same rule as the relay fix and
-        // the done-check: unset is OFF, so the shipped refusal path is the one the A/B measures
-        // against, and only an explicit truthy spelling can make an evidence-free block a no-op.
         if let Some(evidence) = get("JACK_VERIFY_REFUSAL_EVIDENCE") {
-            settings.refusal_evidence = truthy(&evidence);
+            settings.refusal_evidence = promoted(&evidence);
         }
-        // #680 lever 2 (2): skip a verification spawn whose decisive check already passed. Unset
-        // is OFF, by the relay fix's rule — a stacked change awaiting its A/B, so the A/B can flip
-        // one variable and be sure the other path was the shipped one.
         if let Some(skip) = get("JACK_VERIFY_SKIP_VERIFIED") {
-            settings.skip_verified = truthy(&skip);
+            settings.skip_verified = promoted(&skip);
         }
         // #731 (A): the operator's declared maintenance paths. Unset is EMPTY, which disables the
         // maintenance intent entirely — so the #600 bar is unchanged unless someone has said which
@@ -6250,6 +6258,15 @@ fn truthy(value: &str) -> bool {
     )
 }
 
+/// The #76 promotion rule, for the switches whose default is now **ON**: only an explicit falsy
+/// spelling is the opt-out, so unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8921,14 +8938,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_gate_relay_off_is_byte_identical() {
-        // (1) The switch's OFF value. Every starting point an install, a launcher or a test can
-        // reach leaves it OFF, and only an explicit truthy spelling arms it — so an A/B can flip
-        // one variable and be certain the other arm was the shipped behaviour.
-        assert!(!VerificationSettings::default().stop_gate_relay);
-        assert!(!VerificationSettings::install_default().stop_gate_relay);
-        assert!(!VerificationSettings::from_get(|_| None).stop_gate_relay);
-        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+    fn stop_gate_relay_on_by_default_and_falsy_is_the_opt_out() {
+        // (1) The switch is ON from every starting point an install, a launcher or a test can
+        // reach (#76), and only an explicit falsy spelling opts out — so an A/B can flip one
+        // variable and be certain the other arm is the shipped behaviour.
+        assert!(VerificationSettings::default().stop_gate_relay);
+        assert!(VerificationSettings::install_default().stop_gate_relay);
+        assert!(VerificationSettings::from_get(|_| None).stop_gate_relay);
+        for off in ["0", "false", "no", "off", " OFF "] {
             let settings = VerificationSettings::from_get(|key| match key {
                 "JACK_VERIFY_STOP_GATE_RELAY" => Some(off.to_string()),
                 _ => None,
@@ -8947,7 +8964,8 @@ mod tests {
         }
 
         // (2) Arming it disturbs nothing else: the gate stays ON and every other switch keeps
-        // its shipped value, which is what makes the A/B one variable and not several.
+        // its shipped value, which is what makes the A/B one variable and not several. Both sides
+        // have the relay pinned off, so the comparison is about everything else.
         let armed = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_STOP_GATE_RELAY" => Some("1".to_string()),
             _ => None,
@@ -8958,8 +8976,11 @@ mod tests {
                 stop_gate_relay: false,
                 ..armed
             },
-            shipped,
-            "with the relay switch off, the resolved settings ARE the shipped ones"
+            VerificationSettings {
+                stop_gate_relay: false,
+                ..shipped
+            },
+            "switching the relay off moves no other switch"
         );
 
         // (3) The verdict. The off branch is `prove_goal` — the pre-#661 entry point — and this
@@ -8974,7 +8995,11 @@ mod tests {
         let pre_661 = vec![Unverified::NoEvidence {
             text: REPLY_SHAPED.to_string(),
         }];
-        let off = VerificationSettings::default();
+        // The control arm has to be the opt-out pinned explicitly now that the default is ON.
+        let off = VerificationSettings {
+            stop_gate_relay: false,
+            ..VerificationSettings::default()
+        };
         let on = VerificationSettings {
             stop_gate_relay: true,
             ci_waiting: false,
@@ -9017,14 +9042,13 @@ mod tests {
     }
 
     #[test]
-    fn refusal_evidence_is_off_until_explicitly_armed() {
-        // (1) The switch's OFF value, by the same rule as the relay fix and the done-check: every
-        // starting point an install, a launcher or a test can reach leaves it OFF, so the shipped
-        // refusal path is the arm the A/B measures against.
-        assert!(!VerificationSettings::default().refusal_evidence);
-        assert!(!VerificationSettings::install_default().refusal_evidence);
-        assert!(!VerificationSettings::from_get(|_| None).refusal_evidence);
-        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+    fn refusal_evidence_is_on_by_default_and_falsy_is_the_opt_out() {
+        // (1) On from every starting point (#76), by the same rule as the relay fix and the
+        // done-check; a falsy value restores the shipped refusal path for the A/B.
+        assert!(VerificationSettings::default().refusal_evidence);
+        assert!(VerificationSettings::install_default().refusal_evidence);
+        assert!(VerificationSettings::from_get(|_| None).refusal_evidence);
+        for off in ["0", "false", "no", "off", " OFF "] {
             let settings = VerificationSettings::from_get(|key| match key {
                 "JACK_VERIFY_REFUSAL_EVIDENCE" => Some(off.to_string()),
                 _ => None,
@@ -9046,6 +9070,7 @@ mod tests {
         }
 
         // (2) Arming it disturbs nothing else — otherwise the A/B is several variables, not one.
+        // Both sides pin the evidence requirement off, so the comparison is about everything else.
         let armed = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_REFUSAL_EVIDENCE" => Some("1".to_string()),
             _ => None,
@@ -9055,20 +9080,22 @@ mod tests {
                 refusal_evidence: false,
                 ..armed
             },
-            VerificationSettings::install_default(),
-            "with the evidence switch off, the resolved settings ARE the shipped ones"
+            VerificationSettings {
+                refusal_evidence: false,
+                ..VerificationSettings::install_default()
+            },
+            "switching the evidence requirement off moves no other switch"
         );
     }
 
     #[test]
-    fn skip_verified_is_off_until_explicitly_armed() {
-        // (1) The OFF value, by the relay fix's rule. Every starting point an install, a launcher or
-        // a test can reach leaves it OFF, and only an explicit truthy spelling arms it — so the A/B
-        // can flip one variable and be certain the other arm was the shipped behaviour.
-        assert!(!VerificationSettings::default().skip_verified);
-        assert!(!VerificationSettings::install_default().skip_verified);
-        assert!(!VerificationSettings::from_get(|_| None).skip_verified);
-        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+    fn skip_verified_is_on_by_default_and_falsy_is_the_opt_out() {
+        // (1) On from every starting point (#76), by the relay fix's rule; a falsy value spawns the
+        // verifier every time again, which is the A/B's control arm.
+        assert!(VerificationSettings::default().skip_verified);
+        assert!(VerificationSettings::install_default().skip_verified);
+        assert!(VerificationSettings::from_get(|_| None).skip_verified);
+        for off in ["0", "false", "no", "off", " OFF "] {
             let settings = VerificationSettings::from_get(|key| match key {
                 "JACK_VERIFY_SKIP_VERIFIED" => Some(off.to_string()),
                 _ => None,
@@ -9084,7 +9111,8 @@ mod tests {
         }
 
         // (2) Arming it disturbs nothing else — the gate, the budget and the other switch keep
-        // their shipped values, which is what makes the A/B one variable and not several.
+        // their shipped values, which is what makes the A/B one variable and not several. Both
+        // sides pin the skip off, so the comparison is about everything else.
         let armed = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_SKIP_VERIFIED" => Some("1".to_string()),
             _ => None,
@@ -9094,8 +9122,11 @@ mod tests {
                 skip_verified: false,
                 ..armed
             },
-            VerificationSettings::install_default(),
-            "with the skip off, the resolved settings ARE the shipped ones"
+            VerificationSettings {
+                skip_verified: false,
+                ..VerificationSettings::install_default()
+            },
+            "switching the skip off moves no other switch"
         );
     }
 
@@ -9235,13 +9266,13 @@ mod tests {
     }
 
     #[test]
-    fn goal_kinds_off_is_byte_identical() {
-        // (1) The OFF value, by the relay fix's rule: unset is OFF, so the shipped verdict is the
-        // arm the A/B measures against.
-        assert!(!VerificationSettings::default().goal_kinds);
-        assert!(!VerificationSettings::install_default().goal_kinds);
-        assert!(!VerificationSettings::from_get(|_| None).goal_kinds);
-        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+    fn goal_kinds_on_by_default_and_falsy_is_the_opt_out() {
+        // (1) On from every starting point (#76), by the relay fix's rule; a falsy value restores
+        // the strict rules for every criterion, which is the A/B's control arm.
+        assert!(VerificationSettings::default().goal_kinds);
+        assert!(VerificationSettings::install_default().goal_kinds);
+        assert!(VerificationSettings::from_get(|_| None).goal_kinds);
+        for off in ["0", "false", "no", "off", " OFF "] {
             let settings = VerificationSettings::from_get(|key| match key {
                 "JACK_VERIFY_GOAL_KINDS" => Some(off.to_string()),
                 _ => None,
@@ -9255,7 +9286,8 @@ mod tests {
             });
             assert!(settings.goal_kinds, "{on:?} must arm the kinds");
         }
-        // (2) Arming it disturbs nothing else — one variable for the A/B, not several.
+        // (2) Arming it disturbs nothing else — one variable for the A/B, not several. Both sides
+        // pin the kinds off, so the comparison is about everything else.
         let armed = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_GOAL_KINDS" => Some("1".to_string()),
             _ => None,
@@ -9265,8 +9297,11 @@ mod tests {
                 goal_kinds: false,
                 ..armed
             },
-            VerificationSettings::install_default(),
-            "with the kinds off, the resolved settings ARE the shipped ones"
+            VerificationSettings {
+                goal_kinds: false,
+                ..VerificationSettings::install_default()
+            },
+            "switching the kinds off moves no other switch"
         );
 
         // (3) The verdict. An event citation that the run has since written past, and a

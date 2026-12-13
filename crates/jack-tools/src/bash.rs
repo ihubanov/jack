@@ -5468,6 +5468,10 @@ mod tests {
         let target = dir.join("stable.txt");
         std::fs::write(&target, "unchanged\n").unwrap();
         let bash = Bash::new()
+            // #76 promoted `JACK_REPEAT_SHRINK` too, and `Bash::new()` seeds it from env: a
+            // second identical `cat` would be served from memory and never reach the #816 path
+            // this row is about. Declined so the poll runs twice.
+            .with_repeat_shrink(false)
             .with_poll_backoff(true)
             .with_poll_schedule(Duration::from_millis(10), Duration::from_millis(120));
         let mut ctx = ctx();
@@ -5501,6 +5505,10 @@ mod tests {
         let target = dir.join("moving.txt");
         std::fs::write(&target, "one\n").unwrap();
         let bash = Bash::new()
+            // #76 promoted `JACK_REPEAT_SHRINK` too, and `Bash::new()` seeds it from env: a
+            // second identical `cat` would be served from memory and never reach the #816 path
+            // this row is about. Declined so the poll runs twice.
+            .with_repeat_shrink(false)
             .with_poll_backoff(true)
             // A first wait long enough that "immediate" is impossible to confuse with "held": the
             // change has to be found by a re-run, so the wait must complete first.
@@ -5816,7 +5824,11 @@ mod tests {
         let dir = shrink_dir("off");
         let file = dir.join("f.txt");
         std::fs::write(&file, "one").unwrap();
-        let bash = Bash::new().with_repeat_shrink(false);
+        // The row pins the exact body, so every promoted annotator is declined: the shrink it
+        // names, and `JACK_POLL_BACKOFF` (#76), whose note rides the second call's result.
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(false);
 
         let _ = bash
             .call(json!({ "command": "cat f.txt" }), &ctx_in(&dir))

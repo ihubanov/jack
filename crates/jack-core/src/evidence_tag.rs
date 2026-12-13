@@ -1,7 +1,7 @@
 //! #805: **evidence tags** — before the final report goes out, code extracts its numeric claims
 //! (sizes, counts, percentages, ETAs) and marks the ones this run did **not** measure, plus ONE
 //! steer naming a quantity the report states two incompatible ways. Behind `JACK_EVIDENCE_TAG`,
-//! DEFAULT OFF.
+//! DEFAULT ON; an explicit falsy value is the opt-out.
 //!
 //! ## The failure this exists for
 //!
@@ -47,8 +47,8 @@
 //! - Unarmed, the loop reaches its accept return byte-identically: there is no setting to read and
 //!   no reply to rewrite.
 
-/// The one switch. Polarity is the house default for a mechanism whose false-positive rate has not
-/// been measured (`#604` stages 1/2/3, `#606`): **unset means off**.
+/// The one switch. Polarity follows the #824 promotion convention: the merged default is ON, and an
+/// explicit falsy spelling (`0`, `false`, `no`, `off`) is the opt-out.
 pub const EVIDENCE_TAG_ENV: &str = "JACK_EVIDENCE_TAG";
 
 /// The marker written in front of a carried number. One character, on purpose: it has to be
@@ -77,10 +77,10 @@ pub const WEAK_KINDS: &[Kind] = &[Kind::Duration, Kind::Count];
 /// Whether this session tags the final report's numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvidenceTagSetting {
-    /// Nothing is extracted, no reply is rewritten, no line changes. **This is the default.**
-    #[default]
+    /// Nothing is extracted, no reply is rewritten, no line changes. The opt-out.
     Off,
-    /// An explicit truthy `JACK_EVIDENCE_TAG` turned the tagging on.
+    /// The tagging runs. Unset, empty and every unrecognised value land here. **This is the default.**
+    #[default]
     On,
 }
 
@@ -91,21 +91,22 @@ impl EvidenceTagSetting {
         matches!(self, EvidenceTagSetting::On)
     }
 
-    /// The setting's own truthiness rule, over any `JACK_EVIDENCE_TAG` value.
+    /// The setting's own polarity rule, over any `JACK_EVIDENCE_TAG` value.
     ///
-    /// Case-insensitive `1`/`true`/`yes`/`on` enables it; **unset, empty, or any other value leaves
-    /// it off**. Pure, so the rule is unit-testable without mutating — or racing on — the process
+    /// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit
+    /// falsy spelling — `0`, `false`, `no`, `off`, case-insensitive and trimmed — is the opt-out.
+    /// Pure, so the rule is unit-testable without mutating — or racing on — the process
     /// environment.
     #[must_use]
     pub fn from_value(value: Option<&str>) -> Self {
-        let enabled = value
+        let off = value
             .map(str::trim)
             .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-        if enabled {
-            EvidenceTagSetting::On
-        } else {
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
+        if off {
             EvidenceTagSetting::Off
+        } else {
+            EvidenceTagSetting::On
         }
     }
 
@@ -611,30 +612,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unset_is_off_and_a_typo_is_off() {
+    fn unset_and_a_typo_are_on_and_an_explicit_falsy_is_off() {
         for value in [
             None,
             Some(""),
             Some("  "),
-            Some("0"),
-            Some("false"),
-            Some("no"),
             Some("of"),
             Some("2"),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some(" yes "),
+            Some("on"),
+            Some("On"),
         ] {
             assert_eq!(
                 EvidenceTagSetting::from_value(value),
-                EvidenceTagSetting::Off,
-                "{value:?} must be Off"
-            );
-        }
-        for value in ["1", "true", "TRUE", " yes ", "on", "On"] {
-            assert_eq!(
-                EvidenceTagSetting::from_value(Some(value)),
                 EvidenceTagSetting::On,
                 "{value:?} must be On"
             );
         }
+        for value in ["0", "false", "no", "off", "FALSE", " Off "] {
+            assert_eq!(
+                EvidenceTagSetting::from_value(Some(value)),
+                EvidenceTagSetting::Off,
+                "{value:?} must be Off"
+            );
+        }
+        assert_eq!(
+            EvidenceTagSetting::default(),
+            EvidenceTagSetting::On,
+            "the shipped default is ON"
+        );
     }
 
     #[test]
