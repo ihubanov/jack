@@ -36,7 +36,10 @@ echo "########## rustfmt on the touched files (writes, so later legs see the for
 low ~/.cargo/bin/rustfmt --edition 2021 \
   crates/jack-core/src/agent.rs crates/jack-core/src/lib.rs \
   crates/jack-cli/src/interactive.rs crates/jack-core/tests/empty_reply_686.rs \
-  && echo "FMT OK" || echo "FMT FAILED"
+  crates/jack-cli/tests/empty_stream_725.rs
+fmt_rc=$?
+echo "FMT_RC=$fmt_rc"
+[ "$fmt_rc" -eq 0 ] && echo "FMT OK" || echo "FMT FAILED"
 
 echo "########## the #686 empty-reply binary (the new #169 rows live here)"
 "$oat" "$cargo" test -p jack-core --test empty_reply_686 -- --test-threads=1 >/tmp/t169-686.log 2>&1
@@ -49,6 +52,13 @@ echo "########## the #725 empty-stream sibling"
 rc=$?
 echo "TEST empty_stream_retry_725 rc=$rc"
 grep -E "^test result|^failures:|^    [a-z_]+$|^error(\[|:)" -A20 /tmp/t169-725.log | head -30
+
+echo "########## the #725 empty-stream CLI ladder (7 calls: TRIES + ESCAPES + 1)"
+"$oat" "$cargo" test -p jack-cli --features live-transport \
+  --test empty_stream_725 -- --test-threads=1 >/tmp/t169-725cli.log 2>&1
+rc=$?
+echo "TEST empty_stream_725 rc=$rc"
+grep -E "^test result|^failures:|^    [a-z_]+$|^error(\[|:)" -A20 /tmp/t169-725cli.log | head -30
 
 echo "########## jack-core lib tests (AgentConfig gained a field; Default is asserted here)"
 "$oat" "$cargo" test -p jack-core --lib -- --test-threads=1 >/tmp/t169-lib.log 2>&1

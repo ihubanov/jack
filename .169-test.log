@@ -1,0 +1,58 @@
+HEAD 8cdb2d805 branch by-jack/169-empty-burst-unattended dirty 3 tracked
+tarball 29M
+########## rustfmt on every touched file
+FMT_RC=0
+FMT OK
+########## #686 empty-reply binary (the #169 rows live here)
+TEST empty_reply_686 rc=0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.40s
+
+########## #725 core sibling
+TEST empty_stream_retry_725 rc=0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.89s
+
+########## #725 CLI ladder (7 calls: TRIES + ESCAPES + 1)
+TEST empty_stream_725 rc=0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.20s
+
+########## #170 resume equivalence (must stay green through the merge)
+EQ170 rc=0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1866 filtered out; finished in 2.03s
+########## clippy on the touched crates
+CLIPPY rc=0
+warning: unused workspace dependency `jack-graph`
+warning: workspace (manifest) generated 1 warning
+warning: jack-tui@0.2.0: jack: no reachable vX.Y.0 tag — this build reports the manifest version, not a derived one (#700). On GitHub Actions set BOTH checkout inputs on the job's actions/checkout step: 'fetch-depth: 0' and 'fetch-tags: true'.
+########## jack-core lib (#892 verify-refusal ceiling pinned here)
+LIB rc=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1867 filtered out; finished in 0.11s
+
+
+running 1 test
+test team::tests::cross_process_appender_helper ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1867 filtered out; finished in 0.11s
+
+
+running 1 test
+test team::tests::cross_process_appender_helper ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1867 filtered out; finished in 0.12s
+
+ok
+test team::tests::deny_refuses_before_any_bytes_reach_the_transport ... ok
+test team::tests::inbox_path_matches_the_observed_layout ... ok
+test team::tests::message_json_matches_the_observed_shape ... ok
+test team::tests::messaging_one_worker_reaches_only_that_worker ... ok
+test team::tests::rfc3339_formatting_round_trips_known_instants ... ok
+test team::tests::routing_result_matches_the_fixture ... ok
+test team::tests::send_appends_to_the_team_inbox ... ok
+test team::tests::send_message_description_is_the_captured_text ... ok
+test team::tests::send_message_runner_requires_address_and_message ... ok
+test team::tests::send_message_schema_has_the_observed_required_fields ... ok
+test team::tests::take_unread_bounds_the_file_and_keeps_the_newest ... ok
+test team::tests::take_unread_drains_once_and_marks_read ... ok
+test team::tests::take_unread_on_an_absent_inbox_creates_nothing ... ok
+test team::tests::the_unverified_receipts_stay_unacknowledged ... ok
+test team::tests::uds_and_broadcast_are_not_the_team_bus ... ok
+remote rc=0
