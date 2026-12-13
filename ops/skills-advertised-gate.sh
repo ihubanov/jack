@@ -36,10 +36,22 @@ PROBE="probe-skill"
 PROBE_DESC="probe skill for the #187 gate"
 TOKEN="PROBE_BODY_TOKEN_187"
 
-# The bundled skills the gate requires the shipped binary to advertise. Keep this in step with
-# `bundled::BUNDLED` in crates/jack-skills/src/bundled.rs (whose names `bundled_names()` reports):
-# each name here is asserted as the catalog line prefix `- <name> — ` (#502 shape, spec §7.1).
-BUNDLED_SKILLS="board ci-watch team peers review security-review"
+# The bundled skills the gate requires the shipped binary to advertise. Each name is asserted as the
+# catalog line prefix `- <name> — ` (#502 shape, spec §7.1).
+#
+# This list is DERIVED from `bundled::BUNDLED` (crates/jack-skills/src/bundled.rs) when the gate runs
+# from a checkout, so a skill added to BUNDLED is covered without touching this file — the drift the
+# hardcoded six caused (#84): the arm below says "EVERY bundled skill, not a sample", but a fixed
+# list of six of sixteen let a code-writing skill go un-advertised while the gate stayed green. The
+# literal is the fallback for the self-test, which runs the script from a bare tmp dir.
+BUNDLED_SKILLS="batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember run simplify skillify team peers review security-review update-config"
+bundled_names() {
+  local rs="$HERE/../crates/jack-skills/src/bundled.rs"
+  [ -f "$rs" ] || { printf '%s\n' "$BUNDLED_SKILLS"; return 0; }
+  # Only the `name:` field of a `BundledSkill` literal, in BUNDLED order; harness `bundled_names()`
+  # is not on a shell's surface.
+  awk '/name: "/{ n = $0; sub(/.*name: "/, "", n); sub(/".*/, "", n); print n }' "$rs"
+}
 
 # gate <bin> [<config-home>] — plant the probe skill, then check the model-facing surface.
 gate() {
@@ -80,12 +92,19 @@ gate() {
   # binary HAS", so a skill added to BUNDLED and forgotten here would leave the gate green while
   # shipping something invisible. Assert the catalog line prefix `- <name> — ` that
   # `catalog_section` emits (crates/jack-cli/src/skills.rs, #502).
-  for s in $BUNDLED_SKILLS; do
+  local skills
+  skills="$(bundled_names)"
+  # An empty list would make every arm below vacuous and green; that is the failure mode to catch.
+  if [ -z "$skills" ]; then
+    echo "  MISSING: could not resolve any bundled skill name — every arm below would be vacuous" >&2
+    fail=1
+  fi
+  for s in $skills; do
     has_catalog_line "- $s — " \
       || { echo "  MISSING: the bundled skill '$s' is not advertised" >&2; fail=1; }
   done
   if [ "$fail" -eq 0 ]; then
-    echo "skills-advertised-gate: GREEN — the on-disk skill and every bundled skill ($BUNDLED_SKILLS) are advertised in the catalog, with no body in the prompt."
+    echo "skills-advertised-gate: GREEN — the on-disk skill and every bundled skill ($skills) are advertised in the catalog, with no body in the prompt."
     return 0
   fi
   echo "skills-advertised-gate: RED — a present skill was not advertised to the model." >&2
@@ -112,7 +131,7 @@ do_self_test() {
 #!/usr/bin/env bash
 # Mirrors catalog_section's real shape (#502): `- <name> — <description>` per skill, no body.
 printf 'You are Jack.\n\n## Skills\n\nThe following skills are available. Each is listed by name and description only; call the `Skill` tool with a skill name to load its full instructions.\n'
-for s in board ci-watch peers review security-review team; do
+for s in batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember run simplify skillify team peers review security-review update-config; do
   printf -- '- %s — %s guidance\n' "$s" "$s"
 done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
@@ -135,14 +154,14 @@ FAKE
   cat > "$tmp/jack-noprobe" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\nThe following skills are available. Each is listed by name and description only.\n'
-for s in board ci-watch peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember run simplify skillify team peers review security-review update-config; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 FAKE
   chmod +x "$tmp/jack-noprobe"
   # The #502 flip as a binary: correct catalog, but it also dumps the body into the prompt.
   cat > "$tmp/jack-bodyleak" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\n'
-for s in board ci-watch peers review security-review team; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember run simplify skillify team peers review security-review update-config; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
 for s in "$d"/*/SKILL.md; do
   [ -e "$s" ] || continue
@@ -176,7 +195,7 @@ FAKE
   cat > "$tmp/jack-big" <<'FAKE'
 #!/usr/bin/env bash
 printf 'You are Jack.\n\n## Skills\n\n'
-for s in board ci-watch team peers review security-review; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+for s in batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember run simplify skillify team peers review security-review update-config; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
 d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
 for s in "$d"/*/SKILL.md; do
   [ -e "$s" ] || continue
@@ -191,6 +210,30 @@ FAKE
     ok "GREEN on a 256 KiB prompt — grading reads the whole capture (no printf|grep -q race)"
   else
     bad "large prompt: expected GREEN, got: $out"
+  fi
+
+  # 3c. RED — the catalog is present, valid and covers everything ON DISK, but one BUNDLED skill is
+  #     un-advertised. This is the arm the hardcoded six of sixteen left green (#84): `run` drops out
+  #     and nothing on disk notices, because `run` is compiled in, not planted.
+  cat > "$tmp/jack-missing-run" <<'FAKE'
+#!/usr/bin/env bash
+printf 'You are Jack.\n\n## Skills\n\n'
+for s in batch board ci-watch fewer-permission-prompts init keybindings orchestrate remember simplify skillify team peers review security-review update-config; do printf -- '- %s — %s guidance\n' "$s" "$s"; done
+d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
+for s in "$d"/*/SKILL.md; do
+  [ -e "$s" ] || continue
+  n=$(basename "$(dirname "$s")")
+  desc=$(sed -n 's/^description: //p' "$s" | head -1)
+  printf -- '- %s — %s\n' "$n" "$desc"
+done
+FAKE
+  chmod +x "$tmp/jack-missing-run"
+  if out="$("$GATE" "$tmp/jack-missing-run" "$tmp/cfg-red3" 2>&1)"; then
+    bad "un-advertised bundled skill: expected RED, got GREEN"
+  elif grep -qF "MISSING: the bundled skill 'run' is not advertised" <<<"$out"; then
+    ok "RED — a BUNDLED skill missing from the catalog is caught, not only an on-disk one"
+  else
+    bad "un-advertised bundled skill: RED for the WRONG reason: $out"
   fi
 
   # 3. RED — the injection removed: the skill is on disk but the binary does not advertise it
