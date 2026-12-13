@@ -389,6 +389,27 @@ fn run_arm(label: &str, stagnation: Option<&str>, timeout: Option<u32>) -> Ran {
     .env_remove("JACK_REASONING_AGENT")
     // #680's own terminator would end the run for a different reason, before the marker.
     .env_remove("JACK_STALL_TERMINATE")
+    // #76: the poll nudge is promoted, and its note is LATCHED (once per run) — so the first
+    // `Bash` round's result carries it and the identical second round does not. That makes the
+    // repeat score as NEW evidence (`evidence_rose`) and Mechanism B stands down on the stalled
+    // shape this file exists to prove. Disarmed so both rounds' results are the same bytes.
+    .env("JACK_POLL_NUDGE", "0")
+    // #817 is the bigger half of the same problem: its repeat cache ANSWERS the second identical
+    // read and appends `(unchanged, cached from round 1; …)`, so the result text is 168 bytes
+    // instead of 2 and `action_evidence` reads a fresh observation. Promotion made a repeated
+    // action look different from itself, which is the one thing a stagnation test depends on.
+    .env("JACK_REPEAT_SHRINK", "0")
+    // #816 HOLDS a repeated unchanged poll inside the call — it sleeps on a backoff and blocks
+    // until the output differs or the cap expires. That is a third way the repeat stops being a
+    // plain round: the second round never returns on schedule, so the run burns its ceiling inside
+    // one tool call (`stop_reason: interrupted`, 20.1 s, two requests) and the steer never gets a
+    // request to ride. Disarmed so a repeat round is a round again.
+    .env("JACK_POLL_BACKOFF", "0")
+    // #680's repeat nudge is the fourth and last appender — it rewrites the repeated call's result
+    // to `identical to call 1 with nothing changed since; …`. It lives on the agent loop
+    // (`agent.rs` `RepeatNudgeSettings::from_env`), not on the tool, and is default-ON. With the
+    // other three off this was the only thing left making an identical repeat look different.
+    .env("JACK_REPEAT_NUDGE", "0")
     .current_dir(&home.path)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -494,15 +515,22 @@ fn the_switch_fires_the_deliver_steer_through_the_shipped_binary() {
 }
 
 /// **The control the switch exists for.** Byte-identical to the positive — same script, same
-/// `--timeout 9`, same seeds, same slow calls — with only `JACK_STAGNATION` removed. Not one
+/// `--timeout 9`, same seeds, same slow calls — with only `JACK_STAGNATION` set to `0`. Not one
 /// request may carry the marker.
 ///
 /// This is the arm a build that resolved the switch nowhere (or read it as always-on) would fail,
 /// and it is what makes the whole-install A/B — one binary, one environment variable — a real
 /// experiment rather than a claim.
 #[test]
-fn with_the_switch_unset_the_shipped_binary_sends_no_deliver_steer() {
-    let ran = run_arm("control", None, Some(TIME_LIMIT_SECS));
+fn with_the_switch_off_the_shipped_binary_sends_no_deliver_steer() {
+    let ran = run_arm(
+        "control",
+        // #76: the switch is on by default, so the control arm spells the opt-out. Leaving it
+        // unset did not make a control any more — unset resolves ON, so this arm steered and
+        // proved only that unset was once OFF.
+        Some("0"),
+        Some(TIME_LIMIT_SECS),
+    );
     report("control", &ran);
     assert!(
         ran.success,

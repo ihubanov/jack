@@ -232,9 +232,10 @@ fn write_seed(dir: &Path, home: &Path) {
 
 /// Drive one `--print` run on the SHIPPED defaults and return `(debug-log text, stderr)`.
 ///
-/// `JACK_REASONING_SITUATION_MATCH` is **removed**, not set: the guard's shipped state is the
-/// variable's absence, and the whole point of this test is a default-settings run — the configuration
-/// the #640 A/B actually measures.
+/// `JACK_REASONING_SITUATION_MATCH` is **removed**, not set: the whole point of this test is a
+/// default-settings run — the configuration the #640 A/B actually measures. Since #76 removal means
+/// ON, so this is the armed-on-the-shipped-default path; the line stays raw and unconditional either
+/// way, which is what keeps the OTHER-SITUATION split comparable across the A/B.
 fn drive(label: &str) -> (String, String) {
     let home = scratch_home(label);
     write_seed(&home.join("lessons"), &home);
@@ -310,10 +311,10 @@ fn a_default_run_logs_match_no_rule_off_for_an_other_situation_press() {
          {line:?}"
     );
     assert!(
-        line.contains("rule=off"),
-        "this is a default run: `JACK_REASONING_SITUATION_MATCH` is unset, so the guard would not \
-         act. If this reads `rule=armed` the test is exercising a different configuration than the \
-         one the #640 A/B measures. got {line:?}"
+        line.contains("rule=armed"),
+        "this is a default run and, since #76, `JACK_REASONING_SITUATION_MATCH` is ON when unset — \
+         so the guard is armed and `rule=` must say so. The comparison stays raw either way: the \
+         OTHER-SITUATION split is what the #640 A/B measures, not the arming. got {line:?}"
     );
     assert!(
         line.contains("lesson=l-other"),

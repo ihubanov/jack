@@ -346,12 +346,13 @@ fn an_all_met_task_triggers_no_reentry() {
 /// Acceptance: the switch UNSET (the shipped default) ⇒ nothing happens, even with the file absent.
 #[test]
 fn the_switch_off_does_nothing() {
-    let (run, home) = run_once("off", None, Some("0"), false);
+    // #76: the switch is on by default, so "off" spells the opt-out rather than omitting it.
+    let (run, home) = run_once("off", Some("0"), Some("0"), false);
 
     assert_eq!(
         run.reentries(),
         0,
-        "with JACK_DELIVERABLE_CHECK unset there is no extraction and no check. calls={} \
+        "with JACK_DELIVERABLE_CHECK=0 there is no extraction and no check. calls={} \
          stderr={}\nrequests={:#?}",
         run.calls,
         run.stderr,

@@ -804,15 +804,19 @@ fn run_arm_s4(label: &str, script: Script, steer: Option<&str>, interrupt: Optio
     // happened to remember; a remote embedder would put a network timeout inside the run.
     .env_remove("JACK_SAGE_URL")
     .env_remove("JACK_EMBED_URL")
-    // S1 and S2 are removed in EVERY arm, including the on-arm: this file grades S3's switch, and a
+    // S1 and S2 are off in EVERY arm, including the on-arm: this file grades S3's switch, and a
     // stray `JACK_COMPANION` would let the observation tap — and with it the bus — be attributed to
     // the wrong switch. `JACK_COMPANION_STEER` arms the bus itself, so the tap is still installed.
-    .env_remove("JACK_COMPANION")
-    .env_remove("JACK_COMPANION_MEMORY")
+    //
+    // These are SET to `0` rather than removed: since #76 every one of them is promoted, so an
+    // absent variable is an ON sibling. Removing them under a promoted default arms all four stages
+    // at once and the "off" arm then measures the siblings, not S3.
+    .env("JACK_COMPANION", "0")
+    .env("JACK_COMPANION_MEMORY", "0")
     // #699's pair would move the hot set for a different component, and T4's interrupt is S4's.
-    .env_remove("JACK_MEMORY_PREFETCH")
-    .env_remove("JACK_MEMORY_HOTSET")
-    .env_remove("JACK_COMPANION_INTERRUPT")
+    .env("JACK_MEMORY_PREFETCH", "0")
+    .env("JACK_MEMORY_HOTSET", "0")
+    .env("JACK_COMPANION_INTERRUPT", "0")
     // The recovery arm and the reasoning agent would add their own consults and companion events.
     .env_remove("JACK_SAGE_ROLE")
     .env_remove("JACK_REASONING_AGENT")
@@ -821,17 +825,18 @@ fn run_arm_s4(label: &str, script: Script, steer: Option<&str>, interrupt: Optio
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    // Set EXPLICITLY either way — `env_remove` in the off arm — so an operator's own
-    // `JACK_COMPANION_STEER` cannot silently turn a control into a treatment.
+    // Spelled `0` even in the `None` arm: since #76 both switches are promoted, so removing the
+    // variable leaves it ON — and the desk arms on `STEER || INTERRUPT`, so an unset interrupt would
+    // keep the stage armed under a steer-off arm and the "none" arm would measure its neighbour.
     match steer {
         Some(v) => cmd.env("JACK_COMPANION_STEER", v),
-        None => cmd.env_remove("JACK_COMPANION_STEER"),
+        None => cmd.env("JACK_COMPANION_STEER", "0"),
     };
     // Same rule for S4's switch, for the same reason: an operator's own `JACK_COMPANION_INTERRUPT`
     // must not turn an S3 arm into an S4 one behind the test's back.
     match interrupt {
         Some(v) => cmd.env("JACK_COMPANION_INTERRUPT", v),
-        None => cmd.env_remove("JACK_COMPANION_INTERRUPT"),
+        None => cmd.env("JACK_COMPANION_INTERRUPT", "0"),
     };
 
     let mut child = cmd.spawn().expect("spawn jack");
@@ -1251,7 +1256,8 @@ fn t5_memory_contradiction_advises_once() {
 
 #[test]
 fn switch_off_produces_none() {
-    // All four scripts, with `JACK_COMPANION_STEER` absent. Each run is a fresh gateway and a fresh
+    // All four scripts, with `JACK_COMPANION_STEER` explicitly off — since #76 the switch is ON when
+    // the variable is absent, so the off arm spells `0`. Each run is a fresh gateway and a fresh
     // home, because the scripted turn order is per-connection-counter state: sharing one would let a
     // later arm resume at the answer turn and never reach its trigger, and "none" would then be
     // vacuously true.
@@ -1262,7 +1268,7 @@ fn switch_off_produces_none() {
         ("off_t3", Script::PlanDrift),
         ("off_t5", Script::MemoryContradicts),
     ] {
-        let ran = run_arm(label, script, None);
+        let ran = run_arm(label, script, Some("0"));
         report(label, ran.counts);
         runs.push((label, ran));
     }

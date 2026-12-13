@@ -391,6 +391,12 @@ fn run_arm(
         Some(v) => cmd.env("JACK_COMPANION_MEMORY", v),
         None => cmd.env_remove("JACK_COMPANION_MEMORY"),
     };
+    // The turn arms the companion bus on ANY of the four stages' switches (`turn.rs`), so the two
+    // later stages must be pinned too: #76 made all four default-ON, and with them merely unset the
+    // OFF arm still armed a bus through S3/S4 and logged a `memory_write`. This test is about S2, so
+    // they are forced off in every arm.
+    cmd.env("JACK_COMPANION_STEER", "0")
+        .env("JACK_COMPANION_INTERRUPT", "0");
 
     let mut child = cmd.spawn().expect("spawn jack");
     let deadline = Instant::now() + RUN_DEADLINE;
@@ -464,7 +470,10 @@ fn the_duty_fills_and_a_write_invalidates_it_and_the_counts_are_printed() {
     // sharing one would let a later arm resume at the text turn and never fill anything.
     let (on_stdout, on_log, on) = run_arm("on-write", true, Some("1"), Some("1"));
     let (_, _, on_no_write) = run_arm("on-nowrite", false, Some("1"), Some("1"));
-    let (off_stdout, off_log, off) = run_arm("off", true, None, None);
+    // #76 promoted both switches to ON-by-default, so the control arm can no longer be "unset" —
+    // that now means ON. The OFF arm passes an explicit falsy, which is the opt-out the promotion
+    // defines; `run_arm`'s doc comment already required both switches to be set explicitly.
+    let (off_stdout, off_log, off) = run_arm("off", true, Some("0"), Some("0"));
 
     report("ON  (write)", on);
     report("ON  (no write)", on_no_write);

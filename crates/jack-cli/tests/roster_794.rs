@@ -4,7 +4,8 @@
 //! *told* to prefer the roster and an LLM may simply decline. #794 moves the decision into the loop.
 //! These tests prove the four claims that only an end-to-end run can:
 //!
-//! 1. **The switch is really off by default.** With it off the request carries no routing payload at
+//! 1. **The switch's off arm is byte-identical.** The switch is on by default since #76, so these
+//!    tests disarm it explicitly: with it off the request carries no routing payload at
 //!    all, embeds nothing and judges nothing — and it is byte-identical to a run that never heard of
 //!    the feature. This is the control arm the A/B is measured against, so it has to be the old bytes
 //!    and not "the same behaviour, differently spelled".
@@ -433,11 +434,13 @@ fn a_below_floor_ask_spends_no_judge_call() {
 }
 
 /// **The switch, off.** No payload, no embed, no judge — and the bytes are the ones a run that never
-/// heard of the feature sends. The explicit `0` arm and the unset arm are compared to each other, so
-/// "off" means off by every spelling.
+/// heard of the feature sends. Two different falsy spellings are compared to each other, so "off"
+/// means off by every spelling. Since #76 the switch is ON by default, so an unset arm would be a
+/// treatment arm and is covered by its own test rather than here.
 #[test]
 fn off_sends_no_payload_and_the_same_bytes_as_never_having_the_feature() {
-    let (unset, out_a, a_home) = routed("off-unset", None, Judge::Yes, false, vec![Turn::Text]);
+    let (unset, out_a, a_home) =
+        routed("off-word", Some("off"), Judge::Yes, false, vec![Turn::Text]);
     let (zero, out_b, b_home) = routed("off-zero", Some("0"), Judge::Yes, false, vec![Turn::Text]);
     // Each run has its own scratch path, and the environment block states it, so the raw bodies can
     // never be equal. Normalise that difference away — in BOTH spellings it reaches the body in —

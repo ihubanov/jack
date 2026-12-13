@@ -119,9 +119,9 @@ pub const ENV_REASONING_REWRITE_EFFORT: &str = "JACK_REASONING_REWRITE_EFFORT";
 /// The fifth switch (#640 §5): the **situation-match rule**, which refuses a directive whose lesson
 /// names a different situation than this decision's.
 ///
-/// Off by default and independent of the other four, for the attribution reason every arm here
-/// keeps: the recovery A/B varies the rule and nothing else, so with the gate on and this off the
-/// removal path behaves exactly as it did before the rule existed.
+/// On by default (#76) and independent of the other four, for the attribution reason every arm here
+/// keeps: the recovery A/B varies the rule and nothing else, so an explicit falsy value restores the
+/// removal path exactly as it was before the rule existed.
 ///
 /// This is a **scope** check and not a similarity threshold (§5.2). An AVOID deletes an option and
 /// the actuator cannot recover it, so a belief generalised outside the case it was learned in does
@@ -240,13 +240,14 @@ pub const ENV_REASONING_INERT_DECISION_CALL: &str = "JACK_REASONING_INERT_DECISI
 /// Flash improved every order it was run in — tools A1 30 to 52, the true-lesson ceiling 31 to 73,
 /// and applied directives from 69 to roughly 300.
 ///
-/// **Default off, and enabled per model rather than globally.** The same mapping measured as noise
-/// on Qwen 3.6, which already answers with letters. Off, the parser is byte-for-byte what phase 1
-/// shipped: a named reply is still [`ParsedDirective::Malformed`], still counted, and still issues
-/// no proposal.
+/// **Default ON** (#76), and still enabled per model where a model needs it off. The same mapping
+/// measured as noise on Qwen 3.6, which already answers with letters, so an explicit falsy value is
+/// the opt-out. Off, the parser is byte-for-byte what phase 1 shipped: a named reply is still
+/// [`ParsedDirective::Malformed`], still counted, and still issues no proposal.
 pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
 
-/// #752 candidate 1: the **outcome-grounded rewrite**. Default **off**, and shipped that way.
+/// #752 candidate 1: the **outcome-grounded rewrite**. Default **on** (#76); an explicit falsy value
+/// restores the old view for an A/B arm.
 ///
 /// Off, the rewrite sees what it saw before: the choice window, the final state and the lessons
 /// held. On, it is additionally shown the three facts a failed attempt actually has and the message
@@ -254,12 +255,13 @@ pub const ENV_REASONING_DIRECTIVE_NAME_MAP: &str = "JACK_DIRECTIVE_NAME_MAP";
 /// run moving again** — so the lesson it writes can name a concrete trigger instead of generalising
 /// over a trace with no verdict attached.
 ///
-/// A behaviour change, so it ships off and the A/B that judges it varies this switch and nothing
-/// else. The facts are carried as [`AttemptEvidence`], which is `None` when there is nothing to
-/// say, so an armed run renders no block rather than inventing an empty one.
+/// A behaviour change, so an install gets the informed arm and the A/B that judges it flips this
+/// switch and nothing else. The facts are carried as [`AttemptEvidence`], which is `None` when there
+/// is nothing to say, so an armed run renders no block rather than inventing an empty one.
 pub const ENV_REASONING_REWRITE_OUTCOME_GROUNDED: &str = "JACK_REASONING_REWRITE_OUTCOME_GROUNDED";
 
-/// #752 candidate 2: the **code-side count fill**. Default **off**, and shipped that way.
+/// #752 candidate 2: the **code-side count fill**. Default **on** (#76); an explicit falsy value
+/// restores the unfilled set for an A/B arm.
 ///
 /// #752's defect is the writer, not the mechanism. The writer refuses to write a `PREFER` for a kind
 /// that worked only a couple of times, because its own prompt calls that "thin evidence", so a DO
@@ -325,8 +327,8 @@ pub struct ReasoningSettings {
     /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
     pub fixed_rule: bool,
     /// #640 §5: the **situation-match rule**, which refuses a directive whose lesson names a
-    /// different situation than this decision's. Off by default and independent of the other four,
-    /// so the recovery A/B varies this rule and nothing else.
+    /// different situation than this decision's. On by default (#76) and independent of the other
+    /// four, so the recovery A/B varies this rule and nothing else with a falsy value.
     ///
     /// A **scope** check (parse-and-compare against a closed list), not a similarity threshold: it
     /// restricts a situation-named lesson to the situation it names, while a lesson that names no
@@ -360,7 +362,7 @@ pub struct ReasoningSettings {
     /// behind a switch. Off by default.
     pub inert_decision_call: bool,
     /// #721 phase 2: accept an option's KIND NAME where the grammar wants its letter
-    /// ([`ENV_REASONING_DIRECTIVE_NAME_MAP`]). Off by default.
+    /// ([`ENV_REASONING_DIRECTIVE_NAME_MAP`]). On by default (#76); a falsy value opts out.
     ///
     /// The one switch here that changes what the parser ACCEPTS rather than what a run costs, so it
     /// is separate from every ceiling above. Off, a named reply stays `Malformed`; on, a name that
@@ -368,13 +370,13 @@ pub struct ReasoningSettings {
     /// behaviour the measured arm changed.
     pub directive_name_map: bool,
     /// #752 candidate 1: show the rewrite which step failed, why, and what fixed it
-    /// ([`ENV_REASONING_REWRITE_OUTCOME_GROUNDED`]). Off by default.
+    /// ([`ENV_REASONING_REWRITE_OUTCOME_GROUNDED`]). On by default (#76); a falsy value opts out.
     ///
     /// It changes what the writer is **shown**, not when it runs or what is adopted, so it is
     /// independent of every other switch here and can be A/B'd on its own.
     pub outcome_grounded_rewrite: bool,
     /// #752 candidate 2: append a code-derived `PREFER <kind>` for every kind the counts support
-    /// ([`ENV_REASONING_REWRITE_COUNT_FILL`]). Off by default.
+    /// ([`ENV_REASONING_REWRITE_COUNT_FILL`]). On by default (#76); a falsy value opts out.
     ///
     /// It changes what is **stored**, not what the writer is shown, so it is independent of
     /// `outcome_grounded_rewrite` above and can be A/B'd on its own.
@@ -404,14 +406,14 @@ impl Default for ReasoningSettings {
             gate: false,
             parts: false,
             fixed_rule: false,
-            situation_match: false,
+            situation_match: true,
             steer: SteerMode::Order,
             decision_ms: JACK_DECISION_TIMEOUT_MS,
             directive_ms: JACK_DIRECTIVE_TIMEOUT_MS,
             inert_decision_call: false,
-            directive_name_map: false,
-            outcome_grounded_rewrite: false,
-            count_fill_rewrite: false,
+            directive_name_map: true,
+            outcome_grounded_rewrite: true,
+            count_fill_rewrite: true,
             explore: false,
             run_kind: RunKind::Interactive,
         }
@@ -440,7 +442,7 @@ impl ReasoningSettings {
             settings.fixed_rule = truthy(&value);
         }
         if let Some(value) = get(ENV_REASONING_SITUATION_MATCH) {
-            settings.situation_match = truthy(&value);
+            settings.situation_match = promoted(&value);
         }
         if let Some(value) = get(ENV_REASONING_STEER) {
             settings.steer = steer_mode_or_default(&value);
@@ -455,13 +457,13 @@ impl ReasoningSettings {
             settings.inert_decision_call = truthy(&value);
         }
         if let Some(value) = get(ENV_REASONING_DIRECTIVE_NAME_MAP) {
-            settings.directive_name_map = truthy(&value);
+            settings.directive_name_map = promoted(&value);
         }
         if let Some(value) = get(ENV_REASONING_REWRITE_OUTCOME_GROUNDED) {
-            settings.outcome_grounded_rewrite = truthy(&value);
+            settings.outcome_grounded_rewrite = promoted(&value);
         }
         if let Some(value) = get(ENV_REASONING_REWRITE_COUNT_FILL) {
-            settings.count_fill_rewrite = truthy(&value);
+            settings.count_fill_rewrite = promoted(&value);
         }
         if let Some(value) = get(ENV_REASONING_EXPLORE) {
             settings.explore = truthy(&value);
@@ -492,6 +494,17 @@ fn truthy(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "" | "0" | "false" | "no" | "off" | "disabled"
+    )
+}
+
+/// The #76 promotion rule, for the switches whose A/B has already been won and whose default is now
+/// **ON**: an explicit falsy spelling — `0`, `false`, `no`, `off`, trimmed and case-insensitive — is
+/// the opt-out, and unset, empty or an unrecognised value all stay ON. [`truthy`] is the inverse: it
+/// turns an absent value off, which is what the deliberate A/B arms still need.
+fn promoted(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -1639,7 +1652,8 @@ fn classify_cue(situations: &[&str], current: &str, cue: &str) -> Option<CueScop
 /// situation this decision is happening in.
 ///
 /// Deliberately independent of [`SituationRule`]. The switch that decides whether the guard may
-/// *remove* an option ships OFF, and the #640 A/B runs the default — so a line that only reported the
+/// *remove* an option ships ON (#76), with an explicit falsy value as the A/B control — so a line
+/// that only reported the
 /// guard's verdict would print nothing on exactly the runs being measured. This answers the question
 /// the A/B asks ("did this directive come from a lesson whose trigger names the same situation?")
 /// whether or not the guard is armed to act on it.
@@ -17077,9 +17091,9 @@ mod tests {
     }
 
     /// THE DEFAULT RUN. The `match=` comparison is independent of whether [`SituationRule`] is
-    /// armed, which is the whole point: `JACK_REASONING_SITUATION_MATCH` ships **off**, so the #640
-    /// A/B runs with the guard unarmed — and a line that only reported the guard's verdict would
-    /// print nothing at all on exactly the runs being measured.
+    /// armed, which is the whole point: `JACK_REASONING_SITUATION_MATCH` ships **on** (#76) and the
+    /// unarmed arm is the A/B control, so an arm runs unarmed — and a line that only reported the
+    /// guard's verdict would print nothing at all on exactly the runs being measured.
     #[test]
     fn a_default_run_still_reports_the_mismatch_and_says_the_rule_is_off() {
         let situations = recovery_situations();
@@ -22040,21 +22054,21 @@ mod tests {
         assert_eq!(tally.overridden, 1);
     }
 
-    /// The switch itself: off by default, and `JACK_REASONING_SITUATION_MATCH` is the only thing
-    /// that arms it — it is independent of the gate so the A/B varies this rule and nothing else.
+    /// The switch itself: on by default (#76) and `JACK_REASONING_SITUATION_MATCH`'s falsy spelling
+    /// is the opt-out — it is independent of the gate so the A/B varies this rule and nothing else.
     #[test]
-    fn the_situation_match_switch_is_off_by_default_and_env_armed() {
+    fn the_situation_match_switch_is_on_by_default_and_falsy_opts_out() {
         assert!(
-            !ReasoningSettings::default().situation_match,
-            "the rule must ship OFF"
+            ReasoningSettings::default().situation_match,
+            "the rule must ship ON"
         );
-        let armed = ReasoningSettings::from_get(|key| {
-            (key == ENV_REASONING_SITUATION_MATCH).then(|| "1".to_string())
+        let opted_out = ReasoningSettings::from_get(|key| {
+            (key == ENV_REASONING_SITUATION_MATCH).then(|| "0".to_string())
         });
-        assert!(armed.situation_match, "its own switch arms it");
+        assert!(!opted_out.situation_match, "its own switch opts it out");
         assert!(
-            !armed.gate,
-            "arming the rule must not arm the gate: the two switches are independent"
+            !opted_out.gate,
+            "the rule's switch must not arm the gate: the two switches are independent"
         );
     }
 

@@ -1603,8 +1603,9 @@ impl SageSurface {
     /// #456: install the Hunch supersession decision on the live transport, so a
     /// `replaces_memory_id` the model supplied is **judged** rather than trusted.
     ///
-    /// Off by default: with `JACK_SAGE_REPLACES` unset the transport is returned untouched, so a
-    /// plain session behaves exactly as before and pays nothing.
+    /// **On by default** (#824): the decider is only reached on a supersession attempt, so a plain
+    /// session that never supersedes pays nothing. An explicit falsy `JACK_SAGE_REPLACES` disarms
+    /// it and the transport is returned untouched.
     ///
     /// Built **lazily** — the judge child is resolved on the first replacement attempt, not at
     /// session start, so a session that never supersedes never starts it. `should_replace_via` is

@@ -144,7 +144,10 @@ fn run_once(name: &str, dense: bool) -> String {
             .env_remove("JACK_EMBED_API_KEY");
     } else {
         command
-            .env_remove("JACK_TRANSCRIPT_DENSE")
+            // An explicit 0, not `env_remove`: #76 promoted the tier to default-ON, so an absent
+            // switch is now the ARMED lane and the disarmed arm would report counters it never
+            // armed the tier for.
+            .env("JACK_TRANSCRIPT_DENSE", "0")
             .env_remove("JACK_EMBED_URL")
             .env_remove("JACK_EMBED_MODEL")
             .env_remove("JACK_EMBED_API_KEY");
