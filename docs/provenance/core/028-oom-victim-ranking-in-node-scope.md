@@ -23,8 +23,16 @@ Both in `crates/jack-cli/src/sage_node.rs`'s `mod tests`, `#[cfg(unix)]`:
   `/proc` entries (this process as the "node", its parent as the "judge"), restoring the parent's
   original value afterwards.
 
-**Measured, on the real base `e5094a218`:** `rustfmt --edition 2021 --check` clean, all 113
-`sage_node` tests pass, `cargo clippy -p jack-cli --bins --all-features` no errors. Ran on
+**Both facts are ALSO compile-time asserts beside the constants** (`const _: () = assert!(...)`),
+and the runtime test keeps a runnable witness via `std::hint::black_box`, so the comparison is not
+a constant expression and `clippy::assertions_on_constants` stays quiet. Proven both ways on the
+Jetson: the original bare-`assert!` form REDs `clippy --all-targets` with exactly the two findings
+at sage_node.rs:14056 and :14061, and the `black_box` form lints clean.
+
+**Measured, on the real base `e5094a218`:** `cargo fmt --all --check` clean, all 113 `sage_node`
+tests pass, and all FOUR CI clippy legs clean — `--workspace --all-targets` (the leg that was red),
+the `–p jack-dynmem -p jack-provider -p jack-core --features live-transport` leg, the
+`--workspace --all-targets --features jack-tui/tui` leg, and `-p jack-cli --features tui`. Ran on
 jetson-agx-orin against the exact base commit — not CI, which was infra-down (every job failing in
 2s with zero steps and no runner, identically on `main` at the same base). The prompt falls back to
 the slot when `pid` does not fit `u32`, rather than passing `0`: `0` matches no member, so the node

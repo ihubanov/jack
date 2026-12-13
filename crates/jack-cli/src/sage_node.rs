@@ -9241,6 +9241,16 @@ const SCOPE_MEMBER_OOM_SCORE_ADJ: i32 = 1000;
 #[cfg(unix)]
 const NODE_OOM_SCORE_ADJ: i32 = 200;
 
+// Compile-time, not `#[test]`: both are facts about the two constants, so a wrong pair should fail
+// the build rather than a test run — and `assert!` on constants inside a `#[test]` is what
+// `clippy::assertions_on_constants` flags. The plausible bug this catches is a REVERSED comparison
+// (demoting the node and protecting the judge reads as working code, and takes recall down exactly
+// as it went down before the fix) and a NEGATIVE node value, which an unprivileged Jack cannot set.
+#[cfg(unix)]
+const _: () = assert!(NODE_OOM_SCORE_ADJ < SCOPE_MEMBER_OOM_SCORE_ADJ);
+#[cfg(unix)]
+const _: () = assert!(NODE_OOM_SCORE_ADJ >= 0);
+
 /// Every pid currently in the unit's cgroup, or empty when it cannot be read (#28).
 ///
 /// The cgroup path comes from the manager (`ControlGroup`) rather than a name walk, and the pids
@@ -14035,21 +14045,22 @@ mod tests {
     /// #28: the node must outrank everything else in its own scope, so a cap that runs out spends
     /// the judge instead of the brain.
     ///
-    /// Asserted as the RULE rather than through `/proc`, because the failure this guards is a
-    /// reversed comparison: demoting the node and protecting the judge reads as working code and
-    /// would take recall down exactly as it went down before the fix.
+    /// The same two facts are asserted at compile time beside the constants; this keeps a runnable
+    /// witness. `black_box` is what makes them RUNTIME assertions — without it clippy sees two
+    /// constant comparisons (`clippy::assertions_on_constants`) and the test is only a compile.
     #[cfg(unix)]
     #[test]
     fn the_node_is_the_most_protected_member_of_its_scope() {
+        let node = std::hint::black_box(NODE_OOM_SCORE_ADJ);
+        let member = std::hint::black_box(SCOPE_MEMBER_OOM_SCORE_ADJ);
         // Higher value = killed sooner, so the node's number must be the SMALLER of the two.
         assert!(
-            NODE_OOM_SCORE_ADJ < SCOPE_MEMBER_OOM_SCORE_ADJ,
-            "the node ({NODE_OOM_SCORE_ADJ}) must be less killable than a member \
-             ({SCOPE_MEMBER_OOM_SCORE_ADJ})"
+            node < member,
+            "the node ({node}) must be less killable than a member ({member})"
         );
         // Unprivileged Jack can only RAISE the score, so the node's value must not need root.
         assert!(
-            NODE_OOM_SCORE_ADJ >= 0,
+            node >= 0,
             "the node's value must be settable without CAP_SYS_RESOURCE, so not negative"
         );
     }
