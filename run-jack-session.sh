@@ -2,16 +2,17 @@
 # Launch a Jack dev session.
 #
 # TWO ARMS (#533), selected PER LANE by JACK_LANE_LAUNCHER:
-#   claude-local  DEFAULT. Today's invocation, byte-identical to before #533, so no lane that
-#                 has not opted in is affected.
-#   jack          The lane runs on the JACK BINARY itself: Jack's own permission flag (#143),
-#                 the lane's own worktree as cwd, --name/--plugin-dir/--add-dir, and a trusted
-#                 workspace (#188).
+#   jack          DEFAULT since #49: every lane runs on the JACK BINARY itself — Jack's own
+#                 permission flag (#143), the lane's own worktree as cwd,
+#                 --name/--plugin-dir/--add-dir, and a trusted workspace (#188). The dogfood
+#                 condition this issue is done by ("all dev lanes run on Jack") is met by
+#                 default, not only by a launcher that remembers to opt in.
+#   claude-local  The pre-#49 invocation, byte-identical to before #533. Stays as the rollback:
+#                 one variable moves a lane back, so the flip is reversible by construction
+#                 rather than by a cleanup step.
 #
-# Move ONE lane onto Jack (the flag is per invocation, and one invocation is one lane):
-#   JACK_LANE_LAUNCHER=jack ./run-jack-session.sh jack-core
-# Undo it by unsetting the variable: nothing on disk keeps a lane on Jack, so the move is
-# reversible by construction rather than by a cleanup step.
+# Move ONE lane back onto claude-local (the flag is per invocation, and one invocation is one lane):
+#   JACK_LANE_LAUNCHER=claude-local ./run-jack-session.sh jack-core
 #
 # Dry run - print the fully resolved command and exit WITHOUT executing it (no model turn, no
 # network, no terminal):
@@ -87,18 +88,26 @@ if [[ "${1:-}" == "--self-test" ]]; then
   cp "$SELF" "$sibling_root/run-jack-session.sh"
   launcher="$main_root/run-jack-session.sh"
 
-  default_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER= bash "$launcher" "$lane")"
+  # #49: the DEFAULT arm is now Jack. `JACK_LANE_LAUNCHER=` (empty) and a bare invocation both
+  # resolve to it, so "closed by default" is asserted rather than assumed.
+  default_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER= JACK_BIN="$test_bin" bash "$launcher" "$lane")"
   jack_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$launcher" "$lane")"
-  other_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$launcher" "$other")"
+  claude_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=claude-local bash "$launcher" "$lane")"
+  other_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_BIN="$test_bin" bash "$launcher" "$other")"
 
-  # --- default arm: today's claude-local invocation -------------------------------------------
-  has   'default arm resolves the claude-local runner' "$default_out" 'claude-local/run.sh'
-  has   'default arm keeps --beast-sage'               "$default_out" '--beast-sage'
-  has   'default arm keeps --dangerously-skip-permissions' "$default_out" '--dangerously-skip-permissions'
-  has   'default arm keeps --name/--plugin-dir/--add-dir'  "$default_out" '--add-dir'
-  lacks 'default arm carries no Jack permission flag'  "$default_out" '--no-guardrails'
-  lacks 'default arm carries no trust pre-step'        "$default_out" '# pre:'
-  has   'default arm keeps the claude-local env family' "$default_out" 'CLAUDE_CODE_SESSION_NAME'
+  # --- default arm: Jack, and indistinguishable from asking for Jack by name ---------------------
+  if [[ "$default_out" == "$jack_out" ]]; then
+    ok 'a bare invocation resolves to the Jack arm (the #49 default)'
+  else
+    fail 'a bare invocation resolves to the Jack arm (the #49 default)'
+  fi
+  has   'default arm resolves the Jack binary'         "$default_out" "$test_bin"
+  has   'default arm carries Jack permission flag'     "$default_out" '--no-guardrails'
+  has   'default arm trusts the workspace first'       "$default_out" '# pre:'
+  lacks 'default arm carries no --beast-sage'          "$default_out" '--beast-sage'
+  lacks 'default arm carries no --dangerously-skip-permissions' "$default_out" '--dangerously-skip-permissions'
+  lacks 'default arm leaks no CLAUDE_CODE_SESSION_NAME' "$default_out" 'CLAUDE_CODE_SESSION_NAME'
+  has   'a second lane with no variable is Jack too'   "$other_out" '--no-guardrails'
 
   # --- jack arm: Jack's own surface -------------------------------------------------------------
   has   'jack arm resolves the Jack binary'            "$jack_out" "$test_bin"
@@ -112,14 +121,21 @@ if [[ "${1:-}" == "--self-test" ]]; then
   lacks 'jack arm leaks no CLAUDE_CODE_SESSION_NAME'   "$jack_out" 'CLAUDE_CODE_SESSION_NAME'
   lacks 'jack arm leaks no BEAST_SAGE_*'               "$jack_out" 'BEAST_SAGE_'
 
-  # --- reversibility: the two arms are distinct, and an un-opted lane stays on claude-local ----
-  if [[ "$default_out" == "$jack_out" ]]; then
+  # --- claude-local arm: still reachable, so the flip is reversible ------------------------------
+  has   'claude-local rollback resolves the claude-local runner' "$claude_out" 'claude-local/run.sh'
+  has   'claude-local rollback keeps --beast-sage'     "$claude_out" '--beast-sage'
+  has   'claude-local rollback keeps --dangerously-skip-permissions' "$claude_out" '--dangerously-skip-permissions'
+  has   'claude-local rollback keeps --name/--plugin-dir/--add-dir'  "$claude_out" '--add-dir'
+  lacks 'claude-local rollback carries no Jack permission flag' "$claude_out" '--no-guardrails'
+  lacks 'claude-local rollback carries no trust pre-step' "$claude_out" '# pre:'
+  has   'claude-local rollback keeps the claude-local env family' "$claude_out" 'CLAUDE_CODE_SESSION_NAME'
+
+  # --- the two arms stay distinct ---------------------------------------------------------------
+  if [[ "$claude_out" == "$jack_out" ]]; then
     fail 'the two arms resolve to DIFFERENT commands'
   else
     ok 'the two arms resolve to DIFFERENT commands'
   fi
-  has 'a second, un-opted lane is still claude-local'   "$other_out" 'claude-local/run.sh'
-  lacks 'a second, un-opted lane is not on Jack'        "$other_out" '--no-guardrails'
 
   # --- #538: the lane worktree resolves correctly from BOTH invocation roots -------------------
   # (a) main tree: family is $ROOT/../jack-wt, so the lane must resolve to that same directory.
@@ -177,7 +193,7 @@ CLAUDE_LOCAL_RUN="${CLAUDE_LOCAL_RUN:-$ROOT/../claude-local/run.sh}"
 JACK_BIN="${JACK_BIN:-jack}"
 
 # Which program this lane launches (#533). Default is today's: claude-local.
-LANE_LAUNCHER="${JACK_LANE_LAUNCHER:-claude-local}"
+LANE_LAUNCHER="${JACK_LANE_LAUNCHER:-jack}"
 case "$LANE_LAUNCHER" in
   claude-local|jack) ;;
   *)
