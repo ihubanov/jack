@@ -84,6 +84,12 @@ fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
                 sqlite::index_path(&dir).display(),
                 report.dropped_vec_tables
             );
+            // #252 requirement 5: a rebuild from the source is the recovery, so the marker it left
+            // (`failed`, or a stale `verified` describing the index that was just replaced) must not
+            // outlive its cause. Cleared after the rebuild commits: a crash in between leaves the
+            // old marker, which is the safe direction — the next start retries rather than trusting
+            // a half-written index.
+            jack_dynmem::migration::clear(&dir);
             ExitCode::SUCCESS
         }
         Err(err) => {

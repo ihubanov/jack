@@ -15,10 +15,11 @@
 //!
 //! # The switch, and fail-open
 //!
-//! `JACK_DYNMEM_STORE=sqlite|jsonl` ([`Backend::from_env`]); **jsonl is the default** until the A/B
-//! passes. A store that cannot open — missing, corrupt, a schema this build does not understand —
-//! never stops a session: [`open`] answers [`Open::FellBack`] and the caller uses the JSONL store with
-//! one notice. That is the same posture the embedding tier takes.
+//! `JACK_DYNMEM_STORE=jsonl|sqlite` ([`Backend::from_env`]); **sqlite is the default** since #252,
+//! filled by the silent migration in [`crate::migration`] and read only once that has verified — a
+//! `jsonl` setting is the opt-out. A store that cannot open — missing, corrupt, a schema this build
+//! does not understand — never stops a session: [`open`] answers [`Open::FellBack`] and the caller
+//! uses the JSONL store with one notice. That is the same posture the embedding tier takes.
 //!
 //! # FTS5 and the vector column
 //!
@@ -43,22 +44,27 @@ use rusqlite::{params, Connection, OpenFlags};
 /// Which durable backend a store writes to and opens from (#861, `JACK_DYNMEM_STORE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
-    /// The flat `chunks.jsonl` — the **default** until the A/B on the operator's store passes.
-    #[default]
+    /// The flat `chunks.jsonl` — the explicit opt-out (`JACK_DYNMEM_STORE=jsonl`).
     Jsonl,
-    /// The indexed `<dir>/index.sqlite`.
+    /// The indexed `<dir>/index.sqlite` — the **default** since #252. An install that sets nothing
+    /// gets the index, filled by the background migration, and reads switch only once it verifies.
+    #[default]
     Sqlite,
 }
 
 impl Backend {
-    /// Parse a configured backend: `"sqlite"` selects [`Backend::Sqlite`]; anything else (including
-    /// absent, empty and an unrecognised value) keeps the JSONL default. A typo therefore cannot
-    /// silently move a deployment onto a new store.
+    /// Parse a configured backend.
+    ///
+    /// #252 flipped the default, so the rule is "sqlite unless the operator says jsonl". A TYPO must
+    /// still not silently move a deployment, so the only values that opt out are the exact spellings
+    /// `jsonl` and `flat` (trimmed, case-insensitive). Everything else — absent, empty, or an
+    /// unrecognised word like `sqlight` — is the default `Sqlite`, which fails open to the JSONL
+    /// store by itself if the index cannot be built. A typo therefore costs one notice, never data.
     #[must_use]
     pub fn from_config(value: Option<&str>) -> Self {
         match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("sqlite") => Self::Sqlite,
-            _ => Self::Jsonl,
+            Some("jsonl" | "flat") => Self::Jsonl,
+            _ => Self::Sqlite,
         }
     }
 
@@ -969,6 +975,19 @@ pub fn migrate_from_jsonl(
             continue;
         };
         if db.contains(&row.id)? {
+            // A repeated id is a SUPERSEDE (#706): the loader's rule is last-wins, so the index must
+            // take the later line's vector rather than keep the earlier one. This matters during a
+            // migration, where a vector written mid-run is in the JSONL but may not be in the index
+            // yet; `set_vector` is a no-op for a row that is genuinely absent, which the next line
+            // then inserts.
+            if !row.vec.is_empty() {
+                db.set_vector(
+                    &row.id,
+                    &decode_vec(&row.vec),
+                    row.model.as_deref().unwrap_or_default(),
+                    row.producer.as_deref().unwrap_or_default(),
+                )?;
+            }
             skipped += 1;
             continue;
         }
@@ -1150,15 +1169,19 @@ mod tests {
         }
     }
 
+    /// #252 flipped the default: sqlite unless the operator names jsonl, and a TYPO is still not a
+    /// silent move (it lands on the default, which fails open to the JSONL store by itself).
     #[test]
-    fn from_config_reads_only_sqlite_and_defaults_everything_else_to_jsonl() {
-        assert_eq!(Backend::from_config(Some("sqlite")), Backend::Sqlite);
-        assert_eq!(Backend::from_config(Some(" SQLite ")), Backend::Sqlite);
+    fn from_config_defaults_to_sqlite_and_only_jsonl_or_flat_opts_out() {
         assert_eq!(Backend::from_config(Some("jsonl")), Backend::Jsonl);
-        // An absent, empty or misspelt value keeps the default: a typo cannot move a deployment.
-        assert_eq!(Backend::from_config(None), Backend::Jsonl);
-        assert_eq!(Backend::from_config(Some("")), Backend::Jsonl);
-        assert_eq!(Backend::from_config(Some("sqlite3")), Backend::Jsonl);
+        assert_eq!(Backend::from_config(Some(" JSONL ")), Backend::Jsonl);
+        assert_eq!(Backend::from_config(Some("flat")), Backend::Jsonl);
+        // Absent, empty or misspelt all mean the default, which is now the index.
+        assert_eq!(Backend::from_config(None), Backend::Sqlite);
+        assert_eq!(Backend::from_config(Some("")), Backend::Sqlite);
+        assert_eq!(Backend::from_config(Some("sqlite3")), Backend::Sqlite);
+        assert_eq!(Backend::from_config(Some("sqlight")), Backend::Sqlite);
+        assert_eq!(Backend::default(), Backend::Sqlite);
     }
 
     /// The vector BLOB is the one encoding a round trip preserves exactly — which is the whole reason
