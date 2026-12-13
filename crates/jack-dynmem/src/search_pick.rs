@@ -677,9 +677,9 @@ pub fn plain_pick(request: &PickRequest) -> Pick {
 mod tests {
     use super::*;
 
-    fn getter(
-        pairs: &'static [(&'static str, &'static str)],
-    ) -> impl Fn(&[&str]) -> Option<String> {
+    fn getter<'a>(
+        pairs: &'a [(&'static str, &'static str)],
+    ) -> impl Fn(&[&str]) -> Option<String> + 'a {
         move |keys: &[&str]| {
             keys.iter().find_map(|k| {
                 pairs
@@ -700,14 +700,18 @@ mod tests {
             ""
         )])));
         for falsy in ["0", "no", "false", "off", " OFF "] {
+            // Bound to a `let`: `getter` returns a closure that borrows the slice, so the array
+            // temporary in the call position would be dropped while the closure still held it.
+            let pairs = [("JACK_WEBSEARCH_HUNCH_PICK", falsy)];
             assert!(
-                !search_pick_enabled_from(getter(&[("JACK_WEBSEARCH_HUNCH_PICK", falsy)])),
+                !search_pick_enabled_from(getter(&pairs)),
                 "{falsy:?} must be off"
             );
         }
         for on in ["1", "yes", "true", "on", "nonsense"] {
+            let pairs = [("JACK_WEBSEARCH_HUNCH_PICK", on)];
             assert!(
-                search_pick_enabled_from(getter(&[("JACK_WEBSEARCH_HUNCH_PICK", on)])),
+                search_pick_enabled_from(getter(&pairs)),
                 "{on:?} must be on"
             );
         }
