@@ -12,6 +12,25 @@ transport failure, not an empty answer: the turn can be continued" — logged `a
 |---|---|---|---|---|
 | 2026-12-13 | **An empty reply carrying no stop reason is re-sent under the verify gate instead of being sent back to the gate.** #892 (send an armed-gate empty home to the gate) is right for a reply the gate can JUDGE: it re-refuses in one call. A transport failure carries **zero content blocks**, so the gate has nothing to judge — it answers `axis=U unreachable` and the turn ends on the first blip. Nothing was refused, so re-sending is the whole answer; the latch (`EMPTY_REPLY_RETRY_MAX`) still bounds it. | The retry arm at `crates/jack-core/src/agent.rs:7233` is now conditioned on `last_turn.stop_reason.is_none() \|\| !self.config.verify.gate`; graded by `crates/jack-core/tests/transport_empty_216.rs` — `a_transport_empty_under_the_gate_is_retried_and_recovers` asserts the second call (the retry) EXISTS and the turn finishes on its text, and `a_persistent_transport_empty_still_ends_after_the_retries` pins the bound. | `docs/spec` §4.4 (degenerate output) | `crates/jack-core/tests/transport_empty_216.rs` |
 
+## Third observation (#232 — the `!steer` half was the hole)
+
+The `!steer` exclusion #217 introduced was the last hole in the same predicate, and it is the one an
+INTERACTIVE turn actually hits. A turn under the gate spends most of its empties answering steers,
+so the shape the operator kept losing was exactly the one the exclusion called a genuine empty: the
+gate refused, the steer went out, the transport dropped the stream the answer would have arrived on
+(`!steer` then skipped the ladder, spent `empty_refusals` and ended the turn), and the retry the
+trace had just logged was never sent — spec lane pid 2606629, rounds 41 and 145, on a build that
+already contained #217.
+
+The stop reason is the WHOLE test: `transport_failure` is `last_turn.stop_reason.is_none()`, with no
+steer term. A steer whose stream ends with no stop reason is the transport fault, not a model that
+declined the steer — the model never spoke. The ladder is the bound that still terminates a steer
+that is genuinely silent, so this is not a loop.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-13 | **A transport-failure empty is retried even when it answers a verify steer.** `transport_failure` drops the `!steer` term, so the route is decided by the stop reason alone and an interactive steer's dropped stream takes the retry ladder instead of ending the turn. An empty that CARRIES a stop reason keeps the #804/#892 budget-and-steer ending untouched. | `crates/jack-core/tests/transport_empty_216.rs`: `a_transport_empty_answering_a_steer_is_retried_and_recovers` (the second `stream()` call is the observable, and the turn finishes on its text) and `a_steered_transport_empty_still_ends_after_the_retries` (the ladder still bounds it at `1 + EMPTY_REPLY_RETRY_MAX` calls) | `docs/spec/core/post-stream-recovery-empty-burst-unattended.md` §3.1 | `crates/jack-core/tests/transport_empty_216.rs` |
+
 **The two arms are deliberately asymmetric and must stay so.** The other `!self.config.verify.gate`
 in the same block (`agent.rs:7362`) gates the bare `continue` that skips §4.4 and returns to the
 gate; it is left alone. The gate's `unreachable` answer on a zero-block turn is exactly why the
@@ -34,11 +53,12 @@ not weakened here.
 
 The discriminator is the FAULT, not the gate state:
 
-- a stop-reason-less empty that is NOT the reply to a steer is a transport failure — retried, and it
-  does NOT spend `empty_refusals` (the gate never judged it, so counting it is what ended the turn
-  early). The retry latch bounds it, after which the turn falls through to the gate like any empty.
-- a genuine empty — one that carries a stop reason, or answers a steer — keeps the #892 path: it
-  counts against the refusal budget and the refusal/steer ladder runs.
+- a stop-reason-less empty is a transport failure — retried, and it does NOT spend `empty_refusals`
+  (the gate never judged it, so counting it is what ended the turn early). The retry latch bounds
+  it, after which the turn falls through to the gate like any empty. Since #232 this holds whether
+  or not the empty answers a steer; the `!steer` half below was the last hole.
+- a genuine empty — one that carries a stop reason — keeps the #892 path: it counts against the
+  refusal budget and the refusal/steer ladder runs.
 
 Observed in the same run: with nothing ever claimed, a permanently empty stream ends `EndTurn` with
 `verified=false`. That is correct, not a bug — the gate had zero blocks to judge, so it never refused
