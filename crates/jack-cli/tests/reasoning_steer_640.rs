@@ -249,7 +249,11 @@ fn seed_scope(home: &std::path::Path) -> (String, String) {
 
 /// Write the two-line seed the experiment installs by hand: one generation, then its pointer.
 fn write_seed(home: &std::path::Path) {
-    write_seed_preferring(home, "retry", "PREFER retry: retry once before changing approach");
+    write_seed_preferring(
+        home,
+        "retry",
+        "PREFER retry: retry once before changing approach",
+    );
 }
 
 /// The same seed with the lesson's declared kind chosen by the caller.
