@@ -570,8 +570,14 @@ fn is_bare_sleep_wait(command: &str) -> bool {
 /// `None` when the floor already refused the command (its own rules own it), and `None` when there
 /// is no timed nap at all. Measured on [`code_only`] by [`longest_sleep_seconds`], so a `grep` for
 /// the word is not a nap.
+///
+/// Served even when [`ALLOW_SHELL_MARKER`] is present (#90). The tag escaped this arm once, on the
+/// reading that a marked call was the caller's business — but the marker's promise is *"do not
+/// refuse this"*, and a wait that is not refused is exactly the wait the repeat threshold needs to
+/// see. Letting the tag blank the answer let a model hold the turn for hours by marking every nap,
+/// which is the one thing the caller must not be able to opt out of.
 pub fn unrefused_nap(command: &str) -> Option<u64> {
-    if refused_rule(command).is_some() || command.contains(ALLOW_SHELL_MARKER) {
+    if refused_rule(command).is_some() {
         return None;
     }
     let naps = longest_sleep_seconds(command);
@@ -950,8 +956,22 @@ mod tests {
             unrefused_nap("git commit -m 'avoid sleep 300 in loops'"),
             None
         );
-        // The operator's exemption outranks both arms.
-        assert_eq!(unrefused_nap("sleep 45; ls # jack:allow-shell"), None);
+        // #90: the marker no longer outranks the count. It promises "do not refuse", and this
+        // function only ever answers about commands that were NOT refused — so a tagged nap is
+        // reported like an untagged one, which is what closes the opt-out.
+        // #90: the marker no longer outranks the count. It promises "do not refuse", and this
+        // function only ever answers about commands that were NOT refused — so a tagged nap is
+        // reported like an untagged one, which is what closes the opt-out. Both lengths, because
+        // the tag survives the one-shot rule too (`survives_the_marker`), so even a tagged 600 s
+        // nap is admitted and must still be reported rather than blanked.
+        assert_eq!(unrefused_nap("sleep 45; ls # jack:allow-shell"), Some(45));
+        assert_eq!(unrefused_nap("sleep 600; ls # jack:allow-shell"), Some(600));
+        // The one wait the tag does NOT survive is the loop, and that is refused, so the floor's
+        // own rules own it and nothing is double-counted here.
+        assert_eq!(
+            unrefused_nap("while true; do sleep 120; cat x; done # jack:allow-shell"),
+            None
+        );
     }
 
     /// The 9-case matrix from the issue (#778), plus the redirect-target pairing.
