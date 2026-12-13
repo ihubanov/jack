@@ -95,9 +95,15 @@ the retry is decided (`:7077`, `:7092`).
 Two clauses make this ladder load-bearing rather than incidental:
 
 1. **The budget is walked before the turn is allowed to end.** No outcome may pre-empt it. The one
-   live exception is the armed verify gate (`:7074`'s `!self.config.verify.gate`), which is the
-   #892 rule — the gate's own steer is a better nudge than the generic one — and it is *not* an
-   exemption from recovery, because the gate re-refuses and so re-drives the loop on its own.
+   live exception is an empty the gate can JUDGE, which goes back to the gate (`:7074`'s
+   `!self.config.verify.gate`) — the #892 rule: the gate's own steer is a better nudge than the
+   generic one. It is *not* an exemption from recovery, because the gate re-refuses and so
+   re-drives the loop on its own. An empty with **no stop reason** is the exception to that
+   exception: it is a transport failure, carries zero blocks for the gate to judge, and is
+   therefore always retried — under the armed gate (this page, #216) and whether or not it answers
+   a steer (#232), because a steer whose stream dropped is the same fault and not a model that
+   declined. The stop reason alone decides the route; the ladder bounds every case, so a
+   genuinely silent steer still terminates.
 2. **Notification is not a retry.** Notices (`obs.notice(...)`) render on the pane and count for
    nothing; only a model call is a rung.
 
