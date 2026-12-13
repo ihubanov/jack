@@ -88,7 +88,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Only the PR path diffs; a push event returns before it reads git.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          #
+          # `0` IS FALSY (#93). The obvious `event == 'pull_request' && 0 || 1` evaluates to 1 on
+          # EVERY event, because the `&& 0` arm falls through to `|| 1` — so the PR checkout stayed
+          # at depth 1, the base was never fetched, and the diff died with "no merge base". Every
+          # public PR run logged `changed files (0)` and skipped the platform jobs on MRs that
+          # plainly touch `.rs`. `'0'` is a non-empty string, so it is truthy and the arm holds.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - name: decide from the changed paths
         id: filter
         run: |
@@ -99,10 +105,21 @@ jobs:
             echo "should=true" >> "$GITHUB_OUTPUT"; echo "matched=<not-a-PR>" >> "$GITHUB_OUTPUT"; exit 0
           fi
           base="${{ github.event.pull_request.base.sha }}"
-          git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1 || true
+          # NOT `--depth=1`: a shallow graft at the base truncates the very ancestry the merge base
+          # has to be found through, which is what produced the "no merge base" failures. The
+          # checkout above is now full-depth, so the base is ordinarily already present and this is
+          # only a top-up.
+          git fetch --no-tags origin "$base" >/dev/null 2>&1 || true
           # A merge-base diff, not two-dot: two-dot compares the TIP against base, so it reports
           # the BASE's own new commits as changed and would fire on every rebased MR.
-          changed=$(git diff --name-only "$base"...HEAD || true)
+          #
+          # FAIL OPEN (#93). An empty file list and an uncomputable diff are the same thing to the
+          # matcher below, so a broken diff silently read as "nothing relevant changed" and skipped
+          # the platform jobs on every MR. A diff that fails now says `true` outright.
+          if ! changed=$(git diff --name-only "$base"...HEAD); then
+            echo "diff against $base FAILED — failing OPEN, the platform jobs run"
+            echo "should=true" >> "$GITHUB_OUTPUT"; echo "matched=<diff-failed>" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           echo "changed files ($(printf '%s\n' "$changed" | grep -c . )):"
           printf '%s\n' "$changed" | sed 's/^/  /' | head -200
           # GENEROUS by design — see the comment above the job.
