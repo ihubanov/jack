@@ -338,19 +338,18 @@ pub fn qexpand_enabled() -> bool {
 }
 
 /// Resolve the **cue-less bound** switch (#707) through a caller-supplied key getter — the pure core
-/// of [`cuelless_bound_enabled`]. **Default OFF**, and the truthiness rule is the strict one every
-/// opt-in switch uses: only `1`/`true`/`yes`/`on` arm it, and unset, empty and every malformed value
-/// leave it off. It has to be the strict rule because arming it changes **what the model is shown**
-/// — the oldest turns leave the request and nothing is recalled to replace them — so absent must
-/// mean today's behaviour exactly.
+/// of [`cuelless_bound_enabled`]. **Default ON** (#76): unset, empty and every unrecognised value
+/// leave it on, and only an explicit falsy spelling — `0`, `false`, `no`, `off`, trimmed and
+/// case-insensitive — is the opt-out. An A/B arm sets one of those to hold the pre-#707 request
+/// shape constant.
 #[must_use]
 pub fn cuelless_bound_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
-    get(jack_config::DYN_MEM_CUELESS_BOUND_KEYS)
+    !get(jack_config::DYN_MEM_CUELESS_BOUND_KEYS)
         .map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
-/// Resolve the cue-less bound switch from the process environment (default OFF).
+/// Resolve the cue-less bound switch from the process environment (default ON).
 #[must_use]
 pub fn cuelless_bound_enabled() -> bool {
     cuelless_bound_enabled_from(jack_config::env_first_set)

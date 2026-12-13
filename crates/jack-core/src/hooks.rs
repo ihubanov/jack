@@ -1336,6 +1336,16 @@ mod tests {
         })
     }
 
+    /// #824: the poll nudge defaults ON, so a `Bash` tool_result in a unit test is annotated with
+    /// [`crate::poll_nudge::POLL_NUDGE_NOTE`] (no wait-armer is wired here). The tests below assert
+    /// the result's exact bytes, which is not about the nudge, so they disarm it.
+    fn no_nudge() -> crate::poll_nudge::PollNudgeSettings {
+        crate::poll_nudge::PollNudgeSettings {
+            nudge: false,
+            convert: false,
+        }
+    }
+
     struct OrderingRunner {
         hook_log: PathBuf,
         tool_marker: PathBuf,
@@ -1413,7 +1423,9 @@ mod tests {
             Box::new(MarkerRunner {
                 marker: tool_marker.clone(),
             }),
-        );
+        )
+        // The tool_result's exact bytes are asserted below.
+        .with_poll_nudge(no_nudge());
         let result = agent
             .run_with(user_message(), Some(&observer))
             .await
@@ -1642,7 +1654,9 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_tools(vec![bash_tool()], Box::new(ArcRunner(runner.clone())));
+        .with_tools(vec![bash_tool()], Box::new(ArcRunner(runner.clone())))
+        // The guard's plain reason is compared to a bare string below.
+        .with_poll_nudge(no_nudge());
 
         let result = agent
             .run_with(user_message(), Some(&observer))
@@ -1810,7 +1824,9 @@ mod tests {
             Box::new(MarkerRunner {
                 marker: tool_marker.clone(),
             }),
-        );
+        )
+        // The tool_result's exact bytes are asserted below.
+        .with_poll_nudge(no_nudge());
         let result = agent
             .run_with(user_message(), Some(&observer))
             .await
@@ -2370,7 +2386,10 @@ mod tests {
                 hook_log: hook_log.clone(),
                 tool_marker: tool_marker.clone(),
             }),
-        );
+        )
+        // [`tool_ran`] matches the tool_result exactly, and the nudge (ON since #824) appends its
+        // sentence to it. This turn is about the hook seam's order, not about the note.
+        .with_poll_nudge(no_nudge());
         let result = agent
             .run_with(user_message(), Some(&observer))
             .await

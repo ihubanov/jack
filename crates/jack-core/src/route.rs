@@ -18,9 +18,9 @@
 //! 4. **A miss is caught.** If the model then reaches for a shell recipe while a skill that covers
 //!    it is already loaded, the FIRST such call is refused with the skill's body in the same
 //!    response — the #778 shape, refused-and-answered rather than refused-and-explained.
-//! 5. **Off by default.** [`ENV_ROUTE_ENFORCE`] is the switch and [`RouteSettings::install_default`]
-//!    is `false`, so a run that sets nothing sends exactly the bytes it sent before this module
-//!    existed — the control arm the #794 A/B is measured against must really be the old behaviour.
+//! 5. **On by default.** [`ENV_ROUTE_ENFORCE`] is the switch and [`RouteSettings::install_default`]
+//!    is `true` (#76), because the #794 A/B is won; an explicit falsy value restores the bytes a run
+//!    sent before this module existed, and that is the control arm the A/B is measured against.
 //!
 //! Fail-open throughout, on the same floor the embedder and the judge already use: no embedder, no
 //! judge, an unreadable verdict or a low score all leave the run unrouted and unchanged.
@@ -59,21 +59,31 @@ pub const LINE_PREFIX: &str = "jack-route:";
 pub const NOTICE_PREFIX: &str = "-!-";
 
 /// Whether routing is armed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteSettings {
     /// Whether the loop routes the turn before the model acts at all.
     pub enforce: bool,
 }
 
+impl Default for RouteSettings {
+    /// The `Default` impl tracks the shipped policy (#76). `AgentConfig` builds routing through
+    /// it, so a derived `Default` would have left every embedded library call unrouted.
+    fn default() -> Self {
+        Self::install_default()
+    }
+}
+
 impl RouteSettings {
-    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+    /// The install policy: **ON** (#76). The #794 A/B is won, so an install gets routing and an
+    /// explicit falsy value restores the unrouted path as the control arm.
     #[must_use]
     pub fn install_default() -> Self {
-        Self { enforce: false }
+        Self { enforce: true }
     }
 
     /// Resolve from the environment. An explicit [`ENV_ROUTE_ENFORCE`] wins over the install
-    /// default; a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    /// default; an explicit falsy value (`0`, `false`, `no`, `off`) opts out and unset or an
+    /// unrecognised value stays on.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -85,18 +95,18 @@ impl RouteSettings {
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut settings = Self::install_default();
         if let Some(value) = get(ENV_ROUTE_ENFORCE) {
-            settings.enforce = truthy(&value);
+            settings.enforce = promoted(&value);
         }
         settings
     }
 }
 
-/// The same falsy set [`crate::repeat_nudge`] uses, so two switches in one product cannot disagree
-/// about whether `"off"` means off.
-fn truthy(value: &str) -> bool {
+/// The #76 promotion rule: only an explicit falsy spelling — `0`, `false`, `no`, `off` — opts out,
+/// so unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off" | "disabled"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -507,20 +517,22 @@ mod tests {
         }
     }
 
-    /// #794 item 5: the switch is OFF unless something says otherwise, and only a value that is not
-    /// one of the falsy spellings turns it on.
+    /// #794 item 5: the switch is ON unless an explicit falsy value says otherwise (#76).
     #[test]
-    fn the_switch_is_off_by_default_and_parses_like_its_siblings() {
-        assert!(!RouteSettings::install_default().enforce);
-        assert!(!RouteSettings::default().enforce);
-        assert!(!RouteSettings::from_get(|_| None).enforce);
-        for off in ["", "0", "false", "no", "off", "disabled", " OFF "] {
+    fn the_switch_is_on_by_default_and_parses_like_its_siblings() {
+        assert!(RouteSettings::install_default().enforce);
+        assert!(
+            RouteSettings::default().enforce,
+            "Default tracks the policy"
+        );
+        assert!(RouteSettings::from_get(|_| None).enforce);
+        for off in ["0", "false", "no", "off", "FALSE", " OFF "] {
             assert!(
                 !RouteSettings::from_get(|_| Some(off.to_string())).enforce,
                 "{off:?} must be off"
             );
         }
-        for on in ["1", "true", "yes", "on"] {
+        for on in ["", "1", "true", "yes", "on", "disabled", "nonsense"] {
             assert!(
                 RouteSettings::from_get(|_| Some(on.to_string())).enforce,
                 "{on:?} must be on"

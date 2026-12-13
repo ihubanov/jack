@@ -289,6 +289,15 @@ fn run_once(name: &str, session: &str, switch: Option<&str>) -> (Vec<Vec<u8>>, S
     // put a network timeout inside the very race this test measures.
     .env_remove("JACK_SAGE_URL")
     .env_remove("JACK_EMBED_URL")
+    // #76 promoted `JACK_MEMORY_HOTSET` to default-ON, and stage 2 ANSWERS the recall before the
+    // prefetch slot is ever read (`admit_hot_set` returns true and the reader returns). Left on, the
+    // warm set answered 10 of 11 recalls and stage 1 was never exercised at all — stage 1's own A/B
+    // has to decline stage 2 in BOTH arms, or it silently measures nothing.
+    .env("JACK_MEMORY_HOTSET", "0")
+    // …and #711's companion memory DUTY answers through the same slot (`hotset_live` is satisfied by
+    // `JACK_COMPANION_MEMORY` alone, which #76 also promoted). Declining the hot set switch without
+    // this one still leaves the warm set live.
+    .env("JACK_COMPANION_MEMORY", "0")
     .current_dir(&home.path)
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
@@ -299,8 +308,13 @@ fn run_once(name: &str, session: &str, switch: Option<&str>) -> (Vec<Vec<u8>>, S
         // Explicitly UNSET rather than merely not set by this call: a `JACK_MEMORY_PREFETCH` in the
         // operator's own environment would otherwise turn the control arm into the treatment arm,
         // and the difference being measured would vanish while the test still passed.
+        // The OFF arm declines EXPLICITLY, and #76 is why it can no longer be `env_remove`: the
+        // switch was promoted, so an UNSET value now means ON and the control arm silently became
+        // the treatment arm — the difference measured vanished while "with the switch off this line
+        // must not appear" failed on a `result=fallback` line. A falsy spelling keeps it the
+        // pre-#699 path whatever the operator's own environment says.
         None => {
-            cmd.env_remove("JACK_MEMORY_PREFETCH");
+            cmd.env("JACK_MEMORY_PREFETCH", "0");
         }
     }
     let mut child = cmd.spawn().expect("spawn the scripted session");
@@ -411,7 +425,7 @@ fn the_prefetch_arms_the_binary_and_the_request_is_unchanged() {
         !hits.is_empty(),
         "the prefetch ran but never ADMITTED an answer (lines: {on_lines:?}). A fallback-only log is a \
          prefetch that costs a thread and a store query and saves nothing — `result=hit` with t0/t1 \
-         filled is the whole claim of stage 1."
+         filled is the whole claim of stage 1.\nlog:\n{on_log}"
     );
     // `t0=…` and `t1=…` are the produce's own stamps; a hit that shows them as `-` would be a hit
     // with no evidence a worker ran, which is the shape that must never pass.

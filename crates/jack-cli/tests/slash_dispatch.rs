@@ -208,39 +208,51 @@ fn orchestrate_resolves_without_the_flag_and_is_unknown_with_it() {
 }
 
 #[test]
-fn remember_is_unreachable_exactly_as_the_reference_reports() {
-    // #177, slice 3: `remember` is one of the four operator-approved clean-room targets, but the
-    // reference has no behaviour to rebuild — invoked as a slash command it resolves to no skill
-    // and ends the turn with no model request (fixture
-    // `agents/177-bundled-command-behaviour.txt` §A). Jack ships no `remember` command, so the
-    // generic unresolved-name path is already the parity answer; this pins it, so a later bundled
-    // `remember` cannot start resolving silently. `docs/claude-local-inventory.md` §2 does list it
-    // as a vendor-derived command *file*, which is the exact confusion §2.1 settled: the file list
-    // and the runtime surface disagree, and the runtime surface is the observed one.
+fn remember_now_resolves_and_spends_a_turn_like_a_bundled_skill() {
+    // #177, slice 3: `remember` was one of the four operator-approved clean-room targets, and when
+    // this row was written the reference resolved it to no skill and ended the turn with no model
+    // request (fixture `agents/177-bundled-command-behaviour.txt` §A). Jack then shipped it — #852
+    // added `remember` to `jack-skills::bundled::BUNDLED`, which is the later change, so the
+    // unresolved-name parity answer no longer applies to it and the row had to move.
+    //
+    // `verify` and `loop` are still not bundled, so their rows below keep pinning the unresolved
+    // path. This one pins the OPPOSITE: the name resolves, and a real model turn is spent. The
+    // base URL is dead, so the turn cannot complete and the process exits 1 — which is exactly the
+    // signal that a turn was attempted rather than answered locally.
+    //
+    // `docs/claude-local-inventory.md` §2 already listed `remember` as a vendor-derived command
+    // *file*; what was wrong was reading that file list as the runtime surface (§2.1). Shipping the
+    // skill made the two agree.
     let home = scratch("remember");
 
     let (code, stdout, stderr) = run(
         &home,
         &["-p", "/remember PROBE_MARKER", "--output-format", "json"],
     );
-    assert_eq!(
-        code, 0,
-        "an unresolved name is answered locally (stderr={stderr:?})"
-    );
-    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
-    assert_eq!(record["result"], "Unknown skill: remember");
-    assert_eq!(record["subtype"], "success");
-    assert_eq!(record["is_error"], false);
-    // No model turn was spent. The base URL is dead so a turn could not complete anyway; zero API
-    // time is the positive signal, and it is what the reference reported for this case too.
-    assert_eq!(record["duration_api_ms"], 0);
 
-    // DELIBERATELY NOT ASSERTED — `num_turns`. Fixture §A records the reference at `num_turns: 2`
-    // (`stream-json`), while Jack emits 1 under both `json` and `stream-json`. Re-observing the
-    // reference is blocked for lanes (clean-room guard), the #171 capture shows the reference at
-    // `num_turns: 1` for other unknown-skill names under `json`, and the two #177-related captures
-    // differ in `--output-format`, so the cause is not determined. Pinning 1 here would record a
-    // divergence as though it were parity; it is carried in the provenance row instead.
+    // The turn was ATTEMPTED and died on the transport, rather than being answered locally.
+    assert_eq!(
+        code, 1,
+        "a resolved skill spends a turn, and the dead endpoint fails it (stderr={stderr:?})"
+    );
+    assert!(
+        !stdout.contains("Unknown skill"),
+        "`remember` is bundled now, so it must not take the unresolved path: {stdout:?}"
+    );
+    // Two builds, two wordings, one meaning: a turn was attempted. With the transport compiled in
+    // the dead endpoint refuses the connection; without it the build refuses before dialling. Both
+    // are exit 1 and neither is the local unresolved answer, which is the whole contract here.
+    assert!(
+        (stderr.contains("/v1/messages") && stderr.contains("Connection refused"))
+            || stderr.contains("compiled without the live provider transport"),
+        "the failure must be the attempted turn, not some other error: {stderr:?}"
+    );
+    // No JSON result: the turn never returned, so there is nothing to parse. That absence is the
+    // contract — asserting on `duration_api_ms` here would need a completable endpoint.
+    assert!(
+        serde_json::from_str::<Value>(stdout.trim()).is_err(),
+        "an unresolvable turn emits no result record: {stdout:?}"
+    );
 
     std::fs::remove_dir_all(&home).ok();
 }

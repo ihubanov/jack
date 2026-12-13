@@ -526,7 +526,8 @@ fn held_driver_with_the_switch_off_does_nothing() {
     let prompt = prompt_naming(&home.path, "out.txt");
     let ran = run_arm(
         "switch-off",
-        None,
+        // #76: the switch is on by default, so the control arm spells the opt-out.
+        Some("0"),
         std::slice::from_ref(&prompt),
         "59200002-0000-4000-8000-000000000002",
     );

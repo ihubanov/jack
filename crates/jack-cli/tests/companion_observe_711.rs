@@ -278,6 +278,13 @@ fn run_arm(home: &std::path::PathBuf, base_url: &str, companion: Option<&str>) -
         // the reasoning agent its own consults, either of which could add companion events.
         .env_remove("JACK_SAGE_ROLE")
         .env_remove("JACK_REASONING_AGENT")
+        // The tap is gated on the armed bus alone, and since #76 EVERY companion switch is promoted
+        // — so an absent sibling is an ON sibling and would arm the bus behind this arm's back.
+        // S1's own switch (`JACK_COMPANION`) is set by the caller below; the other three are pinned
+        // off here so the off arm can actually reach the pre-#711 path.
+        .env("JACK_COMPANION_MEMORY", "0")
+        .env("JACK_COMPANION_STEER", "0")
+        .env("JACK_COMPANION_INTERRUPT", "0")
         .current_dir(home);
     match companion {
         Some(value) => {
@@ -348,7 +355,8 @@ fn a_subagent_failure_and_a_memory_write_are_observed_and_silent_when_off() {
     let off_home = scratch_home("off");
 
     let (on_stdout, on_log) = run_arm(&on_home, &on_base, Some("1"));
-    let (off_stdout, off_log) = run_arm(&off_home, &off_base, None);
+    // #76: the switch is on by default, so the off arm spells the opt-out rather than omitting it.
+    let (off_stdout, off_log) = run_arm(&off_home, &off_base, Some("0"));
 
     // --- claim 4, first: the turn ran and produced the model's answer in BOTH arms. Without this
     // there is no "output unchanged" to compare, and a silent failure would read as coverage zero.
