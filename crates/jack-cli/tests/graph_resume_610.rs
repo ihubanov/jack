@@ -255,11 +255,12 @@ fn item_two_is_running(path: &Path) -> bool {
     let Ok(graph) = jack_graph::Journal::new(path).replay() else {
         return false;
     };
-    graph.nodes().any(|node| {
+    let running = graph.nodes().any(|node| {
         node.kind == jack_graph::NodeKind::Subtask
             && node.fields["content"].as_str() == Some(ITEM_TWO)
             && graph.state(&node.id) == Some(jack_graph::NodeState::Running)
-    })
+    });
+    running
 }
 
 /// Process 1: drive a `TodoWrite` call, then SIGKILL the process as soon as the journal shows the
