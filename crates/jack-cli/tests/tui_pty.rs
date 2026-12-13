@@ -13855,6 +13855,17 @@ fn gate84_the_debug_sink_writes_the_turn_after_a_stop_gate_turn_end() {
         &[
             ("JACK_DYN_MEM_THREAD", "0"),
             ("JACK_VERIFY_GATE", "1"),
+            // #76 promoted the evidence rule to default-ON: the scripted block cites no failing
+            // check, so it is downgraded to a noop and `decision=ok` — the line this test waits
+            // for — is never written. Declining it restores the block-then-confirm shape measured
+            // here; the evidence rule has its own coverage.
+            ("JACK_VERIFY_REFUSAL_EVIDENCE", "0"),
+            // The done-check runs the turn's OWN goal pass, which re-frames the correction turn
+            // (#800's conversational skip then applies to it) and it is promoted ON by #76 — at
+            // main, where it is off, the gate re-judges the correction and answers `ok`. The
+            // debug sink is what this test measures, so the pre-promotion judgement shape is
+            // restored rather than the expectation rewritten.
+            ("JACK_VERIFY_DONE_CHECK", "0"),
             ("JACK_JUDGE_URL", judge.as_str()),
             ("JACK_JUDGE_MODE", "http"),
         ],
@@ -20632,7 +20643,15 @@ fn gate149_enter_opens_the_selected_background_row_live_for_each_kind() {
             ))],
         )],
     });
-    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    // `JACK_WAIT_CONVERT` is declined explicitly: #76 promoted it to default-ON, so the bare
+    // `sleep` Monitor above is converted into a WAIT and the status row reads "waiting on CI"
+    // instead of counting a monitor — which is the row this precondition is about.
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_WAIT_CONVERT", "0")],
+        &[],
+    );
     submit(
         &sess,
         "start the build, watch it, and survey in the background",
@@ -22170,7 +22189,20 @@ fn gate162_vitals_is_a_named_table_of_one_row_per_check() {
     let _serial = pty_lock();
     let home = private_home("vitals-796");
     let base = serve_sse("unused");
-    let sess = Session::start_with_cols(&base, &home, &[], true, &[], true, None, 80, ROWS);
+    // A fresh home has no embedder, so an armed transcript tier makes `dense-tier-engaged` FAIL
+    // (#714) and `/vitals` gates before painting — and #76 armed that tier by default. The table
+    // shape under test is unaffected by it, so the tier is declined to isolate the row layout.
+    let sess = Session::start_with_cols(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_TRANSCRIPT_DENSE", "0")],
+        true,
+        None,
+        80,
+        ROWS,
+    );
     if !sess.wait_until(|s| s.composer_row_index().is_some()) {
         fail_blocked("the composer never appeared");
     }

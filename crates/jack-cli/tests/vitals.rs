@@ -761,7 +761,13 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // being a coin toss. The row reads the HOST's package state through `ldconfig`, so on an image
     // without libgomp it would FAIL a case that asserts nothing fails, and this suite cannot add
     // the package. Declining the tier is what turns a miss into the WARN the row is built to give.
-    let envs: [(&str, &str); 1] = [("JACK_RERANK", "skip")];
+    // The tier is declined explicitly: #76 promoted `JACK_TRANSCRIPT_DENSE` to default-ON, and
+    // `dense-tier-engaged` FAILs when the tier is armed with no embedder to build it from — which
+    // is precisely the unconfigured install asserted here as skip-not-pass.
+    let envs: [(&str, &str); 2] = [
+        ("JACK_RERANK", "skip"),
+        ("JACK_TRANSCRIPT_DENSE", "0"),
+    ];
 
     let (code, report) = scratch.vitals_json(&envs);
     assert_eq!(code, Some(0), "a SKIP must not gate: {report}");
@@ -1610,8 +1616,11 @@ fn a_vectorless_store_with_the_dense_tier_off_names_the_knob() {
 
     let stub = stack(DIM);
     let embed_url = format!("{}/v1/embeddings", stub.url);
-    // `JACK_TRANSCRIPT_DENSE` is deliberately ABSENT.
+    // `JACK_TRANSCRIPT_DENSE` is an explicit 0, not merely absent: #76 promoted the tier to
+    // default-ON, so absent is now the armed lane and the row would take its backfill advice
+    // instead of naming the knob this test is about.
     let envs = [
+        ("JACK_TRANSCRIPT_DENSE", "0"),
         ("JACK_SAGE_URL", stub.url.as_str()),
         ("JACK_EMBED_URL", embed_url.as_str()),
         ("JACK_EMBED_MODEL", EMBED_MODEL),
@@ -1898,6 +1907,10 @@ fn an_armed_run_respawns_a_dead_managed_node_and_the_check_passes() {
         // permission is one repair tied to ONE check, so leaving those checks unconfigured (SKIP)
         // is the honest way to isolate the repair being tested from a measurement ordering that is
         // by design.
+        // The tier is armed on the node, not over `JACK_EMBED_URL`, so with no embedder in the env
+        // `dense-tier-engaged` (#714) would FAIL on its own and spend the very gate this test is
+        // measuring. #76 made it default-ON; declining it restores the pre-promotion run shape.
+        ("JACK_TRANSCRIPT_DENSE", "0"),
         // A loopback judge is a WARN, and a WARN does not gate.
         ("JACK_JUDGE_URL", stub.url.as_str()),
         ("JACK_SELF_HEAL", "1"),
@@ -2158,6 +2171,11 @@ fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
         // so the judge is the only row that can gate. Self-heal's permission is ONE repair tied to
         // ONE check, and a second configured check failing from the same dead engine would blur
         // which repair this test proved.
+        // The effect of #76 here is sharper still: `dense-tier-engaged` FAILs on an armed tier
+        // with no embedder, and `run_all()` measures before `heal_failures`, so it would sit among
+        // the FAILs self-heal is allowed to repair and compete with the judge repair. Declining the
+        // tier keeps the judge the single gating row.
+        ("JACK_TRANSCRIPT_DENSE", "0"),
     ];
 
     let (code, text) = scratch.vitals_text(&envs);
