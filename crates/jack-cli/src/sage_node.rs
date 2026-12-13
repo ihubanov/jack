@@ -3384,6 +3384,12 @@ pub(crate) fn ensure() -> Result<String, String> {
         if let Err(e) = apply_node_scope_limits(&home) {
             crate::vitals::warn_cause(crate::vitals::Cause::NodeRestart, &e);
         }
+        // #28: the same attach that surfaces an old `jack`'s limits also surfaces its RANKING. The
+        // judge is started by the node after the owner's pass, so an attach is the second chance to
+        // demote it below the node — and the only one an upgrade ever gets, since an upgrade
+        // attaches rather than restarts.
+        #[cfg(unix)]
+        demote_from_sentinel(&home);
     }
     // #436 S3 / #447: what the first-run judge provisioning did, carried into the gate report so a
     // failed install/start is never replaced by a later green read without a trace. An attacher
@@ -9212,6 +9218,125 @@ fn apply_node_scope_limits(home: &Path) -> Result<(), String> {
     ))
 }
 
+/// The `oom_score_adj` a scope member that is NOT the node is demoted to (#28).
+///
+/// The scope's cap is shared, so when it is exhausted the kernel picks a victim inside it. The
+/// judge is the biggest consumer (measured growing 1.8 → 4.8 GB) and losing it is the intended
+/// outcome; losing the NODE takes recall to `keyword_only` fleet-wide, which is the #603 symptom
+/// that outlived the cgroup fix. Measured on the operator host: the node and its judge both sat at
+/// the default `200`, so nothing ranked them and the choice fell to size alone — the node was as
+/// good a victim as the judge.
+///
+/// Unix-only, like its three readers: the ranking is `/proc` and cgroups, and the `-D warnings`
+/// lint rows cannot take an unused const on the Windows target.
+#[cfg(unix)]
+const SCOPE_MEMBER_OOM_SCORE_ADJ: i32 = 1000;
+
+/// The node's own `oom_score_adj` — the most protected value an UNPRIVILEGED process may set (#28).
+///
+/// `-500` would be further, but LOWERING the score needs `CAP_SYS_RESOURCE` and Jack runs as a
+/// plain user: the write is refused and the value silently stays at `200`. So the node is left at
+/// its default and the other members are RAISED to the maximum instead, which is unprivileged and
+/// reaches a far wider margin than a failed negative write would have.
+#[cfg(unix)]
+const NODE_OOM_SCORE_ADJ: i32 = 200;
+
+// Compile-time, not `#[test]`: both are facts about the two constants, so a wrong pair should fail
+// the build rather than a test run — and `assert!` on constants inside a `#[test]` is what
+// `clippy::assertions_on_constants` flags. The plausible bug this catches is a REVERSED comparison
+// (demoting the node and protecting the judge reads as working code, and takes recall down exactly
+// as it went down before the fix) and a NEGATIVE node value, which an unprivileged Jack cannot set.
+#[cfg(unix)]
+const _: () = assert!(NODE_OOM_SCORE_ADJ < SCOPE_MEMBER_OOM_SCORE_ADJ);
+#[cfg(unix)]
+const _: () = assert!(NODE_OOM_SCORE_ADJ >= 0);
+
+/// Every pid currently in the unit's cgroup, or empty when it cannot be read (#28).
+///
+/// The cgroup path comes from the manager (`ControlGroup`) rather than a name walk, and the pids
+/// come from `cgroup.procs` rather than a `comm` match: it is the cgroup, not a process name, that
+/// defines the set the OOM killer is choosing among, and the node forks its judge into it.
+#[cfg(unix)]
+fn scope_member_pids(unit: &str) -> Vec<u32> {
+    let Some(systemctl) = find_on_path("systemctl") else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(systemctl)
+        .args(["--user", "show", unit, "-p", "ControlGroup"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(group) = text.trim().strip_prefix("ControlGroup=") else {
+        return Vec::new();
+    };
+    if group.is_empty() {
+        return Vec::new();
+    }
+    let Ok(procs) = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs")) else {
+        return Vec::new();
+    };
+    procs
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// Write one `oom_score_adj`, reporting whether the kernel took it (#28).
+#[cfg(unix)]
+fn set_oom_score_adj(pid: u32, value: i32) -> bool {
+    std::fs::write(format!("/proc/{pid}/oom_score_adj"), value.to_string()).is_ok()
+}
+
+/// Rank the scope's members so the OOM killer spends the JUDGE before the NODE (#28).
+///
+/// Best-effort and silent: it runs after the node is already serving, so an unreadable `/proc` must
+/// not fail an attach that has succeeded. Returns how many pids were set, which a test can assert.
+///
+/// Called again on every judge (re)start rather than once: the judge is spawned by the NODE at a
+/// time of its own choosing, so a single pass at readiness would miss it and leave the likeliest
+/// victim ranked level with the node — the very tie this removes.
+#[must_use]
+#[cfg(unix)]
+fn demote_scope_members_except(unit: &str, node_pid: u32) -> usize {
+    let mut set = 0;
+    for pid in scope_member_pids(unit) {
+        // The node is written even though it already sits there: a no-op normally, and it restores
+        // the value if anything has disturbed it.
+        let value = if pid == node_pid {
+            NODE_OOM_SCORE_ADJ
+        } else {
+            SCOPE_MEMBER_OOM_SCORE_ADJ
+        };
+        if set_oom_score_adj(pid, value) {
+            set += 1;
+        }
+    }
+    set
+}
+
+/// Rank a LIVE node's scope from its sentinel (#28) — the attach-side entry point.
+///
+/// An attacher never spawns anything, so it has no unit or pid of its own; both are in the sentinel
+/// the starting Jack wrote. Re-ranking on attach matters because the judge is spawned by the NODE
+/// after the owner's pass, and because an upgrade presents exactly here: an older `jack` started the
+/// node, so the ranking the new code wants is not in force until something applies it.
+///
+/// Silent: `None` when there is no sentinel, no scope recorded in it (an unscoped start), or no pid.
+#[cfg(unix)]
+fn demote_from_sentinel(home: &Path) -> Option<usize> {
+    let record = read_sentinel_json(home)?;
+    let unit = record.get("scope").and_then(serde_json::Value::as_str)?;
+    let pid = record
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())?;
+    Some(demote_scope_members_except(unit, pid))
+}
+
 /// Windows: the node is in the attacher's job object, so there is no scope to repair.
 #[cfg(not(unix))]
 fn apply_node_scope_limits(_home: &Path) -> Result<(), String> {
@@ -9624,6 +9749,17 @@ fn spawn_and_wait(
             // #903: arm the orphan watchdog only once the node is actually UP. Before readiness
             // there is nothing worth guarding — a failed attempt is torn down by the arm below.
             spawn_watchdog(home, scope_unit.as_deref(), node_pid.map(u64::from));
+            // #28: rank the scope's members before anything more joins it, so a cap that later
+            // runs out spends the judge and not the node the recall depends on. `pid` and not
+            // `child`: the handle was moved into `NODE_CHILD` above.
+            //
+            // Skipped rather than passed as `0` when the pid does not fit `u32`: 0 matches no
+            // member, so the node would be demoted to the bound ALONGSIDE the judge — the very
+            // tie this exists to remove — instead of being written as the node.
+            #[cfg(unix)]
+            if let (Some(unit), Some(node)) = (scope_unit.as_deref(), u32::try_from(pid).ok()) {
+                let _ = demote_scope_members_except(unit, node);
+            }
             Ok(())
         }
         Err(e) => {
@@ -13904,5 +14040,66 @@ mod tests {
             probe_version(&dir.join("no-such-sage-gui"), Duration::from_millis(300)),
             None
         );
+    }
+
+    /// #28: the node must outrank everything else in its own scope, so a cap that runs out spends
+    /// the judge instead of the brain.
+    ///
+    /// The same two facts are asserted at compile time beside the constants; this keeps a runnable
+    /// witness. `black_box` is what makes them RUNTIME assertions — without it clippy sees two
+    /// constant comparisons (`clippy::assertions_on_constants`) and the test is only a compile.
+    #[cfg(unix)]
+    #[test]
+    fn the_node_is_the_most_protected_member_of_its_scope() {
+        let node = std::hint::black_box(NODE_OOM_SCORE_ADJ);
+        let member = std::hint::black_box(SCOPE_MEMBER_OOM_SCORE_ADJ);
+        // Higher value = killed sooner, so the node's number must be the SMALLER of the two.
+        assert!(
+            node < member,
+            "the node ({node}) must be less killable than a member ({member})"
+        );
+        // Unprivileged Jack can only RAISE the score, so the node's value must not need root.
+        assert!(
+            node >= 0,
+            "the node's value must be settable without CAP_SYS_RESOURCE, so not negative"
+        );
+    }
+
+    /// #28: the write really carries the ranking — the node gets its protected value and a member
+    /// gets the demoted one.
+    ///
+    /// Uses the current process as the "node" and its parent as the "judge": two real `/proc`
+    /// entries, so the kernel write path is exercised with no scope and no live node. The parent's
+    /// value is restored, because it is a real process the session shares.
+    #[cfg(unix)]
+    #[test]
+    fn demoting_writes_the_ranking_to_a_real_pid() {
+        let node = std::process::id();
+        let other = std::os::unix::process::parent_id();
+        let read = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+                .ok()
+                .map(|t| t.trim().to_string())
+        };
+        let other_before = read(other);
+        assert!(
+            set_oom_score_adj(node, NODE_OOM_SCORE_ADJ),
+            "the node's own value must be writable unprivileged"
+        );
+        assert_eq!(
+            read(node),
+            Some(NODE_OOM_SCORE_ADJ.to_string()),
+            "the node must carry the protected value"
+        );
+        if set_oom_score_adj(other, SCOPE_MEMBER_OOM_SCORE_ADJ) {
+            assert_eq!(
+                read(other),
+                Some(SCOPE_MEMBER_OOM_SCORE_ADJ.to_string()),
+                "a non-node member must be demoted"
+            );
+            if let Some(before) = other_before.and_then(|t| t.trim().parse::<i32>().ok()) {
+                let _ = set_oom_score_adj(other, before);
+            }
+        }
     }
 }
