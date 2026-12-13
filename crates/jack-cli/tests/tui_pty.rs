@@ -15820,6 +15820,62 @@ fn gate922_a_heartbeat_shell_is_never_shown_as_stalled() {
     sess.quit();
 }
 
+/// GATE 923 (#913 item 2, the noise half) — a shell that reprints ONE line does not spend the
+/// transcript on it: the completion report carries the line once, with its count.
+///
+/// The fold's own unit test covers `read_tail`, but only a pty shows the rows the operator actually
+/// reads. 40 identical echoes used to arrive as 40 transcript rows, and the report is what a later
+/// turn's lead reads back — so the measurement here is ROWS, not bytes.
+///
+/// Non-vacuity is the count marker: a report that folded nothing would show no `(\u{d7}40)`, and one
+/// that dropped the output entirely would show neither the marker nor a bare line.
+#[test]
+fn gate923_a_repeating_line_costs_one_transcript_row() {
+    let _serial = pty_lock();
+    let home = private_home("913-fold");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "shell-913fold",
+                "Bash",
+                &serde_json::json!({
+                    "command": "for i in $(seq 1 40); do echo HEARTBEAT_OK; done  # jack:allow-shell",
+                    "description": "the noisy watcher",
+                    "run_in_background": true,
+                    "timeout": 600000,
+                })
+                .to_string(),
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, THEME_913, &[]);
+    submit(&sess, "start the noisy watcher in the background");
+
+    let folded = sess.wait_until(|s| s.grid_text().contains("(\u{d7}40)"));
+    assert!(
+        folded,
+        "the completion report did not fold the 40 repeats (#913 item 2): a healthy shell's \
+         heartbeat must not cost the transcript forty rows.\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // The command row quotes the loop, so count only rows that are the line itself.
+    let bare = sess
+        .grid_text()
+        .lines()
+        .filter(|l| l.trim() == "HEARTBEAT_OK" || l.trim() == "-!- HEARTBEAT_OK")
+        .count();
+    assert!(
+        bare <= 2,
+        "40 repeats arrived as {bare} separate rows instead of one folded line (#913 item 2).\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// GATE 103 (#319) — Jack's answer opens with its own `[jack] <clock>` HEADER, alone on its row at
 /// column 0, and that header SURVIVES the answer body appearing beneath it.
 ///
