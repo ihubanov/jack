@@ -764,10 +764,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // The tier is declined explicitly: #76 promoted `JACK_TRANSCRIPT_DENSE` to default-ON, and
     // `dense-tier-engaged` FAILs when the tier is armed with no embedder to build it from — which
     // is precisely the unconfigured install asserted here as skip-not-pass.
-    let envs: [(&str, &str); 2] = [
-        ("JACK_RERANK", "skip"),
-        ("JACK_TRANSCRIPT_DENSE", "0"),
-    ];
+    let envs: [(&str, &str); 2] = [("JACK_RERANK", "skip"), ("JACK_TRANSCRIPT_DENSE", "0")];
 
     let (code, report) = scratch.vitals_json(&envs);
     assert_eq!(code, Some(0), "a SKIP must not gate: {report}");
