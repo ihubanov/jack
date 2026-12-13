@@ -262,7 +262,6 @@ pub fn is_devtools_endpoint(target: &Path) -> bool {
         .is_some_and(|name| name == "DevToolsActivePort")
 }
 
-
 /// The absolute paths a shell command line names, for the created-path record (#680).
 ///
 /// ## Why this is a scan and not a parser

@@ -37612,11 +37612,7 @@ mod tests {
         );
 
         let requests = provider.requests();
-        assert_eq!(
-            requests.len(),
-            3,
-            "expected run, bounded error, then end"
-        );
+        assert_eq!(requests.len(), 3, "expected run, bounded error, then end");
 
         let tool_text = |i: usize| -> String {
             requests

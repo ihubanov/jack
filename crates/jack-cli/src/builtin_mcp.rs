@@ -897,7 +897,10 @@ mod tests {
             "mcp__squire__playwright_navigate",
             "mcp__squire__playwright_get_url",
         ] {
-            assert!(needs_a_session("squire", name), "{name} must want a session");
+            assert!(
+                needs_a_session("squire", name),
+                "{name} must want a session"
+            );
         }
         for name in [
             "mcp__squire__create_session",
