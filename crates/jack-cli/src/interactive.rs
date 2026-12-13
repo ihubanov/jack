@@ -4130,7 +4130,7 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
                                     for (i, report) in
-                                        reports_inbox.pending_from(relayed_by_turn).enumerate()
+                                        reports_inbox.pending_from(relayed_by_turn).into_iter().enumerate()
                                     {
                                         // #91: anything the mid-turn pass already forwarded is
                                         // past `relayed_upto`; the relay turn's fold gets it from
