@@ -21036,24 +21036,59 @@ fn gate153_a_reply_leaves_one_theme_spacer_and_keeps_its_inner_blank() {
             sess.grid_text()
         );
         sess.send(b"hi");
-        std::thread::sleep(Duration::from_millis(80));
+        // Wait for the typed text to reach the COMPOSER rather than napping before the Return
+        // (#199). The composer row is repainted from its own buffer, so that is the state the
+        // submit will read; an 80ms sleep only ever guessed when it got there.
+        if sess
+            .wait_settled(|grid| {
+                grid.lines()
+                    .filter(|l| l.contains("[zoe] > ") || l.contains('\u{276f}'))
+                    .any(|l| l.contains("hi"))
+            })
+            .is_none()
+        {
+            fail_blocked(&format!(
+                "the typed text never reached the composer under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            ));
+        }
         sess.send(b"\r"); // submit
 
-        // Under irc the composer is `[zoe] > `, not `❯`, so wait on the reply itself.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains(PARA_TWO)),
-            "the second paragraph never rendered under JACK_THEME={theme}; grid:\n{}",
-            sess.grid_text()
+        // Every wait below is on a SETTLED frame — the predicate satisfied for `FRAME_QUIET_MS`
+        // with the screen unchanged — because the reply arrives as a BURST: the prose, the tool row
+        // and the frame around them paint in separate ticks, so a predicate met on the first one
+        // hands back a frame whose neighbours are still moving. Under irc the composer is
+        // `[zoe] > `, not `❯`, so the reply itself is the signal.
+        let with_reply = match sess.wait_settled(|grid| grid.contains(PARA_TWO)) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the second paragraph never rendered under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            )),
+        };
+        // A settled frame carrying the SECOND paragraph but not the first is a draw-order bug, not
+        // lateness — worth failing differently from the race this gate is meant to catch.
+        assert!(
+            with_reply.contains(PARA_ONE),
+            "the reply settled with its second paragraph painted and the first still missing — the \
+             block is drawn out of order rather than late, under JACK_THEME={theme}; \
+             grid:\n{with_reply}"
         );
         // The tool row is the run's own collapsed badge, and it must be there before the gap is
         // meaningful — otherwise the row after the reply is whatever painted next.
-        await_or_block!(
-            sess.wait_until(|s| s.grid_text().contains("echo GAP790")),
-            "the tool badge never rendered under JACK_THEME={theme}; grid:\n{}",
-            sess.grid_text()
-        );
+        let settled = match sess.wait_settled(|grid| grid.contains("echo GAP790")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the tool badge never rendered under JACK_THEME={theme}; grid:\n{}",
+                sess.grid_text()
+            )),
+        };
 
-        let rows = sess.grid_rows();
+        // The verdict is read from the SETTLED frame itself. `sess.grid_rows()` here was the bug
+        // (#199): it takes the grid lock a second time, so a frame landing between the wait and the
+        // read could hand back a pre-reply screen — the assertion then blames the layout for a
+        // sample taken too early.
+        let rows: Vec<String> = settled.lines().map(str::to_string).collect();
         let idx = |needle: &str| rows.iter().position(|r| r.contains(needle));
         // An EMPTY transcript row still carries the pane's column-0 `│ ` gutter (#319), so
         // `row_is_blank` — which trims the whole line — reads a perfectly empty row as content.
@@ -22171,7 +22206,37 @@ fn gate164_a_prompt_submitted_during_the_startup_load_is_answered_once() {
         "the duplicate watch closed on its first poll, so a delayed duplicate could not have landed \
          inside it (#886)"
     );
+    // #95: let the child REALLY exit before the harness drops it.
+    //
+    // `Session::drop` disarms the pty with `SIGKILL`, and a `SIGKILL` runs no destructor -- so the
+    // session's own scratch-dir guard (`SessionScratchGuard`, a `Drop` in the child) never fires and
+    // its leaf `<TMPDIR>/jack-<uid>/s/<leaf>` is left behind. The skeleton that remains is
+    // product-correct: `scratch::discard` deliberately keeps the per-uid root and its `s` segment,
+    // and gate215 -- the acceptance gate for exactly this leak -- walks to the LEAF for that reason.
+    //
+    // Measured on origin/main, one run of this gate left 12324 bytes (the session's own leaf
+    // present). With this wait it leaves 8192, the empty skeleton, on the PASS path.
+    //
+    // The wait is on the suite's own EXIT OBSERVABLES, not `common::pid_alive`: nobody `waitpid`s
+    // this harness's forked child, so a zombie keeps `/proc/<pid>` alive forever and that helper
+    // never answers. gate215 waits on these same two before it drops its harness; this gate quit and
+    // dropped in the same breath, so it graded nothing about teardown and leaked on its own PASS.
     sess.quit();
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the session never gave the alternate screen back on quit, so its teardown was never \
+         observed; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    assert!(
+        wait_process_gone(sess.pid, 30),
+        "the session did not exit, so its teardown was never observed"
+    );
+    drop(sess);
 }
 
 /// GATE 163 (#893) — a cancel that lands after the turn has ALREADY finished is a NO-OP, and the
