@@ -166,9 +166,13 @@ async fn a_transport_empty_under_the_gate_is_retried_and_recovers() {
 async fn a_persistent_transport_empty_still_ends_after_the_retries() {
     // One call plus every retry the ladder allows, all empty; a queue that runs dry replays an
     // empty body, which would blur "the ladder ran" into "the replay ran out", so it is sized.
-    let (agent, calls) = agent_over((0..=jack_core::EMPTY_REPLY_RETRY_MAX).map(|_| EMPTY_NOREASON.to_string()));
+    let (agent, calls) =
+        agent_over((0..=jack_core::EMPTY_REPLY_RETRY_MAX).map(|_| EMPTY_NOREASON.to_string()));
 
-    let result = agent.run(vec![user("say something")]).await.expect("turn runs");
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
 
     assert!(
         calls.load(Ordering::SeqCst) > 1,
