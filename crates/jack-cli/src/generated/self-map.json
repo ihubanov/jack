@@ -186,7 +186,9 @@
         "commands",
         "hooks",
         "tools",
-        "mcp"
+        "mcp",
+        "brain",
+        "links"
       ],
       "non_interactive": {
         "builtins": [],
@@ -1005,6 +1007,14 @@
           "path": "crates/jack-core/src/planner.rs"
         },
         {
+          "name": "JACK_STALL_NOTIFY_CMD",
+          "path": "crates/jack-core/src/agent.rs"
+        },
+        {
+          "name": "JACK_STALL_NOTIFY_TITLE",
+          "path": "crates/jack-core/src/agent.rs"
+        },
+        {
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-core/src/tasks.rs"
         },
@@ -1453,6 +1463,7 @@
         "remember",
         "review",
         "run",
+        "sage-federation",
         "security-review",
         "simplify",
         "skillify",
