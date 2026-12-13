@@ -242,7 +242,9 @@ fn drive_in_env(home: &Path, gate: Option<&str>, extra: &[(&str, &str)]) -> (Vec
     }
     // Removed FIRST, then armed by `extra`: a switch this test does not name must never be inherited
     // from the shell running the suite, or a local export would silently change what it measures.
-    command.env_remove("JACK_REASONING_REWRITE_OUTCOME_GROUNDED");
+    // Since #76 the switch is promoted, so REMOVING it leaves the off arm armed — the opt-out has
+    // to be spelled, and `extra` still overrides it for the on arm.
+    command.env("JACK_REASONING_REWRITE_OUTCOME_GROUNDED", "0");
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -319,7 +321,8 @@ fn a_failed_task_writes_a_generation_the_next_run_reads() {
 #[test]
 fn the_switch_off_writes_no_store() {
     let home = scratch_home("gate-off");
-    let (rows, stderr) = drive_in(&home, None);
+    // #76: the switch is on by default, so "off" spells the opt-out rather than omitting it.
+    let (rows, stderr) = drive_in(&home, Some("0"));
     assert!(
         !has_marker(&rows, REWRITE_MARKER),
         "with the switch off no rewrite may be spent. stderr: {stderr}"

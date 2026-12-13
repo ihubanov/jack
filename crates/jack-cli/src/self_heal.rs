@@ -1,4 +1,5 @@
-//! #708 layer 4 — Jack's **opt-in** self-repair, behind `JACK_SELF_HEAL` (default OFF).
+//! #708 layer 4 — Jack's self-repair, behind `JACK_SELF_HEAL` (default ON, opt out with an
+//! explicit falsy value).
 //!
 //! Layers 1 to 3 made Jack *notice* a broken subsystem. This layer lets it fix the breakages where
 //! the repair is unambiguous, reversible and entirely inside Jack's own state: a managed SAGE node
@@ -29,9 +30,9 @@
 //!
 //! # Why the switch exists at all
 //!
-//! Starting a node is a visible, process-spawning act. Doing it because a *check* said so, in a
-//! session the operator did not ask to be supervised, is a change of behaviour that must be opt-in:
-//! the default install keeps reporting and fixing nothing. Once armed, the budget is **one attempt
+//! Starting a node is a visible, process-spawning act, so it needs a switch that can turn it off.
+//! The default is ON — a fresh install repairs what layers 1 to 3 report — and an explicit falsy
+//! value restores the older behaviour of only reporting. Once armed, the budget is **one attempt
 //! per cause for the life of the process** — a "session" here is the process ([`ATTEMPTED`] is a
 //! process-wide static), so a respawn that fails is not retried by a later turn in the same run.
 
@@ -42,7 +43,7 @@ use std::time::Duration;
 
 use crate::vitals::{self, Check, Expectation, Level};
 
-/// Jack's own knob for layer 4 (`JACK_SELF_HEAL`), **default off**.
+/// Jack's own knob for layer 4 (`JACK_SELF_HEAL`), **default on**.
 pub const SELF_HEAL_KEYS: &[&str] = &["JACK_SELF_HEAL"];
 
 /// How long the caller waits for the transcript-backfill worker's own report.
@@ -60,17 +61,23 @@ pub fn armed() -> bool {
 
 /// The pure, testable core of [`armed`]: the caller supplies the key getter, so no test mutates the
 /// process environment.
+///
+/// The default is ON: an explicit falsy spelling is the opt-out, and an unset, empty or unrecognised
+/// value stays on.
 #[must_use]
 pub fn armed_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
-    get(SELF_HEAL_KEYS).is_some_and(|value| truthy(&value))
+    // #824: default ON, so an explicit falsy spelling is the opt-out. An unset, empty or
+    // unrecognised value stays on.
+    !get(SELF_HEAL_KEYS)
+        .map(|value| falsy(&value))
+        .unwrap_or(false)
 }
 
-/// The one truthiness spelling Jack's switches share: `1`, `true`, `yes`, `on`. Anything else —
-/// including an absent knob — is off.
-fn truthy(value: &str) -> bool {
+/// The falsy spellings: anything else — including an absent knob — is ON.
+fn falsy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -592,14 +599,29 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_explicitly_armed() {
-        assert!(!armed_from(getter(Vec::new())), "an absent knob is off");
-        for spelling in ["0", "false", "no", "off", "", "  "] {
+    fn the_switch_is_on_unless_explicitly_disarmed() {
+        // #824: the default is ON, so an absent, empty, whitespace or unrecognised knob stays armed
+        // and only an explicit falsy spelling turns layer 4 off.
+        for spelling in ["", "  ", "unrecognised"] {
             assert!(
-                !armed_from(getter(vec![("JACK_SELF_HEAL", spelling)])),
-                "{spelling:?} must not arm layer 4"
+                armed_from(getter(vec![("JACK_SELF_HEAL", spelling)])),
+                "{spelling:?} must leave layer 4 armed"
             );
         }
+        for spelling in ["0", "false", "FALSE", "no", "off", " off "] {
+            assert!(
+                !armed_from(getter(vec![("JACK_SELF_HEAL", spelling)])),
+                "{spelling:?} must disarm layer 4"
+            );
+        }
+        assert!(
+            armed_from(getter(Vec::new())),
+            "an absent knob must be armed by default"
+        );
+    }
+
+    #[test]
+    fn the_affirmative_spellings_stay_armed() {
         for spelling in ["1", "true", "TRUE", "yes", "on", " on "] {
             assert!(
                 armed_from(getter(vec![("JACK_SELF_HEAL", spelling)])),

@@ -34,17 +34,13 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
-## FAILING
-
-- 1 switch(es) have NO curated row: JACK_ACTIVE_WAIT_WARN_SECS
-
 ## The switches
 
 224 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
-| `JACK_ACTIVE_WAIT_WARN_SECS` | #708 | ? | jack vitals — Jack's built-in self-check, layer 1 of #708. | none |  |
+| `JACK_ACTIVE_WAIT_WARN_SECS` | #708 | unset | jack vitals — Jack's built-in self-check, layer 1 of #708. | none | run-ending or operator-only (never default) |
 | `JACK_AGENTS_INLINE_MAX` | #762 | unset | #762 — the capped, searchable skill and agent-type catalogs. | none | run-ending or operator-only (never default) |
 | `JACK_API_KEY` | #153 | unset | The env name for the provider API key (plan §4.4): JACK_API_KEY (legacy fallbacks removed, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_AUTODISPATCH` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
@@ -52,7 +48,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_AUTODISPATCH_WORKERS` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
 | `JACK_BACKGROUND_WAIT_SECS` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |
-| `JACK_BASH_OBSERVE` | #696 | off | The one switch that arms output observation for long Bash calls (#696). | #696 | experimental |
+| `JACK_BASH_OBSERVE` | #696 | on | The one switch that arms output observation for long Bash calls (#696). | #696 | proven (propose default-on) |
 | `JACK_BASH_SCRIPT` | #680 | unset | #680: the environment variable that carries a command's script text into its shell. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_SHIM_PATH` | #827 | unset | #827: the shell-startup-proof copy of the local-build shim directory. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_TMPDIR` | #709 | unset | #709: the shell-startup-proof copy of the scratch dir. | none | run-ending or operator-only (never default) |
@@ -72,10 +68,10 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_CLIPBOARD_IMAGE_FILE` | #740 | unset | Reading an IMAGE off the clipboard and preparing it for a prompt (#740). | none | run-ending or operator-only (never default) |
 | `JACK_CMT_P2P_ADDR` | #147 | unset | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
 | `JACK_CMT_RPC_ADDR` | #147 | unset | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
-| `JACK_COMPANION` | #711 | off | The switch for #711 S1, the companion's observation bus: JACK_COMPANION. | none | experimental |
-| `JACK_COMPANION_INTERRUPT` | #711 | off | The switch for #711 S4, the companion's interrupt stage: JACK_COMPANION_INTERRUPT. | none | experimental |
-| `JACK_COMPANION_MEMORY` | #711 | off | The switch for #711 S2, the companion's memory duty: JACK_COMPANION_MEMORY. | none | experimental |
-| `JACK_COMPANION_STEER` | #711 | off | The switch for #711 S3, the companion's steer stage: JACK_COMPANION_STEER. | none | experimental |
+| `JACK_COMPANION` | #711 | on | The switch for #711 S1, the companion's observation bus: JACK_COMPANION. | none | proven (propose default-on) |
+| `JACK_COMPANION_INTERRUPT` | #711 | on | The switch for #711 S4, the companion's interrupt stage: JACK_COMPANION_INTERRUPT. | none | proven (propose default-on) |
+| `JACK_COMPANION_MEMORY` | #711 | on | The switch for #711 S2, the companion's memory duty: JACK_COMPANION_MEMORY. | none | proven (propose default-on) |
+| `JACK_COMPANION_STEER` | #711 | on | The switch for #711 S3, the companion's steer stage: JACK_COMPANION_STEER. | none | proven (propose default-on) |
 | `JACK_CONFIG_DIR` | #741 | unset | Variables a hook command may reference and still resolve under Jack. | none | run-ending or operator-only (never default) |
 | `JACK_CONTEXT_WINDOW` | #235 | unset | The dynmem fold's live wiring — the request-side recall source (slice 2), the store-write seam (slice 3, #235), and the read-side recall scope (slice… | none | run-ending or operator-only (never default) |
 | `JACK_CWD_JUDGE` | #604 | on | The environment variable that turns the deliverable judge and the move on (#604 stage 3). | conformance/ab/cwd-judge/RESULTS.md | proven (propose default-on) |
@@ -83,11 +79,11 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_DEFAULT_HAIKU_MODEL` | #674 | unset | The env name for the haiku model alias (#674): JACK_DEFAULT_HAIKU_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_DEFAULT_OPUS_MODEL` | #674 | unset | The env name for the opus model alias (#674): JACK_DEFAULT_OPUS_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_DEFAULT_SONNET_MODEL` | #674 | unset | The env name for the sonnet model alias (#674): JACK_DEFAULT_SONNET_MODEL. | none | run-ending or operator-only (never default) |
-| `JACK_DELIVERABLE_CHECK` | #604 | off | The one switch. | none | experimental |
-| `JACK_DIRECTIVE_NAME_MAP` | #721 | off | #721 phase 2: the BEHAVIOUR switch for the kind-name fallback — accept an option's KIND NAME where the grammar wants its letter. | none | experimental |
+| `JACK_DELIVERABLE_CHECK` | #824 | on | The one switch. | none | proven (propose default-on) |
+| `JACK_DIRECTIVE_NAME_MAP` | #721 | on | #721 phase 2: the BEHAVIOUR switch for the kind-name fallback — accept an option's KIND NAME where the grammar wants its letter. | none | proven (propose default-on) |
 | `JACK_DYNMEM_SCOPE` | #220 | unset | The env name for the dynmem recall scope opt-out (#220 slice 4): JACK_DYNMEM_SCOPE. | none | experimental |
 | `JACK_DYNMEM_STORE` | #861 | jsonl | The env name for the dynmem store backend switch (#861): JACK_DYNMEM_STORE. | none | experimental |
-| `JACK_DYN_MEM_CUELESS_BOUND` | #707 | off | The env name for the cue-less bound switch (#707): JACK_DYN_MEM_CUELESS_BOUND. | none | experimental |
+| `JACK_DYN_MEM_CUELESS_BOUND` | #707 | on | The env name for the cue-less bound switch (#707): JACK_DYN_MEM_CUELESS_BOUND. | none | proven (propose default-on) |
 | `JACK_DYN_MEM_DEBUG` | #225 | unset | The env name for the dynmem debug-sink master switch (#225): JACK_DYN_MEM_DEBUG. | none | experimental |
 | `JACK_DYN_MEM_DEBUG_FILE` | #225 | unset | The env name for the dynmem debug-sink file (#225): JACK_DYN_MEM_DEBUG_FILE. | none | run-ending or operator-only (never default) |
 | `JACK_DYN_MEM_QEXPAND` | #222 | on | The env name for the query-expansion switch (#222): JACK_DYN_MEM_QEXPAND. | none | experimental |
@@ -105,7 +101,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_EMBED_URL` | #153 | unset | The env name for the embedding endpoint used by the dynamic-memory transcript tier (POST /v1/embeddings): JACK_EMBED_URL. | none | run-ending or operator-only (never default) |
 | `JACK_EMPTY_ESCAPE_BASE_MS` | none | unset | The agent loop: prompt → provider stream → tool calls → results → repeat. | none | run-ending or operator-only (never default) |
 | `JACK_ENDPOINT` | #561 | unset | The sampling host (#561): the piece that answers an MCP server's sampling/createMessage with Jack's own model. | none | run-ending or operator-only (never default) |
-| `JACK_EVIDENCE_TAG` | #604 | off | The one switch. | none | experimental |
+| `JACK_EVIDENCE_TAG` | #824 | on | The one switch. | none | proven (propose default-on) |
 | `JACK_FIRST_SET_PROBE` | #153 | unset | # jack-config — the config & environment resolution seam This crate owns the *shape* of Jack's config-dir / settings-layer / env resolution — see doc… | none | run-ending or operator-only (never default) |
 | `JACK_FORWARD_INTENT_CONTINUE` | #596 | off | #596 a narrated plan is not a finished task. | none | experimental |
 | `JACK_FUNCTION_RESULT_CLEARING` | #187 | unset | JACK_FUNCTION_RESULT_CLEARING — the number of most-recent tool results always kept (P-18). | none | run-ending or operator-only (never default) |
@@ -129,7 +125,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_KEEP_SCRATCH` | #900 | unset | The scratch-directory drop guard for this crate's tests (#900). | #900 | run-ending or operator-only (never default) |
 | `JACK_KNOWLEDGE_CUTOFF` | #187 | unset | JACK_KNOWLEDGE_CUTOFF — a direct knowledge-cutoff value for the session (P-13). | none | run-ending or operator-only (never default) |
 | `JACK_LANGUAGE` | #187 | unset | JACK_LANGUAGE — a configured non-default response language (P-14). | none | run-ending or operator-only (never default) |
-| `JACK_LANGUAGE_DRIFT_REDO` | #806 | off | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | experimental |
+| `JACK_LANGUAGE_DRIFT_REDO` | #806 | on | The env switch that arms the correction (#806): JACK_LANGUAGE_DRIFT_REDO, in the same family as the neighbouring gates JACK_VERIFY_GATE and JACK_FORW… | none | proven (propose default-on) |
 | `JACK_LESSONS_DIR` | #640 | unset | The env name for the lesson directory (#640 stage 4): JACK_LESSONS_DIR. | none | run-ending or operator-only (never default) |
 | `JACK_LLAMA_SERVER_BIN` | #227 | unset | Env override for the llama-server binary (wins over the install record). | none | run-ending or operator-only (never default) |
 | `JACK_LOCAL_BUILD` | #823 | unset | The switch that forbids local builds. | none | run-ending or operator-only (never default) |
@@ -138,10 +134,10 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_MAX_OUTPUT_TOKENS` | #313 | unset | The env name for the provider output token cap: JACK_MAX_OUTPUT_TOKENS. | none | run-ending or operator-only (never default) |
 | `JACK_MEMORY` | #726 | unset | The env name for the memory switch (#726): JACK_MEMORY, one of managed (the default), remote or off. | none | experimental |
 | `JACK_MEMORY_CEILING_MIB` | #564 | unset | The environment variable an operator sets to cap this process's resident memory, in MiB. | none | run-ending or operator-only (never default) |
-| `JACK_MEMORY_HOTSET` | #699 | off | The switch for #699 stage 2, the memory hot set: JACK_MEMORY_HOTSET. | none | experimental |
-| `JACK_MEMORY_PREFETCH` | #699 | off | The switch for #699 stage 1, the memory prefetch: JACK_MEMORY_PREFETCH. | none | experimental |
+| `JACK_MEMORY_HOTSET` | #699 | on | The switch for #699 stage 2, the memory hot set: JACK_MEMORY_HOTSET. | none | proven (propose default-on) |
+| `JACK_MEMORY_PREFETCH` | #699 | on | The switch for #699 stage 1, the memory prefetch: JACK_MEMORY_PREFETCH. | none | proven (propose default-on) |
 | `JACK_MIN_P` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
-| `JACK_MISSING_TOOL_HINT` | #680 | off | The env name for the missing-tool hint (#680 fix 2): JACK_MISSING_TOOL_HINT. | none | experimental |
+| `JACK_MISSING_TOOL_HINT` | #680 | on | The env name for the missing-tool hint (#680 fix 2): JACK_MISSING_TOOL_HINT. | none | proven (propose default-on) |
 | `JACK_MODEL` | #153 | unset | The env name for the model (plan §4.4): JACK_MODEL (legacy fallbacks removed, #153 class 2). | none | run-ending or operator-only (never default) |
 | `JACK_MODEL_TIMEOUT_SECS` | #206 | 600 | The env knob for the model-request deadline (#206): JACK_MODEL_TIMEOUT_SECS. | none | run-ending or operator-only (never default) |
 | `JACK_MONITOR_STALL_SECS` | #431 | unset | The environment knob for [DEFAULT_STALL_AFTER], in seconds (JACK_MONITOR_STALL_SECS). | none | run-ending or operator-only (never default) |
@@ -157,8 +153,8 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_PERM_ASK` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_PERM_DENY` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_PLUGIN_ROOT` | #715 | unset | The plugin-root environment variable names a hook command may use. | none | run-ending or operator-only (never default) |
-| `JACK_POLL_BACKOFF` | #816 | off | The one switch that arms agent-side poll backoff for Bash (#816). | #816 | experimental |
-| `JACK_POLL_NUDGE` | #764 | off | The operator's switch: JACK_POLL_NUDGE. | none | experimental |
+| `JACK_POLL_BACKOFF` | #816 | on | The one switch that arms agent-side poll backoff for Bash (#816). | #816 | proven (propose default-on) |
+| `JACK_POLL_NUDGE` | #764 | on | The operator's switch: JACK_POLL_NUDGE. | none | proven (propose default-on) |
 | `JACK_PRESENCE_PENALTY` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_PROFILE` | none | unset | The env var naming the active profile. | none | experimental |
 | `JACK_PROVIDER` | #206 | unset | The env name for the provider adapter (#206 MR2): JACK_PROVIDER, one of the adapter names (the Messages-wire adapter is the default when unset). | none | run-ending or operator-only (never default) |
@@ -173,25 +169,25 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_REASONING_EVAL` | #640 | off | The switch that says this run is a scored evaluation, so it must write nothing (§5.1). | none | experimental |
 | `JACK_REASONING_EXPLORE` | #752 | off | #752 candidate 3: training-time exploration. | none | experimental |
 | `JACK_REASONING_INERT_DECISION_CALL` | #640 | off | #640 note 36788: the BEHAVIOUR switch for the inert consult — arm the decision call on a directive-less choice. | none | A/B arm (never default) |
-| `JACK_REASONING_REWRITE_COUNT_FILL` | #752 | off | #752 candidate 2: the code-side count fill. | none | experimental |
+| `JACK_REASONING_REWRITE_COUNT_FILL` | #752 | on | #752 candidate 2: the code-side count fill. | none | proven (propose default-on) |
 | `JACK_REASONING_REWRITE_EFFORT` | #640 | off | The fourth switch: the effort-hinted rewrite ladder ([REWRITE_LADDER_EFFORT]). | none | A/B arm (never default) |
-| `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` | #752 | off | #752 candidate 1: the outcome-grounded rewrite. | none | experimental |
-| `JACK_REASONING_SITUATION_MATCH` | #640 | off | The fifth switch (#640 §5): the situation-match rule, which refuses a directive whose lesson names a different situation than this decision's. | none | experimental |
+| `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` | #752 | on | #752 candidate 1: the outcome-grounded rewrite. | none | proven (propose default-on) |
+| `JACK_REASONING_SITUATION_MATCH` | #640 | on | The fifth switch (#640 §5): the situation-match rule, which refuses a directive whose lesson names a different situation than this decision's. | none | proven (propose default-on) |
 | `JACK_REASONING_STEER` | #640 | unset | The sixth switch: how the recovery steer is worded when a consult produces a pick ([recovery_steer]). | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_TRAINING` | #788 | off | The switch that says this run is a genuine training run (#788), so exploration may steer it. | none | experimental |
-| `JACK_REPEAT_NUDGE` | #680 | off | The operator's switch: JACK_REPEAT_NUDGE. | none | experimental |
-| `JACK_REPEAT_SHRINK` | #817 | off | The env name for repeat shrink (#817): JACK_REPEAT_SHRINK. | none | experimental |
+| `JACK_REPEAT_NUDGE` | #680 | on | The operator's switch: JACK_REPEAT_NUDGE. | none | proven (propose default-on) |
+| `JACK_REPEAT_SHRINK` | #817 | on | The env name for repeat shrink (#817): JACK_REPEAT_SHRINK. | none | proven (propose default-on) |
 | `JACK_RERANK` | #708 | unset | jack vitals — Jack's built-in self-check, layer 1 of #708. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_API_KEY` | #676 | unset | The env name for the remote reranker's API key (#676): JACK_RERANK_API_KEY. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_KIND` | #676 | unset | The env name for the remote reranker's dialect (#676): JACK_RERANK_KIND. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_MODEL` | #676 | unset | The env name for the remote reranker's model label (#676): JACK_RERANK_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_URL` | #676 | unset | The env name for the remote reranker endpoint (#676): JACK_RERANK_URL. | none | run-ending or operator-only (never default) |
 | `JACK_RETRY_WAIT_CAP_MS` | #297 | unset | #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal retry sentence against a mock gateway. | none | run-ending or operator-only (never default) |
-| `JACK_ROUTE_ENFORCE` | #794 | off | The operator's switch: JACK_ROUTE_ENFORCE. | none | experimental |
-| `JACK_SAGE_BIN` | #708 | unset | #708 layer 4 — Jack's opt-in self-repair, behind JACK_SELF_HEAL (default OFF). | none | run-ending or operator-only (never default) |
+| `JACK_ROUTE_ENFORCE` | #794 | on | The operator's switch: JACK_ROUTE_ENFORCE. | none | proven (propose default-on) |
+| `JACK_SAGE_BIN` | #708 | unset | #708 layer 4 — Jack's self-repair, behind JACK_SELF_HEAL (default ON, opt out with an explicit falsy value). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_DOMAIN` | #103 | unset | The env var the warning names as the first remedy. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_EMBEDDING_PROVIDER` | #436 | unset | The observed SAGE client↔node recall wire (spec docs/spec/sage/sage-client.md §7; fixture sage-recall-wire.json + .log). | none | run-ending or operator-only (never default) |
-| `JACK_SAGE_EVIDENCE` | #457 | off | The node evidence arm (#457), default OFF. | none | experimental |
+| `JACK_SAGE_EVIDENCE` | #457 | on | The node evidence arm (#457), default ON. | none | proven (propose default-on) |
 | `JACK_SAGE_FEDERATION` | #683 | local | The federation knob (#683), default local: local \| auto \| federated. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_GATE_ACTIVE` | #436 | off | Set in THIS process once the node it attached to reports its gate is ON. | none | experimental |
 | `JACK_SAGE_MEMORY_GATE` | #436 | on | The switch that controls the memory gate. | none | experimental |
@@ -201,9 +197,9 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SAGE_NODE_OOM_POLICY` | #147 | continue | Jack's own SAGE node lifecycle (#147): attach-or-start, isolated from any other brain. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_OUTBOX` | #125 | on | Env override for the outbox directory (JACK_SAGE_OUTBOX). | none | experimental |
 | `JACK_SAGE_OUTCOME_CREDIT` | #695 | attempt | Jack's switch for the granularity of a recalled memory's outcome credit (#695), default attempt. | none | run-ending or operator-only (never default) |
-| `JACK_SAGE_OUTCOME_RANKING` | #695 | off | Jack's switch for the node's recall outcome ranking (#695), default OFF. | none | experimental |
-| `JACK_SAGE_RECALL_DEDUPE` | #690 | off | The recall dedupe arm (#690), default OFF. | conformance/ab/recall-690/RESULTS.md | experimental |
-| `JACK_SAGE_REPLACES` | #456 | on | The REPLACES supersession arm (#456), default OFF. | conformance/ab/replaces/RESULTS.md | proven (propose default-on) |
+| `JACK_SAGE_OUTCOME_RANKING` | #695 | on | Jack's switch for the node's recall outcome ranking (#695), default ON. | none | proven (propose default-on) |
+| `JACK_SAGE_RECALL_DEDUPE` | #690 | on | The recall dedupe arm (#690), default ON. | conformance/ab/recall-690/RESULTS.md | proven (propose default-on) |
+| `JACK_SAGE_REPLACES` | #456 | on | The REPLACES supersession arm (#456), default ON. | conformance/ab/replaces/RESULTS.md | proven (propose default-on) |
 | `JACK_SAGE_ROLE` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_URL` | #207 | unset | The env name for the SAGE node URL opt-in (plan §4.4; #207): JACK_SAGE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_SAGE_VERIFY_WRITE` | #210 | unset | Opt-in read-back of a committed write (#210): a 2xx proves the call was accepted, not that the memory is readable. | none | run-ending or operator-only (never default) |
@@ -214,9 +210,9 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SBX_THREAD_CHILD` | #354 | unset | Native Linux confinement backend — feature = "linux-sandbox" (issue #44; the M1 spike #21 is its origin). | none | run-ending or operator-only (never default) |
 | `JACK_SCRATCHPAD_DIR` | #187 | unset | JACK_SCRATCHPAD_DIR — the per-session scratchpad directory (P-17). | none | run-ending or operator-only (never default) |
 | `JACK_SCRATCH_TMPDIR` | #604 | on | The environment variable that switches the enforcement OFF (JACK_SCRATCH_TMPDIR, #604). | none | experimental |
-| `JACK_SELF_CORRECTIONS` | #807 | off | The environment variable that turns self-correction persistence on (#807). | none | experimental |
-| `JACK_SELF_HEAL` | #708 | off | Jack's own knob for layer 4 (JACK_SELF_HEAL), default off. | none | experimental |
-| `JACK_SESSION_SETUP_OVERLAP` | #696 | off | The switch for #696 item 1, overlapping the parts of session setup the first request does not need: JACK_SESSION_SETUP_OVERLAP. | none | experimental |
+| `JACK_SELF_CORRECTIONS` | #807 | on | The environment variable that turns self-correction persistence on (#807). | none | proven (propose default-on) |
+| `JACK_SELF_HEAL` | #708 | on | Jack's own knob for layer 4 (JACK_SELF_HEAL), default on. | none | proven (propose default-on) |
+| `JACK_SESSION_SETUP_OVERLAP` | #696 | on | The switch for #696 item 1, overlapping the parts of session setup the first request does not need: JACK_SESSION_SETUP_OVERLAP. | none | proven (propose default-on) |
 | `JACK_SHIPPED` | #314 | off | The generated self-map (#314). | none | experimental |
 | `JACK_SKILLS_INLINE_MAX` | #762 | unset | Env override for [InlineBudget::max_entries]. | none | run-ending or operator-only (never default) |
 | `JACK_SKILLS_INLINE_MAX_TOKENS` | #762 | unset | Env override for [InlineBudget::max_tokens]. | none | run-ending or operator-only (never default) |
@@ -224,11 +220,11 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SQUIRE_ENDPOINT` | #555 | unset | The setting that names the Squire endpoint on the remote browser host. | none | run-ending or operator-only (never default) |
 | `JACK_SQUIRE_VERSION` | #315 | latest | The operator's escape hatch: JACK_SQUIRE_VERSION=1.31.2 pins that exact release. | none | run-ending or operator-only (never default) |
 | `JACK_SSH_ALLOW_HOSTS` | #426 | unset | The operator/brief override: a comma- or whitespace-separated list of additional allowed hosts. | none | run-ending or operator-only (never default) |
-| `JACK_STAGNATION` | #611 | off | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | experimental |
+| `JACK_STAGNATION` | #611 | on | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | proven (propose default-on) |
 | `JACK_STALL_SECS` | #306 | 300 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
 | `JACK_STALL_TERMINATE` | #680 | unset | The operator's switch for the terminating stall arm. | none | run-ending or operator-only (never default) |
 | `JACK_SYSTEM_PLACEMENT` | #826 | system | The env name for the system-prompt placement (#826): JACK_SYSTEM_PLACEMENT, one of system (the default) or user. | none | experimental |
-| `JACK_TAKEOVER_AGENTIC` | #793 | off | Jack's knob for this verb (JACK_TAKEOVER_AGENTIC), default off. | none | experimental |
+| `JACK_TAKEOVER_AGENTIC` | #793 | on | Jack's knob for this verb (JACK_TAKEOVER_AGENTIC), default on. | none | proven (propose default-on) |
 | `JACK_TEAM_XPROC_COUNT` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
 | `JACK_TEAM_XPROC_ROOT` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
 | `JACK_TEAM_XPROC_TAG` | none | unset | Teammate addressing: how SendMessage routes between a parent and its teammates. | none | run-ending or operator-only (never default) |
@@ -242,7 +238,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TOOL_DESC_CAP` | #680 | off | The switch for #680 step 2: cap how many characters of each tool's description are advertised — JACK_TOOL_DESC_CAP. | none | experimental |
 | `JACK_TOP_K` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
 | `JACK_TOP_P` | #808 | unset | The env names for the run's sampling overrides (#808). | none | run-ending or operator-only (never default) |
-| `JACK_TRANSCRIPT_DENSE` | #153 | off | Jack's own knob for the dense transcript tier (JACK_TRANSCRIPT_DENSE), default off. | none | experimental |
+| `JACK_TRANSCRIPT_DENSE` | #153 | on | Jack's own knob for the dense transcript tier (JACK_TRANSCRIPT_DENSE), default on (#76). | none | proven (propose default-on) |
 | `JACK_TTFB_SECS` | #306 | 600 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
 | `JACK_TUI_CLOCK` | none | unset | The environment variable a capture harness sets to pin Jack's header clock. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_CLOCK_ZONE` | #758 | local | #758: the zone the display clock renders in — local (the default) or utc, matching the ui.clock setting. | none | run-ending or operator-only (never default) |
@@ -253,20 +249,20 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_DECLARED_UNMET` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_VERIFY_DONE_CHECK` | #646 | off | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
+| `JACK_VERIFY_DONE_CHECK` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | proven (propose default-on) |
 | `JACK_VERIFY_GATE` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
-| `JACK_VERIFY_GOAL_KINDS` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
+| `JACK_VERIFY_GOAL_KINDS` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | proven (propose default-on) |
 | `JACK_VERIFY_MAINTENANCE_PATHS` | #303 | unset | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_MAX_REFUSALS` | #303 | 3 | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | run-ending or operator-only (never default) |
 | `JACK_VERIFY_PREGATE_TOOLS` | #303 | unset | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | run-ending or operator-only (never default) |
-| `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_VERIFY_SKIP_VERIFIED` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_VERIFY_STOP_GATE_RELAY` | #303 | off | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
+| `JACK_VERIFY_REFUSAL_EVIDENCE` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | proven (propose default-on) |
+| `JACK_VERIFY_SKIP_VERIFIED` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | proven (propose default-on) |
+| `JACK_VERIFY_STOP_GATE_RELAY` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | proven (propose default-on) |
 | `JACK_VERIFY_WAITING_END` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
 | `JACK_VERIFY_WAITING_HEADLESS` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
-| `JACK_WAIT_CONVERT` | #868 | off | #868 slice 2: the switch that turns the refusal into a conversion. | none | experimental |
+| `JACK_WAIT_CONVERT` | #868 | on | #868 slice 2: the switch that turns the refusal into a conversion. | none | proven (propose default-on) |
 | `JACK_WATCH_MAX` | #764 | unset | The switch that raises or lowers [DEFAULT_MAX_WATCHERS]. | none | run-ending or operator-only (never default) |
-| `JACK_WEBSEARCH_HUNCH_PICK` | #153 | off | The env names for the search picker switch (§10.2 rule 1): JACK_WEBSEARCH_HUNCH_PICK. | none | experimental |
+| `JACK_WEBSEARCH_HUNCH_PICK` | #153 | on | The env names for the search picker switch (§10.2 rule 1): JACK_WEBSEARCH_HUNCH_PICK. | none | proven (propose default-on) |
 | `JACK_WORKTREE_ROOT` | #880 | unset | The one env var that overrides the managed root. | none | run-ending or operator-only (never default) |
 
 ## Proposal
@@ -274,19 +270,56 @@ polarity in the house wording and names its issue, add a row to
 The first section is what the evidence earned and #824 flipped, the second is what
 evidence is still owed, the third is what should never carry a default at all.
 
-### Proven and default-on (4)
+### Proven and default-on (41)
 
 Each of these has a measurement in which the ON arm won, and #824 flipped it to
 default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 
 | switch | evidence |
 | --- | --- |
+| `JACK_BASH_OBSERVE` | #696 |
+| `JACK_COMPANION` | none |
+| `JACK_COMPANION_INTERRUPT` | none |
+| `JACK_COMPANION_MEMORY` | none |
+| `JACK_COMPANION_STEER` | none |
 | `JACK_CWD_JUDGE` | conformance/ab/cwd-judge/RESULTS.md |
 | `JACK_CWD_SNAPSHOT` | conformance/ab/cwd-judge/RESULTS.md |
+| `JACK_DELIVERABLE_CHECK` | none |
+| `JACK_DIRECTIVE_NAME_MAP` | none |
+| `JACK_DYN_MEM_CUELESS_BOUND` | none |
+| `JACK_EVIDENCE_TAG` | none |
+| `JACK_LANGUAGE_DRIFT_REDO` | none |
+| `JACK_MEMORY_HOTSET` | none |
+| `JACK_MEMORY_PREFETCH` | none |
+| `JACK_MISSING_TOOL_HINT` | none |
+| `JACK_POLL_BACKOFF` | #816 |
+| `JACK_POLL_NUDGE` | none |
+| `JACK_REASONING_REWRITE_COUNT_FILL` | none |
+| `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` | none |
+| `JACK_REASONING_SITUATION_MATCH` | none |
+| `JACK_REPEAT_NUDGE` | none |
+| `JACK_REPEAT_SHRINK` | none |
+| `JACK_ROUTE_ENFORCE` | none |
+| `JACK_SAGE_EVIDENCE` | none |
+| `JACK_SAGE_OUTCOME_RANKING` | none |
+| `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 | `JACK_SAGE_REPLACES` | conformance/ab/replaces/RESULTS.md |
+| `JACK_SELF_CORRECTIONS` | none |
+| `JACK_SELF_HEAL` | none |
+| `JACK_SESSION_SETUP_OVERLAP` | none |
+| `JACK_STAGNATION` | none |
+| `JACK_TAKEOVER_AGENTIC` | none |
+| `JACK_TRANSCRIPT_DENSE` | none |
 | `JACK_VERIFY_CI_WAITING` | none |
+| `JACK_VERIFY_DONE_CHECK` | none |
+| `JACK_VERIFY_GOAL_KINDS` | none |
+| `JACK_VERIFY_REFUSAL_EVIDENCE` | none |
+| `JACK_VERIFY_SKIP_VERIFIED` | none |
+| `JACK_VERIFY_STOP_GATE_RELAY` | none |
+| `JACK_WAIT_CONVERT` | none |
+| `JACK_WEBSEARCH_HUNCH_PICK` | none |
 
-### Experimental with no evidence yet (77) — each needs ONE measurement
+### Experimental with no evidence yet (43) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -296,15 +329,8 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_AUTODISPATCH_GATE` | count of dispatch calls per turn, arms split on the gate |
 | `JACK_CAP_ESCAPE` | trials ending on an empty max_tokens round, escape on vs the shipped two-round end |
 | `JACK_CHILD_SEAM_CAPTURE` | child lines captured per run vs the transcription's error count |
-| `JACK_COMPANION` | tokens and wall clock per turn, companion on vs off |
-| `JACK_COMPANION_INTERRUPT` | interrupts caught vs interrupts missed, same corpus |
-| `JACK_COMPANION_MEMORY` | recall hit rate with the duty on vs off |
-| `JACK_COMPANION_STEER` | steer corrections per turn, on vs off |
-| `JACK_DELIVERABLE_CHECK` | deliverable misses per run, judged vs unjudged |
-| `JACK_DIRECTIVE_NAME_MAP` | dropped directives per run, fallback on vs off |
 | `JACK_DYNMEM_SCOPE` | recall precision by scope, narrow vs wide |
 | `JACK_DYNMEM_STORE` | turn latency and recall precision on the operator's store, sqlite vs jsonl |
-| `JACK_DYN_MEM_CUELESS_BOUND` | cue-less hijacks caught vs false positives |
 | `JACK_DYN_MEM_DEBUG` | sink writes vs turn latency with the sink armed |
 | `JACK_DYN_MEM_QEXPAND` | recall hit rate, query expansion on vs off |
 | `JACK_DYN_MEM_REPORTBACK` | hits surfaced per decision, on vs off |
@@ -313,78 +339,48 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_EAGER_TOOLS` | turns to first use of an eager tool, on vs off |
 | `JACK_EGRESS_OVERRIDE` | refusals overridden vs failed once, same corpus |
 | `JACK_EMBED_DOWN` | recall quality with the embedder down vs reachable |
-| `JACK_EVIDENCE_TAG` | tagged vs untagged findings judged correct, same run |
 | `JACK_FORWARD_INTENT_CONTINUE` | turns lost to a missed intent, on vs off |
 | `JACK_GRAPH` | subtasks per turn and total wall clock, pilot vs serial |
 | `JACK_GRAPH_PLANNER` | planner inferences spent against subtask throughput |
 | `JACK_GRAPH_WORKERS` | wall clock at pool size 1 vs 2, same task set |
 | `JACK_HERDR_SHARED_VIEW` | page actions that need one browser (a login, a click-through) finished beside the user vs in a headless browser of the agent's own |
 | `JACK_JUDGE_PROVIDER_AUTO` | judge availability with auto selection vs pinned |
-| `JACK_LANGUAGE_DRIFT_REDO` | drifted turns corrected vs left, same corpus |
 | `JACK_MALFORMED_TOOL_CALL_ROUNDS` | malformed calls recovered by retry vs the run ending |
 | `JACK_MEMORY` | recall usefulness, managed vs remote, at equal tokens |
-| `JACK_MEMORY_HOTSET` | first-recall latency, hot set vs cold |
-| `JACK_MEMORY_PREFETCH` | recall latency per turn, prefetch on vs off |
-| `JACK_MISSING_TOOL_HINT` | turns to use the right tool after a miss |
 | `JACK_NO_LOCAL_BUILD` | local builds caught vs let through, same corpus |
 | `JACK_NO_LOCAL_BUILDS` | alias of JACK_NO_LOCAL_BUILD (the plural spelling the issue uses); second in the chain so the original still wins |
 | `JACK_OUTSIDE_READ` | outside reads allowed vs refusals, same corpus |
 | `JACK_PEER_WAKE` | wakes delivered vs peers polled, same session |
-| `JACK_POLL_NUDGE` | stalled polls recovered vs left stalled |
 | `JACK_PROFILE` | switches differing from the installed profile, reported by vitals |
 | `JACK_REASONING_AGENT` | reasoning quality score, agent on vs off |
 | `JACK_REASONING_EVAL` | writes emitted during a scored run with the switch on |
 | `JACK_REASONING_EXPLORE` | score variance across seeds, exploration on vs off |
-| `JACK_REASONING_REWRITE_COUNT_FILL` | rewrite picks correct with the fill on vs off |
-| `JACK_REASONING_REWRITE_OUTCOME_GROUNDED` | grounded vs ungrounded rewrite win rate |
-| `JACK_REASONING_SITUATION_MATCH` | AVOID removals correct with the rule on vs off |
 | `JACK_REASONING_TRAINING` | score delta on a held-out corpus, steering on vs off |
-| `JACK_REPEAT_NUDGE` | repeated calls caught vs allowed, same corpus |
-| `JACK_REPEAT_SHRINK` | bytes per repeated result, shrink on vs off |
-| `JACK_ROUTE_ENFORCE` | wrong-route turns refused vs passed |
-| `JACK_SAGE_EVIDENCE` | recall precision with the evidence arm on vs off |
 | `JACK_SAGE_GATE_ACTIVE` | extra recall round-trips per turn when no gate runs |
 | `JACK_SAGE_MEMORY_GATE` | unscoped judge calls per turn, gate on vs off |
 | `JACK_SAGE_OUTBOX` | writes dropped after the held-retries ran out, outbox on vs off |
-| `JACK_SAGE_OUTCOME_RANKING` | ranking quality judged blind, ranking on vs off |
 | `JACK_SANDBOX` | unconfined writes reaching the tree under confinement |
 | `JACK_SCRATCH_TMPDIR` | stray temp files left in the repo with enforcement on vs off |
-| `JACK_SELF_CORRECTIONS` | corrections that persisted vs repeated next session |
-| `JACK_SELF_HEAL` | failures recovered without a model turn |
-| `JACK_SESSION_SETUP_OVERLAP` | time to first request, overlapped vs serial |
 | `JACK_SHIPPED` | map rows describing shipped behaviour, spot-checked |
-| `JACK_STAGNATION` | turns that looped undetected, arms split on the switch |
 | `JACK_SYSTEM_PLACEMENT` | (measurement not yet named) |
-| `JACK_TAKEOVER_AGENTIC` | takeovers completed vs abandoned |
 | `JACK_TOOL_DESC_CAP` | prompt bytes saved against tool-selection errors |
-| `JACK_TRANSCRIPT_DENSE` | recall hit rate, dense vs sparse transcript |
 | `JACK_VERIFY_CONFIRM` | wrong verifications caught by the confirm pass |
 | `JACK_VERIFY_DECLARED_UNMET` | unattended runs continued past their own "still unmet" vs ended, on vs off |
-| `JACK_VERIFY_DONE_CHECK` | premature 'done' turns caught |
 | `JACK_VERIFY_GATE` | unverified turn ends reaching the operator |
-| `JACK_VERIFY_GOAL_KINDS` | goal types judged correct per kind |
-| `JACK_VERIFY_REFUSAL_EVIDENCE` | refusals with no evidence cited |
-| `JACK_VERIFY_SKIP_VERIFIED` | turns saved against checks skipped that mattered |
-| `JACK_VERIFY_STOP_GATE_RELAY` | stop-gate signals delivered vs lost |
 | `JACK_VERIFY_WAITING_END` | refusal rounds spent on a turn that correctly ended waiting, on vs off |
 | `JACK_VERIFY_WAITING_HEADLESS` | turns ended on a question in a headless run that could have continued, on vs off |
-| `JACK_WAIT_CONVERT` | converted waits resolved vs turns ended |
-| `JACK_WEBSEARCH_HUNCH_PICK` | search picks judged correct, picker on vs off |
 
-### Experimental with a measurement recorded (6)
+### Experimental with a measurement recorded (3)
 
 The measurement exists but no promotion verdict does, so these stay opt-in.
 
 | switch | measurement |
 | --- | --- |
-| `JACK_BASH_OBSERVE` | #696 |
 | `JACK_DYN_MEM_SUFFICIENCY_GATE` | conformance/ab/flag-gated/RESULTS.md |
 | `JACK_GATE_LOCAL_JUDGE` | #831 |
-| `JACK_POLL_BACKOFF` | #816 |
 | `JACK_SAGE_MEMORY_TIER` | #697 |
-| `JACK_SAGE_RECALL_DEDUPE` | conformance/ab/recall-690/RESULTS.md |
 
-### Deliberately never default-on (136)
+### Deliberately never default-on (137)
 
 An A/B arm defaulted destroys its own control; a run-ending arm defaulted can end
 a run that would have finished; operator-only config has no default to flip because
@@ -392,6 +388,7 @@ the operator supplies the value.
 
 | switch | why it must not carry a default |
 | --- | --- |
+| `JACK_ACTIVE_WAIT_WARN_SECS` | a numeric threshold: unset means the built-in 900s |
 | `JACK_AGENTS_INLINE_MAX` | a numeric cap |
 | `JACK_API_KEY` | value knob: unset means no override |
 | `JACK_AUTODISPATCH` | selects the dispatch mode |

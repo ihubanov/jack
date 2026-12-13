@@ -329,8 +329,9 @@ pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 /// memory is readable. `1`/`true` enables one signed embed+query round-trip after a successful
 /// submit and a loud line when the content is not visible.
 pub const VERIFY_WRITE_ENV: &str = "JACK_SAGE_VERIFY_WRITE";
-/// The REPLACES supersession arm (#456), **default OFF**. When off, the model-facing
-/// `remember_fact` schema is unchanged and the write path makes exactly today's calls. When on,
+/// The REPLACES supersession arm (#456), **default ON**. An explicit falsy value is the opt-out;
+/// when off, the model-facing `remember_fact` schema is unchanged and the write path makes exactly
+/// today's calls. When on (the default, and every unrecognised value),
 /// the schema exposes `replaces_memory_id` / `replacement_reason` and a non-empty replacement id
 /// selects SAGE's four-call protocol: read the old record, submit the new one, poll the new one
 /// to `committed`, then challenge the old one. The submit body is identical on both arms —
@@ -338,7 +339,8 @@ pub const VERIFY_WRITE_ENV: &str = "JACK_SAGE_VERIFY_WRITE";
 pub const REPLACES_ENV: &str = "JACK_SAGE_REPLACES";
 
 /// The REPLACES arm as a pure function of an env value, split out so it is testable without
-/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+/// mutating the process environment. The default is ON: an explicit falsy spelling is the opt-out,
+/// and an unset, empty or unrecognised value stays on.
 #[must_use]
 pub fn replaces_enabled_from(raw: Option<&str>) -> bool {
     // #824: default ON (#456 won its A/B: current_recall 0.136 -> 0.545, p=0.012), so an explicit
@@ -354,8 +356,9 @@ pub fn replaces_enabled() -> bool {
     replaces_enabled_from(std::env::var(REPLACES_ENV).ok().as_deref())
 }
 
-/// The node **evidence** arm (#457), **default OFF**. When off, `remember_fact` uploads
-/// nothing, forwards no `evidence_id`, and makes the same single request it makes today. When on,
+/// The node **evidence** arm (#457), **default ON**. An explicit falsy value is the opt-out; when
+/// off, `remember_fact` uploads nothing, forwards no `evidence_id`, and makes the same single
+/// request it makes today. When on (the default, and every unrecognised value),
 /// a supplied `source`/`evidence` is uploaded with `POST /v1/memory/evidence` and the returned id
 /// is carried on `POST /v1/memory/submit`, so the node's own support judge
 /// (`voter.Gate.SupportJudges`) has something to read.
@@ -372,20 +375,26 @@ pub const EVIDENCE_PATH: &str = "/v1/memory/evidence";
 pub const MAX_EVIDENCE_BYTES: usize = 32 * 1024;
 
 /// The evidence arm as a pure function of an env value, split out so it is testable without
-/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+/// mutating the process environment. The default is ON: an explicit falsy spelling is the opt-out,
+/// and an unset, empty or unrecognised value stays on.
 #[must_use]
 pub fn evidence_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    // #824: default ON, so an explicit falsy spelling is the opt-out. An unset, empty or
+    // unrecognised value stays on.
+    !raw.map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
-/// Whether the evidence arm is enabled (`JACK_SAGE_EVIDENCE`), default OFF.
+/// Whether the evidence arm is enabled (`JACK_SAGE_EVIDENCE`), default **ON**.
 #[must_use]
 pub fn evidence_enabled() -> bool {
     evidence_enabled_from(std::env::var(EVIDENCE_ENV).ok().as_deref())
 }
 
-/// The **recall dedupe** arm (#690), **default OFF**. When off, every recall reaches the node
-/// exactly as it does today. When on, an **identical** recall — same query text and same effective
+/// The **recall dedupe** arm (#690), **default ON**. An explicit falsy value is the opt-out; when
+/// off, every recall reaches the node exactly as it does today. When on (the default, and every
+/// unrecognised value), an **identical** recall — same query text and same effective
 /// scope/top_k/floor/domain — repeated inside one turn is answered from the first answer instead of
 /// spending a second `POST /v1/embed` + `POST /v1/memory/hybrid` round-trip on it.
 ///
@@ -399,13 +408,18 @@ pub fn evidence_enabled() -> bool {
 pub const RECALL_DEDUPE_ENV: &str = "JACK_SAGE_RECALL_DEDUPE";
 
 /// The recall-dedupe arm as a pure function of an env value, split out so it is testable without
-/// mutating the process environment. Any of `1`/`true`/`TRUE`/`yes` (trimmed) enables it.
+/// mutating the process environment. The default is ON: an explicit falsy spelling is the opt-out,
+/// and an unset, empty or unrecognised value stays on.
 #[must_use]
 pub fn recall_dedupe_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    // #824: default ON, so an explicit falsy spelling is the opt-out. An unset, empty or
+    // unrecognised value stays on.
+    !raw.map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
-/// Whether the recall-dedupe arm is enabled (`JACK_SAGE_RECALL_DEDUPE`), default OFF.
+/// Whether the recall-dedupe arm is enabled (`JACK_SAGE_RECALL_DEDUPE`), default **ON**.
 #[must_use]
 pub fn recall_dedupe_enabled() -> bool {
     recall_dedupe_enabled_from(std::env::var(RECALL_DEDUPE_ENV).ok().as_deref())
@@ -978,18 +992,20 @@ pub struct HttpSageConfig {
     /// a loud line when the content is not visible. Off by default: it doubles the write's
     /// round-trips and needs a working embedder.
     pub verify_write: bool,
-    /// The REPLACES supersession arm (`JACK_SAGE_REPLACES`, #456), **default OFF**.
+    /// The REPLACES supersession arm (`JACK_SAGE_REPLACES`, #456), **default ON**.
     ///
-    /// Off: the write path is the ordinary submit plus read-back, and the submit body is
-    /// byte-identical to the pre-#456 wire. On: a non-empty replacement id runs the four-call
+    /// Off (an explicit falsy value): the write path is the ordinary submit plus read-back, and the
+    /// submit body is byte-identical to the pre-#456 wire. On (the default): a non-empty replacement
+    /// id runs the four-call
     /// protocol (old read, submit, new-record poll, old-record challenge) and the write audit
     /// records the outcome. The submit body carries no replacement field on either arm, because
     /// SAGE v11.25.1 has none. Turning this on does not change any other default.
     pub replaces: bool,
-    /// The node **evidence** arm (`JACK_SAGE_EVIDENCE`, #457), **default OFF**.
+    /// The node **evidence** arm (`JACK_SAGE_EVIDENCE`, #457), **default ON**.
     ///
-    /// Off: no evidence is uploaded, no `evidence_id` is forwarded, and the write makes exactly
-    /// the requests it makes today. On: a supplied `source`/`evidence` is uploaded with
+    /// Off (an explicit falsy value): no evidence is uploaded, no `evidence_id` is forwarded, and
+    /// the write makes exactly the requests it makes today. On (the default): a supplied
+    /// `source`/`evidence` is uploaded with
     /// `POST /v1/memory/evidence` and its id is carried on the submit, so the node's support
     /// judge can read it.
     pub evidence: bool,
@@ -7644,18 +7660,25 @@ mod egress_tests {
         );
     }
 
-    /// #457: the arm is a pure function of the env value, default OFF.
+    /// #457: the arm is a pure function of the env value, default ON — an explicit falsy value is
+    /// the opt-out and anything unrecognised stays on.
     #[test]
-    fn the_evidence_flag_parses_like_the_other_arms() {
-        assert!(!evidence_enabled_from(None));
-        for on in ["1", "true", "TRUE", "yes", " true "] {
-            assert!(evidence_enabled_from(Some(on)), "{on:?} should enable");
+    fn the_evidence_flag_defaults_on_and_reads_the_falsy_spellings() {
+        for on in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some(" true "),
+            Some("unrecognised"),
+        ] {
+            assert!(evidence_enabled_from(on), "{on:?} should enable");
         }
-        for off in ["", "0", "false", "no", "on"] {
-            assert!(
-                !evidence_enabled_from(Some(off)),
-                "{off:?} should not enable"
-            );
+        for off in ["0", "false", "no", "off", "FALSE"] {
+            assert!(!evidence_enabled_from(Some(off)), "{off:?} should opt out");
         }
     }
 
@@ -8573,34 +8596,35 @@ mod ignored_fields_tests {
 mod recall_dedupe_arm {
     use super::recall_dedupe_enabled_from;
 
-    /// #690: the arm is **default OFF**, so an unset or unrecognised value leaves every recall
-    /// reaching the node exactly as it does today — the A/B baseline is the shipped behaviour.
+    /// #690: the arm is **default ON**, so only an explicit falsy spelling makes every recall reach
+    /// the node exactly as it does today; unset and unrecognised values stay on.
     #[test]
-    fn recall_dedupe_arm_is_off_by_default() {
-        let off = [
+    fn recall_dedupe_arm_is_on_by_default() {
+        let on = [
             None,
             Some(""),
-            Some("0"),
-            Some("false"),
-            Some("FALSE"),
-            Some("no"),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
             Some("send"),
         ];
-        for raw in off {
+        for raw in on {
             assert!(
-                !recall_dedupe_enabled_from(raw),
-                "only an explicit affirmative may enable the arm, got {raw:?}"
+                recall_dedupe_enabled_from(raw),
+                "only an explicit falsy spelling may opt the arm out, got {raw:?}"
             );
         }
     }
 
-    /// The documented spellings enable it, and surrounding whitespace does not defeat them.
+    /// The falsy spellings opt out, case-insensitively and trimmed.
     #[test]
-    fn recall_dedupe_arm_reads_an_explicit_affirmative() {
-        for raw in ["1", "true", "TRUE", "yes", " 1 ", "\tyes\n"] {
+    fn recall_dedupe_arm_reads_the_falsy_spellings() {
+        for raw in ["0", "false", "FALSE", "no", "off", " Off "] {
             assert!(
-                recall_dedupe_enabled_from(Some(raw)),
-                "{raw:?} is a documented affirmative and must enable the arm"
+                !recall_dedupe_enabled_from(Some(raw)),
+                "{raw:?} is a falsy spelling and must opt the arm out"
             );
         }
     }

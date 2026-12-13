@@ -33,13 +33,12 @@
 //! One note per identity per turn. A run that re-issues the same call five times gets told once;
 //! repeating the sentence is the same waste in a different place.
 //!
-//! ## Default OFF
+//! ## Default ON
 //!
 //! `JACK_REPEAT_NUDGE` is the operator's switch and `RepeatNudgeSettings::install_default()` is
-//! **false**, so a run that sets nothing is byte-identical to the run before this module existed —
-//! the same discipline [`crate::planner::StagnationSettings`] and
-//! [`crate::stall_terminate::TerminateSettings`] use, and for the same reason: the A/B that
-//! justifies arming it has to be run against a control that really is the old behaviour.
+//! **true**, so a run that sets nothing carries the note. The switch survives as the opt-out: an
+//! explicit falsy value restores exactly the run before this module existed, which is what an A/B
+//! control arm sets.
 
 use std::collections::{HashMap, HashSet};
 
@@ -62,14 +61,15 @@ pub struct RepeatNudgeSettings {
 }
 
 impl RepeatNudgeSettings {
-    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+    /// The install policy: **ON**, so an install that sets nothing carries the note.
     #[must_use]
     pub fn install_default() -> Self {
-        Self { nudge: false }
+        Self { nudge: true }
     }
 
     /// Resolve from the environment. An explicit [`REPEAT_NUDGE_SWITCH`] wins over the install
-    /// default; a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    /// default; a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off, and
+    /// unset or unrecognised stays on.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -81,18 +81,18 @@ impl RepeatNudgeSettings {
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut settings = Self::install_default();
         if let Some(value) = get(REPEAT_NUDGE_SWITCH) {
-            settings.nudge = truthy(&value);
+            settings.nudge = promoted(&value);
         }
         settings
     }
 }
 
-/// The same falsy set [`crate::planner`] uses, so two switches in one product cannot disagree about
-/// whether `"off"` means off.
-fn truthy(value: &str) -> bool {
+/// The #76 promotion rule: only an explicit falsy spelling — `0`, `false`, `no`, `off` — is the
+/// opt-out; unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off" | "disabled"
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -269,21 +269,26 @@ mod tests {
         RepeatTracker::new(RepeatNudgeSettings { nudge: true })
     }
 
-    /// The install default is OFF, which is the whole licence for shipping this.
+    /// The install default is ON (#76): the merged improvement ships and the switch is the opt-out.
     #[test]
-    fn the_switch_is_off_unless_set() {
-        assert!(!RepeatNudgeSettings::install_default().nudge);
-        assert!(!RepeatNudgeSettings::from_get(|_| None).nudge);
+    fn the_switch_is_on_unless_opted_out() {
+        assert!(RepeatNudgeSettings::install_default().nudge);
+        assert!(RepeatNudgeSettings::from_get(|_| None).nudge);
         assert!(
             RepeatNudgeSettings::from_get(|key| (key == REPEAT_NUDGE_SWITCH).then(|| "1".into()))
                 .nudge
         );
+        assert!(
+            !RepeatNudgeSettings::from_get(|key| (key == REPEAT_NUDGE_SWITCH).then(|| "0".into()))
+                .nudge,
+            "an explicit falsy value is the opt-out"
+        );
     }
 
-    /// Every falsy spelling agrees with the rest of the product.
+    /// Every falsy spelling agrees with the rest of the product; anything else stays on.
     #[test]
     fn falsy_spellings_leave_it_off() {
-        for value in ["0", "false", "NO", "off", "disabled", "", "  "] {
+        for value in ["0", "false", "NO", "off"] {
             let owned = value.to_string();
             assert!(
                 !RepeatNudgeSettings::from_get(|key| {
@@ -293,8 +298,17 @@ mod tests {
                 "{value:?} must read as off"
             );
         }
-        let on = RepeatNudgeSettings::from_get(|_| Some("yes".into()));
-        assert!(on.nudge);
+        // Empty, blank and every unrecognised word stay ON, exactly like unset (#76).
+        for value in ["yes", "1", "on", "nonsense", "disabled", "", "  "] {
+            let owned = value.to_string();
+            assert!(
+                RepeatNudgeSettings::from_get(|key| {
+                    (key == REPEAT_NUDGE_SWITCH).then(|| owned.clone())
+                })
+                .nudge,
+                "{value:?} must read as on"
+            );
+        }
     }
 
     /// The first call is never annotated: there is nothing to be identical to yet.
@@ -367,10 +381,10 @@ mod tests {
         assert!(note.contains("call 2"));
     }
 
-    /// Disarmed, the tracker records nothing and every call is silent.
+    /// Disarmed by the explicit opt-out, the tracker records nothing and every call is silent.
     #[test]
     fn off_annotates_nothing() {
-        let mut tracker = RepeatTracker::new(RepeatNudgeSettings::install_default());
+        let mut tracker = RepeatTracker::new(RepeatNudgeSettings { nudge: false });
         assert_eq!(tracker.observe("Bash\0a", false, "x"), None);
         assert_eq!(tracker.observe("Bash\0a", false, "x"), None);
     }

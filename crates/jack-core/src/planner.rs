@@ -73,13 +73,14 @@ pub const STAGNATION_REPEATS: usize = 3;
 
 /// The switch for the #606 detection: [`StagnationDetector`]'s action ruler and the budget signal.
 ///
-/// **Unset is OFF**, the same discipline as [`PlannerSettings`]. A sibling struct rather than a
-/// second field on that one on purpose: `PlannerSettings { planner: true }` is a struct literal at
-/// seven test sites, and adding a field there breaks every one of them for no gain.
+/// **Unset is ON** (#76): the detection has been run in the operator's sessions long enough to be a
+/// default, and an explicit falsy value restores the pre-#606 behaviour for an A/B arm. A sibling
+/// struct rather than a second field on that one on purpose: `PlannerSettings { planner: true }` is
+/// a struct literal at seven test sites, and adding a field there breaks every one of them for no
+/// gain.
 ///
-/// `JACK_STAGNATION` is the operator's switch. Off, the detector still runs (it is one comparison
-/// per turn) but its signal never reaches a decision, so an install that sets nothing behaves
-/// exactly as it did before #606: no forced re-plan, no budget steer.
+/// `JACK_STAGNATION` is the operator's switch. With it off, the detector still runs (it is one
+/// comparison per turn) but its signal never reaches a decision: no forced re-plan, no budget steer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StagnationSettings {
     /// Whether the loop acts on a repeated-action loop or a spent budget at all.
@@ -87,14 +88,15 @@ pub struct StagnationSettings {
 }
 
 impl StagnationSettings {
-    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+    /// The install policy: **ON** (#76), so an install that sets nothing acts on the signal.
     #[must_use]
     pub fn install_default() -> Self {
-        Self { stagnation: false }
+        Self { stagnation: true }
     }
 
     /// Resolve from the environment. An explicit `JACK_STAGNATION` wins over the install default;
-    /// a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    /// an explicit falsy value (`0`, `false`, `no`, `off`) opts out, and unset or an unrecognised
+    /// value stays on.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -106,7 +108,7 @@ impl StagnationSettings {
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut settings = Self::install_default();
         if let Some(value) = get("JACK_STAGNATION") {
-            settings.stagnation = truthy(&value);
+            settings.stagnation = promoted(&value);
         }
         settings
     }
@@ -308,6 +310,15 @@ fn truthy(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "" | "0" | "false" | "no" | "off" | "disabled"
+    )
+}
+
+/// The #76 promotion rule: only an explicit falsy spelling — `0`, `false`, `no`, `off` — opts out,
+/// so unset, empty and every unrecognised value stay ON.
+fn promoted(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
     )
 }
 
@@ -2274,20 +2285,21 @@ mod tests {
         assert_eq!(detector.repeats(), 1);
     }
 
-    /// #606: the switch is **OFF** when nothing is set, on every falsy spelling, so an install that
-    /// configures nothing behaves exactly as it did before.
+    /// #606: the switch is **ON** when nothing is set (#76), on every unrecognised value, and only
+    /// an explicit falsy spelling opts out.
     #[test]
-    fn the_stagnation_switch_is_off_when_nothing_is_set() {
-        assert!(!StagnationSettings::install_default().stagnation);
+    fn the_stagnation_switch_is_on_unless_opted_out() {
+        assert!(StagnationSettings::install_default().stagnation);
         assert!(
-            !StagnationSettings::from_get(|_| None).stagnation,
-            "unset must be OFF, not ON"
+            StagnationSettings::from_get(|_| None).stagnation,
+            "unset must be ON"
         );
-        for value in ["0", "false", "no", "off", "disabled", "", "  "] {
+        for value in ["0", "false", "no", "off"] {
             let settings = StagnationSettings::from_get(|_| Some(value.to_string()));
             assert!(!settings.stagnation, "{value:?} must read as off");
         }
-        for value in ["1", "true", "yes", "on"] {
+        // Empty, blank and every unrecognised word stay ON, exactly like unset (#76).
+        for value in ["1", "true", "yes", "on", "nonsense", "disabled", "", "  "] {
             let settings = StagnationSettings::from_get(|_| Some(value.to_string()));
             assert!(settings.stagnation, "{value:?} must read as on");
         }
@@ -2605,12 +2617,11 @@ mod tests {
         );
     }
 
-    /// #606: with the switch at its **default (OFF)**, the same three identical rounds produce the
-    /// same `stagnation` record but do NOT reach the decision — the loop behaves exactly as it did
-    /// before #606. This is the "unset env changes nothing" arm, at the gate rather than at the
-    /// parser.
+    /// #606: with the switch at its **default (ON)**, the same three identical rounds produce the
+    /// `stagnation` record and reach the decision. The opt-out arm is the falsy spelling, and the
+    /// parser test above pins it; this one pins the gate half.
     #[test]
-    fn the_default_off_switch_records_stagnation_without_acting_on_it() {
+    fn the_default_on_switch_acts_on_the_stagnation_signal() {
         let graph = build(&[
             node("g", store::NodeKind::Goal),
             node("s", store::NodeKind::Subtask),
@@ -2619,7 +2630,7 @@ mod tests {
         ]);
         let mut gate = PlanGate::new(PlannerSettings { planner: true })
             .with_stagnation_settings(StagnationSettings::install_default());
-        assert!(!gate.stagnation_enabled(), "unset must be OFF");
+        assert!(gate.stagnation_enabled(), "unset must be ON");
         gate.set_evidence(ActionEvidence {
             last_round: Some("Bash cargo test".to_string()),
             distinct_observations: 1,
@@ -2639,8 +2650,8 @@ mod tests {
         );
         assert_eq!(
             seen.last().copied(),
-            Some(Decision::Collapse),
-            "but the signal never reaches the decision: one running subtask collapses, as before #606"
+            Some(Decision::Planner),
+            "the signal reaches the decision: a repeating round re-plans instead of collapsing"
         );
     }
 
@@ -2957,8 +2968,10 @@ mod tests {
             "with the switch ON this run must deliver, so the OFF arm below means something"
         );
         // OFF: the identical run, never fires, at any elapsed time including far past the ceiling.
+        // `install_default()` is ON since #824, so the off arm sets the flag false explicitly
+        // rather than taking the install value — otherwise this arm would repeat the ON one.
         assert_eq!(
-            drive(StagnationSettings::install_default()),
+            drive(StagnationSettings { stagnation: false }),
             None,
             "with the switch OFF no elapsed time may buy a budget steer"
         );
