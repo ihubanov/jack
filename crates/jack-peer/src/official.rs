@@ -294,6 +294,45 @@ pub enum OfficialReceipt {
     Refused,
 }
 
+/// The receipt to write back to an official-runtime sender (#254).
+///
+/// The mirror of [`parse_receipt`]: that function reads this exact shape, so the two are pinned to
+/// each other by a test rather than by prose. A Jack [`crate::Frame::delivered`]
+/// (`{"type":"receipt","status":"delivered"}`) is NOT readable by this runtime — it has no
+/// `success` key, which is the only thing that function recognises — so answering an official
+/// envelope with one left the sender timing out on a message that had already landed (#254).
+///
+/// `msg_id` is the id of the envelope being acknowledged, so the sender can tie the receipt to its
+/// send. It is omitted when the envelope carried none.
+///
+/// `success: true` with [`RECEIPT_QUEUED`] says what is true: the message is in the inbox and no
+/// turn has read it yet. That is a DELIVERED receipt, and it is precisely the sentence that stops
+/// the sender resending.
+#[must_use]
+pub fn receipt(msg_id: Option<&str>, duplicate: bool) -> Vec<u8> {
+    let text = format!(
+        "accepted for this session; in that session's inbox, not yet read{}",
+        match msg_id {
+            // A resend is receipted again — the sender is retrying because it got no receipt —
+            // but says so, so an operator reading the wire can see it was a duplicate (#254).
+            Some(id) if duplicate => format!(" (msg_id {id}; duplicate resend)"),
+            Some(id) => format!(" (msg_id {id})"),
+            None => String::new(),
+        }
+    );
+    let value = match msg_id {
+        Some(id) => serde_json::json!({
+            RECEIPT_SUCCESS: true,
+            "message": text,
+            "msg_id": id,
+        }),
+        None => serde_json::json!({ RECEIPT_SUCCESS: true, "message": text }),
+    };
+    let mut bytes = serde_json::to_vec(&value).expect("official receipt serializes");
+    bytes.push(b'\n');
+    bytes
+}
+
 /// Read one line as the official runtime's send receipt, or `None` when it is not one (#844).
 ///
 /// Recognition is narrow so a message frame is never mistaken for a receipt: the object must
@@ -491,6 +530,28 @@ mod tests {
             "non-boolean success"
         );
         assert!(parse_receipt(r#"{"message":"no success key"}"#).is_none());
+    }
+
+    /// The receipt this build WRITES is one this build can READ (#254).
+    ///
+    /// The bug was a dialect mismatch: the inbound arm answered an official envelope with a Jack
+    /// `{"type":"receipt"}` frame, which the line above shows parses to `None`. Pinning the
+    /// builder to the parser is what stops the two drifting apart again — a receipt the sender
+    /// cannot read is indistinguishable from silence, and silence is what it resends on.
+    #[test]
+    fn our_receipt_round_trips_through_the_parser() {
+        let written = String::from_utf8(receipt(Some("m-1"), false)).unwrap();
+        assert_eq!(parse_receipt(&written), Some(OfficialReceipt::Queued));
+        assert!(
+            written.contains("m-1"),
+            "the sender must be able to tie the receipt to its send: {written:?}"
+        );
+        // A resend reads as a delivery too — the sender needs a receipt either way.
+        let dup = String::from_utf8(receipt(Some("m-1"), true)).unwrap();
+        assert_eq!(parse_receipt(&dup), Some(OfficialReceipt::Queued));
+        // No id to name: still a well-formed, readable receipt.
+        let bare = String::from_utf8(receipt(None, false)).unwrap();
+        assert_eq!(parse_receipt(&bare), Some(OfficialReceipt::Queued));
     }
 
     /// The two directions stay disjoint: the queue receipt must still not parse as an envelope,
