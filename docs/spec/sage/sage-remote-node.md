@@ -1,8 +1,9 @@
 # Spec: the opt-in remote managed SAGE node — ownership, lifecycle, and the arm64 build
 
 **Area:** `area::beast` (with `area::config`, `area::ci`) · **Issue:** #7 · **Status:** spec — a
-contract for jack-core/jack-sage and CI to implement against. §1 and §6 record what is already
-shipped; §3.5, §3.7, §4 and §5.3 are the unimplemented contract.
+contract for jack-core/jack-sage and CI to implement against. §1 records the shipped identity
+primitive and the genuine gaps; §3.5, §3.7, §4, §5.3 and the whole of §6 are the unimplemented
+contract.
 **Authority:** operator want, 2026-11-25 — run Jack's node **and** judge on another owned host so
 the laptop gets its CPU and RAM back without losing recall speed.
 **Bounded by:** #207 (`sage-ownership.md`). This page may add evidence; it may not soften that rule.
@@ -24,8 +25,8 @@ An earlier slice (#691) landed the **identity primitive** and is the foundation 
 | `tls_config_for()` — the pin installed as the **rustls verifier**, so it gates every data handshake, not just the attach | same, `http.rs` | shipped |
 | `jack sage remote add\|remove\|list` | `crates/jack-cli/src/sage.rs` | shipped |
 | the own/foreign seam in the ownership check | `sage_node.rs::admission_refusal`, `remote_verdict` | shipped |
-| `build-arm64` + `bundle-smoke-arm64` (native `aarch64-unknown-linux-musl`, judge run through the bundle's own pinned interpreter) | `.gitlab-ci.yml` | shipped |
-| installer arch pick by `uname -m`, failing loudly on no match | `install.sh::host_slug` | shipped |
+| `build-arm64` + `bundle-smoke-arm64` — **recipe only, the lane is retired** | `.gitlab-ci.yml` (dormant) | not running |
+| installer arch pick by `uname -m`, failing loudly on no match | `install.sh::host_slug` | shipped, but unproven until a `linux-arm64` tarball is published |
 
 So the *pin* is not the design work, and (§6) neither is the build. The missing pieces, and what
 this page is for:
@@ -43,7 +44,8 @@ this page is for:
    remote unit. `RerankTarget::Remote::stop()` is a no-op by design (`sage_node.rs:823-825`).
 4. **Second factor — not implemented.** `RemoteVerdict` has no `Stale` variant and no
    `second_factor` marker (`crates/jack-sage/src/remote.rs`), so §3.7 is entirely outstanding.
-5. **The arm64 build** — the *compile* shipped (§6.1); the **GitHub publish** path did not (§6.2).
+5. **The arm64 build** — a recipe existed in the **retired** GitLab lane and is reusable, but nothing
+   runs it now; §6.2 is the requirement to port it into the GitHub workflows.
 
 ## 2. The two rules this must satisfy at once
 
@@ -233,11 +235,12 @@ not a requirement of the contract.
 The live local node (`~/.sage-beast`), the far host's *other* services, and any node the operator
 started by hand. The unit owns only its own scope.
 
-## 6. The arm64 build — shipped, with one gap left
+## 6. The arm64 build — a known recipe in a lane that no longer runs
 
-> **This section is stale in one direction and still open in another.** The #691 slice closed the
-> compile: `build-arm64` and `bundle-smoke-arm64` exist on `main` (§6.1). What remains is the
-> **publish** path (§6.2). The original text is kept because its reasoning still governs.
+> **This section is stale in one direction and still open in another.** A `build-arm64` and a
+> `bundle-smoke-arm64` existed in the retired GitLab lane, so the *recipe* is known — but nothing
+> currently proves an arm64 bundle builds or runs (§6.1). §6.2 is the whole requirement: port both
+> into the GitHub workflows. The original text is kept because its reasoning still governs.
 
 The premise at the time was that the bundle shipped two platform shapes and neither fit:
 
@@ -249,29 +252,43 @@ The premise at the time was that the bundle shipped two platform shapes and neit
 An arm64 Linux host therefore ran the x86 binary under emulation, and the whole point was to stop
 spending the host's CPU.
 
-### 6.1 What shipped (verified on `main`)
+### 6.1 What exists, and why nothing proves it today
 
-- `build-arm64` (`.gitlab-ci.yml`) targets `aarch64-unknown-linux-musl` **natively**, the same
-  musl-static shape as the x86 artifact, and refuses to build when `bundle.lock` names no
-  `PYTHON_RUNTIME_ARM64_URL`/`SHA256` — an arm64 bundle without an arm64 interpreter being the
-  defect the job exists to prevent.
+Both jobs exist in `.gitlab-ci.yml` — but **GitLab is retired** (the `gitlab` remote is
+`DISABLED-gitlab-is-retired`), so neither job runs anywhere now. The recipe is known; it is not
+evidence.
+
+- `build-arm64` targets `aarch64-unknown-linux-musl` **natively**, the same musl-static shape as the
+  x86 artifact, and refuses to build when `bundle.lock` names no `PYTHON_RUNTIME_ARM64_URL`/`SHA256`
+  — an arm64 bundle without an arm64 interpreter being the defect the job exists to prevent. The
+  arm64 interpreter pins are still on `main` in `bundle.lock` and are reusable as-is.
 - `bundle-smoke-arm64` is the acceptance: it installs that tarball on the same architecture and runs
   the judge through the **bundle's own** pinned interpreter, under `env -i` with a PATH carrying no
   `python3`. A wrong-arch interpreter goes red there rather than on a fleet host.
-- `install.sh::host_slug` picks by `uname -m`, maps `aarch64|arm64` → `linux-arm64`, and `die`s on
-  no match. **R11 is therefore satisfied** rather than outstanding.
 
-### 6.2 What is still open
+`install.sh::host_slug` already picks by `uname -m`, maps `aarch64|arm64` → `linux-arm64`, and
+`die`s on no match. The mapping is correct and needs no change — but see R11: it is a branch that
+never runs until some release actually publishes a `linux-arm64` tarball.
 
-The **GitHub** release path has not caught up: `release.yml`'s job set is `build` and `build-macos`
-only — no arm64 job — and its publish step iterates `for slug in linux-x64 macos-arm64`. So a
-GitHub-channel release still ships nothing an arm64 Linux host can execute, even though the GitLab
-lane proves the artifact builds and runs. Needed:
+### 6.2 The requirement — both jobs, in the GitHub workflows
 
-- port `build-arm64` into `release.yml` and add `linux-arm64` to the published slug list, keeping
-  the same fail-loudly-on-missing shape the other two slugs already have;
-- the `release` job's `needs:` gains the new job, so a missing arm64 tarball refuses a partial
-  release rather than publishing an x86-only one.
+This is the whole of the remaining work, and it is two jobs plus one slug, not one build:
+
+- **`pr-gate.yml`** gains `bundle-smoke-arm64` (and, if the x86 twin exists, its
+  `bundle-session-smoke` counterpart), so the tarball is proven to install and run on arm64 on every
+  MR rather than only at release time;
+- **`release.yml`** gains `build-arm64` and produces `jack-v<ver>-g<sha>-linux-arm64.tar.gz`;
+- the publish step's loop becomes `for slug in linux-x64 linux-arm64 macos-arm64`, keeping the same
+  fail-loudly-on-missing shape the other two already have;
+- the `release` job's `needs:` gains both new jobs, so a missing arm64 tarball refuses a partial
+  release instead of publishing an x86-only one.
+
+**Runners.** No workflow names an arm runner label today, so this needs one. The public repo gets
+GitHub-hosted `ubuntu-24.04-arm` runners for free — use that rather than the self-hosted
+`[self-hosted, linux, ARM64]` the retired GitLab lane used, so no fleet capacity is spent and
+nothing depends on the internal-only runner. Gates elsewhere in `pr-gate.yml` that assert "exactly
+one artifact per platform", and the `changes` filter's platform patterns, may need a third arm or
+they will red on the new artifact rather than the new compile.
 
 ## 7. Latency budget and the measurement plan
 
@@ -316,12 +333,13 @@ rest are hermetic.
 | **R8** | after a fallback the session stays local for its life, even once the remote recovers | per-turn brain switching | **outstanding** |
 | **R9** | remote **and** local unavailable → `keyword_only`, one line, no error | silence | **outstanding** |
 | **R10** | the remote node's `oom_score_adj` is 200 and the judge's is 1000 **when systemd started the node**, not a lane | #241 being lost on the new spawner | untested — hooks are spawner-agnostic (`demote_from_sentinel`, `sage_node.rs:9330`), no unit exists to test |
-| **R11** | `uname -m` on arm64 and an x86-only artifact present → the installer fails loudly | a non-executable bundle | **satisfied** — `install.sh::host_slug` `die`s on no match |
+| **R11** | `uname -m` on arm64 and an x86-only artifact present → the installer fails loudly | a non-executable bundle | mapping correct (`install.sh::host_slug` `die`s on no match), but a **dead branch** until a `linux-arm64` tarball is published — satisfied only once §6.2 lands |
 | **R12** | `jack sage remote status` exits non-zero when the pin does not verify | a green status over a refused node | **outstanding** — no `status` verb |
 
 R6–R8 are the ones that make "fail-open" true rather than claimed; R10 is the one that would
-otherwise fail silently months later. R1–R3 and R11 need no implementation work — they are here so
-a regression has somewhere to live.
+otherwise fail silently months later. R1–R3 need no implementation work — they are here so a
+regression has somewhere to live. R11 is not in that group: its installer mapping is correct, but it
+only becomes a live assertion once §6.2 publishes a `linux-arm64` tarball.
 
 ## 9. Out of scope
 
