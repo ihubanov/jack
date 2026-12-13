@@ -8,6 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use jack_core::poll_nudge::PollNudgeSettings;
+use jack_core::repeat_nudge::RepeatNudgeSettings;
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
 use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
@@ -174,7 +176,19 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     )
     .with_dynmem(Box::new(CountingRecall {
         queries: queries.clone(),
-    }));
+    }))
+    // #76 promoted `JACK_REPEAT_NUDGE`. The arm APPENDS `identical to call N with nothing changed
+    // since; its result was …` to a repeated call's RESULT, and that text is this fixture's cue — so
+    // an identical repeat stops sharing a cue key and fires its own recall (3 recalls instead of the
+    // 1 and 2 asserted below). Declined here: the rows are about the cue key, not the note.
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    // `JACK_POLL_NUDGE` was promoted by the same flip and appends the poll-loop guidance
+    // (`WatchOutput`, `run_in_background`) to the FIRST big result — the same cue-shaped problem:
+    // BASE came back annotated, so the arm's own layout/word-split rows stopped matching it.
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
 
     let result = agent.run(vec![user(REQUEST)]).await.unwrap();
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
@@ -449,7 +463,19 @@ async fn a_whitespace_only_cue_edit_does_not_fire_a_second_recall() {
     )
     .with_dynmem(Box::new(CountingRecall {
         queries: queries.clone(),
-    }));
+    }))
+    // #76 promoted `JACK_REPEAT_NUDGE`. The arm APPENDS `identical to call N with nothing changed
+    // since; its result was …` to a repeated call's RESULT, and that text is this fixture's cue — so
+    // an identical repeat stops sharing a cue key and fires its own recall (3 recalls instead of the
+    // 1 and 2 asserted below). Declined here: the rows are about the cue key, not the note.
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    // `JACK_POLL_NUDGE` was promoted by the same flip and appends the poll-loop guidance
+    // (`WatchOutput`, `run_in_background`) to the FIRST big result — the same cue-shaped problem:
+    // BASE came back annotated, so the arm's own layout/word-split rows stopped matching it.
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
 
     let result = agent.run(vec![user(REQUEST)]).await.unwrap();
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
