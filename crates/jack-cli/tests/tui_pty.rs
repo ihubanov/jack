@@ -21331,9 +21331,12 @@ fn gate154_a_question_never_covers_the_text_that_explains_it() {
         "DONE_792",
     );
     let home = temp_home();
-    // 100x40: the frame the issue was reported at, and roomy enough that the pre-fix dialog would
-    // fit in the middle of the screen ON TOP of the text rather than pushing it anywhere.
-    let sess = Session::start_at(&base, &home, &[], false, &[], true, None, 100, 40);
+    // 56 rows, not the 40 the issue was reported at: a session with no SAGE node now prints a
+    // ~7-row `SAGE node unavailable` warning AND a ~5-row `no embedding tier answered` note above
+    // the transcript, and on 40 rows those pushed EXPLAIN_01..04 off the top -- so the "every line
+    // is drawn" assertion failed on a SCROLL rather than on a cover. The room still leaves the
+    // dialog its own region below the transcript, which is what this gate measures.
+    let sess = Session::start_at(&base, &home, &[], false, &[], true, None, 100, 56);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
