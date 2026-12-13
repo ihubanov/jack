@@ -5844,6 +5844,87 @@ const NODE_OUTCOME_RANKING_ENV: &str = "SAGE_RECALL_OUTCOME_RANKING";
 // file could drift from the one the sender reads — the failure mode where a run reports the switch
 // off while reports are being sent. Imported, never redefined (#695).
 
+/// The **node** variable Jack passes the judge-unavailable retry interval through on (#840).
+///
+/// The node parses it itself into a Go duration (`cmd/sage-gui/write_gate.go`
+/// `gateRetryUnavailableFromEnv`, v11.26.1): trimmed, `time.ParseDuration`, and any parse error or
+/// non-positive value is WARNED and treated as off. Jack validates BEFORE forwarding, so the node's
+/// warning stays reserved for a genuine operator typo rather than for a value Jack could already
+/// see was not a duration — and so a malformed value behaves identically whether or not a node is
+/// ever started. OFF is the default; the issue is explicit that it is not enabled yet (#831: the
+/// local judge rejected 30/31 lasting memories, so nothing is refused on its word alone).
+const NODE_GATE_RETRY_UNAVAILABLE_ENV: &str = "SAGE_MEMORY_GATE_RETRY_UNAVAILABLE";
+
+/// Go duration units, LONGEST FIRST so `ms` is not read as `m` followed by a stray `s`.
+///
+/// Only the units are enumerated, not the grammar's full breadth: a value Jack forwards has to be
+/// one `time.ParseDuration` accepts, and a partial validator that accepted more than the node does
+/// would only move the rejection later, after the child already exists.
+const GO_DURATION_UNITS: [&str; 8] = ["ns", "us", "µs", "μs", "ms", "s", "m", "h"];
+
+/// A positive Go duration, or `None` for anything the node would treat as off.
+///
+/// `None` covers unset, empty, unparseable and non-positive — the four shapes
+/// `gateRetryUnavailableFromEnv` folds to zero. **Zero is a `None` here on purpose**: Go parses
+/// `0s` happily and then discards it, so forwarding it would be indistinguishable from forwarding
+/// nothing. A value that IS forwarded is returned trimmed and otherwise untouched, so the operator's
+/// own spelling reaches the node.
+fn parse_retry_interval(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let mut rest = raw;
+    let mut any_positive = false;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let number = &rest[..digits];
+        rest = &rest[digits..];
+        let mut fraction = "";
+        if let Some(after_point) = rest.strip_prefix('.') {
+            let n = after_point.bytes().take_while(u8::is_ascii_digit).count();
+            // `time.ParseDuration` accepts `.5h` but not a lone `.`.
+            if n == 0 {
+                return None;
+            }
+            fraction = &after_point[..n];
+            rest = &after_point[n..];
+        } else if digits == 0 {
+            return None;
+        }
+        // A number must be followed by a unit, or it holds digits that belong to nothing (`15`,
+        // `5s5`). Checked before the unit search because `starts_with("")` is vacuously true.
+        if rest.is_empty() {
+            return None;
+        }
+        // A unit must follow, longest-match first, or the digits belong to nothing.
+        let unit = GO_DURATION_UNITS
+            .iter()
+            .copied()
+            .find(|unit| rest.starts_with(unit))?;
+        rest = &rest[unit.len()..];
+        // Positive only when some digit is not zero: `0s` and `0.0m` are both Go-legal and both
+        // mean off, which is exactly why they are not forwarded.
+        if number
+            .bytes()
+            .chain(fraction.bytes())
+            .any(|byte| byte != b'0')
+        {
+            any_positive = true;
+        }
+    }
+    any_positive.then(|| raw.to_string())
+}
+
+/// Carry the judge-unavailable retry interval to the node (#840).
+///
+/// Same two arms, and the same reason for them, as [`apply_outcome_ranking_env`]: with no interval
+/// the variable is REMOVED, so an inherited launcher value cannot re-judge held memories while every
+/// surface reports the switch off. With an interval the operator's value is passed through.
+fn apply_gate_retry_env(cmd: &mut Command, interval: Option<&str>) {
+    match parse_retry_interval(interval) {
+        Some(value) => cmd.env(NODE_GATE_RETRY_UNAVAILABLE_ENV, value),
+        None => cmd.env_remove(NODE_GATE_RETRY_UNAVAILABLE_ENV),
+    };
+}
+
 /// Carry the outcome-ranking decision to the node (#695).
 ///
 /// `enabled` is a parameter rather than a process-env read, for the same reason
@@ -9170,6 +9251,17 @@ fn spawn_command(
     // the decision is made once, here, and the node gets one canonical value — with the switch off
     // the variable is REMOVED, so a launcher's inherited value cannot reorder behind Jack's back.
     apply_outcome_ranking_env(&mut cmd, outcome_ranking_enabled());
+    // #840: the judge-unavailable retry interval, default OFF. Read from this process and validated
+    // here, with the interval REMOVED when there is none — the same inherited-value rule as the arm
+    // above. Documented in `sage-version.lock` beside the pin, because it is a knob on the node, not
+    // a value Jack acts on; plumbing it is what lets it be switched on once #831 makes the gate's
+    // verdict come from the main route.
+    apply_gate_retry_env(
+        &mut cmd,
+        std::env::var(NODE_GATE_RETRY_UNAVAILABLE_ENV)
+            .ok()
+            .as_deref(),
+    );
     // #335/#523: send the genesis-only companion bootstrap on the serve that CREATES the chain,
     // whoever prepared `config.yaml` (Jack's own first start, a retry, or an installer that only
     // wrote the config). The node mints its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never
@@ -11169,7 +11261,80 @@ mod tests {
         );
     }
 
-    /// #695 acceptance: **with the switch OFF the node's environment is byte-identical** to a node
+    /// #840: the retry-interval arm's two spawn arms, mirroring the #695 test above. An interval is
+    /// forwarded VERBATIM (the operator's spelling is the node's input); no interval REMOVES the
+    /// variable, so an inherited launcher value cannot re-judge held memories behind a Jack whose
+    /// own lock documents the switch as off.
+    #[test]
+    fn the_gate_retry_arm_sets_or_removes_the_node_variable() {
+        let key = std::ffi::OsStr::new(NODE_GATE_RETRY_UNAVAILABLE_ENV);
+        let mut on = Command::new("/nonexistent/sage-gui");
+        on.env(NODE_GATE_RETRY_UNAVAILABLE_ENV, "9h"); // a stale inherited value must be overwritten
+        apply_gate_retry_env(&mut on, Some("15m"));
+        let set: Vec<_> = on.get_envs().filter(|(k, _)| *k == key).collect();
+        assert_eq!(
+            set.len(),
+            1,
+            "the arm must leave exactly ONE entry for the key, not the new value plus the stale one"
+        );
+        assert_eq!(
+            set[0].1,
+            Some(std::ffi::OsStr::new("15m")),
+            "the operator's own interval reaches the node untouched"
+        );
+
+        let mut off = Command::new("/nonexistent/sage-gui");
+        off.env(NODE_GATE_RETRY_UNAVAILABLE_ENV, "15m");
+        apply_gate_retry_env(&mut off, None);
+        assert!(
+            env_of(&off, NODE_GATE_RETRY_UNAVAILABLE_ENV).is_none(),
+            "with no interval an inherited one must be REMOVED, not passed through"
+        );
+        assert!(
+            off.get_envs().any(
+                |(k, v)| k == std::ffi::OsStr::new(NODE_GATE_RETRY_UNAVAILABLE_ENV) && v.is_none()
+            ),
+            "the removal must be on the command, or the wrapper (#603) cannot reproduce it"
+        );
+    }
+
+    /// #840: what Jack forwards, and what it withholds. Validated here rather than left to the node
+    /// so a typo behaves the same whether or not a node ever starts; the node would warn and carry
+    /// on with the hold rather than fail, so forwarding a non-duration is a silent no-op.
+    #[test]
+    fn a_retry_interval_is_forwarded_only_when_it_is_a_positive_go_duration() {
+        for good in ["15m", "90s", "1h30m", "500ms", ".5h", " 15m ", "2h45m10s"] {
+            assert!(
+                parse_retry_interval(Some(good)).is_some(),
+                "{good:?} is a positive Go duration and must be forwarded"
+            );
+        }
+        assert_eq!(
+            parse_retry_interval(Some(" 15m ")).as_deref(),
+            Some("15m"),
+            "whitespace is trimmed, and only whitespace — the node trims too"
+        );
+        // Everything the node folds to zero, plus the shapes it folds to a WARNING, plus the two
+        // that are syntactically fine but mean off, is withheld.
+        for off in [
+            "0", "0s", "0.0m", "", "   ", "-5m", "15", "m", "15x", "15 m", "5s5",
+        ] {
+            assert!(
+                parse_retry_interval(Some(off)).is_none(),
+                "{off:?} is not a positive Go duration and must be withheld"
+            );
+        }
+        assert!(
+            parse_retry_interval(None).is_none(),
+            "unset must be withheld, which is the default"
+        );
+        // `ms` must not be read as `m` plus a stray `s`: the longest unit wins.
+        assert_eq!(
+            parse_retry_interval(Some("250ms")).as_deref(),
+            Some("250ms")
+        );
+    }
+
     /// spawned before this arm existed.
     ///
     /// The assertion is on the child's EFFECTIVE environment, not on `get_envs()`. Rust records a
