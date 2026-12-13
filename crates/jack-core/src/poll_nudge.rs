@@ -374,6 +374,16 @@ pub trait WaitArmer: Send + Sync {
     /// compiler for nothing. The armer runs the call to completion with `block_on` — the same
     /// idiom the live judge uses on its own thread, and microseconds in practice.
     fn arm(&self, conversion: &WaitConversion) -> Result<String, String>;
+
+    /// **#91**: the waits the session has live right now, as the labels the status line renders.
+    ///
+    /// Needed because neither an armed watcher nor a running monitor is a [`crate::TaskRegistry`]
+    /// row, so a turn ending under one could only be told apart from a turn ending on nothing by
+    /// asking the session. Default: none — an embedder with no watchers never has one, and the
+    /// ending then falls to the honest "work outstanding" arm.
+    fn live(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The goal handed to a converted watcher, phrased from the wait itself.

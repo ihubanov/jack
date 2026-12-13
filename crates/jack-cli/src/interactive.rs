@@ -1975,11 +1975,12 @@ pub async fn run_interactive(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
-    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
-        Arc::clone(&watch_tool),
-        watch_registry,
-        cwd.clone(),
-    ));
+    let wait_armer = Arc::new(
+        crate::wait_convert::WatchArmer::new(Arc::clone(&watch_tool), watch_registry, cwd.clone())
+            // #91: so a turn ending under a live monitor can name it — a monitor is not a
+            // `TaskRegistry` row, so the registry alone would call that wait "outstanding".
+            .with_monitors(monitor_sink.clone()),
+    );
     // #502: the `Skill` tool — the prompt carries a catalog of names + descriptions only, so the
     // body is loaded on demand. Registered before the `--disallowed-tools` removal below, so a
     // session that removes `Skill` still loses it (#348 ordering rule).

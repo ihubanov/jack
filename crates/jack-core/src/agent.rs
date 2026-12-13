@@ -15584,12 +15584,19 @@ impl Agent {
     /// tell "something of ours will wake this session" from "nothing will". Live only
     /// ([`crate::tasks::TaskStatus::is_live`]) — a completed child is not a wait.
     fn live_waits(&self) -> Vec<String> {
-        self.tasks
+        let mut live: Vec<String> = self
+            .tasks
             .snapshot()
             .iter()
             .filter(|entry| entry.status.is_live())
             .map(|entry| entry.label().to_string())
-            .collect()
+            .collect();
+        // Neither a watcher nor a monitor is a registry row (a monitor deliberately is not, see
+        // `monitor_relay`), so the registry alone would call a wake-backed wait "outstanding".
+        if let Some(armer) = self.wait_armer.as_ref() {
+            live.extend(armer.live());
+        }
+        live
     }
 
     /// #253: fold the resume note into a **resumed** lead's context, at most once per run.

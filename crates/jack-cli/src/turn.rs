@@ -3847,11 +3847,12 @@ async fn prepare(
         watch_judge.clone(),
     ));
     set.register(Arc::clone(&watch_tool));
-    let wait_armer = Arc::new(crate::wait_convert::WatchArmer::new(
-        Arc::clone(&watch_tool),
-        watch_registry,
-        cwd.clone(),
-    ));
+    let wait_armer = Arc::new(
+        crate::wait_convert::WatchArmer::new(Arc::clone(&watch_tool), watch_registry, cwd.clone())
+            // #91: so a turn ending under a live monitor can name it — a monitor is not a
+            // `TaskRegistry` row, so the registry alone would call that wait "outstanding".
+            .with_monitors(monitor_sink.clone()),
+    );
     // #502: the `Skill` tool. The prompt carries a catalog of names + descriptions only, so the
     // model needs a way to load a body on demand. Registered before the final `disallow` below,
     // so `--disallowed-tools Skill` still removes it. An empty discovery registers nothing: the
