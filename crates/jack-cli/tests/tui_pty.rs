@@ -12015,7 +12015,11 @@ fn accept_91_a_finished_monitor_reaches_a_lead_whose_turn_is_still_running() {
     .to_string();
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
-            GatewayReply::now(tool_use_turn_body("call-91-monitor", "Monitor", &monitor_input)),
+            GatewayReply::now(tool_use_turn_body(
+                "call-91-monitor",
+                "Monitor",
+                &monitor_input,
+            )),
             // The poll that keeps the turn open across the sampler's look (this is request 1).
             GatewayReply::now(tool_use_turn_body("call-91-poll", "Bash", &poll_input)),
             // Request 2: the first round boundary after the terminal report exists. Its body must
@@ -12025,7 +12029,10 @@ fn accept_91_a_finished_monitor_reaches_a_lead_whose_turn_is_still_running() {
         children: vec![],
     });
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
-    submit(&sess, "watch that script and tell me the moment it finishes");
+    submit(
+        &sess,
+        "watch that script and tell me the moment it finishes",
+    );
 
     // Nothing else is typed after this point. Request 2 is the measure: by the time it is served,
     // the poll round has completed and the sampler has had its look.
@@ -12055,7 +12062,6 @@ fn accept_91_a_finished_monitor_reaches_a_lead_whose_turn_is_still_running() {
         in_turn.contains("finished: exit code 0")
     );
 }
-
 
 // #431 proves the INTERACTIVE LEAD can arm a Monitor. The other half was broken: every spawned
 // child's tool set is rebuilt from `jack_tools::default_set()`, which carries the UNWIRED
