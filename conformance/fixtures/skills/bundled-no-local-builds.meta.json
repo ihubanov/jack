@@ -1,0 +1,23 @@
+{
+  "name": "bundled-no-local-builds",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a77.2, \u00a77.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "- no-local-builds — Never build, compile, typecheck, or run tests on this machine"
+    }
+  },
+  "notes": "Jack-internal acceptance for the `no-local-builds` bundled skill (#83 item 8): the delivered system prompt lists the skill by NAME and DESCRIPTION only (progressive disclosure, #502 — the model loads the body on demand with the `Skill` tool). `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends, so this asserts delivery rather than registration (registration is `bundled-skills-registered`). The tool-layer deny already ships in `crates/jack-perm/src/no_local_build.rs` behind `JACK_LOCAL_BUILD`; this fixture covers the half that was missing — the skill being present for a user who never had it on disk."
+}
