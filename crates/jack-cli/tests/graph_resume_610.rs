@@ -303,7 +303,10 @@ fn write_then_kill(home: &Path, session_id: &str) {
                 "process 1 exited before the kill ({child_status:?}); the test means to SIGKILL it"
             );
         }
-        if graph_journals(home).iter().any(|path| item_two_is_running(path)) {
+        if graph_journals(home)
+            .iter()
+            .any(|path| item_two_is_running(path))
+        {
             saw_item = true;
             break;
         }
@@ -545,9 +548,10 @@ fn a_second_resume_still_reclaims_a_stale_subtask() {
     let text = std::fs::read_to_string(&journal).expect("journal after");
     // #246: the reclaim derives `paused` now (the default; JACK_RESUME_PLAN would make it `open`).
     // Either is a reclaim — what must NOT survive is `running`.
-    let reclaimed = text.lines().skip(before).any(|line| {
-        line.contains(&subtask) && (line.contains("paused") || line.contains("open"))
-    });
+    let reclaimed = text
+        .lines()
+        .skip(before)
+        .any(|line| line.contains(&subtask) && (line.contains("paused") || line.contains("open")));
     assert!(
         reclaimed,
         "the second resume skipped the reclaim, so a dead worker's row stayed live. Nothing was \
@@ -648,7 +652,10 @@ fn an_interrupted_subtask_does_not_restart_until_resumed() {
         children(&rows_b) > 0,
         "with JACK_RESUME_PLAN=1 the paused row was never resumed, so arm A could be passing on a \
          pool that simply cannot run here: {:?}",
-        rows_b.iter().map(|b| &b[..b.len().min(160)]).collect::<Vec<_>>()
+        rows_b
+            .iter()
+            .map(|b| &b[..b.len().min(160)])
+            .collect::<Vec<_>>()
     );
 
     let _ = std::fs::remove_dir_all(&home);
