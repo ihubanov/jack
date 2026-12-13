@@ -4186,7 +4186,10 @@ pub async fn run_interactive(
                                             // into a single row (#186). Collected now and emitted
                                             // after the relay turn asks the lead.
                                             pending_child_notices.extend(
-                                                report.render().lines().map(|line| line.to_string()),
+                                                report
+                                                    .render()
+                                                    .lines()
+                                                    .map(|line| line.to_string()),
                                             );
                                         }
                                         // Always: this is what the relay turn's fold reads.
@@ -4334,6 +4337,22 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
+                // #91: temporary instrumentation — the relay branch fires but the lead count stays
+                // at 2, so name what the turn STARTS with. Remove once green.
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/relay-91.log")
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        f,
+                        "turn-start: autonomous={} fold_empty={} text_empty={}",
+                        autonomous,
+                        relay_reports.is_empty(),
+                        text.trim().is_empty(),
+                    );
+                }
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
