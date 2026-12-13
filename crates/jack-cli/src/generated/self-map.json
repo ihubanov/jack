@@ -186,7 +186,9 @@
         "commands",
         "hooks",
         "tools",
-        "mcp"
+        "mcp",
+        "brain",
+        "links"
       ],
       "non_interactive": {
         "builtins": [],
@@ -833,6 +835,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_RESUME_PLAN",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-core/src/agent.rs"
         },
@@ -1453,6 +1459,7 @@
         "remember",
         "review",
         "run",
+        "sage-federation",
         "security-review",
         "simplify",
         "skillify",
