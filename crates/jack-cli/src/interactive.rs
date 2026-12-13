@@ -4534,6 +4534,20 @@ pub async fn run_interactive(
                                 ui.emit(UiEvent::NoticeBlock { message }).await;
                                 None
                             }
+                            // #89: the node's own brain view (and the federation page behind the
+                            // `/links` alias). The route is probed against the live node inside
+                            // `brain::open` and never assumed, and the ownership question is asked
+                            // there too — a foreign node on Jack's port is not opened.
+                            "brain" => {
+                                // The alias keeps ONE handler (#866): the typed name only picks
+                                // the page, so `/links` is not a second arm with its own copy.
+                                let paths = if word == "links" {
+                                    crate::brain::LINKS_PATHS
+                                } else {
+                                    crate::brain::VIEW_PATHS
+                                };
+                                Some(crate::brain::open(paths).message())
+                            }
                             // #507: `/model` with no argument opens the picker; `/model <name>`
                             // switches the session's model for the following turns. The choices
                             // come from the gateway's own `/v1/models` answer (the source of

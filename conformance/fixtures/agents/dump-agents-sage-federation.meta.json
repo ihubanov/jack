@@ -1,0 +1,23 @@
+{
+  "name": "dump-agents-sage-federation",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/agents/skills-subagents-teams.md \u00a72.2",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-agents", "--json", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "json_subset",
+      "value": "[{\"agent_type\":\"sage-federation\",\"own_prompt\":true}]"
+    }
+  },
+  "notes": "Jack-internal acceptance for #89's federation guide: the roster a session can spawn a `subagent_type` from must carry `sage-federation` WITH its own prompt. `json_subset` over the array cannot pass vacuously on a name alone: `own_prompt` is `d.system.is_some()`, so a registered type with no prompt (which would silently get the general-purpose fallback) fails here, and an unregistered name never appears. NOT reference parity: the agent is Jack-authored to the operator ask in #89, and `--dump-agents` is Jack's own surface (#304)."
+}
