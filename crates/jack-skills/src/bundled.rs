@@ -69,6 +69,10 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/run/SKILL.md"),
     },
     BundledSkill {
+        name: "sage-federation",
+        body: include_str!("../bundled/sage-federation/SKILL.md"),
+    },
+    BundledSkill {
         name: "security-review",
         body: include_str!("../bundled/security-review/SKILL.md"),
     },
