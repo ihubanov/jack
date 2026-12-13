@@ -21457,8 +21457,12 @@ mod tests {
             Some(RECOVERY_LABELS[0]),
             "the fixture must reach a pick, or the steer below is vacuous"
         );
-        let line = recovery_steer(&consultation.record, SteerMode::Order, SteerScope::default())
-            .expect("a pick must steer");
+        let line = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
         assert!(
             line.contains(RECOVERY_KINDS[0]),
             "the line names the picked option's kind: {line}"
@@ -21500,10 +21504,18 @@ mod tests {
             "the fixture must reach the retry pick, or both wordings below are vacuous"
         );
 
-        let order = recovery_steer(&consultation.record, SteerMode::Order, SteerScope::default())
-            .expect("a pick must steer");
-        let advise = recovery_steer(&consultation.record, SteerMode::Advise, SteerScope::default())
-            .expect("a pick must steer");
+        let order = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
+        let advise = recovery_steer(
+            &consultation.record,
+            SteerMode::Advise,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
 
         // (1) `order` in full: the sentence every prior #640 trial was run against, with the #206
         // scope clauses added. Written whole so either half drifting shows up in the diff.
@@ -21585,8 +21597,12 @@ mod tests {
         };
 
         // The default: neither clause moves past the general forms.
-        let plain = recovery_steer(&consultation.record, SteerMode::Order, SteerScope::default())
-            .expect("a pick must steer");
+        let plain = recovery_steer(
+            &consultation.record,
+            SteerMode::Order,
+            SteerScope::default(),
+        )
+        .expect("a pick must steer");
         assert!(plain.contains(STEER_TAIL_CLAUSE), "{plain}");
         assert!(!plain.contains(STEER_REFUSAL_CLAUSE), "{plain}");
 
@@ -21615,9 +21631,13 @@ mod tests {
         assert!(!all_failed.contains("0 call(s)"), "{all_failed}");
 
         // An ordinary single failure is not a batch even when the refusal class is set.
-        let refused_only = recovery_steer(&consultation.record, SteerMode::Order, scope(1, 1, true))
-            .expect("a pick must steer");
-        assert!(refused_only.contains(STEER_REFUSAL_CLAUSE), "{refused_only}");
+        let refused_only =
+            recovery_steer(&consultation.record, SteerMode::Order, scope(1, 1, true))
+                .expect("a pick must steer");
+        assert!(
+            refused_only.contains(STEER_REFUSAL_CLAUSE),
+            "{refused_only}"
+        );
         assert!(refused_only.contains(STEER_TAIL_CLAUSE), "{refused_only}");
 
         // The advise register carries the same scope: the register is the A/B's variable, not this.
