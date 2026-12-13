@@ -1711,7 +1711,10 @@ fn no_index_yet(dir: &Path, index: &Path) -> Check {
             ),
         );
     };
-    let reason = state.reason.clone().unwrap_or_else(|| "no reason was recorded".to_string());
+    let reason = state
+        .reason
+        .clone()
+        .unwrap_or_else(|| "no reason was recorded".to_string());
     match state.state.as_str() {
         // Progress is a WARN on purpose: recall is degraded (flat store) until it is verified, and
         // the row should stay visible while that lasts.
@@ -3813,17 +3816,29 @@ mod tests {
         );
     }
 
-    /// The switch on with no index is the state that reads as "recall is fine, just thinner" — it
-    /// has to FAIL and name the fallback, not skip.
+    /// A store that should have an index and has none is the state that reads as "recall is fine,
+    /// just thinner". Since #252 an empty install passing is correct, so the FAIL is pinned on a
+    /// store with chunks whose migration claims to be COMPLETE — the marker and the disk disagree —
+    /// and it must name the path rather than skip.
     #[test]
     fn the_switch_on_with_no_index_fails_and_names_the_fallback() {
         let home = std::env::temp_dir().join(format!("jack-861-noindex-{}", std::process::id()));
-        std::fs::create_dir_all(home.join("dynmem")).unwrap();
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            "{\"id\":\"c1\",\"text\":\"one\",\"vec\":[0.5]}\n",
+        )
+        .unwrap();
+        let mut marker = jack_dynmem::migration::State::running(1);
+        marker.state = "complete".to_string();
+        marker.verified = true;
+        jack_dynmem::migration::write(&dir, &marker).unwrap();
         let check = index_fresh(true, Some(&home));
-        assert_eq!(check.level, Level::Fail);
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
         assert!(
-            check.evidence.contains("chunks.jsonl"),
-            "{}",
+            check.evidence.contains("index.sqlite"),
+            "the missing file is named: {}",
             check.evidence
         );
     }
@@ -3913,11 +3928,13 @@ mod tests {
         std::fs::write(dir.join("chunks.jsonl"), "").unwrap();
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
-        assert!(check.evidence.contains("nothing to index"), "{}", check.evidence);
+        assert!(check.evidence.contains("no chunks to index"), "{}", check.evidence);
     }
 
-    /// Each migration state with no index yet, from bytes: only a `complete` marker whose index has
-    /// gone is broken. Written as raw JSON so the file shape is the store's, not this test's.
+    /// Each migration state with no index yet. Only a `complete` marker whose index has gone is
+    /// broken. The marker goes through the store's own writer, not hand-written JSON: `State` has
+    /// required fields (`index_sha`, `count`, `migrated_by`, `started_at`), and a hand-rolled literal
+    /// that forgets one silently fails to deserialize and reads as *no marker at all*.
     #[test]
     fn the_no_index_arm_reads_the_migration_state() {
         let cases = [
@@ -3926,8 +3943,8 @@ mod tests {
             ("failed", Level::Warn, "migration failed"),
             ("complete", Level::Fail, "no index"),
         ];
-        for (state, want, needle) in cases {
-            let home = temp_home(&format!("252-state-{state}"));
+        for (word, want, needle) in cases {
+            let home = temp_home(&format!("252-state-{word}"));
             let dir = home.join("dynmem");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
@@ -3935,17 +3952,14 @@ mod tests {
                 "{\"id\":\"c1\",\"text\":\"one\",\"vec\":[0.5]}\n",
             )
             .unwrap();
-            std::fs::write(
-                dir.join("migration.json"),
-                format!(
-                    "{{\"state\":\"{state}\",\"verified\":false,\"reason\":\"the stated why\",\
-                     \"imported\":1,\"total\":4,\"started_at\":1}}"
-                ),
-            )
-            .unwrap();
+            let mut marker = jack_dynmem::migration::State::running(4);
+            marker.state = word.to_string();
+            marker.imported = 1;
+            marker.reason = Some("the stated why".to_string());
+            jack_dynmem::migration::write(&dir, &marker).unwrap();
             let check = index_fresh(true, Some(&home));
-            assert_eq!(check.level, want, "{state}: {}", check.evidence);
-            assert!(check.evidence.contains(needle), "{state}: {}", check.evidence);
+            assert_eq!(check.level, want, "{word}: {}", check.evidence);
+            assert!(check.evidence.contains(needle), "{word}: {}", check.evidence);
         }
     }
 
