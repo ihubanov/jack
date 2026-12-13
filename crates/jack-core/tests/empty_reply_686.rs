@@ -87,6 +87,14 @@ fn user(text: &str) -> Message {
 /// cannot leave an arm pinning the old number.
 const TRIES: usize = 3;
 
+/// Serialises the two rows that mutate process-global environment.
+///
+/// `JACK_EMPTY_ESCAPE_BASE_MS` and `JACK_STALL_NOTIFY_CMD` are read from the environment by the
+/// loop, and cargo runs these tests as threads of ONE process — so without this the "no channel is
+/// configured" row could unset the variable the "channel receives the stall" row just set and the
+/// pair would flake on scheduling rather than on the behaviour they pin.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 /// A [`TurnObserver`] that keeps only the harness's own plain-language notices.
 ///
 /// The spent-ladder ending is a NOTICE, not transcript text: it belongs to the renderer rather than
@@ -367,6 +375,8 @@ async fn an_attended_run_still_ends_at_the_fast_ladder() {
 /// must reach it, and the row must claim the send only because one happened.
 #[tokio::test]
 async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
+    // Poison-tolerant: one failing row must not cascade into the sibling.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
     let previous_notify = std::env::var("JACK_STALL_NOTIFY_CMD").ok();
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
@@ -440,6 +450,7 @@ async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
 /// deployment that has nowhere to notify.
 #[tokio::test]
 async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
     let previous_notify = std::env::var("JACK_STALL_NOTIFY_CMD").ok();
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
