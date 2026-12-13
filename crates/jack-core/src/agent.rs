@@ -7222,7 +7222,18 @@ impl Agent {
                 // The steer is the better nudge here for the reason #804 gives: it names what is
                 // unproved, where `[empty-reply]` only re-sends the instruction that was just not
                 // answered. An unarmed gate keeps the latch exactly as it was.
-                if !steer && !self.config.verify.gate && empty_retries < EMPTY_REPLY_RETRY_MAX {
+                // **#216**: a TRANSPORT-failure empty (no stop reason) retries even under an armed
+                // gate. #892 sends an armed-gate empty back to the gate instead, and that is right
+                // for a reply the gate can JUDGE — it re-refuses in one call. A reply with no stop
+                // reason and no content has zero blocks, so the gate has nothing to judge: it
+                // answers `axis=U unreachable` and the turn ends on the FIRST blip. The operator's
+                // 6-hour autonomous loop stopped exactly there, `action=continue` in the trace and
+                // no retry ever sent. Nothing was refused, so re-sending is the whole answer.
+                let transport_failure = last_turn.stop_reason.is_none();
+                if !steer
+                    && (transport_failure || !self.config.verify.gate)
+                    && empty_retries < EMPTY_REPLY_RETRY_MAX
+                {
                     // #725: counted where the retry is decided, so the number and the retry cannot
                     // disagree about whether one was spent.
                     self.empty_stream.note_retry();
