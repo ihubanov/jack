@@ -769,7 +769,10 @@ mod tests {
         crate::Read::new(ledger.clone())
             .call(json!({ "file_path": path.to_str().unwrap() }), &ctx())
             .await;
-        assert!(ledger::unchanged(&ledger, &path), "the fresh read is the baseline");
+        assert!(
+            ledger::unchanged(&ledger, &path),
+            "the fresh read is the baseline"
+        );
 
         // The out-of-band rewrite, as the issue's `python3 -c … write_text(…)` did: same size, so
         // only the mtime can distinguish it — the case the gate exists for. The mtime is then moved
@@ -785,7 +788,10 @@ mod tests {
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(moved))
             .unwrap();
-        assert!(!ledger::unchanged(&ledger, &path), "the rewrite must read as stale");
+        assert!(
+            !ledger::unchanged(&ledger, &path),
+            "the rewrite must read as stale"
+        );
 
         let again = crate::Read::new(ledger.clone())
             .call(
