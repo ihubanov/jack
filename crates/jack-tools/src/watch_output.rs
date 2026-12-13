@@ -1149,6 +1149,42 @@ impl WatchRegistry {
         true
     }
 
+    /// Stop a watcher by id for the OPERATOR, removing the row afterwards (#242).
+    ///
+    /// Distinct from [`Self::stop`] because the background panel's job is to get the row off the
+    /// surface, and a finished watcher is still a row: pressing stop on one must CLEAR it rather
+    /// than keep a row that can never change. The distinction used to be invisible — the panel's
+    /// key read the live set alone, so a watch that had already reported was answered "no longer
+    /// live" and stayed on the bar. `false` only when the id is unknown altogether.
+    ///
+    /// The panel is repainted here: the notifier otherwise fires only from `publish`, and a cleared
+    /// row has no verdict left to fire one, so the caller would have to wait for another watch to
+    /// move before seeing the row go.
+    pub fn stop_and_clear(&self, id: &str) -> bool {
+        let gone = {
+            let mut live = self.lock();
+            let Some(at) = live.iter().position(|watch| watch.id == id) else {
+                return false;
+            };
+            if !live[at].is_finished() {
+                live[at].stopped.store(true, Ordering::Release);
+                return true;
+            }
+            live.remove(at)
+        };
+        // Repaint rather than wait for a verdict: a finished watch publishes nothing more, so the
+        // row would otherwise sit on the bar until some OTHER watch happened to speak.
+        let notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(notify) = notify {
+            notify(&gone);
+        }
+        true
+    }
+
     /// The log directory for this session (created).
     fn log_dir(&self) -> Result<PathBuf, String> {
         let dir = self.dir.join(&self.session_id);
@@ -2974,7 +3010,11 @@ mod tests {
             panic!("the second arm succeeds: {second:?}");
         };
         let data = data.expect("the reuse carries data");
-        assert_eq!(data["id"], json!(first_id), "the SAME watcher is handed back");
+        assert_eq!(
+            data["id"],
+            json!(first_id),
+            "the SAME watcher is handed back"
+        );
         assert_eq!(data["status"], json!("reused"), "and says so");
         assert_eq!(
             data["reused"],
@@ -3073,6 +3113,105 @@ mod tests {
             assert!(matches!(armed, Outcome::Ok { .. }), "arm: {armed:?}");
         }
         assert_eq!(registry.live_count(), 2, "two pipelines, two watchers");
+    }
+
+    /// #242, the operator's exact case: a watch that has ALREADY ended is still a row, and stopping
+    /// it must clear it rather than report "no longer live" and leave it on the bar.
+    ///
+    /// The reported session had `run: 1 mon` for a watch that had already delivered its verdict at
+    /// 18:58Z with no live child, and pressing stop printed "could not stop monitor watch-1 — it is
+    /// no longer live" three times. Two things were wrong and this pins both: the count read the
+    /// row list while stop read the live set, and the stop path (`stop`, live-only) could not clear
+    /// an ended row. The count here is `live_count` — the very set the stop path uses — so a
+    /// finished watch leaving the count and remaining clearable are one assertion pair.
+    ///
+    /// The notifier is captured too: a finished watch publishes no further verdict, so clearing one
+    /// must repaint by itself or the row sits on the bar until some OTHER watch happens to speak.
+    #[tokio::test]
+    async fn stopping_an_ended_watch_clears_its_row_and_leaves_the_count() {
+        let dir = fixture("ended");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let registry =
+            WatchRegistry::new(dir.path(), "ended").with_notify(Arc::new(move |_watch: &Watch| {
+                let _ = tx.send(());
+            }));
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_millis(60));
+        let ctx = ctx(&dir);
+
+        let armed = tool
+            .call(
+                json!({"action": "arm", "source": "command", "target": "echo done",
+                       "goal": "it finishes", "description": "one mon"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = armed else {
+            panic!("arm succeeds: {armed:?}");
+        };
+        let id = data.expect("arm carries data")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            until(|| registry.all()[0].is_finished()),
+            "the command runs out"
+        );
+
+        // THE DEFECT: ended, so nothing is live, but the row is still there to be shown and cleared.
+        assert_eq!(registry.live_count(), 0, "an ended watch is not running");
+        assert_eq!(registry.all().len(), 1, "but its row is still on the bar");
+        assert!(
+            !registry.stop(&id),
+            "plain `stop` fails on an ended watch — the operator's error"
+        );
+        // Drain whatever the finishing arm published, so the repaint check below is the CLEAR's.
+        while rx.try_recv().is_ok() {}
+
+        assert!(
+            registry.stop_and_clear(&id),
+            "the operator's stop still succeeds on an ended watch"
+        );
+        assert!(registry.all().is_empty(), "and the row is gone");
+        assert_eq!(registry.live_count(), 0, "with the count still at zero");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the panel is repainted at the press, without waiting for another watch"
+        );
+
+        assert!(
+            !registry.stop_and_clear(&id),
+            "a second press has nothing left to clear"
+        );
+    }
+
+    /// #242: on a LIVE watch the clearing stop behaves like a plain stop — the row stays (it is
+    /// running until the supervisor sees the flag) and the count does not move.
+    #[tokio::test]
+    async fn stopping_a_live_watch_leaves_it_live_and_counted() {
+        let dir = fixture("live-stop");
+        let registry = WatchRegistry::new(dir.path(), "live-stop");
+        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
+            .with_interval(Duration::from_secs(30));
+        let ctx = ctx(&dir);
+        let armed = tool
+            .call(
+                json!({"action": "arm", "source": "command", "target": "sleep 30",
+                       "goal": "it finishes"}),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { data, .. } = armed else {
+            panic!("arm succeeds: {armed:?}");
+        };
+        let id = data.expect("arm carries data")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        assert!(registry.stop_and_clear(&id), "the live watch is stoppable");
+        assert_eq!(registry.live_count(), 1, "still counted until it ends");
+        assert_eq!(registry.all().len(), 1, "and its row is still there");
     }
 
     /// #91 shape 6, the defect: the row's READER (`vitals`) is compiled in the default build while
