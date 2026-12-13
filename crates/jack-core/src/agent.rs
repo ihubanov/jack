@@ -1424,6 +1424,24 @@ impl NotificationChannel {
         self.queue.lock_ok().is_empty()
     }
 
+    /// A snapshot of every pending report, oldest first, without taking any (#91).
+    ///
+    /// The counterpart to [`Self::drain`] for a reader that must forward a report onward but
+    /// leave the queue for the consumers that still own delivery. Draining mid-turn emptied it
+    /// under both of them: the idle relay branch keys its whole decision on `is_empty` (so the
+    /// #306 relay turn vanished), and [`Self::newest_headline`] paints the live row from the
+    /// tail (so the #835 notice blanked on the next tick). A mid-turn reader peeks and advances
+    /// a cursor of its own instead.
+    ///
+    /// `skip` is how many of the oldest entries the caller has already forwarded, so the result
+    /// is only what is new to it. Cloning the whole queue is deliberate: the entries are reports,
+    /// not windows, and the receiver needs an owned value to hand on.
+    #[must_use]
+    pub fn pending_from(&self, skip: usize) -> Vec<CompletionNotification> {
+        let queue = self.queue.lock_ok();
+        queue.iter().skip(skip).cloned().collect()
+    }
+
     /// How many reports are pending, without taking them (`.len()` to [`Self::is_empty`]'s
     /// `.empty()`, so a diagnostic can name the count rather than only the emptiness).
     ///

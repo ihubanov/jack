@@ -3952,6 +3952,11 @@ pub async fn run_interactive(
     // emitted after this turn's model requests complete, which is the first instant both facts
     // are true: the lead was asked AND the user can see what it was told.
     let mut pending_child_notices: Vec<String> = Vec::new();
+    // #91: how many of `reports_inbox`'s oldest entries have ALREADY been forwarded to the fold.
+    // It lives beside `pending_child_notices` rather than inside the turn because the idle relay
+    // branch decides whether a relay turn is owed BEFORE that turn runs, and a mid-turn forward
+    // has already folded those entries — without this, the report would be folded twice.
+    let mut relayed_upto = 0usize;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -4097,7 +4102,8 @@ pub async fn run_interactive(
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                                 if ui.composer_text().trim().is_empty() {
-                                    for report in reports_inbox.drain() {
+                                    for report in reports_inbox.pending_from(relayed_upto) {
+                                        relayed_upto += 1;
                                         // #331: a child's report must reach the USER, not only the
                                         // lead's model context. Until this, the only copy was the
                                         // one `fold_background_reports` injected for the relay turn,
@@ -5386,6 +5392,12 @@ pub async fn run_interactive(
                 // would scroll and expire both holds at twice the rate the issue asks for, so the
                 // marquee advances on every OTHER pass and keeps its ~9 cols/s.
                 let mut marquee_divider = 0u8;
+                // #91: how many of `reports_inbox`'s oldest entries this turn has already
+                // forwarded to the fold. The turn PEEKS rather than drains, because two other
+                // readers own what the queue itself decides: the idle relay branch keys its
+                // whole `is_empty` test on it (#306's one relay turn), and `newest_headline`
+                // paints the live row from its tail (#835's notice). Draining here emptied it
+                // under both — the relay turn vanished and the notice blanked.
                 let outcome = loop {
                     tokio::select! {
                         finished = done_rx.recv() => break finished,
@@ -5449,13 +5461,15 @@ pub async fn run_interactive(
                             // The drain is a no-op on the overwhelming majority of ticks (a
                             // mutex read of an empty queue), so it costs nothing when no report
                             // is in flight.
-                            if !reports_inbox.is_empty() {
-                                for report in reports_inbox.drain() {
-                                    pending_child_notices.extend(
-                                        report.render().lines().map(|line| line.to_string()),
-                                    );
-                                    relay_reports.notify(report);
-                                }
+                            //
+                            // PEEK, not drain: the queue stays for the two consumers above.
+                            let fresh = reports_inbox.pending_from(relayed_upto);
+                            for report in fresh {
+                                relayed_upto += 1;
+                                pending_child_notices.extend(
+                                    report.render().lines().map(|line| line.to_string()),
+                                );
+                                relay_reports.notify(report);
                             }
                             // #551: release an unanswered question from an unattended session
                             // into the plain-text path instead of waiting forever. The deadline is
