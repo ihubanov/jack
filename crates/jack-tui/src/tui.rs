@@ -6360,6 +6360,8 @@ impl<B: Backend> TuiUi<B> {
             Some(tail(crate::KIND_SHELL))
         } else if row.is_monitor() {
             Some(tail(crate::KIND_MONITOR))
+        } else if row.is_watch() {
+            Some(tail(crate::KIND_WATCH))
         } else if live() {
             Some(View::Agent(row.id.clone()))
         } else {
@@ -20398,6 +20400,33 @@ mod tests {
         assert!(
             text.lines().next().unwrap_or_default().contains("monitor"),
             "the header must say the row is a watch:\n{text}"
+        );
+    }
+
+    /// #242: a `WatchOutput` row opens the same tail — it carries the same output file — and says
+    /// `watch` in the header, so the two kinds stay tellable apart in the view as well as in the
+    /// stop path.
+    #[tokio::test]
+    async fn opening_a_watch_output_row_tails_it_and_names_the_kind() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("wo", b"WATCH_OUTPUT_TAIL_LINE\n");
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![tail_row("w1", "PIPELINE", crate::KIND_WATCH, Some(path))],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+
+        let text = frame(&ui);
+        assert!(ui.tail_view_open(), "enter did not open the watcher's tail");
+        assert!(
+            text.contains("WATCH_OUTPUT_TAIL_LINE"),
+            "the watcher's file must be on screen:\n{text}"
+        );
+        assert!(
+            text.lines().next().unwrap_or_default().contains("watch"),
+            "the header must say the row is a watcher, not a monitor:\n{text}"
         );
     }
 
