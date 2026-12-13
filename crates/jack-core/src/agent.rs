@@ -7290,8 +7290,7 @@ impl Agent {
                              the check was refused {} time(s); stopping",
                             refusals
                         );
-                        let escalated = if self.config.unattended || self.config.dispatch.headless
-                        {
+                        let escalated = if self.config.unattended || self.config.dispatch.headless {
                             notify_stall_out_of_band(&format!(
                                 "{notice}\n\nunattended run stalled at the verify gate: model={} \
                                  stop_reason={} refusals={refusals} empty_replies={empty_refusals}",
@@ -7492,11 +7491,9 @@ impl Agent {
                         } else {
                             String::new()
                         };
-                        let notice = format!(
-                            "{cause} — the reply stayed empty{escapes}; stopping the turn"
-                        );
-                        let escalated = if self.config.unattended || self.config.dispatch.headless
-                        {
+                        let notice =
+                            format!("{cause} — the reply stayed empty{escapes}; stopping the turn");
+                        let escalated = if self.config.unattended || self.config.dispatch.headless {
                             notify_stall_out_of_band(&format!(
                                 "{notice}\n\nunattended run stalled: model={} stop_reason={}{escape_word}",
                                 last_turn
