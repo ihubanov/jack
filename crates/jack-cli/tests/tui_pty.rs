@@ -23049,3 +23049,142 @@ fn gate217_a_bundled_skill_is_listed_under_its_layer_with_its_description() {
     let _ = sess.wait_exit_code(20);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------
+// #835 — the footer notice SCROLLS when it does not fit.
+//
+// The reported state: `the model's reply was unusable … and its retry was unusable too; th…` was cut
+// at the terminal edge, so the rest of the sentence was unreachable. The renderer half (the window,
+// the ping-pong) shipped in `tui.rs` but NOTHING DROVE IT: `marquee_tick` had no caller outside the
+// renderer's own unit tests, so a real session painted frame 0 forever and the tail stayed lost.
+// These rows are that seam: a real forkpty session, a real turn held live, and the frame changing
+// on its own with nothing typed.
+//
+// The notice a running Monitor produces is `[background shell <id> ("<description>") update]`, so
+// the watch's own description is the message under test — long ones overflow, short ones do not.
+// ---------------------------------------------------------------------------
+
+/// A description comfortably past the bar, ending in a word that exists nowhere else so the tail
+/// can only be seen by scrolling. Well over 120 columns even after `notice::shorten`.
+const MARQUEE_LONG: &str = "watch the deploy while I keep working and report every ready line \
+                             that the script prints until it finally exits TAILWORD835";
+
+/// The row with the spinner's motion removed, so a comparison measures the MARQUEE and nothing else.
+///
+/// A whole-row compare cannot measure the marquee: the row also carries the spinner, which animates
+/// on its own frame clock whether the marquee runs or not (a real pair read `ᵒ°ᵒ` then `°ᵒ∘`), so it
+/// fails on a correctly PAUSED marquee and a leak would be lost in the glyph noise. Cutting at a
+/// separator is no good either: the row is `<notice> · jack ▸ <spinner> Thinking…` when the notice
+/// overflows and `jack ▸ <spinner> Thinking… · 1 monitor (…)` when it fits, so there is no one
+/// boundary. Every spinner glyph, `▸`, `·` and `…` is non-ASCII, so keeping the ASCII is exactly
+/// "the row minus the animation" — the notice's own words stay in, including a scrolled tail.
+fn notice_part(row: &str) -> String {
+    row.chars().filter(char::is_ascii).collect()
+}
+
+#[test]
+fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
+    let _serial = pty_lock();
+    let home = private_home("835-marquee");
+    // The watch never ends, so the notice stays up for as long as the turn is held.
+    let monitor_input = serde_json::json!({
+        "command": "echo READY-835; sleep 300",
+        "description": MARQUEE_LONG,
+        "timeoutSeconds": 600,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-835", "Monitor", &monitor_input)),
+            // Held: the turn stays live for the whole gate, which is the state the notice rides.
+            GatewayReply::held(text_turn_body("watching it"), Duration::from_secs(120)),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that deploy for me");
+
+    // The notice reaches the row. Asserted before any scrolling claim, so a row that never showed
+    // it at all cannot pass on the tail assertion alone.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("background shell")),
+        "the live notice never reached the footer row; row = {:?}",
+        sess.status_row()
+    );
+    let first = sess.status_row();
+
+    // It must scroll: the tail word exists ONLY past the right edge, so its arrival is the proof.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("TAILWORD835")),
+        "the notice never scrolled to its tail (#835): the row was cut at the edge and stayed \
+         there. First row = {first:?}, now = {:?}",
+        sess.status_row()
+    );
+    assert_ne!(
+        notice_part(&first),
+        notice_part(&sess.status_row()),
+        "the notice changed, so the tail arriving is motion and not a wider row"
+    );
+
+    // Point 2: typing PAUSES it. With a character in the composer the window must hold still, or
+    // input is repainted under the operator's cursor. Sampled twice a second apart.
+    //
+    // The comparison is on the NOTICE only: the row also carries the spinner, which keeps animating
+    // whether the marquee runs or not (`ᵒ°ᵒ` vs `°ᵒ∘` on a real frame), so a whole-row compare fails
+    // on a correctly paused marquee.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the typed character never echoed, so the typing half is not being exercised"
+    );
+    let paused = notice_part(&sess.status_row());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        paused,
+        notice_part(&sess.status_row()),
+        "the marquee kept scrolling while the composer held text (#835 point 2)"
+    );
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn accept_835_a_fitting_notice_stays_put() {
+    let _serial = pty_lock();
+    let home = private_home("835-fits");
+    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    let monitor_input = serde_json::json!({
+        "command": "echo READY-835; sleep 300",
+        "description": "short watch",
+        "timeoutSeconds": 600,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-835b", "Monitor", &monitor_input)),
+            GatewayReply::held(text_turn_body("watching it"), Duration::from_secs(120)),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that deploy for me");
+
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("short watch")),
+        "the live notice never reached the footer row; row = {:?}",
+        sess.status_row()
+    );
+    let first = notice_part(&sess.status_row());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        first,
+        notice_part(&sess.status_row()),
+        "a notice that FITS must not scroll, but the notice moved"
+    );
+
+    sess.quit();
+    let _ = sess.wait_exit_code(20);
+    let _ = std::fs::remove_dir_all(&home);
+}

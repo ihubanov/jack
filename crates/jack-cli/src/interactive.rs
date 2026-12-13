@@ -5369,6 +5369,12 @@ pub async fn run_interactive(
                 // The first tick of a fresh interval is immediate; consume it so the loop's first
                 // pass does not paint an extra frame the turn's own `TurnStarted` already drew.
                 ticker.tick().await;
+                // #835: the marquee's hold and pace are calibrated in frames of the load
+                // animation's 30 fps (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`), while
+                // this ticker runs at 60 Hz for the spinner's colour fade. Stepping on every pass
+                // would scroll and expire both holds at twice the rate the issue asks for, so the
+                // marquee advances on every OTHER pass and keeps its ~9 cols/s.
+                let mut marquee_divider = 0u8;
                 let outcome = loop {
                     tokio::select! {
                         finished = done_rx.recv() => break finished,
@@ -5392,6 +5398,19 @@ pub async fn run_interactive(
                             // #782: as does a pool wait, which is silent by nature — the pool runs
                             // on its own threads and emits nothing — so #783's unconditional tick
                             // carries the clock and the tool count through it as well.
+                            //
+                            // #835: the same tick drives the footer marquee, so an over-long notice
+                            // scrolls instead of being cut at the edge with no way to read the rest.
+                            // Stepped BEFORE the paint and only while `marquee_scrolls` says so, so
+                            // a fitting notice, a half-typed composer, an open panel or reduced
+                            // motion leaves the frame byte-identical and costs no motion — the
+                            // ticker itself is the turn's, so nothing needs its own timer.
+                            if ui.marquee_scrolls() {
+                                marquee_divider = marquee_divider.wrapping_add(1);
+                                if marquee_divider % 2 == 0 {
+                                    ui.marquee_advance();
+                                }
+                            }
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
                             // shown NOW, on the live row, instead of only after the turn ends.
