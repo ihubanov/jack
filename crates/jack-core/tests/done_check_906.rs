@@ -520,8 +520,117 @@ async fn a_reported_search_failure_produces_no_refusal() {
     assert!(!result.verified);
 }
 
-// --- row 3: GUARD — a genuine unbacked "all pass" is STILL refused ---------------------------
+// --- #91: claim the operator only where one is really being waited on ------------------------
 
+/// The footer used to read `runs.is_empty()`, so BOTH meanings of an empty run list — the turn that
+/// asks the operator and the turn that asks nobody — rendered "the turn is waiting on the operator".
+/// On 2026-12-12 the core and tools lanes each ended a turn that way with nothing asked of a person:
+/// tools blamed CI billing, spec chased a runner-less workflow, and both then sat idle until a human
+/// nudged them.
+///
+/// Two halves, and the pair is the point:
+///
+/// * a reply that reports a failure (so it still ends WAITING — that is #906's waiver) while a
+///   background child is live and nothing is asked must NOT claim the operator, and must name the
+///   live wait instead; and
+/// * the reported login reply, which really puts a step to the operator, must STILL claim them.
+#[tokio::test]
+async fn an_ending_names_the_real_wait_and_claims_the_operator_only_when_asked() {
+    use jack_core::tasks::{TaskEntry, TaskRegistry, TaskStatus};
+
+    // -- (a) live child, nobody asked -------------------------------------------------------
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "WebSearch", search("release notes")))
+            .with_script(text_turn(
+                "WebSearch failed: 429 rate limited, no results came back, so the release notes \
+                 are not in hand yet.",
+            )),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "WebSearch is invoked with the query release notes",
+        Some(0),
+    )])]);
+    // A live background child, exactly the shape the lanes were in: something of ours is running
+    // and will wake the session. Nothing here asks the operator anything.
+    let tasks = TaskRegistry::shared();
+    tasks.register(TaskEntry {
+        id: "spawn-b".into(),
+        brief: "watch the build".into(),
+        description: Some("Poll build5 (gate923)".into()),
+        agent_type: None,
+        background: true,
+        status: TaskStatus::Running,
+        started_at: None,
+        last_activity_at: None,
+        activity: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+    });
+    let result = agent(
+        provider,
+        deriver,
+        Box::new(StubToolRunner::failing("429 rate limited")),
+    )
+    .with_task_registry(tasks)
+    .run_with(vec![user(SEARCH_REQUEST)], None)
+    .await
+    .expect("the run completes");
+
+    assert!(
+        matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "the turn still ends waiting, on something: {:?}",
+        result.outcome
+    );
+    let detail = result
+        .outcome
+        .failure_detail(result.turns)
+        .expect("a waiting ending has a sentence");
+    assert!(
+        !detail.contains("the operator"),
+        "nothing was asked, so the operator must not be claimed: {detail}"
+    );
+    assert!(
+        detail.contains("Poll build5 (gate923)"),
+        "the live wait is named instead: {detail}"
+    );
+
+    // -- (b) the reported login reply, which really asks -------------------------------------
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack spawn recheck")))
+            .with_script(text_turn(
+                "The admin UI is open and a re-check is running in the background. The login form \
+                 is sitting behind the lock screen, so: please press Unlock in the console and the \
+                 held tab will land on the plugin list.",
+            )),
+    );
+    let result = agent(
+        provider,
+        RepeatingDeriver::new(),
+        Box::new(ReplayRunner::replaying(vec![ok("spawned")])),
+    )
+    .run_with(vec![user(LOGIN_REQUEST)], None)
+    .await
+    .expect("the run completes");
+
+    assert!(
+        matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "a reply that puts a step to the operator still ends waiting on them: {:?}",
+        result.outcome
+    );
+    let detail = result
+        .outcome
+        .failure_detail(result.turns)
+        .expect("a waiting ending has a sentence");
+    assert!(
+        detail.contains("waiting on the operator"),
+        "the ask is still what the footer claims: {detail}"
+    );
+}
+
+// --- row 3: GUARD — a genuine unbacked "all pass" is STILL refused ---------------------------
+//
 /// The counterpart that proves the fix is not "stop checking". The reply makes a positive done
 /// claim with nothing behind it — the criterion cites the pre-write `ls`, and a `Write` after it
 /// makes that citation stale — so this must refuse on the shipped (flag-on) path.

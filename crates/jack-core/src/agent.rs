@@ -1424,6 +1424,24 @@ impl NotificationChannel {
         self.queue.lock_ok().is_empty()
     }
 
+    /// A snapshot of every pending report, oldest first, without taking any (#91).
+    ///
+    /// The counterpart to [`Self::drain`] for a reader that must forward a report onward but
+    /// leave the queue for the consumers that still own delivery. Draining mid-turn emptied it
+    /// under both of them: the idle relay branch keys its whole decision on `is_empty` (so the
+    /// #306 relay turn vanished), and [`Self::newest_headline`] paints the live row from the
+    /// tail (so the #835 notice blanked on the next tick). A mid-turn reader peeks and advances
+    /// a cursor of its own instead.
+    ///
+    /// `skip` is how many of the oldest entries the caller has already forwarded, so the result
+    /// is only what is new to it. Cloning the whole queue is deliberate: the entries are reports,
+    /// not windows, and the receiver needs an owned value to hand on.
+    #[must_use]
+    pub fn pending_from(&self, skip: usize) -> Vec<CompletionNotification> {
+        let queue = self.queue.lock_ok();
+        queue.iter().skip(skip).cloned().collect()
+    }
+
     /// How many reports are pending, without taking them (`.len()` to [`Self::is_empty`]'s
     /// `.empty()`, so a diagnostic can name the count rather than only the emptiness).
     ///
@@ -8223,12 +8241,15 @@ impl Agent {
                                                 // two different waits, and the outcome must
                                                 // name every watcher this run armed.
                                                 match converted_end.as_mut() {
-                                                    Some(TurnOutcome::Waiting { runs }) => {
+                                                    Some(TurnOutcome::Waiting { runs, .. }) => {
                                                         runs.push(id)
                                                     }
                                                     _ => {
                                                         converted_end = Some(TurnOutcome::Waiting {
                                                             runs: vec![id],
+                                                            // #91: the armer accepted it, so a
+                                                            // real watcher will wake this session.
+                                                            on: crate::stop::WaitingOn::Watcher,
                                                         })
                                                     }
                                                 }
@@ -9533,7 +9554,12 @@ impl Agent {
                     let (outcome, line) = if decision.waiting && !decision.waiting_on_user {
                         let runs = decision.runs.clone();
                         (
-                            TurnOutcome::Waiting { runs: runs.clone() },
+                            TurnOutcome::Waiting {
+                                runs: runs.clone(),
+                                // #91: these are CI runs, so the wait is on the pipeline — the
+                                // sentence for it names them and never the operator.
+                                on: crate::stop::WaitingOn::Ci,
+                            },
                             format!(
                                 "waiting on CI run(s) {} — the work is done as far as it can be \
                                  until they conclude",
@@ -9545,14 +9571,47 @@ impl Agent {
                         // ending says that rather than quoting the refusal back. The unproven list
                         // is still reported — the turn is not proven — but nothing is asked of the
                         // model a second time.
+                        //
+                        // #91: `waiting_on_user` is not the same claim as "the operator is being
+                        // waited on" — it also fires on a reply that merely REPORTS a failure
+                        // ([`crate::verify::is_waiting_turn`]). Only a reply that really puts
+                        // something to the operator, or an armed watcher / live background child,
+                        // makes the wait real; with neither, the ending says the work is
+                        // outstanding and the next prompt resumes it. Both lanes ended the
+                        // reported turn claiming an operator who had been asked nothing.
+                        let asked = crate::stop::waits_on_the_operator(
+                            &self.last_assistant_text(&messages),
+                        );
+                        let live = self.live_waits();
+                        let (on, wait) = if asked {
+                            (
+                                crate::stop::WaitingOn::Operator,
+                                "the turn is waiting on the operator".to_string(),
+                            )
+                        } else if !live.is_empty() {
+                            (
+                                crate::stop::WaitingOn::Watcher,
+                                format!("the turn ended with {} still running", live.join(", ")),
+                            )
+                        } else {
+                            (
+                                crate::stop::WaitingOn::Outstanding,
+                                "the turn ended with work still outstanding".to_string(),
+                            )
+                        };
                         let what = unproven
                             .as_deref()
                             .map_or(String::new(), |summary| format!(" Unproven: {summary}"));
                         (
-                            TurnOutcome::Waiting { runs: Vec::new() },
+                            TurnOutcome::Waiting {
+                                // A watcher's names ride `runs`; the operator and the outstanding
+                                // arm have none.
+                                runs: live,
+                                on,
+                            },
                             format!(
-                                "the turn ended waiting on the operator, so no correction round was \
-                                 spent on it — {}", decision.reason
+                                "{wait}, so no correction round was spent on it — {}",
+                                decision.reason
                             ) + &what,
                         )
                     } else {
@@ -15515,6 +15574,29 @@ impl Agent {
                     .join("\n")
             })
             .unwrap_or_default()
+    }
+
+    /// **#91**: the waits that are REALLY live right now — each live background child, under the
+    /// label the status line renders it with.
+    ///
+    /// Read off the [`crate::TaskRegistry`], not off anything the reply said: a lane that ended
+    /// claiming an operator nobody had asked was the defect this answers, and only the registry can
+    /// tell "something of ours will wake this session" from "nothing will". Live only
+    /// ([`crate::tasks::TaskStatus::is_live`]) — a completed child is not a wait.
+    fn live_waits(&self) -> Vec<String> {
+        let mut live: Vec<String> = self
+            .tasks
+            .snapshot()
+            .iter()
+            .filter(|entry| entry.status.is_live())
+            .map(|entry| entry.label().to_string())
+            .collect();
+        // Neither a watcher nor a monitor is a registry row (a monitor deliberately is not, see
+        // `monitor_relay`), so the registry alone would call a wake-backed wait "outstanding".
+        if let Some(armer) = self.wait_armer.as_ref() {
+            live.extend(armer.live());
+        }
+        live
     }
 
     /// #253: fold the resume note into a **resumed** lead's context, at most once per run.
@@ -40182,7 +40264,7 @@ mod tests {
             "as the model wrote it"
         );
         assert!(
-            matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs == &["w1".to_string()]),
+            matches!(&run.outcome, TurnOutcome::Waiting { runs, .. } if runs == &["w1".to_string()]),
             "the run ends WAITING on the watcher, got {:?}",
             run.outcome
         );
@@ -40213,7 +40295,7 @@ mod tests {
             .expect("a refusal is not a failure");
 
         assert_eq!(armer.armed().len(), 1, "one watcher for one change key");
-        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs.len() == 1));
+        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs, .. } if runs.len() == 1));
         assert!(
             texts(&run).contains("already being watched as `w1`"),
             "the repeat names the watcher it already has"
@@ -40233,7 +40315,7 @@ mod tests {
             .expect("a refusal is not a failure");
 
         assert_eq!(armer.armed().len(), 2, "two waits, two keys, two watchers");
-        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs } if runs.len() == 2));
+        assert!(matches!(&run.outcome, TurnOutcome::Waiting { runs, .. } if runs.len() == 2));
     }
 
     /// With the switch OFF the refusal is left alone — every pre-#868 path byte-identical.

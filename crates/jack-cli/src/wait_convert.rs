@@ -28,6 +28,10 @@ pub struct WatchArmer {
     tool: Arc<dyn Tool>,
     /// The registry the tool arms into, for the ONE-watcher check below.
     registry: WatchRegistry,
+    /// **#91**: the session's monitor sink, so a turn ending under a live monitor can name it. It is
+    /// NOT needed to arm anything — a converted wait is a watcher, never a monitor — only to answer
+    /// [`WaitArmer::live`], which is why it is optional.
+    monitors: Option<Arc<dyn jack_tools::MonitorSink>>,
     /// The turn's working directory, so a watched command runs where the model's would have.
     cwd: PathBuf,
     /// Change key -> watcher id, for the whole SESSION.
@@ -54,9 +58,17 @@ impl WatchArmer {
         Self {
             tool,
             registry,
+            monitors: None,
             cwd,
             armed: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// **#91**: the same armer, also able to name live monitors.
+    #[must_use]
+    pub fn with_monitors(mut self, monitors: Arc<dyn jack_tools::MonitorSink>) -> Self {
+        self.monitors = Some(monitors);
+        self
     }
 
     fn armed(&self) -> MutexGuard<'_, HashMap<String, String>> {
@@ -158,6 +170,27 @@ impl WaitArmer for WatchArmer {
             Outcome::Error { message } => Err(message),
             Outcome::Denied { reason } => Err(reason),
         }
+    }
+
+    /// **#91**: what this session is actually waiting on — every live watcher and every live
+    /// monitor, under the label the status line shows.
+    ///
+    /// Read off the two registries `jack-core` cannot see (it has no `jack-tools` dependency), which
+    /// is the whole reason the ending asks the session instead of guessing from the reply.
+    /// `is_finished`/`is_stopped` are both checked: a stopped watcher stops reporting only at the
+    /// supervisor's next tick, so a finished flag alone can hand back a watch that cannot wake.
+    fn live(&self) -> Vec<String> {
+        let mut live: Vec<String> = self
+            .registry
+            .all()
+            .iter()
+            .filter(|watch| !watch.is_finished() && !watch.is_stopped())
+            .map(|watch| watch.description().to_string())
+            .collect();
+        if let Some(monitors) = self.monitors.as_ref() {
+            live.extend(monitors.live().into_iter().map(|watch| watch.description));
+        }
+        live
     }
 }
 
