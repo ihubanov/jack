@@ -3055,9 +3055,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // #585: the session's own `PreToolUse` gate, armed for THIS child. Built from the runner's
         // seam and the spec's mode, so the child's calls are judged under the mode the child
         // actually runs in — not the lead's.
+        // #310: the seam is named for this child, so every payload the gate builds carries
+        // `agent_id`/`agent_type` — the same id `SubagentStart` above just fired with.
         let gate: Option<Arc<dyn TurnObserver>> = self.hooks.as_ref().map(|seam| {
             Arc::new(crate::hooks::HookTurnObserver::new(
-                seam.clone(),
+                seam.clone().with_agent(agent_id.clone(), agent_type),
                 spec.mode.map(|mode| mode.wire().to_owned()),
             )) as Arc<dyn TurnObserver>
         });

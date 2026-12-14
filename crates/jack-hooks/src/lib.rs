@@ -71,6 +71,12 @@ pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 /// `PostToolUse` — carries `tool_name`/`tool_input`/`tool_response`/`tool_use_id`.
 pub const POST_TOOL_USE: &str = "PostToolUse";
+/// `PostToolUseFailure` — the `PostToolUse` call fields plus `error`/`is_interrupt` (§3.3).
+///
+/// It **replaces** the success arm rather than joining it: a call that ran and came back an error
+/// fires this and not `PostToolUse` (spec §3.3), so a hook watching either one sees every call
+/// exactly once.
+pub const POST_TOOL_USE_FAILURE: &str = "PostToolUseFailure";
 /// `Stop` — carries `stop_hook_active`/`last_assistant_message`.
 pub const STOP: &str = "Stop";
 /// `SessionEnd` — carries `reason`.
@@ -522,6 +528,19 @@ pub fn user_prompt_submit_payload(
     payload
 }
 
+/// Add the subagent identity to a tool-call payload (#310).
+///
+/// A tool call made **inside** a subagent carries the same opaque `agent_id` its `SubagentStart`
+/// carried and the spawn's `agent_type`, so a guard can tell a child's call from the lead's. The
+/// lead's calls carry neither key, so existing hooks see an unchanged payload: a hook tests for the
+/// key's presence, never for a value.
+fn insert_agent_fields(payload: &mut Value, agent: Option<(&str, &str)>) {
+    if let (Some((id, kind)), Some(map)) = (agent, payload.as_object_mut()) {
+        map.insert("agent_id".to_owned(), Value::String(id.to_owned()));
+        map.insert("agent_type".to_owned(), Value::String(kind.to_owned()));
+    }
+}
+
 /// The **`PreToolUse`** payload (§3) — built when a tool call is dispatched, **before** it runs.
 ///
 /// Observed from the same `-p` one-tool capture (fixture `hooks/hook-payloads.json`): the common
@@ -529,6 +548,9 @@ pub fn user_prompt_submit_payload(
 /// `permission_mode` is included **only** when the effective mode is known (`None` omits the
 /// field), matching the `UserPromptSubmit` precedent. There is **no** `tool_response` here — the
 /// tool has not run yet.
+///
+/// `agent` is `Some((agent_id, agent_type))` when the call runs inside a subagent (#310) and
+/// `None` on the lead's own turn; see [`insert_agent_fields`].
 #[must_use]
 pub fn pre_tool_use_payload(
     session_id: &str,
@@ -538,6 +560,7 @@ pub fn pre_tool_use_payload(
     tool_name: &str,
     tool_input: &Value,
     tool_use_id: &str,
+    agent: Option<(&str, &str)>,
 ) -> Value {
     let mut payload = serde_json::json!({
         "session_id": session_id,
@@ -551,6 +574,7 @@ pub fn pre_tool_use_payload(
     if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
         map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
     }
+    insert_agent_fields(&mut payload, agent);
     payload
 }
 
@@ -592,6 +616,8 @@ pub fn post_tool_use_response<'a>(
 /// Reproduced at the child seam by
 /// `crates/jack-core/src/hooks.rs::tests::a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam`,
 /// which reads the payload the child process actually received.
+///
+/// `agent` is `Some((agent_id, agent_type))` inside a subagent and `None` on the lead (#310).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn post_tool_use_payload(
@@ -604,6 +630,7 @@ pub fn post_tool_use_payload(
     content: &Value,
     tool_outcome: Option<&Value>,
     tool_use_id: &str,
+    agent: Option<(&str, &str)>,
 ) -> Value {
     let tool_response = post_tool_use_response(tool_name, content, tool_outcome);
     let mut payload = serde_json::json!({
@@ -619,6 +646,47 @@ pub fn post_tool_use_payload(
     if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
         map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
     }
+    insert_agent_fields(&mut payload, agent);
+    payload
+}
+
+/// The **`PostToolUseFailure`** payload (§3.3) — built when a tool ran and came back an **error**.
+///
+/// Observed from the §3.3 capture (`ls` on a missing path, exit 2): the `PreToolUse` call fields
+/// plus `error` and `is_interrupt`, and **no** `tool_response` — the failure arm replaces the
+/// success arm rather than joining it. `error` is the human-readable reason ("Exit code 2");
+/// `is_interrupt` marks a call the user cut short rather than one that failed on its own.
+///
+/// `agent` is `Some((agent_id, agent_type))` inside a subagent and `None` on the lead (#310).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn post_tool_use_failure_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    tool_name: &str,
+    tool_input: &Value,
+    error: &str,
+    is_interrupt: bool,
+    tool_use_id: &str,
+    agent: Option<(&str, &str)>,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": POST_TOOL_USE_FAILURE,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_use_id": tool_use_id,
+        "error": error,
+        "is_interrupt": is_interrupt,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    insert_agent_fields(&mut payload, agent);
     payload
 }
 
@@ -1798,6 +1866,7 @@ mod tests {
             &content,
             Some(&outcome),
             "chatcmpl-tool-8faf8b3be0bababa",
+            None,
         );
         assert_eq!(
             payload["tool_response"], outcome,
@@ -1829,6 +1898,7 @@ mod tests {
             &content,
             None,
             "id",
+            None,
         );
         assert_eq!(payload["tool_response"], content);
         assert!(payload["tool_response"].is_string());
@@ -1849,6 +1919,7 @@ mod tests {
             &content,
             Some(&json!("not-an-object")),
             "id",
+            None,
         );
         assert_eq!(payload["tool_response"], content);
     }

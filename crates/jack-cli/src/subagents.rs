@@ -209,12 +209,17 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
                 // #74: a background child sends `SendMessage` too, so the class reaches its hook
                 // exactly as it does on the lead's turn — this is the same seam, not a second one.
+                // #310: named for this child, so its payloads carry the `agent_id`/`agent_type`
+                // its `SubagentStart` fired with.
                 Arc::new(
-                    jack_core::hooks::HookTurnObserver::new(seam.clone(), None).with_clearance(
-                        crate::peer_locations::clearance_resolver(
-                            crate::peer_locations::peer_locations(),
-                        ),
-                    ),
+                    jack_core::hooks::HookTurnObserver::new(
+                        seam.clone()
+                            .with_agent(job.handle.id.clone(), job.agent_type.clone()),
+                        None,
+                    )
+                    .with_clearance(crate::peer_locations::clearance_resolver(
+                        crate::peer_locations::peer_locations(),
+                    )),
                 ) as Arc<dyn jack_core::TurnObserver>
             });
             let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
