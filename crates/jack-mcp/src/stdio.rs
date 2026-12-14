@@ -100,24 +100,47 @@ struct Pending {
 /// the tail is what names a start failure, so old bytes are dropped.
 const STDERR_TAIL: usize = 4096;
 
-/// The transport-failure error, carrying what the child said on stderr if it said anything (#282).
+/// How much of the child's last line is quoted. Long enough for a real message with a fix hint,
+/// short enough that a server dumping a whole config blob cannot flood the transcript.
+const REASON_CAP: usize = 300;
+
+/// The child's last non-empty stderr line, redacted and capped — or `None` if it said nothing (#282).
 ///
-/// The failure a call gets when the child stopped answering (#282).
+/// Three properties, in order:
+/// - **last NON-EMPTY line**, because a server signs off with its cause and often leaves blank
+///   lines or trailing frames after it;
+/// - **redacted**, through the shared scrubber, because a start failure is exactly where a server
+///   prints the environment it could not resolve — including keys;
+/// - **capped at [`REASON_CAP`]** on a char boundary, so the message stays one readable line.
+fn reason_of(stderr: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let redacted = jack_core::redact_secrets(line);
+    let redacted = redacted.trim();
+    if redacted.len() <= REASON_CAP {
+        return Some(redacted.to_string());
+    }
+    let cut = (0..=REASON_CAP)
+        .rev()
+        .find(|i| redacted.is_char_boundary(*i))
+        .unwrap_or(0);
+    Some(format!("{}…", &redacted[..cut]))
+}
+
+/// The transport-failure error, carrying what the child said on stderr if it said anything (#282).
 ///
 /// The bare sentence stays first and unchanged, so it still reads as it did; the child's own last
 /// words follow when it left any. That reason is the whole point: "server closed before responding"
 /// told the operator nothing they could act on, while the server itself usually says what it wanted
-/// ("no stack root … run decepticon onboard"). The LAST line is taken because a server often signs
-/// off with a stack trace whose tail is the cause, not its first frame.
+/// ("no stack root … run decepticon onboard").
 fn closed_error(stderr: &str) -> McpError {
-    let reason = stderr.trim();
-    if reason.is_empty() {
-        return McpError::Transport("server closed before responding".into());
+    match reason_of(stderr) {
+        Some(reason) => McpError::Transport(format!("server closed before responding: {reason}")),
+        None => McpError::Transport("server closed before responding".into()),
     }
-    McpError::Transport(format!(
-        "server closed before responding: {}",
-        reason.lines().last().unwrap_or(reason).trim()
-    ))
 }
 
 /// Attach the child's last stderr line to `err`, when it left one (#282).
@@ -126,16 +149,11 @@ fn closed_error(stderr: &str) -> McpError {
 /// names no cause. Re-wrapping it here rather than re-phrasing it keeps the original text — the
 /// operator still sees WHY the write failed — and appends what the child said, if anything.
 fn with_reason(err: McpError, stderr: &str) -> McpError {
-    let reason = stderr.trim();
-    let Some(last) = reason.lines().last() else {
+    let Some(reason) = reason_of(stderr) else {
         return err;
     };
-    let last = last.trim();
-    if last.is_empty() {
-        return err;
-    }
     match err {
-        McpError::Transport(said) => McpError::Transport(format!("{said}: {last}")),
+        McpError::Transport(said) => McpError::Transport(format!("{said}: {reason}")),
         other => other,
     }
 }
@@ -692,6 +710,52 @@ mod tests {
             said.contains("decepticon onboard"),
             "the fix hint in the child's message must survive too, got: {said}"
         );
+    }
+
+    /// #282: the reason is CAPPED, so a server that dumps a config blob cannot flood the transcript.
+    /// The cut is on a char boundary — a multi-byte character split at 300 would panic on the slice.
+    #[test]
+    fn an_endless_reason_is_capped_on_a_char_boundary() {
+        // `é` is two bytes, so 400 of them put a boundary mid-char at every odd offset.
+        let long = "é".repeat(400);
+        let reason = reason_of(&long).expect("a line is a reason");
+        assert!(
+            reason.chars().count() <= REASON_CAP + 1,
+            "capped to ~{REASON_CAP} chars, got {}",
+            reason.chars().count()
+        );
+        assert!(
+            reason.ends_with('…'),
+            "a cut reason is marked, got: {reason}"
+        );
+        assert!(!reason.contains('\u{FFFD}'), "no char was split: {reason}");
+    }
+
+    /// #282: the reason is REDACTED before it reaches the caller — a start failure is exactly where
+    /// a server prints the environment it could not resolve, keys included.
+    #[test]
+    fn a_token_in_the_reason_is_redacted() {
+        let said = "starting with GITLAB_TOKEN=glpat-abcdefghij0123456789 failed";
+        let reason = reason_of(said).expect("a line is a reason");
+        assert!(
+            !reason.contains("glpat-abcdefghij0123456789"),
+            "the token must not survive, got: {reason}"
+        );
+        assert!(
+            reason.contains("starting with"),
+            "the surrounding words stay, got: {reason}"
+        );
+    }
+
+    /// #282 control: a blank tail after the cause does not erase the reason, and a child that said
+    /// only whitespace has none at all.
+    #[test]
+    fn the_last_non_empty_line_wins_and_whitespace_alone_is_no_reason() {
+        assert_eq!(
+            reason_of("the real cause\n\n   \n").as_deref(),
+            Some("the real cause")
+        );
+        assert_eq!(reason_of("  \n\t\n"), None);
     }
 
     /// #282: a child that says NOTHING on stderr gains no empty reason suffix.
