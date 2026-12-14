@@ -146,16 +146,14 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let body = read_request_body(&mut sock);
-                // #838: the judge borrows this provider's own base URL. Answered and NOT recorded —
-                // the assertions read `records.last()`, so a judge body pushed last would be taken
-                // for the model's request and carry no round markers at all. Read from the request
-                // LINE, so a prompt merely quoting `/v1/judge` is not mistaken for the judge.
-                let is_judge = body
-                    .split(|b| *b == b'\n')
-                    .next()
-                    .map(|line| String::from_utf8_lossy(line).to_string())
-                    .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
-                    .is_some_and(common::is_judge_request);
+                // #838/#278: the judge borrows this provider's own base URL and is answered but NOT
+                // recorded — the assertions read `records.last()`, so a judge body pushed last
+                // would be taken for the model's request and carry no round markers at all.
+                //
+                // The judge is a WRAPPER over the main route since #278, so its path is
+                // `/v1/messages` and a path-only check misses it entirely; it is the
+                // `answer_checks` in the BODY that marks it. Pass the whole request, not the line.
+                let is_judge = common::is_judge_request(String::from_utf8_lossy(&body));
                 if is_judge {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());

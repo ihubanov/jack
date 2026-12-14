@@ -41,6 +41,37 @@ The two remaining `is_judge_request(&path)` callers (`killed_tail_661`, `memory_
 parse the request line only and never hold a body, so the body is not passed there; they are touched
 only to hand the helper straight to `is_some_and` instead of wrapping it in a redundant closure.
 
+## The sweep missed the sites that CAPTURE requests
+
+The first pass above fixed stubs that *answered* the judge wrongly. It missed the other class: a stub
+that records every body and indexes it. Those fail differently — the judge body is counted as a model
+turn, so the script shifts and the capture index points at the wrong body — but for the same reason.
+
+And the sentence above about `memory_cuelless_bound_707` was wrong: it does hold the body.
+`read_request_body` returns the whole request (headers and body). It then threw the body away,
+keeping only the request line, so the `answer_checks` half of the helper was unreachable there. CI
+reported it as `an_over_budget_cue_less_request_is_sent_whole_until_the_switch_caps_it`, failing on
+`the control request carries the seeded round markers` — `controller_bodies.last()` had picked up a
+judge body.
+
+Two sites, both recording by index:
+
+- `crates/jack-cli/tests/memory_cuelless_bound_707.rs:153` — the predicate now takes the whole
+  request, no request-line parsing.
+- `crates/jack-cli/tests/scratch_cleanup_604.rs:129` — path-only, and it `rows.push`es the body then
+  drives the scripted arm off `rows.len() - 1`. The judge branch has to fire *before* the push or it
+  becomes row 0 and the dispatch turn is never served. It had no `mod common`; one is added.
+
+## The sweep method
+
+Grepping the answer path alone is not enough. The capture path is
+`grep -E '\.push\(|\[[0-9]+\]|\.first\(\)|\.last\(\)|\.nth\('` over the tests, then, for each hit,
+whether the judge branch sits above the push. The remaining path-only predicates
+(`cache_ledger_680`, `headless_mode_781`, `print_stream_json_529`, `result_frame_678`) do not index
+the bodies they record — `cache_ledger_680`'s `.first()` reads a ledger row, not a request — so they
+are correct as they stand and are left alone.
+
+
 ## Also in this branch
 
 `needless_borrows_for_generic_args` at eleven sites passing `&String::from_utf8_lossy(..)` or
