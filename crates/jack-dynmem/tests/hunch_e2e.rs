@@ -180,6 +180,7 @@ fn the_bundled_hunch_answers_a_judge_call_through_the_library_transport() {
         mode: JudgeMode::Library,
         mode_explicit: true,
         configured: true,
+        main_route: false,
     };
     let provision = JudgeProvision {
         child: Some(bundle),
@@ -267,6 +268,7 @@ fn a_jack_only_environment_reaches_the_bundled_hunch() {
         mode: JudgeMode::Library,
         mode_explicit: true,
         configured: true,
+        main_route: false,
     };
     let provision = JudgeProvision {
         child: Some(bundle),

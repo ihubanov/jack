@@ -164,8 +164,9 @@ pub use hunch_probe::{
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
     is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
-    judge_yes_no_outcome, parse_yes_no_results, Effort, JudgeCall, JudgeConfig, JudgeMode,
-    YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS, DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
+    judge_yes_no_outcome, main_route_request_body, parse_tool_answers, parse_yes_no_results,
+    Effort, JudgeCall, JudgeConfig, JudgeMode, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
+    DEFAULT_JUDGE_URL, MAIN_ROUTE_PATH, MAIN_ROUTE_TOOL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use judge_child::{
     cold_window_ms_from, cold_window_ms_from_env, managed_config_value, managed_config_writable,

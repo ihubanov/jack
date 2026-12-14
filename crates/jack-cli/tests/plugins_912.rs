@@ -24,6 +24,7 @@
 //! rather than at file level, leaving the three dump cases running in a default (feature-less)
 //! build instead of going vacuously green with the whole file.
 
+mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -319,7 +320,7 @@ mod hook_fires_once {
                         }
                     }
                     let text = String::from_utf8_lossy(&buf).to_string();
-                    if text.contains("/v1/judge") {
+                    if common::is_judge_request(&text) {
                         respond(&mut sock, "{}");
                         return;
                     }

@@ -132,9 +132,12 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                 // #838: the judge rides this stub's own base URL when no judge URL is named, so its
                 // POST arrives here too. Answer it as JSON and do NOT count it — the script is
                 // indexed by model-call number, so a judge body would shift every arm's turns.
-                if body.trim_ascii_start().starts_with(b"{")
-                    && !String::from_utf8_lossy(&body).contains("\"messages\"")
-                {
+                //
+                // #278: the judge is an ordinary `POST /v1/messages` carrying its own `messages`
+                // array, so the "JSON without messages" shape test alone let it through and it took
+                // an index. The forced `answer_checks` tool is the discriminator.
+                let request_text = String::from_utf8_lossy(&body);
+                if request_text.contains("answer_checks") || request_text.contains("/v1/judge") {
                     let r = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(r);
                     let _ = sock.flush();

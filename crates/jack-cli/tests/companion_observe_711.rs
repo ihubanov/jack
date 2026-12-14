@@ -46,6 +46,7 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -165,7 +166,7 @@ fn serve_gateway() -> String {
                 // LEAD turn and consumed the script's turn 0 — the subagent spawn — leaving the
                 // real lead to get turn 1's reply. No spawn meant no child, no child `Read`, and
                 // coverage zero. Answer it as JSON and consume nothing.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
