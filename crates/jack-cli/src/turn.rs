@@ -2962,7 +2962,7 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     // the second kill left `running` would stay live in the graph: reported to the model as work
     // in flight, and CAS-refused for the rest of its lease. Reclaiming is about the GRAPH, which
     // every resume needs; the note is about the TRANSCRIPT, which only the first resume needs.
-    reclaim_dead_leases(path, resume_plans());
+    reclaim_dead_leases(path);
     let already = messages.iter().any(|message| {
         message.is_meta
             && message.content.iter().any(|block| match block {
@@ -2997,30 +2997,6 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     });
 }
 
-/// #246: does a resumed session restart the plan it finds, or leave it paused?
-///
-/// Off by default, because the restart IS the defect: a resumed row re-opened behind a NEW brief
-/// races the brief for the same worktree and branch — both push, CI goes red, and neither knows
-/// about the other. `JACK_RESUME_PLAN=1` says the operator wants the dead plan continued instead,
-/// which is the pre-#246 behaviour.
-///
-/// Lives here rather than in `interactive` because `interactive` is `#[cfg(feature = "tui")]` and
-/// `restore_todos_from_graph` is not gated.
-fn resume_plans() -> bool {
-    resume_plans_from(|key| std::env::var(key).ok())
-}
-
-/// [`resume_plans`] over an injected lookup, so it is testable without the shared environment.
-fn resume_plans_from(get: impl Fn(&str) -> Option<String>) -> bool {
-    match get("JACK_RESUME_PLAN") {
-        Some(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "" | "0" | "false" | "off" | "no")
-        }
-        None => false,
-    }
-}
-
 /// Reclaim leases whose holder process is gone, before a resumed session is handed the list (#120).
 ///
 /// The pool sweeps too, but only when it starts — and the note is rendered strictly earlier, so
@@ -3029,15 +3005,12 @@ fn resume_plans_from(get: impl Fn(&str) -> Option<String>) -> bool {
 /// resume both reports a dead subtask as live and cannot restart it.
 ///
 /// The claimed state is rewritten in the **journal**, not just the lease directory: a swept row's
-/// subtask goes to `Paused` (or `Open` under `resume_plans`, #246), exactly as the pool's own sweep
-/// records it. Best-effort by design — a resume must not fail because the claims dir is unwritable,
-/// and every doubt leaves the old state in place rather than inventing a state for a row somebody
-/// may still hold.
-fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
+/// subtask goes back to `Open`, exactly as the pool's own sweep records it. Best-effort by design —
+/// a resume must not fail because the claims dir is unwritable, and every doubt leaves the old
+/// state in place rather than inventing an `open` for a row somebody may still hold.
+fn reclaim_dead_leases(graph_path: &Path) {
     let claims = jack_graph::claims::Claims::new(graph_path.with_extension("claims"));
     let journal = jack_graph::Journal::new(graph_path);
-    let mut paused = 0usize;
-    let mut resumed = 0usize;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -3049,74 +3022,24 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
         return;
     };
     for node in graph.nodes() {
-        if node.kind != jack_graph::NodeKind::Subtask {
-            continue;
-        }
-        let state = graph.state(&node.id);
-        // #246: a row an EARLIER resume already paused is re-opened here when the operator asks for
-        // the plan. Without this arm the switch would only ever work on the one resume that first
-        // saw the row `Running`: it is `Paused` from then on, so every later resume would skip it
-        // and `JACK_RESUME_PLAN=1` would silently never take effect. Checked before the state guard
-        // below, which would otherwise `continue` past it.
-        if resume_plans && state == Some(jack_graph::NodeState::Paused) {
-            if journal
-                .append(&jack_graph::GraphEvent::State {
-                    id: node.id.clone(),
-                    state: jack_graph::NodeState::Open,
-                    ts: now_ms,
-                })
-                .is_ok()
-            {
-                resumed += 1;
-            }
-            continue;
-        }
-        if state != Some(jack_graph::NodeState::Running) {
+        if node.kind != jack_graph::NodeKind::Subtask
+            || graph.state(&node.id) != Some(jack_graph::NodeState::Running)
+        {
             continue;
         }
         // A `running` row with a live lease is genuinely in flight — leave it alone. Anything else
         // (a dead holder's file the sweep just removed, or no file at all) is stale: the state was
-        // written by a process that is gone.
-        //
-        // #246: that used to go straight back to `Open`, which made the dead plan instantly
-        // dispatchable — so the first loop iteration of a resume restarted it in the background,
-        // beside whatever brief the user was actually typing, and the two pushed to one branch.
-        // Now it is `Paused` unless the operator opted into resuming plans. A paused row is
-        // invisible to the frontier, still listed in the restored note, and says so on stderr.
+        // written by a process that is gone, so it is `Open` again and may be resumed.
         match claims.holder(&node.id) {
             Ok(Some(_)) => {}
             _ => {
-                let state = if resume_plans {
-                    jack_graph::NodeState::Open
-                } else {
-                    jack_graph::NodeState::Paused
-                };
-                if journal
-                    .append(&jack_graph::GraphEvent::State {
-                        id: node.id.clone(),
-                        state,
-                        ts: now_ms,
-                    })
-                    .is_ok()
-                {
-                    if resume_plans {
-                        resumed += 1;
-                    } else {
-                        paused += 1;
-                    }
-                }
+                let _ = journal.append(&jack_graph::GraphEvent::State {
+                    id: node.id.clone(),
+                    state: jack_graph::NodeState::Open,
+                    ts: now_ms,
+                });
             }
         }
-    }
-    if paused > 0 {
-        eprintln!(
-            "note: #246: {paused} subtask(s) were interrupted by the last restart and are PAUSED — \
-             they will not run on their own. Set JACK_RESUME_PLAN=1 to run them, or leave them \
-             paused and ask for what you want."
-        );
-    }
-    if resumed > 0 {
-        eprintln!("note: #246: JACK_RESUME_PLAN=1: {resumed} paused subtask(s) resumed.");
     }
 }
 
@@ -10289,48 +10212,5 @@ mod inbound_tests {
             );
         }
         let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod resume_plan_switch_246 {
-    use super::resume_plans_from;
-
-    /// The default is the whole point of #246: absent means PAUSED, so a resume cannot start a
-    /// recovered plan nobody asked to continue.
-    #[test]
-    fn absent_means_paused() {
-        assert!(!resume_plans_from(|_| None));
-    }
-
-    /// Falsy words mean paused. A switch that treated `JACK_RESUME_PLAN=0` as set would silently
-    /// restore the racing behaviour to an operator who had just turned it off.
-    #[test]
-    fn falsy_words_mean_paused() {
-        for value in ["0", "false", "off", "no", "FALSE", "  0  ", ""] {
-            assert!(
-                !resume_plans_from(|key| (key == "JACK_RESUME_PLAN").then(|| value.to_string())),
-                "{value:?} must read as off"
-            );
-        }
-    }
-
-    /// And the one word that means continue-the-plan.
-    #[test]
-    fn the_on_words_are_on() {
-        for value in ["1", "true", "on", "yes", "TRUE"] {
-            assert!(
-                resume_plans_from(|key| (key == "JACK_RESUME_PLAN").then(|| value.to_string())),
-                "{value:?} must read as on"
-            );
-        }
-    }
-
-    /// A different variable must not be read as this one.
-    #[test]
-    fn the_other_switch_is_not_read() {
-        assert!(!resume_plans_from(|key| {
-            (key == "JACK_GRAPH").then(|| "1".to_string())
-        }));
     }
 }

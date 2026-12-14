@@ -75,9 +75,6 @@ const EVIDENCE_MAX_CHARS: usize = 8_192;
 ///
 /// Ids are sorted, because the graph's node iterator is a hash map's and a run that offered rows in
 /// a different order on every start would make a report unreproducible for no benefit.
-///
-/// `Paused` is excluded alongside the terminal states (#246): a row interrupted by a restart is
-/// work to do, but doing it unasked is exactly the defect — the user resumes it deliberately.
 #[must_use]
 pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
     let mut ready: Vec<String> = graph
@@ -86,7 +83,7 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
         .filter(|node| {
             !matches!(
                 graph.state(&node.id),
-                Some(NodeState::Done) | Some(NodeState::Exhausted) | Some(NodeState::Paused)
+                Some(NodeState::Done) | Some(NodeState::Exhausted)
             )
         })
         .map(|node| node.id.clone())

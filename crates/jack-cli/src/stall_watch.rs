@@ -54,13 +54,21 @@ pub(crate) struct StallNotice {
 impl StallNotice {
     /// The one line this transition renders. Both causes and their labels are part of the text,
     /// so a trace reader can tell "never started" from "started, then wedged".
+    ///
+    /// A shell says "no output for" rather than "idle", because that is the thing that is true: a
+    /// shell prints, it does not stream deltas, and calling its silence idle is what made an
+    /// operator read a quiet `cargo test` as a hanging model call (#259).
     pub(crate) fn line(&self) -> String {
+        let silence = match self.cause {
+            StallCause::ShellSilent => format!("no output for {}s", self.idle_secs),
+            _ => format!("idle {}s", self.idle_secs),
+        };
         format!(
-            "teammate {} stalled [cause={}]: {}; idle {}s",
+            "teammate {} stalled [cause={}]: {}; {}",
             self.id,
             self.cause.label(),
             self.cause.description(),
-            self.idle_secs
+            silence
         )
     }
 }
@@ -106,10 +114,39 @@ mod tests {
         .line()
     }
 
+    /// #259: a shell's notice must read as SHELL silence, not a hanging model call.
+    ///
+    /// The reported defect was wording: `cause=no-first-chunk` plus "the model call was
+    /// dispatched" sent the supervisor to check the gateway while the lane's real model calls were
+    /// answering in 2–4 s. So the shell line must (a) carry its own token, (b) say "no output",
+    /// (c) name the shell's state, and (d) never mention a model call or a TTFB budget.
     #[test]
-    fn the_two_causes_render_distinct_notice_lines() {
+    fn shell_silence_reads_as_output_silence_not_a_model_call() {
+        let shell = notice(StallCause::ShellSilent);
+
+        assert!(shell.contains("cause=shell-silent"), "{shell}");
+        assert!(shell.contains("no output for 310s"), "{shell}");
+        assert!(
+            shell.contains("still running"),
+            "the notice must carry the shell's own state: {shell}"
+        );
+        assert!(
+            !shell.contains("no-first-chunk"),
+            "the model token must not leak onto a shell: {shell}"
+        );
+        assert!(
+            !shell.contains("model call was dispatched") && !shell.contains("JACK_TTFB_SECS"),
+            "a shell makes no model call, so the TTFB budget must not be named: {shell}"
+        );
+    }
+
+    /// The three causes stay mutually distinct in their renderings — one "stalled" word cannot
+    /// carry them, and the shell must not be confused with either model failure.
+    #[test]
+    fn the_three_causes_render_distinct_notice_lines() {
         let never_started = notice(StallCause::NoFirstChunk);
         let wedged = notice(StallCause::WedgedMidStream);
+        let shell = notice(StallCause::ShellSilent);
 
         assert_ne!(
             never_started, wedged,
@@ -125,6 +162,8 @@ mod tests {
         );
         assert!(never_started.contains("idle 310s"));
         assert!(wedged.contains("idle 310s"));
+        // The shell's silence is worded differently from a model's idle.
+        assert!(!shell.contains("idle 310s"));
     }
 
     /// #331: the cadence must be able to SEE the budget it watches. A fixed 15s poll turned a
