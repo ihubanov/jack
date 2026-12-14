@@ -1,0 +1,1 @@
+a signed payload the shipped verifier must accept without consulting minisign
