@@ -3001,8 +3001,11 @@ fn rung_four(
                 "the memory judge was reached but returned no usable verdict, so this turn's \
                  memory write was held; the turn's answer is unaffected"
             } else {
-                "the memory judge could not be reached, so this turn's memory write was held; \
-                 the turn's answer is unaffected"
+                // #278: reads as "still working", not as an ending. The operator saw a judge
+                // outage as the job stopping; nothing stopped, and the wording has to say so.
+                "still working — the memory judge could not be reached even after a retry, so this \
+                 turn could not be confirmed done yet; its memory write was held and its answer is \
+                 unaffected"
             });
         }
         *code_unjudged = Some(reason);
