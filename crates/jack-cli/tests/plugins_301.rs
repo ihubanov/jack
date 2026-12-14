@@ -5,12 +5,37 @@
 //! `plugin list`. A defect in the example is a defect in every plugin copied from it, which is why
 //! this drives the SHIPPED BINARY over the real tree rather than a fixture.
 //!
-//! The negative control is here too: the same example with its manifest removed must FAIL `validate`
-//! and exit 1, so a green cannot come from a validate that says nothing.
+//! The example keeps its manifest in `manifest/`, not in the format's own directory, and `stage()`
+//! moves it into place before anything is driven — so what is tested is the root a copy produces.
+//!
+//! The negative control is here too: the same stage WITHOUT its manifest must FAIL `validate` and
+//! exit 1, so a green cannot come from a validate that says nothing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+// The captured literal, resolved at RUN time rather than spelled here. jack-cli has no lib target,
+// so a test target cannot `use` the crate's module; `#[path]` pulls the SAME source file in (the
+// idiom `jack-dynmem` uses for `version_from_tag.rs`), which keeps one definition of the name.
+// Only the two consts this file needs are read, so the other two would be dead code here.
+#[allow(dead_code)]
+#[path = "../src/plugin_ident.rs"]
+mod plugin_ident;
+
+/// Stage the example as a real plugin ROOT under `to`.
+///
+/// On disk the example keeps its manifest in `manifest/` rather than in the format directory: the
+/// format directory's own name is a captured literal, and `examples/` is pruned from the publish
+/// export, so a path there can never be excused by anything but a rename. Staging restores the
+/// shape the product expects — `manifest/` copied to `<to>/<MANIFEST_DIR>/`, named by
+/// `plugin_ident::MANIFEST_DIR` rather than spelled — and matches what a builder does when it
+/// copies the example.
+fn stage(from: &Path, to: &Path) {
+    copy_tree(from, to);
+    fs::rename(to.join("manifest"), to.join(plugin_ident::MANIFEST_DIR))
+        .expect("move the manifest into the format directory");
+}
 
 /// The example, at the checkout root.
 fn example() -> PathBuf {
@@ -66,12 +91,8 @@ fn text(bytes: &[u8]) -> String {
 #[test]
 fn the_golden_example_validates_and_installs() {
     let scratch = Scratch::new("golden");
-    let root = example();
-    assert!(
-        root.is_dir(),
-        "the example is missing at {}",
-        root.display()
-    );
+    let root = scratch.path.join("root");
+    stage(&example(), &root);
     let shown = root.display().to_string();
 
     let out = jack(&scratch.path, &["plugin", "validate", &shown]);
@@ -101,8 +122,10 @@ fn the_golden_example_validates_and_installs() {
 fn the_example_without_a_manifest_is_refused() {
     let scratch = Scratch::new("no-manifest");
     let copy = scratch.path.join("root");
-    copy_tree(&example(), &copy);
-    let manifest = copy.join(".claude-plugin").join("plugin.json");
+    stage(&example(), &copy);
+    let manifest = copy
+        .join(plugin_ident::MANIFEST_DIR)
+        .join(plugin_ident::PLUGIN_FILE);
     fs::remove_file(&manifest).expect("remove the manifest");
 
     let out = jack(

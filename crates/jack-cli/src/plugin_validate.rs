@@ -10,7 +10,7 @@
 //!
 //! Six checks, chosen because each one has already cost a real plugin:
 //!
-//! * `manifest` — `.claude-plugin/plugin.json` exists, is JSON, and names the plugin;
+//! * `manifest` — the manifest directory's `plugin.json` exists, is JSON, and names the plugin;
 //! * `hooks` — every hook command names a file in the root, is executable, and answers a sample
 //!   payload of its own event inside [`HOOK_BUDGET`] with `0` (carry on) or `2` (deny);
 //! * `secrets` — no credential is pasted into the payload's own files;
