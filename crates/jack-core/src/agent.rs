@@ -13072,7 +13072,14 @@ impl Agent {
             }
         }
         Some(ToolOutput {
-            content: crate::read_budget::refusal_text(reads, name),
+            // #Cost4: name the tool this child actually holds, so the refusal is an
+            // alternative the model can take in the SAME round rather than a wall it has to
+            // discover the way past by trial.
+            content: crate::read_budget::refusal_text(
+                reads,
+                name,
+                crate::read_budget::write_tool_named(&self.tools()),
+            ),
             blocks: None,
             transcript: None,
             is_error: true,
