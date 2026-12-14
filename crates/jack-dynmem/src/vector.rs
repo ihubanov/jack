@@ -2702,7 +2702,10 @@ mod tests {
         match crate::sqlite::open(&d) {
             crate::sqlite::Open::Ok(db) => {
                 let row = db.rows().unwrap().into_iter().find(|(_, r)| r.id == "a");
-                assert_eq!(row.map(|(_, r)| r.text), Some("chunk rewritten".to_string()));
+                assert_eq!(
+                    row.map(|(_, r)| r.text),
+                    Some("chunk rewritten".to_string())
+                );
             }
             crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
         }
