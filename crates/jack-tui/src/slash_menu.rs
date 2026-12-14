@@ -575,7 +575,11 @@ mod tests {
                 // obliges the matcher to offer. Ten characters, so it sorts after
                 // `/takeover` (9) and before `/review-queue` (13).
                 "/schedules",
-                "/review-queue"
+                "/review-queue",
+                // #301 added `/plugin-builder` (p-l-u-g-`i`-n-b-u-i-l-d-`e`-r`), which the same
+                // #512 rule obliges the matcher to offer. Fifteen characters — longer than every
+                // other row — so it sorts last.
+                "/plugin-builder"
             ]
         );
         assert_eq!(complete("/e"), None);
@@ -591,8 +595,12 @@ mod tests {
         let ranked = matches("/e");
         assert_eq!(ranked.first().copied(), Some("/exit"));
         // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
-        // `/model` (6) before `/rewind` (7) before `/review-queue` (13).
-        assert_eq!(ranked.last().copied(), Some("/review-queue"));
+        // `/model` (6) before `/rewind` (7) before `/review-queue` (13). `/plugin-builder` (15,
+        // #301) is longer than all of them, so it is the tail — the row above it is still the
+        // shorter one, which is the length property, not just the identity of a single row.
+        assert_eq!(ranked.last().copied(), Some("/plugin-builder"));
+        let n = ranked.len();
+        assert_eq!(ranked[n - 2], "/review-queue");
         // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
         // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
         // used to head. Both are prefix hits, which is the property this case is about.
