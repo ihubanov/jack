@@ -214,6 +214,27 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
     jack_tui::slash_menu::names().map(|name| name.trim_start_matches('/'))
 }
 
+/// The notice `/plugin-builder` prints as it hands the turn to the agent (#301) — it says what is
+/// happening, because the line the user typed is replaced by the one the builder receives.
+pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-builder agent";
+
+/// The prompt `/plugin-builder [ask]` submits (#301).
+///
+/// `/plugin-builder` is an AGENT door, not a handler: the row exists so the ask is discovered and
+/// the line below is what the turn runs. It names the agent type explicitly and carries the ask
+/// verbatim, so the same sentence a user would have typed to the builder survives the rewrite. Left
+/// bare it still works — the builder's own first step is its interview, and that is the prompt.
+#[must_use]
+pub(crate) fn plugin_builder_prompt(ask: &str) -> String {
+    let ask = ask.trim();
+    if ask.is_empty() {
+        "Use the plugin-builder agent to build me a Jack plugin. Start with the interview."
+            .to_string()
+    } else {
+        format!("Use the plugin-builder agent to build me a Jack plugin: {ask}")
+    }
+}
+
 /// The interactive `/help` reply (#212, #507, #512), DERIVED from the same registry as the menu so
 /// the advertised list and the offered list cannot disagree. It must tell the TRUTH: every name
 /// here is intercepted by the interactive surface, and any other `/word` is refused by Jack rather

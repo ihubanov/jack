@@ -154,6 +154,13 @@
           "name": "magic-docs",
           "own_prompt": true,
           "when_to_use": "after a change merges, updates the docs that describe it and only those, as a reviewable diff"
+        },
+        {
+          "allowlist": "all",
+          "model": "inherit",
+          "name": "plugin-builder",
+          "own_prompt": true,
+          "when_to_use": "make a plugin: builds a complete Jack plugin for the user that blocks what it should and remembers the notes it is given, then validate it, install it and smoke-test it; agents, skills, commands, hooks, MCP servers"
         }
       ]
     },
@@ -188,7 +195,8 @@
         "tools",
         "mcp",
         "brain",
-        "links"
+        "links",
+        "plugin-builder"
       ],
       "non_interactive": {
         "builtins": [],
@@ -285,6 +293,14 @@
         {
           "name": "JACK_BUILD_DIRTY",
           "path": "crates/jack-tui/src/build_stamp.rs"
+        },
+        {
+          "name": "JACK_BUILD_VERSION",
+          "path": "crates/jack-dynmem/build.rs"
+        },
+        {
+          "name": "JACK_BUILD_VERSION",
+          "path": "crates/jack-dynmem/src/migration.rs"
         },
         {
           "name": "JACK_BUILD_VERSION",
@@ -1262,7 +1278,8 @@
             "../jack-graph",
             "../jack-hooks",
             "../jack-perm",
-            "../jack-skills"
+            "../jack-skills",
+            "../jack-tools"
           ]
         },
         {
@@ -1370,6 +1387,7 @@
             "../jack-config",
             "../jack-context",
             "../jack-graph",
+            "../jack-hooks",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"

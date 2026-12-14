@@ -4519,6 +4519,9 @@ pub async fn run_interactive(
                     // BARE `/claim` never matches here and keeps its skill-only reading (E2/P8).
                     text = block;
                 } else if let Some(cmd) = trimmed.strip_prefix('/') {
+                    // Owned, so the `text` borrow (`trimmed` → `cmd`) ends here and the commands
+                    // that REWRITE `text` below — `/plugin-builder` is one — are free to assign.
+                    let cmd = cmd.to_string();
                     let word = cmd.split_whitespace().next().unwrap_or("");
                     // #866: an IRC name is an ALIAS — resolve it to the command it renames and
                     // match THAT, so a second name never needs a second handler. `word` stays the
@@ -4558,8 +4561,30 @@ pub async fn run_interactive(
                         // restores that turn directly, no picker. Handled out of the match below
                         // because it can emit several lines and it drives a modal.
                         if coded == "rewind" {
-                            rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
+                            rewind_begin(&ui, file_history.as_ref(), &cmd, &mut rewind_open).await;
                             continue;
+                        }
+                        // #301: `/plugin-builder` is a DOOR, not a handler — it rewrites the line
+                        // into an agent invocation and lets the turn below run, so the model spawns
+                        // the builder. It is placed BEFORE the skill fallback so a skill that
+                        // happens to share the name cannot shadow the door, and it is flagged
+                        // `handled_in_place` so the `continue` that ends a normal command's turn
+                        // is skipped for it — the turn must reach the model. The user turn itself
+                        // is rendered by the ordinary path below, from the rewritten text.
+                        let mut handled_in_place = false;
+                        if coded == "plugin-builder" {
+                            let ask = cmd
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, rest)| rest)
+                                .unwrap_or("");
+                            text = crate::slash::plugin_builder_prompt(ask);
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: crate::slash::PLUGIN_BUILDER_NOTICE.into(),
+                            })
+                            .await;
+                            handled_in_place = true;
                         }
                         let reply = match coded {
                             "quit" | "exit" => {
@@ -4904,7 +4929,7 @@ pub async fn run_interactive(
                             // session` raises; only the grammar and what a row resolves to
                             // differ, so a single component serves both (see `session_picker`).
                             "resume" => {
-                                let arg = slash_arg(cmd, word);
+                                let arg = slash_arg(&cmd, word);
                                 if arg.is_empty() {
                                     match crate::takeover::resume_rows(&store, Some(&plan.id)) {
                                         Ok(rows) if rows.is_empty() => {
@@ -5001,7 +5026,7 @@ pub async fn run_interactive(
                             // are shown under a held heading, with their owner, because a due row
                             // that belongs elsewhere will not fire here and looks broken otherwise.
                             "schedules" => {
-                                let arg = slash_arg(cmd, word);
+                                let arg = slash_arg(&cmd, word);
                                 let sid = session
                                     .as_ref()
                                     .map(|s| s.lock_ok().id().to_string())
@@ -5105,7 +5130,7 @@ pub async fn run_interactive(
                             // `/resume <name>` address it after a restart. No argument REPORTS
                             // the current name — asking is not an error.
                             "rename" => {
-                                let arg = slash_arg(cmd, word);
+                                let arg = slash_arg(&cmd, word);
                                 match session.as_ref() {
                                     None => {
                                         // Nothing is written to disk, so there is nothing to name:
@@ -5210,6 +5235,11 @@ pub async fn run_interactive(
                                 .await;
                                 None
                             }
+                            // #301: the door above already emitted the notice and rewrote the
+                            // line, so this arm only has to answer with nothing and let the turn
+                            // run. It exists so a skill of the same name cannot fall through to
+                            // the "not implemented" error.
+                            "plugin-builder" => None,
                             _ => {
                                 ui.emit(UiEvent::Error {
                                     message: format!(
@@ -5228,7 +5258,11 @@ pub async fn run_interactive(
                             })
                             .await;
                         }
-                        continue;
+                        // The turn is already answered for a DOOR command (it rewrote the text and
+                        // wants the model to run it), so only a plain in-line command stops here.
+                        if !handled_in_place {
+                            continue;
+                        }
                     }
                 }
                 turn += 1;

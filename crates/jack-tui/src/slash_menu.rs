@@ -230,6 +230,17 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: Some("/brain"),
     },
+    // #301: the plugin builder is an AGENT, so this row is a DOOR rather than a handler — the
+    // dispatcher rewrites the submitted line into an agent invocation and lets the turn run
+    // (`slash::plugin_builder_prompt`). It is registered rather than left a bare skill so the ask
+    // is discovered in the menu and `/help`, which is the half the issue's "offered when the user
+    // says 'make a plugin for X'" depends on.
+    Command {
+        name: "/plugin-builder",
+        description: "build a complete Jack plugin with the plugin-builder agent",
+        usage: Some("/plugin-builder [what the plugin should do]"),
+        alias_of: None,
+    },
 ];
 
 /// The command names in registry order, leading `/` included.
@@ -403,6 +414,7 @@ mod tests {
             "/rename",
             "/topic",
             "/schedules",
+            "/plugin-builder",
         ];
         for command in COMMANDS {
             assert!(
