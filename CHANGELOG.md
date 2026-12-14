@@ -9,6 +9,21 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
+### Fixed
+
+- **A lock a child process inherited can no longer outlive the release that dropped it (#857).** The
+  store locks (`schedules.lock`, the SAGE start lock) were `create_new` on a file held open for the
+  whole critical section, which is `flock`'s shape: the lock rides the open file DESCRIPTION, so a
+  fork or a `systemd-run` while it is held hands the child a live copy, and the parent's unlink then
+  frees nothing. `O_CLOEXEC` only narrows that to the window between `open` and `execve`. The lock
+  is now **flipped**: the name is created exclusively and the handle is closed at once, so there is
+  no descriptor left to inherit — exclusivity is the name existing and the release is the unlink.
+  Where a mount cannot do an exclusive create (`EOPNOTSUPP`/`EINVAL`/`ENOSYS`) or a directory
+  already stands at the name, an atomic `mkdir` carries the same rule. A lock still names its
+  holder's pid for an operator, and one older than the caller's window — or naming a pid that is
+  gone — is broken rather than waited out, since the missing kernel death-release is what dropping
+  the fd trades away.
+
 ### Changed
 
 - **The `Bash` foreground `timeout` ceiling is an hour, and a clamp now says so (#9).** `MAX_TIMEOUT_MS`

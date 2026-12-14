@@ -612,6 +612,11 @@ mod edit;
 mod enter_plan;
 mod exit_plan;
 mod file_history;
+// #857: the exclusive cross-process lock a store takes for its read-modify-write. It is flipped
+// into existence and its handle is dropped at once, so no descriptor is left for a forked child to
+// inherit — `flock` rides the open file DESCRIPTION, so `O_CLOEXEC` only narrows that window and
+// never closes it. Public because the callers are `jack-cli`'s own stores too.
+pub mod flip_lock;
 // #646: the gate-scope feedback mezzanine — a command that names a gate switch in a write
 // position gets one plain scope line on its result and is counted for the operator.
 mod gate_scope;

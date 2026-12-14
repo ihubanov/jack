@@ -225,35 +225,29 @@ fn save(config_home: &Path, store: &ScheduleStore) -> Result<(), String> {
 }
 
 /// A held cross-process lock on the store, released on drop.
+///
+/// The lock is [`crate::flip_lock`]'s: the store's name is flipped into existence and the handle is
+/// closed at once, so no descriptor survives the acquisition for a child process of this tick (a
+/// `Bash` call, an MCP server) to inherit — the #857 failure, where an inherited `flock` outlived
+/// the release that was supposed to free it.
 struct Lock {
-    path: PathBuf,
+    _held: crate::flip_lock::FlipLock,
 }
 
 impl Lock {
-    /// Take the lock, creating the file when absent.
+    /// Take the lock, creating it when absent.
     ///
-    /// `create_new` is the mutex itself. A stale lock (a process killed between create and remove)
-    /// is broken after [`STALE_LOCK`] rather than blocking the tick for ever — the file carries no
-    /// pid, so its age is the only signal, and the window it protects is a few milliseconds.
+    /// Exclusivity is the name existing, so `AlreadyExists` is another holder and is polled until
+    /// [`LOCK_WAIT`]. A lock older than [`STALE_LOCK`] is a dead process's (or a wedged one's) and
+    /// [`crate::flip_lock::try_flip_with`] breaks it — the window this protects is a few
+    /// milliseconds, so an age past the window cannot mean "busy".
     fn take(config_home: &Path) -> Result<Self, String> {
         let path = config_home.join(LOCK_FILE);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-        }
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if stale(&path) {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
+            match crate::flip_lock::try_flip_with(&path, STALE_LOCK) {
+                Ok(Some(held)) => return Ok(Self { _held: held }),
+                Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(format!(
                             "the schedule store is locked by {} and did not free within {} ms",
@@ -269,26 +263,11 @@ impl Lock {
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// How long a lock is waited for, and how often it is retried.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-/// How old a lock file must be before it is presumed abandoned.
-const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Whether `path` has sat there long enough to be a dead process's lock.
-fn stale(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > STALE_LOCK)
-}
+/// How old a lock must be before it is presumed abandoned.
+const STALE_LOCK: std::time::Duration = crate::flip_lock::DEFAULT_STALE;
 
 /// Whether `schedule` is this session's own — used by the listing so a lane is shown only what it
 /// armed.

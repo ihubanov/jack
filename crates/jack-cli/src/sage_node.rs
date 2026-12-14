@@ -9927,18 +9927,17 @@ fn wait_ready(home: &Path) -> Result<(), String> {
     ))
 }
 
-/// A held start lock. Its `Drop` unlinks the lock file, so the file never lingers on disk to block
-/// the NEXT attacher: without this, a fresh lock from a start less than [`LOCK_STALE`] ago would
-/// make the next `acquire_lock` wait its whole budget and give up — turning a second Jack's attach
-/// (or the teardown itself) into a spurious 30-second stall.
+/// A held start lock. It is [`jack_tools::flip_lock`]'s: the name is flipped into existence and its
+/// handle is closed at once, so no descriptor survives the acquisition for the node process (or a
+/// `systemd-run` wrapper) to inherit — an inherited `flock` is #857, and a pinned start lock is a
+/// second Jack left queueing for its whole budget.
+///
+/// Releasing it unlinks the file, so it never lingers on disk to block the NEXT attacher: without
+/// this, a fresh lock from a start less than [`LOCK_STALE`] ago would make the next `acquire_lock`
+/// wait its whole budget and give up — turning a second Jack's attach (or the teardown itself) into
+/// a spurious 30-second stall.
 struct HeldLock {
-    path: PathBuf,
-}
-
-impl Drop for HeldLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _held: jack_tools::flip_lock::FlipLock,
 }
 
 /// A create-new lock file, with a stale-lock takeover so a crashed holder cannot wedge the node.
@@ -9950,28 +9949,13 @@ fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
 /// [`acquire_lock`] with an explicit budget. The SIGNAL teardown passes [`TEARDOWN_LOCK_WAIT`]
 /// (short: a dead process must not wait out a live peer's start), everything else [`LOCK_WAIT`].
 fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> {
+    use jack_tools::flip_lock::try_flip_with;
+
     let deadline = Instant::now() + wait;
     loop {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-        {
-            Ok(_f) => {
-                return Ok(HeldLock {
-                    path: path.to_path_buf(),
-                })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > LOCK_STALE);
-                if stale {
-                    let _ = std::fs::remove_file(path);
-                    continue;
-                }
+        match try_flip_with(path, LOCK_STALE) {
+            Ok(Some(held)) => return Ok(HeldLock { _held: held }),
+            Ok(None) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(format!(
