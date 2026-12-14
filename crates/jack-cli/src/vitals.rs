@@ -1623,7 +1623,7 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         return Check::fail(
             expectation,
             format!(
-                "the index at {} is empty while the switch says sqlite — recall cannot see the \
+                "the index at {} is empty while sqlite is selected — recall cannot see the \
                  transcripts",
                 index.display()
             ),
