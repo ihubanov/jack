@@ -466,16 +466,29 @@ pub fn ids_sha(ids: impl IntoIterator<Item = String>) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The chunk ids in the flat store, in no particular order. A corrupt line is skipped exactly as
-/// every other reader of the store skips it, so a store the loader tolerates is a store this
-/// tolerates.
+/// The ids of the **effective** flat store: one entry per id, in first-seen order.
+///
+/// The store is append-only — a rewrite (a superseded `add_chunk`, a `set_vector` backfill) appends
+/// a second line for an id it already wrote — so a plain line count is not the store's size and a
+/// duplicate list is not its id set. The loader's rule is last-wins (#706), so the LAST line for an
+/// id is the one it would serve, and that is the entry kept here; the id keeps its first-seen
+/// position, exactly as the loader keeps the row's position and swaps only its contents. A corrupt
+/// line is skipped exactly as every other reader of the store skips it, so a store the loader
+/// tolerates is a store this tolerates.
+///
+/// This is what `total` and the parity gate need: the index holds one row per id, so comparing it
+/// against the line count can never pass on a store that has ever rewritten a chunk (#271).
+///
+/// There are no tombstones to apply — the flat store has no delete, only supersede — so last-wins
+/// is the whole rule the loader has.
 ///
 /// # Errors
 /// Propagates an unreadable `chunks.jsonl`.
 pub fn jsonl_ids(jsonl: impl AsRef<Path>) -> std::io::Result<Vec<String>> {
     use std::io::BufRead;
     let file = std::fs::File::open(jsonl.as_ref())?;
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for line in std::io::BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
@@ -483,7 +496,14 @@ pub fn jsonl_ids(jsonl: impl AsRef<Path>) -> std::io::Result<Vec<String>> {
             continue;
         }
         if let Some(row) = crate::sqlite::row_from_json(trimmed) {
-            out.push(row.id);
+            match seen.get(&row.id) {
+                // Already filed: the later line wins, and only the contents move.
+                Some(&at) => out[at] = row.id,
+                None => {
+                    seen.insert(row.id.clone(), out.len());
+                    out.push(row.id);
+                }
+            }
         }
     }
     Ok(out)
@@ -660,6 +680,27 @@ mod tests {
         assert_eq!(
             jsonl_ids(&jsonl).unwrap(),
             vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    /// A rewritten chunk appends a second line for an id the store already has (#271: the live
+    /// store was 29763 lines over 13545 ids). The id set is the store's, one entry per id —
+    /// counting lines would overstate it by every rewrite, and the parity gate can never pass
+    /// against that.
+    #[test]
+    fn jsonl_ids_collapse_a_rewritten_id_to_one_entry() {
+        let dir = tmpdir("ids-rewritten");
+        let jsonl = jsonl_path(&dir);
+        std::fs::write(
+            &jsonl,
+            b"{\"id\":\"a\",\"text\":\"first\"}\n{\"id\":\"b\",\"text\":\"only\"}\n\
+              {\"id\":\"a\",\"text\":\"rewritten\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            jsonl_ids(&jsonl).unwrap(),
+            vec!["a".to_string(), "b".to_string()],
+            "two ids, in first-seen order, not three lines"
         );
     }
 
