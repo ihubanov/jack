@@ -37,6 +37,7 @@
 //! `reindex`) and a reader never blocks behind a writer. A connection is opened per operation and
 //! dropped, so nothing is pinned and [`crate::vector::VectorStore`] stays cheaply `Clone`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -209,6 +210,22 @@ pub fn vec_table(dim: usize) -> String {
 #[must_use]
 fn vec_table_width(name: &str) -> Option<usize> {
     name.strip_prefix("chunks_vec_")?.parse().ok()
+}
+
+/// Every `vec0` table in the file, shadow tables excluded by [`vec_table_width`]'s strictness.
+///
+/// The one place that walks the widths, so a caller that needs the whole dense side does not
+/// re-derive the shadow-table filter and count four entries per width (#289).
+///
+/// # Errors
+/// Propagates a database failure.
+fn vec_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(Result::ok)
+        .filter(|name| vec_table_width(name).is_some())
+        .collect())
 }
 
 /// Create the `vec0` table for `dim` if it is not there, and say whether it now exists.
@@ -492,17 +509,7 @@ impl Database {
     /// Propagates a database failure.
     pub fn dense_len(&self) -> std::io::Result<usize> {
         let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
-        let tables: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-                .map_err(|e| bad(&self.path, e))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| bad(&self.path, e))?;
-            rows.filter_map(Result::ok)
-                .filter(|name| vec_table_width(name).is_some())
-                .collect()
-        };
+        let tables = vec_tables(&conn).map_err(|e| bad(&self.path, e))?;
         let mut total = 0usize;
         for table in tables {
             let n: i64 = conn
@@ -511,6 +518,113 @@ impl Database {
             total += n as usize;
         }
         Ok(total)
+    }
+
+    /// Which rowids the dense index can rank — every `vec0` entry, summed over its widths.
+    ///
+    /// The membership [`Self::dense_len`] only counts, and the thing `ensure_indexed` diffs against:
+    /// a width is not part of the answer, only whether the row is reachable by KNN at all (#289).
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn dense_ids(&self) -> std::io::Result<HashSet<u64>> {
+        let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
+        let tables = vec_tables(&conn).map_err(|e| bad(&self.path, e))?;
+        let mut ids = HashSet::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT rowid FROM {table}"))
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| bad(&self.path, e))?;
+            for rowid in rows {
+                ids.insert(rowid.map_err(|e| bad(&self.path, e))? as u64);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Give the dense index every vector the store already holds and it is missing — **missing ids
+    /// only**, so it is cheap to run beside a live session (#289).
+    ///
+    /// The lag this exists for is a write that reached `chunks` and not `vec0`: the idle backfill's
+    /// own `set_vector`, a crash between the two halves of one, anything that got the row durable and
+    /// then died. Reindexing the whole store to recover a handful of rows is what the operator was
+    /// previously told to do by hand, so this is the automatic stand-in — it only ever INSERTs the
+    /// absent entries and never touches a row that is already rankable.
+    ///
+    /// Returns how many entries it restored; `0` means the index was already level and is the
+    /// healthy case, not a failure.
+    ///
+    /// # Errors
+    /// Propagates a database failure, including a `vec0` module that is not registered. A caller on
+    /// the turn path should treat that as fail-open: the rows and their text are untouched, so the
+    /// only loss is that those rows rank on text alone until the next attempt.
+    pub fn ensure_indexed(&self) -> std::io::Result<usize> {
+        let mut conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+        // IMMEDIATE for the same reason `insert` takes it: this reads (the id lookups) and then
+        // writes, and a DEFERRED transaction starting on a read is answered SQLITE_BUSY at once
+        // rather than through the busy handler when a live session is writing.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| bad(&self.path, e))?;
+        let indexed = vec_tables(&tx).map_err(|e| bad(&self.path, e))?;
+        let mut present: HashSet<u64> = HashSet::new();
+        for table in indexed {
+            let mut stmt = tx
+                .prepare(&format!("SELECT rowid FROM {table}"))
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| bad(&self.path, e))?;
+            for rowid in rows {
+                present.insert(rowid.map_err(|e| bad(&self.path, e))? as u64);
+            }
+        }
+        // Every vector-carrying row, with the width taken from `vec_dim` where it is recorded and
+        // from the BLOB only when it is not — the two can only disagree on a row written before the
+        // column existed, and the stored blob is always the truth about its own length.
+        let candidates: Vec<(u64, Option<i64>, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT rowid, vec_dim, vec FROM chunks WHERE vec IS NOT NULL")
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let rowid: i64 = r.get(0)?;
+                    let dim: Option<i64> = r.get(1)?;
+                    let vec: Vec<u8> = r.get(2)?;
+                    Ok((rowid as u64, dim, vec))
+                })
+                .map_err(|e| bad(&self.path, e))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| bad(&self.path, e))?
+        };
+        let mut restored = 0usize;
+        for (rowid, dim, bytes) in candidates {
+            if present.contains(&rowid) || bytes.is_empty() || bytes.len() % 4 != 0 {
+                continue;
+            }
+            let width = match usize::try_from(dim.unwrap_or(0)) {
+                Ok(0) | Err(_) => bytes.len() / 4,
+                Ok(width) if width * 4 == bytes.len() => width,
+                // A `vec_dim` that does not match the blob cannot be indexed at either width, so the
+                // blob's own length wins — the same choice `record` makes for a fresh row.
+                Ok(_) => bytes.len() / 4,
+            };
+            ensure_vec_table(&tx, width).map_err(|e| bad(&self.path, e))?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(width)
+                ),
+                params![rowid as i64, &bytes],
+            )
+            .map_err(|e| bad(&self.path, e))?;
+            restored += 1;
+        }
+        tx.commit().map_err(|e| bad(&self.path, e))?;
+        Ok(restored)
     }
 
     /// Number of rows (vitals and the migration report).
@@ -1504,6 +1618,61 @@ mod tests {
         let db = db("knn-width");
         assert!(db.knn(&[1.0, 0.0, 0.0], Some("m"), 5).unwrap().is_empty());
         assert!(db.knn(&[], Some("m"), 5).unwrap().is_empty());
+    }
+
+    /// Drop a row's `vec0` entry behind the store's back — the state a crash between a row's two
+    /// writes leaves, which is what `ensure_indexed` exists to repair (#289).
+    fn unindex(db: &Database, id: &str) {
+        let conn = connect(db.path(), true).unwrap();
+        let (rowid, dim): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT rowid, vec_dim FROM chunks WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            &format!("DELETE FROM {} WHERE rowid = ?1", vec_table(dim.unwrap() as usize)),
+            params![rowid],
+        )
+        .unwrap();
+    }
+
+    /// The lag a crash leaves is repaired from the rows already held: only the MISSING ids are
+    /// inserted, the entry that was there is not duplicated, and a second run is a no-op.
+    #[test]
+    fn ensure_indexed_restores_only_the_missing_ids() {
+        let db = db("catch-up");
+        db.insert_chunk("stale", "apple", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
+        db.insert_chunk("level", "pear", &[0.0, 1.0], Some("m"), None, None)
+            .unwrap();
+        unindex(&db, "stale");
+        let level_rowid = db.rows().unwrap().into_iter().find(|(_, r)| r.id == "level").unwrap().0;
+        assert_eq!(db.dense_len().unwrap(), 1, "one entry is behind the store");
+        assert_eq!(db.dense_ids().unwrap(), HashSet::from([level_rowid]));
+
+        assert_eq!(db.ensure_indexed().unwrap(), 1, "exactly the missing one");
+        assert_eq!(db.dense_len().unwrap(), 2);
+        assert_eq!(db.dense_ids().unwrap().len(), 2);
+        // The restored row is rankable again, and the one that was already there kept its entry.
+        assert_eq!(db.knn(&[1.0, 0.0], Some("m"), 5).unwrap()[0].0, 1);
+        assert_eq!(db.ensure_indexed().unwrap(), 0, "a level index has nothing to add");
+        assert_eq!(db.dense_len().unwrap(), 2);
+    }
+
+    /// A sparse row has no vector to place, so it can never be indexed — the catch-up must not
+    /// invent an entry for one, and an empty index is the healthy "already level" answer.
+    #[test]
+    fn ensure_indexed_leaves_sparse_rows_alone() {
+        let db = db("catch-up-sparse");
+        db.insert_chunk("with", "apple", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
+        db.insert_chunk("without", "pear", &[], None, None, None)
+            .unwrap();
+        assert_eq!(db.dense_len().unwrap(), 1);
+        assert_eq!(db.ensure_indexed().unwrap(), 0);
+        assert_eq!(db.dense_len().unwrap(), 1);
     }
 
     #[test]
