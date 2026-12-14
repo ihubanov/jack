@@ -75,3 +75,24 @@ only it reached this.
 **Observed vs unobserved, after the third build.** *Observed*: `CLIPPY-OK` or a fresh `error:` at a
 named line, at one exact sha with a clean tree. *Still unobserved*: whether CI agrees — a local
 `-D warnings` pass and CI's toolchain are not the same compiler version.
+
+**The fourth build finding is not this issue's code at all, but it still stops this build.**
+`--all-targets` compiles integration tests too, and `crates/jack-core/tests/empty_reply_686.rs` (last
+touched by `9a16490ac`, Relates to #169 — neither of this branch's commits touches the file) holds
+`ENV_LOCK` across two `.await` points:
+
+```
+error: this `MutexGuard` is held across an await point
+   --> crates/jack-core/tests/empty_reply_686.rs:379:9
+error: this `MutexGuard` is held across an await point
+   --> crates/jack-core/tests/empty_reply_686.rs:453:9
+```
+
+The guard is **deliberately** held: the two env vars it protects must stay ours for the whole run,
+not only the setup. The repo already answers this shape with an annotation in three places
+(`agent.rs` ×3, `agents.rs`), each carrying that same one-line reason, so both tests got
+`#[allow(clippy::await_holding_lock)]` with that comment rather than a restructure — moving the lock
+into an async mutex would change what the test pins.
+
+**A note on why this surfaced here and not in CI:** the two tests compile and pass, so neither the
+test gates nor a lib-only clippy sees them. Only `--all-targets` reaches them.
