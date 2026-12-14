@@ -303,6 +303,18 @@ pub trait JudgeTransport: Send + Sync {
     fn reply_was_unusable(&self) -> bool {
         false
     }
+
+    /// **#278**: WHY the last call produced no verdict, as a short token for the `reason=` field of
+    /// the judge line.
+    ///
+    /// The bug this closes: an operator report showed `class=none outcome=unreachable ms=7` on 18 of
+    /// 21 calls, which says a call failed fast and cannot say whether the judge was down or whether
+    /// nothing was ever sent. Tracing it needed the source. A transport that knows (the live arm
+    /// knows "no runtime", "spawn failed", "caller budget elapsed", "non-2xx") names it here; the
+    /// default keeps every fake and test double honest by naming the honest unknown.
+    fn failure_reason(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// The **coarse class** of a judge endpoint, for the #661 per-call line.
@@ -574,6 +586,26 @@ impl JudgeTransport for CountingTransport {
         self.stats.record(verdict.is_some());
         verdict
     }
+
+    /// **#278**: delegate the class. This wrapper is the OUTERMOST transport on both arms
+    /// (`live_thread_judge` wraps the library child and the HTTP transport in it), so leaving this to
+    /// the trait default made every production judge line report `class=none` — the real endpoint
+    /// class was masked exactly where an operator reads it. `none` is now only ever a genuinely
+    /// unclassified transport.
+    fn endpoint_class(&self) -> EndpointClass {
+        self.inner.endpoint_class()
+    }
+
+    /// **#278**: and the same for the reached-but-unusable flag, which the stop gate reads to tell a
+    /// dead network path from a judge that answered and carried no verdict.
+    fn reply_was_unusable(&self) -> bool {
+        self.inner.reply_was_unusable()
+    }
+
+    /// **#278**: and the reason token — masked here for the same reason the class was.
+    fn failure_reason(&self) -> &'static str {
+        self.inner.failure_reason()
+    }
 }
 
 /// A transport that **never reaches a judge** — the floor when there is no HTTP client (no
@@ -590,6 +622,15 @@ impl JudgeTransport for NoTransport {
         _timeout_ms: u64,
     ) -> Option<BTreeMap<String, f64>> {
         None
+    }
+
+    /// **#278**: `none` is the class of a judge that will never answer, and `no_transport` is the
+    /// reason — a build with no `live-transport` feature, or a session whose judge resolved to this
+    /// floor. Nothing is sent and nothing is even attempted, so it returns in microseconds; that is
+    /// exactly the `outcome=unreachable ms=7` shape the operator reported. Naming it here is what
+    /// stops such a run being traced back to the network.
+    fn failure_reason(&self) -> &'static str {
+        "no_transport"
     }
 }
 
@@ -637,6 +678,16 @@ impl JudgeTransport for SharedTransport {
 
     fn endpoint_class(&self) -> EndpointClass {
         self.0.endpoint_class()
+    }
+
+    /// **#278**: pass the reason token through; this adapter is on the path from every judge site
+    /// to the live transport, so a default here would mask it exactly as the class was masked.
+    fn reply_was_unusable(&self) -> bool {
+        self.0.reply_was_unusable()
+    }
+
+    fn failure_reason(&self) -> &'static str {
+        self.0.failure_reason()
     }
 }
 
@@ -701,6 +752,66 @@ struct LiveTransport {
     /// Read through [`JudgeTransport::reply_was_unusable`] so the stop gate can name the failure
     /// "reply unusable" instead of "unreachable".
     last_unusable: Arc<std::sync::atomic::AtomicBool>,
+    /// **#278**: which early return the last call took, as a [`NoAnswer`] index. The reported bug was
+    /// a 7 ms `outcome=unreachable`, and the whole answer ("nothing was ever sent") lived only in
+    /// this source: every `None` here is a DIFFERENT defect with a different fix, and the log could
+    /// not tell them apart.
+    last_reason: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// **#278**: the ways [`LiveTransport::judge`] returns `None` without the judge ever answering, and
+/// the `reason=` token each one writes.
+///
+/// Proved by the code: `NoRuntime` and `SpawnFailed` return before any request exists, so they are
+/// the shapes a fast `unreachable` really means; `CallerBudget` is the outer backstop; `NoAnswer` and
+/// `UnusableReply` come back from the call itself.
+#[cfg(feature = "live-transport")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    NoRuntime,
+    SpawnFailed,
+    CallerBudget,
+    NoAnswerFromCall,
+    UnusableReply,
+}
+
+#[cfg(feature = "live-transport")]
+impl NoAnswer {
+    const fn token(self) -> &'static str {
+        match self {
+            // No private runtime could be built: the judge is configured but cannot run at all.
+            Self::NoRuntime => "no_runtime",
+            // The judgement thread would not start.
+            Self::SpawnFailed => "spawn_failed",
+            // The caller's own deadline elapsed; the judgement thread is still parked.
+            Self::CallerBudget => "caller_budget",
+            // The call ran and nothing came back (refused, non-2xx, timeout, unparsed).
+            Self::NoAnswerFromCall => "no_answer",
+            // The call ran, was reached, and carried no usable verdict.
+            Self::UnusableReply => "unusable_reply",
+        }
+    }
+
+    /// The reverse map for [`JudgeTransport::failure_reason`], which must return a `&'static str`.
+    const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::NoRuntime,
+            2 => Self::SpawnFailed,
+            3 => Self::CallerBudget,
+            4 => Self::UnusableReply,
+            _ => Self::NoAnswerFromCall,
+        }
+    }
+
+    const fn index(self) -> u8 {
+        match self {
+            Self::NoAnswerFromCall => 0,
+            Self::NoRuntime => 1,
+            Self::SpawnFailed => 2,
+            Self::CallerBudget => 3,
+            Self::UnusableReply => 4,
+        }
+    }
 }
 
 /// Extra time the caller allows above `timeout_ms` before it stops waiting (#566).
@@ -718,6 +829,19 @@ impl JudgeTransport for LiveTransport {
         self.last_unusable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// **#278**: the branch the last call took, as the `reason=` token.
+    fn failure_reason(&self) -> &'static str {
+        NoAnswer::from_index(
+            self.last_reason.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .token()
+    }
+
+    /// **#278**: which early return the last call took, for the line's `reason=` token.
+    fn failure_reason(&self) -> &'static str {
+        NoAnswer::from_index(self.last_reason.load(std::sync::atomic::Ordering::SeqCst)).token()
+    }
+
     fn judge(
         &self,
         context: &Value,
@@ -729,6 +853,10 @@ impl JudgeTransport for LiveTransport {
         // names its judge's verdict or its failure whichever mode is in force. `None` sink (no
         // `--debug`) does no I/O.
         let Some(rt) = self.rt.as_ref() else {
+            // #278: NOTHING is sent on this path — the transport has no runtime at all. An
+            // `outcome=unreachable` here would blame the network for a local defect.
+            self.last_reason
+                .store(NoAnswer::NoRuntime.index(), std::sync::atomic::Ordering::SeqCst);
             emit_judge(&self.cfg.mode, "verdict: unavailable (no runtime)");
             return None;
         };
@@ -759,8 +887,21 @@ impl JudgeTransport for LiveTransport {
                 match &outcome {
                     crate::judge::JudgeCall::Unusable => {
                         last_unusable.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // #278: the call ran and was REACHED — a defect in the reply, not the wire.
+                        last_reason.store(
+                            NoAnswer::UnusableReply.index(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                     }
-                    _ => {
+                    crate::judge::JudgeCall::Unreachable => {
+                        last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
+                        // #278: the call ran and nothing came back.
+                        last_reason.store(
+                            NoAnswer::NoAnswerFromCall.index(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
+                    crate::judge::JudgeCall::Answered(_) => {
                         last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
@@ -775,6 +916,11 @@ impl JudgeTransport for LiveTransport {
             });
         let verdict = match spawned {
             Err(_) => {
+                // #278: again, nothing was sent — the thread would not start.
+                self.last_reason.store(
+                    NoAnswer::SpawnFailed.index(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 emit_judge(
                     &self.cfg.mode,
                     "verdict: FAILED (could not start the judgement thread)",
@@ -787,6 +933,12 @@ impl JudgeTransport for LiveTransport {
             ) {
                 Ok(verdict) => verdict,
                 Err(_) => {
+                    // #278: the request may well be outstanding; what elapsed is the CALLER's
+                    // budget, which is a different fix from a refused connection.
+                    self.last_reason.store(
+                        NoAnswer::CallerBudget.index(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                     emit_judge(
                         &self.cfg.mode,
                         &format!(
@@ -1014,6 +1166,8 @@ impl SessionJudge {
             cfg,
             rt,
             last_unusable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            // #278: 0 == `NoAnswerFromCall`, the default shape until a call says otherwise.
+            last_reason: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         });
         // #454: the HTTP arm is counted too, so a dead service reads as calls>0/verdicts=0.
         let stats = Arc::new(JudgeStats::new(debug_sink));
@@ -1802,9 +1956,63 @@ mod tests {
         assert_eq!(stats.counts(), (3, 2), "two answered, one errored");
     }
 
+    /// **#278**: the counting wrapper is the OUTERMOST transport on both arms, so if it lets
+    /// `endpoint_class` fall to the trait default every production line says `class=none` and the
+    /// real class is masked exactly where an operator reads it. That is the reported defect, so bind
+    /// it: the wrapper must report its inner transport's class, reason and unusable flag verbatim.
+    #[test]
+    fn the_counting_wrapper_delegates_class_reason_and_unusable() {
+        struct Library {
+            unusable: bool,
+        }
+        impl JudgeTransport for Library {
+            fn judge(
+                &self,
+                _context: &Value,
+                _checks: &BTreeMap<String, YesNoCheck>,
+                _effort: Option<Effort>,
+                _timeout_ms: u64,
+            ) -> Option<BTreeMap<String, f64>> {
+                None
+            }
+            fn endpoint_class(&self) -> EndpointClass {
+                EndpointClass::Library
+            }
+            fn reply_was_unusable(&self) -> bool {
+                self.unusable
+            }
+            fn failure_reason(&self) -> &'static str {
+                "desync"
+            }
+        }
+        let stats = Arc::new(JudgeStats::new(None));
+        for unusable in [true, false] {
+            let counting = CountingTransport {
+                inner: Arc::new(Library { unusable }),
+                stats: Arc::clone(&stats),
+            };
+            assert_eq!(
+                counting.endpoint_class(),
+                EndpointClass::Library,
+                "the wrapper must not report the `none` default while wrapping a library judge"
+            );
+            assert_eq!(counting.failure_reason(), "desync");
+            assert_eq!(counting.reply_was_unusable(), unusable);
+        }
+    }
+
+    /// **#278**: a no-transport judge never reaches out, so it returns `None` in microseconds — the
+    /// reported `outcome=unreachable ms=7` shape. It must name itself instead of blaming the network.
+    #[test]
+    fn the_no_transport_floor_names_itself() {
+        assert_eq!(NoTransport.failure_reason(), "no_transport");
+        assert_eq!(NoTransport.endpoint_class(), EndpointClass::None);
+        assert!(NoTransport
+            .judge(&json!({}), &BTreeMap::new(), None, 100)
+            .is_none());
+    }
+
     /// #454: the counters are ONE debug line, written at session end (the last handle's drop), with
-    /// stable field names `calls` and `verdicts` — a dead judge that was never called reads as
-    /// `calls=0 verdicts=0`, never as silence.
     #[test]
     fn the_session_counters_line_is_written_once_at_drop() {
         let dir = std::env::temp_dir().join(format!("jack-counters-{}", std::process::id()));
