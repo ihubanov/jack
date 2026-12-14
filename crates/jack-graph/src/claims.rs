@@ -452,7 +452,48 @@ fn new_token(now_ms: u64) -> String {
 /// is a live holder. And a **recycled** pid reads alive — matching process identity rather than
 /// mere existence would need the start time, which the lease does not carry; on a recycled pid the
 /// expiry is then what reclaims it, as before.
-#[cfg(unix)]
+///
+/// A **zombie** is the third, and the one that used to be wrong: `kill(pid, 0)` answers success for
+/// a process that has exited but has not been reaped yet, so the lease read as held by a live
+/// worker. Nothing will ever do that work again — the zombie has no code to run — so it is gone for
+/// our purposes. The case is ordinary, not exotic: a SIGKILLed parent that its own parent never
+/// `wait()`s (a pty harness, a supervisor that crashed) leaves exactly this, and the row would then
+/// stay `running` and CAS-refused until its lease expired instead of being reclaimed.
+#[cfg(target_os = "linux")]
+fn pid_is_alive(pid: u32) -> bool {
+    // `pid_t` is signed: anything above `i32::MAX` would be a NEGATIVE argument, and `kill` reads a
+    // negative pid as a process GROUP (-1 = every process) — so refuse rather than ask about one.
+    if pid > i32::MAX as u32 {
+        return true;
+    }
+    // SAFETY: signal 0 only performs the existence/permission check; nothing is delivered.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    }
+    // Exists. Only a demonstrable zombie flips the answer: an unreadable `/proc` (not mounted, or a
+    // race with the reaper) keeps the old "alive" answer, which is the safe direction.
+    !is_zombie(pid)
+}
+
+/// Whether `pid` is a reaped-pending zombie, from the `state` field of `/proc/<pid>/stat`.
+///
+/// `comm` is parenthesised and may itself contain spaces and parens (a process named "foo) bar"),
+/// so the split is on the LAST `)`; splitting the whole line on whitespace mis-parses those.
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    stat[close + 1..].split_whitespace().next() == Some("Z")
+}
+
+/// Other unices get the `kill` probe alone — `/proc` is a Linux interface, and every failure mode
+/// must keep reading "alive".
+#[cfg(all(unix, not(target_os = "linux")))]
 fn pid_is_alive(pid: u32) -> bool {
     // `pid_t` is signed: anything above `i32::MAX` would be a NEGATIVE argument, and `kill` reads a
     // negative pid as a process GROUP (-1 = every process) — so refuse rather than ask about one.
@@ -733,5 +774,48 @@ mod tests {
         assert!(Lease::from_value(&json!({"token": "t"})).is_err());
         assert!(lease.is_expired(9_000));
         assert!(!lease.is_expired(8_999));
+    }
+
+    /// A **zombie** holder is gone: `kill(pid, 0)` still answers for it, so without the `/proc`
+    /// check the lease read as held by a live worker that could never run again, and the row stayed
+    /// `running` and CAS-refused until the lease expired.
+    ///
+    /// The child is deliberately never `wait()`ed — that is exactly what leaves it `<defunct>`. The
+    /// loop waits for the state to actually BE `Z`: exiting and the transition are not one step, and
+    /// a probe taken in between correctly reads the still-live process.
+    ///
+    /// The child **blocks** rather than `exit 0`s immediately, because a one-shot exit races the
+    /// first assertion: the shell can be gone before the probe runs, so "it is alive now" would be
+    /// intermittent for a reason unrelated to the fix. Reading stdin gives it something to wait on.
+    /// `child.kill()` then ends it without reaping, which is the zombie we want.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_holder_is_not_alive() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read _ || true")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a child to abandon");
+        let pid = child.id();
+        assert!(
+            pid_is_alive(pid),
+            "the child should be alive while it waits"
+        );
+        child.kill().expect("kill the child to make it a zombie");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_zombie(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never became a zombie, so the probe was never exercised"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !pid_is_alive(pid),
+            "a zombie holds no work; it must read as gone"
+        );
+        let _ = child.wait();
+        assert!(!pid_is_alive(pid), "a reaped pid must read as gone");
     }
 }
