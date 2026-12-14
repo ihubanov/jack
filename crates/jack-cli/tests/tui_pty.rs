@@ -196,10 +196,11 @@ fn is_judge_request(raw: &[u8]) -> bool {
     if format!("/{path}").starts_with("/v1/judge") {
         return true;
     }
-    let body = raw
-        .windows(2)
-        .position(|w| w == b"\r\n\r\n")
-        .map_or(&[][..], |i| &raw[i + 4..]);
+    // Four bytes, so the window must be four wide (`find_bytes`, not a hardcoded 2). A two-wide
+    // window never equals `\r\n\r\n`, so the body slice was always empty, the discriminator below
+    // could never match, and every real judge request fell through as a MODEL turn — consuming the
+    // reply the first prompt was owed, so the gate hung on a turn that never finished.
+    let body = find_bytes(raw, b"\r\n\r\n").map_or(&[][..], |i| &raw[i + 4..]);
     body.windows(b"answer_checks".len())
         .any(|window| window == b"answer_checks")
 }

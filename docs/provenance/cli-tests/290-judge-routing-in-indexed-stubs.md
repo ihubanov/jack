@@ -130,6 +130,36 @@ matches an explicit `/v1/judge` URL, so they only break once a run relies on the
 `&format!(..)` to a helper that takes `impl AsRef<str>`; the outer borrow is dropped, the inner ones
 stay.
 
+## The fourth class: the body slice itself was unreachable
+
+`tui_pty.rs`'s predicate did everything right — it read the body and tested for `answer_checks` —
+and still never matched, because the body it read was always empty:
+
+```rust
+let body = raw
+    .windows(2)              // TWO-wide window …
+    .position(|w| w == b"\r\n\r\n")   // … compared against a FOUR-byte literal
+    .map_or(&[][..], |i| &raw[i + 4..]);
+```
+
+A two-wide window can never equal a four-byte slice, so `position` always returned `None` and the
+slice was always `&[]`. Instrumenting `serve_seq` to log every request proved it: all three requests
+of one `gate211` run were classified `MODEL`, and the two carrying `answer_checks` were among them —
+so they consumed script bodies.
+
+The symptom is the one this file keeps describing, seen from underneath: `gate211` panics
+`trial 0 never finished` while the grid shows `LATE893_TRIAL_1_REPORT` — the first prompt rendered
+the *second* trial's body, because the boot judge request ate `bodies[0]`. The turn then never
+reaches the state the gate cancels against, and the later rows in the file hang behind the 45-minute
+job ceiling.
+
+Fix: `find_bytes(raw, b"\r\n\r\n")`, the helper already in the file, which sizes the window to the
+needle. This is not a copy of the `windows(4)` spelling used elsewhere — both are correct; the defect
+was the width argument, so the helper is the form that cannot get it wrong again.
+
+Only this one site held the bug. Line 178's `windows(2)` is right: it searches for `b"\r\n"`, two
+bytes. Every other `\r\n\r\n` site in the tests already passes `4` or a `find`/`find_bytes` helper.
+
 ## Verified
 
 `cargo clippy -p jack-cli --all-targets --features live-transport -- -D warnings` and the steer test
