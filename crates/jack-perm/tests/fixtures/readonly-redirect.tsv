@@ -62,6 +62,7 @@ allow	ssh somehost 'grep -n "^fn \|^#\[test\]" f.rs'
 allow	ssh user@somehost ls ~/tmp
 allow	ssh -G somehost
 allow	ssh -o ProxyJump=buildhost somehost uptime
+allow	ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes somehost uptime
 deny	echo x > afile
 deny	ls > out.txt
 deny	echo x >> afile
@@ -112,3 +113,19 @@ deny	ssh -F /tmp/evil.conf somehost hostname
 deny	ssh somehost 'echo x > f'
 deny	ssh somehost 'echo x >> log'
 deny	ssh -tt somehost tmux attach
+deny	ssh -I /tmp/evil.so somehost uptime
+deny	ssh -L 8080:x:80 somehost uptime
+deny	ssh -R 9000:localhost:22 somehost uptime
+deny	ssh -D 1080 somehost uptime
+deny	ssh -w 0:0 somehost uptime
+deny	ssh -W somehost:22 host
+deny	ssh -N somehost
+deny	ssh -f somehost uptime
+deny	ssh -fN -R 9000:localhost:22 somehost
+deny	ssh -M somehost uptime
+deny	ssh -S /tmp/sock somehost uptime
+deny	ssh -O exit somehost
+deny	ssh -O forward -L 8080:x:80 somehost
+deny	ssh -o UserKnownHostsFile=/home/u/kh somehost uptime
+deny	ssh -o StrictHostKeyChecking=accept-new somehost uptime
+deny	ssh -o StrictHostKeyChecking=no somehost uptime

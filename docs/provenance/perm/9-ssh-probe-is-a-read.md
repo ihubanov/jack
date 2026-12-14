@@ -26,10 +26,16 @@ different places:
 
 1. **Locally.** The option walk admits only options that cannot run a local program. `-o` is an
    ALLOWLIST of inert keys (`BatchMode`, `ConnectTimeout`, `IdentitiesOnly`, `LogLevel`, `Port`,
-   `ProxyJump`, `ServerAlive*`, `StrictHostKeyChecking`, `UserKnownHostsFile`); `ProxyCommand`,
-   `LocalCommand` and `KnownHostsCommand` name programs and so are refused by omission. `-F` refuses
-   because it swaps the whole config, which may carry a `ProxyCommand`; `-E` refuses because it
-   appends a client log, which writes.
+   `ProxyJump`, `ServerAlive*`); `ProxyCommand`, `LocalCommand` and `KnownHostsCommand` name programs
+   and so are refused by omission. Two allowlisted keys are inert only at one value, which is what
+   the pair is for: `UserKnownHostsFile` is allowed only as `/dev/null`, and `StrictHostKeyChecking`
+   only as `yes` — every other spelling either prompts or writes a host key. Beyond the options, a
+   whole class of letters is refused outright because each does more than read: `-I` loads a PKCS#11
+   library (native code, in this process); `-L`/`-R`/`-D`/`-w`/`-W` forward ports and leave a tunnel
+   that outlives the call; `-f`/`-N` background the process, which is the tunnel's usual spelling;
+   `-M`/`-S`/`-O` are connection-master control, and `-O exit`/`stop`/`forward`/`cancel` act on an
+   existing master rather than a new connection. `-F` refuses because it swaps the whole config,
+   which may carry a `ProxyCommand`; `-E` refuses because it appends a client log, which writes.
 2. **Remotely.** The payload after the destination is judged by `is_read_only_command` itself, so
    `ssh h 'git commit -m x'` is refused by the identical rules a local `git commit` would be. A bare
    `ssh host` is refused: ssh then opens an interactive session whose contents cannot be seen.
@@ -41,7 +47,7 @@ file.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
-| 2026-12-14 | **An `ssh` call is a read only when it executes nothing locally and its remote payload is itself a read.** The option walk skips only inert options (`-o` = ALLOWLIST of the keys above, plus `--`); `-F` and `-E` refuse; `-V`/`-G`/`-Q` are allowed because no connection is made; a bare `ssh host` is refused. The payload is sliced from the RAW segment (not the token vec, which is dequoted and loses the payload's own separators) with one layer of ssh's surrounding quotes stripped, then passed back through `is_read_only_command`, so nesting costs no second rule set. `HARMLESS_SSH_OPTION_KEYS` and `ssh_is_read_only` in `crates/jack-perm/src/readonly.rs`, exported like `git_is_read_only`. | Replaying all 158 refused `ssh` commands from the corpus: **19 of the 20 distinct shapes** now classify as reads and the one left is the deliberate bare-`ssh host` case. | `docs/spec/perm/permission-model.md` §3.3 | `crates/jack-perm/tests/fixtures/readonly-redirect.tsv` (45 `allow`, 50 `deny`); `the_shared_redirect_fixture_holds`, `the_shared_redirect_fixture_holds_here_too` |
+| 2026-12-14 | **An `ssh` call is a read only when it executes nothing locally and its remote payload is itself a read.** The option walk skips only inert options (`-o` = ALLOWLIST of the keys above, plus `--`); `REFUSED_SSH_LETTERS` refuses `-I` (a local PKCS#11 library), the forwarding letters `-L`/`-R`/`-D`/`-w`/`-W`, the backgrounding `-f`/`-N` and the master-control `-M`/`-S`/`-O`, and `-F`/`-E` refuse; `-o` allows `UserKnownHostsFile` only as `/dev/null` and `StrictHostKeyChecking` only as `yes`, the two spellings that write no host key; `-V`/`-G`/`-Q` are allowed because no connection is made; a bare `ssh host` is refused. The payload is sliced from the RAW segment (not the token vec, which is dequoted and loses the payload's own separators) with one layer of ssh's surrounding quotes stripped, then passed back through `is_read_only_command`, so nesting costs no second rule set. `HARMLESS_SSH_OPTION_KEYS`, `REFUSED_SSH_LETTERS` and `ssh_is_read_only` in `crates/jack-perm/src/readonly.rs`, exported like `git_is_read_only`. | Replaying all 158 refused `ssh` commands from the corpus: **19 of the 20 distinct shapes** now classify as reads and the one left is the deliberate bare-`ssh host` case. | `docs/spec/perm/permission-model.md` §3.3 | `crates/jack-perm/tests/fixtures/readonly-redirect.tsv` (46 `allow`, 66 `deny`); `the_shared_redirect_fixture_holds`, `the_shared_redirect_fixture_holds_here_too` |
 | 2026-12-14 | **The budget defers ssh to the fence, whole.** `read_budget`'s splitter cuts on a quote-blind `\|`, so an escaped pipe inside a quoted payload (`ssh h 'grep "^fn \|x"'`) tore the command into pieces whose first token was regex, not a program. An ssh command now goes to `jack_perm::is_read_only_command` (quote-aware `scan`) before that split, and its `segment_is_read_only` arm calls the exported `ssh_is_read_only`. Same treatment `git` already gets, for the same anti-drift reason. | `the_shared_redirect_fixture_holds_here_too` on the pre-fix tree, reding on the escaped-pipe row. | `docs/spec/perm/permission-model.md` §3.3 | `crates/jack-core/src/read_budget.rs` |
 
 **Not claimed.** The payload is judged syntactically, so a remote write hidden from the syntax
@@ -52,5 +58,11 @@ host. `gh` (95 refusals) is the other large class and remains outstanding.
 
 **Discrimination.** The fixture rows red on the pre-fix tree both ways: the `allow` rows
 (`ssh somehost -- uptime`, an option after the destination, a quote-bearing payload carrying `\|`)
-because nothing was allowlisted, and the `deny` rows (`ProxyCommand`, `LocalCommand`, `-E`, `-F`,
-a remote `echo x > f`, a bare `ssh host`) because a naive "ssh is a read" would have allowed writes.
+because nothing was allowlisted, and the `deny` rows because a naive "ssh is a read" would have
+allowed writes or local execution. The refuse set is carried per reason, so no letter is covered by
+another: `-I` (a library), `-L`/`-R`/`-D`/`-w`/`-W` (forwarding), `-N`/`-f`/`-fN` (backgrounding),
+`-M`/`-S`/`-O exit`/`-O forward` (master control), `-o UserKnownHostsFile=<path>` and
+`-o StrictHostKeyChecking=accept-new`/`=no` (a written host key), `ProxyCommand`, `LocalCommand`,
+`-E`, `-F`, a remote `echo x > f` and a bare `ssh host`. The one `allow` row that pins a value pair
+(`-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes`) reds if either key is gated on
+presence alone instead of on its inert value.

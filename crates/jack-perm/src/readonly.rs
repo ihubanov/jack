@@ -628,6 +628,22 @@ const HARMLESS_SSH_OPTION_KEYS: &[&str] = &[
     "userknownhostsfile",
 ];
 
+/// `ssh` options that are refused outright, because something beyond a read happens.
+///
+/// Each one either loads code that runs on THIS machine or leaves a lasting side effect:
+///
+/// - `-I <lib>` loads a PKCS#11 shared library — arbitrary native code, inside this process.
+/// - `-L`/`-R`/`-D`/`-w`/`-W` forward ports, so a tunnel survives the command; `-W` hands stdio to
+///   one.
+/// - `-f`/`-N` background the process, which is the tunnel's usual spelling — the call returns
+///   while something is still running.
+/// - `-M`/`-S`/`-O` are connection-master control: `-O exit`/`stop`/`forward`/`cancel` act on an
+///   existing master rather than on a new connection.
+/// - `-E` appends a client log and `-F` swaps the whole config, which may carry a `ProxyCommand`.
+const REFUSED_SSH_LETTERS: &[char] = &[
+    'D', 'E', 'F', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'W', 'f', 'w',
+];
+
 /// Single-letter `ssh` options that consume the next word as their value.
 const SSH_LETTER_OPTS_WITH_ARG: &[char] = &[
     'b', 'c', 'D', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W', 'w',
@@ -669,10 +685,11 @@ pub fn ssh_is_read_only(segment: &str) -> bool {
         }
         if arg.starts_with('-') && arg.len() > 1 {
             let letters: Vec<char> = arg[1..].chars().collect();
-            // `-E <file>` appends a client log, so it writes even though it executes nothing.
-            // `-F <file>` swaps the whole config, which can carry ProxyCommand/LocalCommand, so
-            // nothing about the invocation is guaranteed inert any more.
-            if letters.contains(&'E') || letters.contains(&'F') {
+            // Anything that executes locally or outlives the call. `-I` loads a library, the
+            // forwarding and master-control letters act beyond a read, and `-f`/`-N` background the
+            // process. `-E` writes a log and `-F` swaps the config out from under every other rule
+            // here — see REFUSED_SSH_LETTERS.
+            if letters.iter().any(|c| REFUSED_SSH_LETTERS.contains(c)) {
                 return false;
             }
             for (j, c) in letters.iter().enumerate() {
@@ -690,9 +707,23 @@ pub fn ssh_is_read_only(segment: &str) -> bool {
                             None => return false,
                         }
                     };
-                    let key = value.split('=').next().unwrap_or("").to_ascii_lowercase();
+                    let (key, setting) = match value.split_once('=') {
+                        Some((key, setting)) => (key, setting),
+                        None => (value.as_str(), ""),
+                    };
+                    let key = key.to_ascii_lowercase();
                     if !HARMLESS_SSH_OPTION_KEYS.contains(&key.as_str()) {
                         return false;
+                    }
+                    // Two allowlisted keys are only inert at one particular value. Both decide
+                    // whether a HOST KEY IS WRITTEN DOWN: a non-`/dev/null` known_hosts is opened
+                    // for writing, and any StrictHostKeyChecking other than `yes` (`ask`,
+                    // `accept-new`, `no`) either prompts or writes the key. So the pair is allowed
+                    // only in the spelling that provably writes nothing.
+                    match key.as_str() {
+                        "userknownhostsfile" if setting != "/dev/null" => return false,
+                        "stricthostkeychecking" if setting != "yes" => return false,
+                        _ => {}
                     }
                 }
                 if SSH_LETTER_OPTS_WITH_ARG.contains(c) {
