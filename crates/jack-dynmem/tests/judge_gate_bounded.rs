@@ -74,6 +74,7 @@ fn http_cfg(port: u16) -> JudgeConfig {
         mode: JudgeMode::Http,
         mode_explicit: true,
         configured: true,
+        main_route: false,
     }
 }
 

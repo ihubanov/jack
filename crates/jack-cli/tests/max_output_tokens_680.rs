@@ -101,7 +101,7 @@ impl Scripted {
                     // `max_tokens()` parses every recorded body and asserts it carries a cap, and
                     // a judge body carries none — that assertion is what reported the judge as a
                     // model turn "missing max_tokens". Answer it as JSON and return early.
-                    if text.contains("/v1/judge") {
+                    if common::is_judge_request(&text) {
                         let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                         let _ = sock.write_all(response.as_bytes());
                         let _ = sock.flush();

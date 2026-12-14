@@ -222,7 +222,12 @@ fn serve(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                 // #838: the judge rides this stub's own base URL when no judge URL is named, so
                 // its POST arrives here too. Answer it as JSON and leave the counter alone — a
                 // judge body would consume a scripted turn and shift every later arm.
-                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                //
+                // Discriminate on the forced `answer_checks` tool, not on the body shape: since
+                // #278 the judge is an ordinary `POST /v1/messages` carrying its own `messages`
+                // array, so "JSON and no messages" let it through to the counter, which served the
+                // dispatch `tool_turn` and the graded turn one answer early.
+                if text.contains("answer_checks") || text.contains("/v1/judge") {
                     let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(r.as_bytes());
                     let _ = sock.flush();

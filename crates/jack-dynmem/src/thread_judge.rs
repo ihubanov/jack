@@ -1190,7 +1190,8 @@ impl SessionJudge {
         Arc::clone(&self.transport)
     }
 
-    /// #679: was a judge **configured** for this session (a named selector or an installed child)?
+    /// #679: was a judge **armed** for this session — a named selector, an installed child, or (since
+    /// #278) the session's own main route when a model is named?
     ///
     /// The verification gate arms its transport from this: a session with no configured judge must
     /// keep #649's "no judge is armed" refusal, not conclude the turn as though a configured judge
@@ -2165,6 +2166,7 @@ mod tests {
             mode: crate::judge::JudgeMode::Library,
             mode_explicit: true,
             configured: true,
+            main_route: false,
         };
         let j = live_thread_judge_with(cfg, crate::judge_child::JudgeProvision::default());
         let mut st = ThreadState::new(true);
@@ -2203,6 +2205,7 @@ mod tests {
             // #679: this row only asserts the mode dispatch, but the flag must be honest: an
             // exported mode is the one selector it names.
             configured: mode_explicit,
+            main_route: false,
         };
         assert_eq!(
             effective_mode(&cfg(crate::judge::JudgeMode::Http, false), &installed),
@@ -2269,6 +2272,7 @@ mod tests {
                     mode: crate::judge::JudgeMode::Library,
                     mode_explicit: true,
                     configured: true,
+                    main_route: false,
                 },
                 provision(),
                 // The session's own model — the value #731 (B) proposed dropping.
@@ -2344,6 +2348,7 @@ mod tests {
                 mode: crate::judge::JudgeMode::Library,
                 mode_explicit: true,
                 configured: true,
+                main_route: false,
             },
             provision,
             None,

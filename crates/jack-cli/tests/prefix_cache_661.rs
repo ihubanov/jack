@@ -63,6 +63,7 @@
 //! `--nocapture` matters: the table goes to stdout, and libtest swallows it otherwise.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -250,7 +251,10 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let (head, body) = read_request_body(&mut sock);
-                if head.contains("/v1/judge") {
+                // #278: the judge rides the main route as an ordinary `POST /v1/messages` carrying
+                // its own body, so the request LINE alone no longer identifies it. `head` goes with
+                // the body or the `answer_checks` half of the helper is unreachable.
+                if common::is_judge_request(format!("{head}\n{}", String::from_utf8_lossy(&body))) {
                     // Parses as JSON and carries no `results` ⇒ no verdict, so the caller fails
                     // open at once instead of reading an SSE turn as a verdict and waiting out its
                     // whole timeout. This test measures prompts, not judgement.

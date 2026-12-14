@@ -11855,6 +11855,104 @@ impl Agent {
         Some(text)
     }
 
+    /// #276: a NEW brief arrived. Journal it, and take the rows it superseded out of the frontier.
+    ///
+    /// The whole fix for the issue: the arrival is recorded (so staleness survives a restart and is
+    /// measured against the operator's actual ask), the stale rows are paused (so the pool, which
+    /// has no notion of "which brief is this", cannot dispatch them beside the new work), and they
+    /// are NAMED to the operator together with the two commands that settle them. Nothing resumes
+    /// implicitly — that was the defect — and nothing is lost either, because a paused row is still
+    /// on the graph: `jack graph resume` re-opens it, `jack graph drop` retires it.
+    ///
+    /// Best-effort by design: a journal that cannot be written or replayed must not abort the split,
+    /// which would cost the operator the re-plan as well. The failure is logged rather than
+    /// swallowed, because the silent version of this is exactly what #276 reported.
+    fn quarantine_superseded(&self, observer: Option<&dyn TurnObserver>, turns: u32) {
+        let Some(journal) = self.graph_journal.as_ref() else {
+            return;
+        };
+        // #285: the epoch is the SESSION START, not "now".
+        //
+        // The resume path writes the rows an operator asked to continue `Open` at the instant the
+        // session starts (`reclaim_dead_leases`), which is BEFORE this code runs. Measuring
+        // staleness against a fresh `now` would put every one of those re-opened rows on the wrong
+        // side of the line and pause exactly the work the resume just handed back — the fix would
+        // undo itself on the next start. So the journal's own arrival stamp is the anchor:
+        // written at session start, it leaves a row re-opened at that same millisecond current
+        // (`touched_at` == ts is not `<` ts) while everything from an older plan stays stale.
+        //
+        // It is also why this appends only when there is no stamp yet. A session that never ran the
+        // reclaim (a first start, a test driving the agent directly) gets one written here; a
+        // resume already carries the one its reclaim wrote, and re-stamping it at a later instant
+        // would re-quarantine the resume's own rows.
+        let recorded = journal.replay().map(|graph| graph.brief_ms()).unwrap_or(0);
+        let ts = if recorded > 0 {
+            recorded
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0)
+        };
+        // #285: the brief is recorded on EVERY arrival — no frontier gate, no turn gate.
+        //
+        // The quarantine is pure bookkeeping now (`record_brief` no longer pauses), so it cannot
+        // narrow the frontier and cannot manufacture an inference. That is the whole point: pausing
+        // did not shrink the frontier below the branch threshold, it emptied it — and an empty
+        // frontier is what makes the arrival's own upgrade (`fresh`) fire.
+        //
+        // Recording unconditionally is also what the pool needs: `stale_filtered` keeps superseded
+        // rows out of the frontier by comparing them against the brief on the graph, so a run that
+        // skipped recording would offer them again. The pause was only ever a second enforcement of
+        // a rule that already holds without it.
+        let stale = match journal.record_brief(ts) {
+            Ok(stale) => stale,
+            Err(err) => {
+                jack_provider::debug::log(&format!("brief: arrival NOT recorded: {err}"));
+                return;
+            }
+        };
+        jack_provider::debug::log(&format!(
+            "brief: arrival recorded ts={ts} turns={turns} superseded={}",
+            stale.len()
+        ));
+        if stale.is_empty() {
+            return;
+        }
+        // Names the command, not just the count: a count alone leaves the operator to work out what
+        // the rows were and how to get them back. Clipped at ten anyway, because the measured case
+        // was ten and a graph of forty rows would otherwise print all forty into the transcript.
+        //
+        // The commands carry the ids AND the journal, so the notice is something to paste rather
+        // than a riddle. They are the same ids the line above names — the sweep's own list, never
+        // a re-queried one — and `--` keeps an id from ever parsing as a flag.
+        let shown: Vec<&str> = stale.iter().take(10).map(String::as_str).collect();
+        let more = stale.len().saturating_sub(shown.len());
+        let tail = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        let ids = shown.join(" ");
+        let path = journal.path().display();
+        let text = format!(
+            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {ids}{tail}.\n\
+             They stay out of the way until you decide. Bring them back:\n  \
+             jack graph resume --journal {path} -- {ids}\n\
+             Or retire them for good:\n  \
+             jack graph drop --journal {path} -- {ids}",
+            stale.len(),
+        );
+        // An unobserved run (headless, no TUI sink) still has to see this on stderr: it is the only
+        // statement that the plan it is about to be given is not the whole outstanding work, and a
+        // silent quarantine is exactly the #276 shape. `observer.notice` and `eprintln` say the same
+        // sentence; only the sink differs.
+        match observer {
+            Some(observer) => observer.notice(&text),
+            None => eprintln!("note: {text}"),
+        }
+    }
+
     /// #611 Stage 2: spend a planner turn if the gate says so, folding its plan into the turn.
     ///
     /// The plan rides the same meta-`User` message channel the report-back nudge uses: harness
@@ -11871,6 +11969,14 @@ impl Agent {
     /// steer ahead of the bootstrap would become the turn's request and inflate the bootstrap
     /// chain. Refusing at `turns == 0` is what makes that unrepresentable: the earliest a planner
     /// turn can be spent is after one worker turn has actually completed.
+    ///
+    /// #285: the ARRIVAL BOOKKEEPING is the exception, and it sits ahead of that return. A resume's
+    /// first turn is turn 0, so while the return came first a resumed session never quarantined at
+    /// all and the worker-loop auto-dispatched an older plan's rows beside the resumed one. The
+    /// quarantine is pure journal work (replay, append, a notice) — no model call — so running it
+    /// there costs no inference. It does not spend one either: a frontier that is already linear is
+    /// left untouched, and a pause that took a wider frontier entire is held for the next turn.
+    /// Only a real narrowing, of two or more ready rows down to fewer, plans immediately.
     fn apply_planner_split(
         &self,
         messages: &mut Vec<Message>,
@@ -11880,6 +11986,20 @@ impl Agent {
     ) {
         if self.planner_split.is_none() || self.graph_journal.is_none() {
             return;
+        }
+        // #877: a NEW user message is planned for once, up front. Armed BEFORE the placement rule
+        // below so an in-flight refusal defers the arrival to the next turn rather than dropping
+        // it — the latch is consumed by whatever evaluation runs next.
+        //
+        // #285: this and the quarantine below come BEFORE the `turns == 0` return above. A resume's
+        // first turn IS turn 0, so while the return came first a resumed session never quarantined at
+        // all and the worker-loop auto-dispatched the older plan's rows beside the resumed one —
+        // measured as `trigger=arrival stalled=6` → `auto-dispatch reason=worker-loop`. The planner
+        // itself still may not fire on turn 0 (that rule is about the bootstrap request, and it is
+        // still enforced below); only the arrival bookkeeping moves ahead of it.
+        if replan.take_arrival(messages) {
+            self.plan_gate.lock_ok().arm_arrival();
+            self.quarantine_superseded(observer, turns);
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
@@ -11918,6 +12038,19 @@ impl Agent {
         // it — the latch is consumed by whatever evaluation runs next.
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
+            // #276: the arrival also QUARANTINES the graph. A new brief does not adopt the rows a
+            // days-old plan left unfinished — measured, ten of them were dispatched behind a fresh
+            // brief — so the rows older than this instant are paused here, before the planner below
+            // can see them, and named in a notice with the switch that resumes them.
+            //
+            // Recorded here rather than at the pool because the pool runs once per turn and would
+            // meet the same stale rows on every turn after the arrival; the latch fires exactly
+            // once per new message, so exactly one brief is journalled per operator ask. A brief
+            // that arrives again is a NEW one and re-quarantines nothing already paused.
+            // #285: the latch is already consumed by the identical block above, so this one no
+            // longer fires. Kept as the placement marker for the `turns == 0` refusal it documents:
+            // the arrival bookkeeping may run on turn 0, the planner may not.
+            self.quarantine_superseded(observer, turns);
         }
         // #774: and bounded AGAIN, per user task, and refused while the main thread is mid-step.
         // `PLANNER_TURNS_MAX` is the run's spend ceiling; this one is the operator's — how many
