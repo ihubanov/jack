@@ -25,5 +25,3 @@ retries rather than being told a stale list is the answer).
 
 **Measured before the change:** `window_s=300.29 cpu_s=100.75000000000000000000 frac=.3355
 cores=.335`.
-
-**Re-measuring the same way.** The `done when` calls for the node's CPU to be re-read with the same method once #586 is in the managed node, so the sampling is no longer a one-off shell invocation: `ops/sage-node-cpu-sample.sh` reports AVERAGE CORES over a window from `/proc/<pid>/stat`, read-only. It resolves the pid once and re-resolves each sample, so a respawn is reported rather than averaged across two processes, and its parse anchors on the last `)` because `comm` may carry spaces. It samples whatever managed node is live, so it is run on the Jetson against real traffic, not a laptop.
