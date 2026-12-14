@@ -1068,6 +1068,28 @@ impl Journal {
         &self.path
     }
 
+    /// Append the arrival stamp alone, pausing nothing (#285).
+    ///
+    /// The resume path calls this at SESSION START, immediately before it re-opens the rows the
+    /// operator asked to continue (`reclaim_dead_leases`). Both land at the same instant, so the
+    /// quarantine that later measures staleness against this stamp sees those rows as current
+    /// (`touched_at` == `ts` is not `<` `ts`) and leaves an explicit resume alone, while every row
+    /// of an older plan stays stale.
+    ///
+    /// Stamping at the arrival instead would be one instant too late: the re-open is already in the
+    /// journal by then, and the rows would be quarantined straight back out of the frontier the
+    /// resume just put them in.
+    ///
+    /// Folding keeps only the newest, so a session that never resumes simply keeps the value written
+    /// at its first arrival.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError`] from the append.
+    pub fn stamp_arrival(&self, ts: u64) -> Result<(), GraphError> {
+        self.append(&GraphEvent::Brief { ts })
+    }
+
     /// Record that a **brief arrived** at `ts` (#276): quarantine what it superseded, and report it.
     ///
     /// The stale rows are PAUSED as part of this, not merely listed. That is what makes "never run
@@ -1297,6 +1319,55 @@ mod tests {
             !graph.stale_subtasks_for(10).contains(&"s".to_string()),
             "a resume at 11 is after the brief at 10, so the row belongs to the new brief"
         );
+    }
+
+    /// #285: the resume path stamps the session start and re-opens its rows at the SAME instant, so
+    /// an explicit resume survives the arrival quarantine while the rows nothing re-opened stay
+    /// stale. The `<` in [`Graph::stale_subtasks_for`] is what makes same-millisecond work: a touch
+    /// exactly AT the stamp is current.
+    ///
+    /// Both arms are needed. Without the older row, a rule that paused nothing at all would pass;
+    /// without the same-instant row, the ordering bug this fixes (stamp written at the arrival,
+    /// after the re-open) would come straight back.
+    #[test]
+    fn an_explicit_resume_at_the_session_start_stamp_survives_the_quarantine() {
+        let dir = scratch("resume-at-stamp");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for id in ["older", "resumed"] {
+            journal
+                .append(&node(id, NodeKind::Subtask))
+                .expect("subtask");
+        }
+        // The session start, then the re-open it performs — the ordering `reclaim_dead_leases` uses.
+        const START: u64 = 1_000;
+        journal.stamp_arrival(START).expect("stamp");
+        journal
+            .append(&GraphEvent::State {
+                id: "resumed".into(),
+                state: NodeState::Open,
+                ts: START,
+            })
+            .expect("resume at the same instant");
+
+        assert_eq!(
+            journal.record_brief(START).expect("arrival"),
+            vec!["older".to_string()],
+            "only the row nothing re-opened is quarantined"
+        );
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("resumed"),
+            Some(NodeState::Open),
+            "the explicit resume must still be inside the frontier"
+        );
+        assert_eq!(graph.state("older"), Some(NodeState::Paused));
+        assert!(
+            !graph
+                .stale_subtasks_for(START)
+                .contains(&"resumed".to_string()),
+            "so the pool, which offers only non-paused rows, dispatches the continued one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A record that arrives out of clock order must not un-resume a row: the newest touch wins.

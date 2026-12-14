@@ -11813,11 +11813,30 @@ impl Agent {
         let Some(journal) = self.graph_journal.as_ref() else {
             return;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        let stale = match journal.record_brief(now) {
+        // #285: the epoch is the SESSION START, not "now".
+        //
+        // The resume path writes the rows an operator asked to continue `Open` at the instant the
+        // session starts (`reclaim_dead_leases`), which is BEFORE this code runs. Measuring
+        // staleness against a fresh `now` would put every one of those re-opened rows on the wrong
+        // side of the line and pause exactly the work the resume just handed back — the fix would
+        // undo itself on the next start. So the journal's own arrival stamp is the reference:
+        // written at session start, it leaves a row re-opened at that same millisecond current
+        // (`touched_at` == ts is not `<` ts) while everything from an older plan stays stale.
+        //
+        // It is also why this appends only when there is no stamp yet. A session that never ran the
+        // reclaim (a first start, a test driving the agent directly) gets one written here; a
+        // resume already carries the one its reclaim wrote, and re-stamping it at a later instant
+        // would re-quarantine the resume's own rows.
+        let recorded = journal.replay().map(|graph| graph.brief_ms()).unwrap_or(0);
+        let ts = if recorded > 0 {
+            recorded
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0)
+        };
+        let stale = match journal.record_brief(ts) {
             Ok(stale) => stale,
             Err(err) => {
                 jack_provider::debug::log(&format!("brief: arrival NOT recorded: {err}"));
@@ -11825,7 +11844,7 @@ impl Agent {
             }
         };
         jack_provider::debug::log(&format!(
-            "brief: arrival recorded ts={now} superseded={}",
+            "brief: arrival recorded ts={ts} superseded={}",
             stale.len()
         ));
         if stale.is_empty() {
@@ -11890,6 +11909,35 @@ impl Agent {
     ) {
         if self.planner_split.is_none() || self.graph_journal.is_none() {
             return;
+        }
+        // #877: a NEW user message is planned for once, up front. Armed BEFORE the placement rule
+        // below so an in-flight refusal defers the arrival to the next turn rather than dropping
+        // it — the latch is consumed by whatever evaluation runs next.
+        //
+        // #285: this and the quarantine below come BEFORE the `turns == 0` return above. A resume's
+        // first turn IS turn 0, so while the return came first a resumed session never quarantined at
+        // all and the worker-loop auto-dispatched the older plan's rows beside the resumed one —
+        // measured as `trigger=arrival stalled=6` → `auto-dispatch reason=worker-loop`. The planner
+        // itself still may not fire on turn 0 (that rule is about the bootstrap request, and it is
+        // still enforced below); only the arrival bookkeeping moves ahead of it.
+        if replan.take_arrival(messages) {
+            self.plan_gate.lock_ok().arm_arrival();
+            // #276: the arrival also QUARANTINES the graph. A new brief does not adopt the rows a
+            // days-old plan left unfinished — measured, ten of them were dispatched behind a fresh
+            // brief — so the rows older than the session's own start are paused here, before the
+            // planner or the pool below can see them, and named in a notice with the switch that
+            // resumes them.
+            //
+            // #285 narrows WHAT it may take, so an EXPLICIT resume survives: `quarantine_superseded`
+            // measures against the session-start stamp the resume's own reclaim wrote, so a row the
+            // operator (or the lead) re-opened at that instant stays live and continues, while only
+            // the rows nothing re-opened are paused. Implicit auto-dispatch stops; an explicit
+            // continue does not.
+            //
+            // Recorded here rather than at the pool because the pool runs once per turn and would
+            // meet the same stale rows on every turn after the arrival; the latch fires exactly
+            // once per new message, so exactly one brief is journalled per operator ask.
+            self.quarantine_superseded(observer);
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
