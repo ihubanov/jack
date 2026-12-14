@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
 use crate::sampling::{result_frame, SamplingError, SamplingHandler, SamplingRequest};
 use crate::{McpError, McpTransport};
@@ -88,6 +88,125 @@ struct Pending {
     waiting: HashMap<u64, oneshot::Sender<Value>>,
     /// Set once the child's stdout has ended; no request registered after this can be answered.
     closed: bool,
+    /// What the child last said on stderr (#282).
+    ///
+    /// A server that refuses to start normally says WHY on stderr — a missing config, a stack root
+    /// it cannot find. Discarding that pipe left the operator with "transport error" and no cause.
+    /// Kept here because the correlator is already the one lock the failing call path reads.
+    stderr: String,
+    /// Fires once the stderr drain has ended (pipe EOF), so an error path can quote a COMPLETE
+    /// reason instead of whatever happened to have landed (#282).
+    ///
+    /// This is the race in one field. When the write path loses to a fast child it holds `EPIPE`
+    /// at a moment when the drain may not have been scheduled yet, and reading `stderr` right then
+    /// finds it empty — "Broken pipe" and nothing else, for exactly the case #282 exists to fix.
+    /// The error paths therefore [`wait`](Notify::notified) on this before building the message.
+    /// The drain is already running on the transport's own runtime and ends when the pipe closes,
+    /// so this is bounded by the child's exit and is not a sleep.
+    settled: Arc<Notify>,
+    /// Set when the stderr drain has ended. Paired with `settled`: the flag closes the
+    /// check-then-wait window, the `Notify` avoids polling it.
+    drained: bool,
+}
+
+/// How much child stderr is kept. A server that logs per request must not grow this without bound;
+/// the tail is what names a start failure, so old bytes are dropped.
+const STDERR_TAIL: usize = 4096;
+
+/// How much of the child's last line is quoted. Long enough for a real message with a fix hint,
+/// short enough that a server dumping a whole config blob cannot flood the transcript.
+const REASON_CAP: usize = 300;
+
+/// The child's last non-empty stderr line, redacted and capped — or `None` if it said nothing (#282).
+///
+/// Three properties, in order:
+/// - **last NON-EMPTY line**, because a server signs off with its cause and often leaves blank
+///   lines or trailing frames after it;
+/// - **redacted**, through the shared scrubber, because a start failure is exactly where a server
+///   prints the environment it could not resolve — including keys;
+/// - **capped at [`REASON_CAP`]** on a char boundary, so the message stays one readable line.
+fn reason_of(stderr: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let redacted = jack_core::redact_secrets(line);
+    let redacted = redacted.trim();
+    if redacted.len() <= REASON_CAP {
+        return Some(redacted.to_string());
+    }
+    let cut = (0..=REASON_CAP)
+        .rev()
+        .find(|i| redacted.is_char_boundary(*i))
+        .unwrap_or(0);
+    Some(format!("{}…", &redacted[..cut]))
+}
+
+/// The transport-failure error, carrying what the child said on stderr if it said anything (#282).
+///
+/// The bare sentence stays first and unchanged, so it still reads as it did; the child's own last
+/// words follow when it left any. That reason is the whole point: "server closed before responding"
+/// told the operator nothing they could act on, while the server itself usually says what it wanted
+/// ("no stack root … run decepticon onboard").
+fn closed_error(stderr: &str) -> McpError {
+    match reason_of(stderr) {
+        Some(reason) => McpError::Transport(format!("server closed before responding: {reason}")),
+        None => McpError::Transport("server closed before responding".into()),
+    }
+}
+
+/// How long an error path waits for the stderr drain to finish (#282).
+///
+/// The write can fail with EPIPE before the drain has read the child's dying words, so quoting the
+/// tail immediately raced the two and often attached nothing. The wait is bounded because the drain
+/// only ends on EOF: a child that holds stderr open but is already unreachable must not hang the
+/// error. A quarter second is far more than a pipe drain of a few KB needs.
+const DRAIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait until the stderr drain has ended, or [`DRAIN_SETTLE`] passes, then take what it collected.
+///
+/// Check the flag and register for the wake IN THE SAME LOCK HOLD: `notify_waiters` only wakes
+/// waiters already registered, so an unconditional check-then-await can sleep through a notify that
+/// lands between them and block for the full budget on a drain that already finished.
+async fn stderr_settled(pending: &Mutex<Pending>) -> String {
+    let settled = pending.lock().unwrap().settled.clone();
+    let waited = async {
+        loop {
+            // Register, check the flag, and only then release the lock: a notify that lands after
+            // the check cannot slip past the wait, and one that landed before it is already visible
+            // as `drained`. The guard is scoped to the block so it is never held across the await —
+            // a std guard is `!Send`, which would make every caller's future `!Send`.
+            let notified = {
+                let held = pending.lock().unwrap();
+                if held.drained {
+                    return held.stderr.clone();
+                }
+                settled.notified()
+            };
+            notified.await;
+        }
+    };
+    match tokio::time::timeout(DRAIN_SETTLE, waited).await {
+        Ok(said) => said,
+        // Out of budget: quote whatever has arrived rather than nothing.
+        Err(_) => pending.lock().unwrap().stderr.clone(),
+    }
+}
+
+/// Attach the child's last stderr line to `err`, when it left one (#282).
+///
+/// The write path fails with its own wording ("write frame: Broken pipe"), which is accurate but
+/// names no cause. Re-wrapping it here rather than re-phrasing it keeps the original text — the
+/// operator still sees WHY the write failed — and appends what the child said, if anything.
+fn with_reason(err: McpError, stderr: &str) -> McpError {
+    let Some(reason) = reason_of(stderr) else {
+        return err;
+    };
+    match err {
+        McpError::Transport(said) => McpError::Transport(format!("{said}: {reason}")),
+        other => other,
+    }
 }
 
 /// An [`McpTransport`] over a spawned server's stdio (§2, §3, §6).
@@ -174,7 +293,7 @@ impl StdioTransport {
         // here: callers call `spawn` from inside their own async runtime, and dropping a
         // `Runtime` in that context panics ("Cannot drop a runtime in a context where blocking
         // is not allowed") — turning a named start failure into a crash (#392).
-        let (child, stdin, stdout) = match spawn_child(&runtime, command, args, env) {
+        let (child, stdin, stdout, stderr) = match spawn_child(&runtime, command, args, env) {
             Ok(parts) => parts,
             Err(err) => {
                 runtime.shutdown_background();
@@ -209,6 +328,7 @@ impl StdioTransport {
                         inbox: incoming,
                         stdin,
                         stdout,
+                        stderr,
                         pending: routed,
                         writer,
                     },
@@ -257,7 +377,7 @@ fn spawn_child(
     command: &str,
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
-) -> Result<(Child, ChildStdin, ChildStdout), McpError> {
+) -> Result<(Child, ChildStdin, ChildStdout, tokio::process::ChildStderr), McpError> {
     // Entering the dedicated runtime is what registers the child (and its signal handling)
     // with *this* runtime rather than with whatever the caller is inside.
     let _entered = runtime.enter();
@@ -266,7 +386,8 @@ fn spawn_child(
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // #282: piped, not null — a server that will not start says why here.
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| McpError::Transport(format!("spawn `{command}`: {e}")))?;
     let stdin = child
@@ -277,7 +398,11 @@ fn spawn_child(
         .stdout
         .take()
         .ok_or_else(|| McpError::Transport("child stdout unavailable".into()))?;
-    Ok((child, stdin, stdout))
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| McpError::Transport("child stderr unavailable".into()))?;
+    Ok((child, stdin, stdout, stderr))
 }
 
 /// The transport's runtime thread: own the child, read its stdout, and serve write jobs.
@@ -319,6 +444,8 @@ struct Wire {
     /// A sender for the same queue `inbox` drains, held by the reader so a sampling answer is
     /// written through the one writer instead of racing a second one onto the pipe.
     writer: mpsc::UnboundedSender<Job>,
+    /// The child's stderr, drained into `pending.stderr` so a start failure can name its cause.
+    stderr: tokio::process::ChildStderr,
 }
 
 fn serve(
@@ -333,6 +460,7 @@ fn serve(
         stdout,
         pending,
         writer,
+        stderr,
     } = wire;
     runtime.block_on(async move {
         // #911: the child must be REAPED, not merely held. Binding it to a `_child` kept the
@@ -347,6 +475,38 @@ fn serve(
         let mut child = child;
         tokio::spawn(async move {
             let _ = child.wait().await;
+        });
+
+        // #282: drain stderr for the transport's whole life. Last-wins into a bounded tail, so a
+        // server that will not start leaves its reason where a failing call can quote it. Reading
+        // it is also what keeps a chatty child from filling the pipe and blocking on write.
+        let said = pending.clone();
+        let drained = pending.lock().unwrap().settled.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut held = said.lock().unwrap();
+                if held.stderr.len() + line.len() + 1 > STDERR_TAIL {
+                    let keep = STDERR_TAIL.saturating_sub(line.len() + 1);
+                    let cut = held.stderr.len().saturating_sub(keep);
+                    let at = held
+                        .stderr
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .find(|i| *i >= cut)
+                        .unwrap_or(held.stderr.len());
+                    held.stderr.drain(..at);
+                }
+                if !held.stderr.is_empty() {
+                    held.stderr.push('\n');
+                }
+                held.stderr.push_str(&line);
+            }
+            // EOF, closed pipe or read error — the child has nothing further to say. Flag it FIRST
+            // under the same lock, so a waiter that re-checks after the notify cannot miss it, then
+            // wake whoever is waiting to quote it.
+            said.lock().unwrap().drained = true;
+            drained.notify_waiters();
         });
 
         tokio::spawn(async move {
@@ -506,24 +666,43 @@ impl McpTransport for StdioTransport {
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        {
+        // One lock scope, so the guard is released before any await below: it is a std mutex and
+        // holding it across `stderr_settled` would both deadlock and make this future `!Send`.
+        let closed = {
             let mut held = self.pending.lock().unwrap();
-            // The child is already gone, so this frame can be neither delivered nor answered.
-            // Returning now is the difference between a named failure and a full-timeout wait.
             if held.closed {
-                return Err(McpError::Transport(
-                    "server closed before responding".into(),
-                ));
+                true
+            } else {
+                held.waiting.insert(id, tx);
+                false
             }
-            held.waiting.insert(id, tx);
+        };
+        // The child is already gone, so this frame can be neither delivered nor answered.
+        // Returning now is the difference between a named failure and a full-timeout wait.
+        if closed {
+            let said = stderr_settled(&self.pending).await;
+            return Err(closed_error(&said));
         }
-        self.write_frame(
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-        )
-        .await?;
-        let frame = rx
+        // A failed write is the OTHER way a dead child surfaces, and it usually wins the race: the
+        // pipe breaks before the read loop has drained stderr and closed the correlator. The child's
+        // own reason is attached here too, or the operator is left with "Broken pipe" — true, and
+        // useless — for exactly the case #282 is about.
+        if let Err(err) = self
+            .write_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await
-            .map_err(|_| McpError::Transport("server closed before responding".into()))?;
+        {
+            // Wait for the drain rather than reading the tail now: on a fast child the EPIPE beats
+            // the drain, and quoting the empty tail here is exactly the failure that remained.
+            let said = stderr_settled(&self.pending).await;
+            return Err(with_reason(err, &said));
+        }
+        let frame = match rx.await {
+            Ok(frame) => frame,
+            Err(_) => {
+                let said = stderr_settled(&self.pending).await;
+                return Err(closed_error(&said));
+            }
+        };
         if let Some(error) = frame.get("error") {
             return Err(McpError::Protocol(format!("{method}: {error}")));
         }
@@ -568,6 +747,120 @@ mod tests {
         assert!(
             result.is_err(),
             "a child that exited without answering must report an error, got {result:?}"
+        );
+    }
+
+    /// #282: when a server exits without answering, the failure must carry the server's OWN reason.
+    ///
+    /// The reported case: a user-wide plugin whose MCP needs the project's docker stack root exits
+    /// with "no stack root … run decepticon onboard" on stderr. Discarding that pipe left the
+    /// operator with a bare "transport error" they could not act on, in every session. The child
+    /// here says the same thing on stderr and dies, and the error must quote it.
+    #[tokio::test]
+    async fn a_child_that_exits_before_answering_reports_its_own_stderr_reason() {
+        let transport = StdioTransport::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "echo 'no stack root here — run decepticon onboard' >&2; exit 1".to_string(),
+            ],
+        )
+        .expect("spawn sh");
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            transport.request("initialize", json!({})),
+        )
+        .await
+        .expect("the request outlived the child");
+        let err = answered.expect_err("a child that never answered must fail the request");
+        let said = err.to_string();
+        assert!(
+            said.contains("no stack root"),
+            "the child's own stderr reason must reach the caller, got: {said}"
+        );
+        assert!(
+            said.contains("decepticon onboard"),
+            "the fix hint in the child's message must survive too, got: {said}"
+        );
+    }
+
+    /// #282: the reason is CAPPED, so a server that dumps a config blob cannot flood the transcript.
+    /// The cut is on a char boundary — a multi-byte character split at 300 would panic on the slice.
+    #[test]
+    fn an_endless_reason_is_capped_on_a_char_boundary() {
+        // `é` is two bytes, so 400 of them put a boundary mid-char at every odd offset.
+        let long = "é".repeat(400);
+        let reason = reason_of(&long).expect("a line is a reason");
+        assert!(
+            reason.chars().count() <= REASON_CAP + 1,
+            "capped to ~{REASON_CAP} chars, got {}",
+            reason.chars().count()
+        );
+        assert!(
+            reason.ends_with('…'),
+            "a cut reason is marked, got: {reason}"
+        );
+        assert!(!reason.contains('\u{FFFD}'), "no char was split: {reason}");
+    }
+
+    /// #282: the reason is REDACTED before it reaches the caller — a start failure is exactly where
+    /// a server prints the environment it could not resolve, keys included.
+    #[test]
+    fn a_token_in_the_reason_is_redacted() {
+        let said = "starting with GITLAB_TOKEN=glpat-abcdefghij0123456789 failed";
+        let reason = reason_of(said).expect("a line is a reason");
+        assert!(
+            !reason.contains("glpat-abcdefghij0123456789"),
+            "the token must not survive, got: {reason}"
+        );
+        assert!(
+            reason.contains("starting with"),
+            "the surrounding words stay, got: {reason}"
+        );
+    }
+
+    /// #282 control: a blank tail after the cause does not erase the reason, and a child that said
+    /// only whitespace has none at all.
+    #[test]
+    fn the_last_non_empty_line_wins_and_whitespace_alone_is_no_reason() {
+        assert_eq!(
+            reason_of("the real cause\n\n   \n").as_deref(),
+            Some("the real cause")
+        );
+        assert_eq!(reason_of("  \n\t\n"), None);
+    }
+
+    /// #282: a child that says NOTHING on stderr gains no empty reason suffix.
+    ///
+    /// Two wordings are legitimate here and which one wins is a race the test must not depend on:
+    /// the request either observes the closed child ("server closed before responding") or loses to
+    /// the write that hits the broken pipe ("write frame: Broken pipe"). The assertion is therefore
+    /// the property the change is about — a transport error whose sentence has no dangling colon and
+    /// no reason attached.
+    #[tokio::test]
+    async fn a_silent_child_does_not_gain_an_empty_reason_suffix() {
+        let transport = StdioTransport::spawn("sh", &["-c".to_string(), "exit 0".to_string()])
+            .expect("spawn sh");
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            transport.request("initialize", json!({})),
+        )
+        .await
+        .expect("the request outlived the child");
+        let err = answered.expect_err("a child that never answered must fail the request");
+        let said = err.to_string();
+        assert!(
+            said.contains("mcp transport error: "),
+            "a silent child must still read as a transport error, got: {said}"
+        );
+        assert!(
+            said.starts_with("mcp transport error: server closed before responding")
+                || said.starts_with("mcp transport error: write frame:"),
+            "the failure must be one of the two real wordings, got: {said}"
+        );
+        assert!(
+            !said.trim_end().ends_with(':'),
+            "a silent child must not leave a dangling separator, got: {said}"
         );
     }
 

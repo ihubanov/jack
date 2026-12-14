@@ -182,6 +182,17 @@ impl Store {
         }
     }
 
+    /// The config home this store reads and writes — test scaffolding only (#282).
+    ///
+    /// Gated because nothing outside a test uses it: the scope test asserts each scope resolves to
+    /// its own directory, which it cannot do through a private field. Ungated it is dead code to a
+    /// non-test build, which is what clippy sees.
+    #[cfg(test)]
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        plugins_dir(&self.home)
+    }
+
     /// The subscribed sources, in the order `marketplaces.json` records them.
     ///
     /// A missing file is an **empty** subscription set (nothing has been added yet), not an error.
@@ -1257,14 +1268,14 @@ pub fn list(store: &Store) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// A scratch config home, removed on drop.
-    struct Scratch(PathBuf);
+    /// A scratch config home, removed on drop. `pub(crate)` for `plugin_cmd`'s `--scope` tests.
+    pub(crate) struct Scratch(PathBuf);
 
     impl Scratch {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -1274,7 +1285,7 @@ mod tests {
             std::fs::create_dir_all(&path).expect("scratch");
             Self(path)
         }
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -1542,7 +1553,7 @@ mod tests {
     }
 
     /// A minimal local plugin root: a manifest and one skill (#741's `install <dir>` input).
-    fn local_plugin(root: &Path, name: &str) -> PathBuf {
+    pub(crate) fn local_plugin(root: &Path, name: &str) -> PathBuf {
         let dir = root.join(name);
         std::fs::create_dir_all(dir.join(crate::plugin_ident::MANIFEST_DIR)).expect("manifest dir");
         std::fs::write(
