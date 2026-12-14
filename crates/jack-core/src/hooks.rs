@@ -779,11 +779,16 @@ impl SubagentHookSeam {
     /// `source` is caller-supplied: the observed capture recorded `"startup"` for a fresh
     /// session, and the resume/fork variants are unobserved (umbrella #256).
     pub fn session_start(&self, source: &str) {
+        // #298: the watches the file carries — armed by this session, or, on a resume of the same
+        // id, by the session before it. `None` when no watch store is installed, which keeps the
+        // payload at the captured shape instead of inventing an empty array.
+        let watches = jack_tools::watches_record::carried_records();
         let payload = jack_hooks::session_start_payload(
             &self.session_id,
             &self.transcript_path,
             &self.cwd,
             source,
+            watches.as_deref(),
         );
         // #878: `SessionStart` context joins the session's opening context (spec §8.2 on the
         // reference delivers it to the model; the issue's `-p` arm requires it here too).
@@ -972,12 +977,19 @@ impl SubagentHookSeam {
 
     /// Fire `SessionEnd` when a session ends. The observed reason for a completed `-p` turn is
     /// `"other"`; the other reasons are unobserved (umbrella #256).
+    ///
+    /// #298: the watches still on the file ride along, so a hook that cleans up after a session
+    /// sees exactly what the teardown is about to kill. The finaliser that stamps them
+    /// `interrupted_by_exit` runs BEFORE this at every exit site, so the list here is already
+    /// marked rather than a promise of a later write a crash could skip.
     pub fn session_end(&self, reason: &str) {
+        let watches = jack_tools::watches_record::carried_records();
         let payload = jack_hooks::session_end_payload(
             &self.session_id,
             &self.transcript_path,
             &self.cwd,
             reason,
+            watches.as_deref(),
         );
         self.emitter.emit(SESSION_END, &payload);
     }
