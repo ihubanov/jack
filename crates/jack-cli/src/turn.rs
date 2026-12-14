@@ -1073,6 +1073,30 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let cwd_observation = cwd_observation_at_session_start(&prep.cwd);
     prep.cwd_observation = cwd_observation;
 
+    // #298: a resume of THIS id inherits the watches its dead run was holding. Positioned here for
+    // the same reason as the baseline above — `SessionStart` has fired, and the model has not run
+    // — and gated on the resume, so a fresh session stays byte-identical: it has no record of its
+    // own and must inherit nothing.
+    //
+    // The block is a judgement call handed to the model, not a plan: code re-arms only what the
+    // record's `read_only` says is free to run twice and lists the rest, because re-running a
+    // build, deploy or push can duplicate work or push somebody else's commit again. The notice
+    // goes out first so the counts are visible whether or not the model acts on any of them.
+    if plan.resume_from.is_some() && prep.session.is_some() {
+        let (outcome, block) = crate::watch_restore::restore(&crate::watch_restore::Restore {
+            config_home: &prep.config_home,
+            cwd: &prep.cwd,
+            session_id: &prep.session_id,
+            monitors: Some(Arc::clone(&prep.monitor_watches)),
+            jobs: prep.shell_jobs.get().cloned(),
+        })
+        .await;
+        if let Some(block) = block {
+            eprintln!("{}", outcome.notice());
+            messages.push(crate::watch_restore::message(&block));
+        }
+    }
+
     // #690: open the turn on the SAGE surface, which clears the dedupe memo — no recall answer
     // bought by a previous turn may be served to this one.
     prep.sage.begin_turn();
@@ -1812,6 +1836,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             jack_core::exit_stage::log_start("session-end-hook-start");
+            // #298: stamp every watch this session still holds `interrupted_by_exit` BEFORE the
+            // hook fires, because the hook payload carries them: a hook that cleans up after the
+            // session sees the watches the teardown is about to kill, already marked as taken
+            // rather than as ones that finished on their own. Fail-open — the run is ending either
+            // way, and a bookkeeping write must not turn a finished turn into a failed one.
+            jack_tools::watches_record::interrupt_all();
             let session_end_hook_start = Instant::now();
             prep.hooks.session_end("other");
             jack_core::exit_stage::log_exit("session-end-hook", session_end_hook_start);
@@ -3042,6 +3072,14 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
+    // #285: stamp the session start BEFORE anything below re-opens a row, so both land at the same
+    // millisecond. The agent's arrival quarantine measures staleness against this stamp, so the
+    // rows re-opened here are current and an EXPLICIT resume survives it, while rows from an older
+    // plan stay older than the session and are paused. Stamping at the arrival instead would be one
+    // instant too late — these re-opens are already journalled by then.
+    //
+    // Best-effort like the rest of this function: a resume must not fail on an unwritable journal.
+    let _ = journal.stamp_arrival(now_ms);
     // The sweep drops the claim files of dead holders. Ignore its returned list: the derivation
     // below is a superset, and it must also catch the row that has NO claim file at all.
     let _ = claims.sweep(now_ms);
@@ -3527,6 +3565,11 @@ struct Prepared {
     /// `live()` is the only method this needs; nothing about the wiring changes, and the count and
     /// the names therefore cannot disagree.
     monitor_watches: Arc<dyn jack_tools::MonitorSink>,
+    /// #298: the background-shell seam, kept so a resumed session can re-arm a watch of its dead
+    /// run through the same registries a live `Bash` call uses. `prepare` already builds it for the
+    /// runner; the driver reads it back rather than building a second one, so a re-armed shell and
+    /// a live one report through one channel and one registry.
+    shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
     /// #604 stage 2: the cwd observation taken at `SessionStart`, when `JACK_CWD_SNAPSHOT` is on —
     /// the walk config and the baseline it was taken with, together. `None` means the observation
     /// is off for this session, or that the session-start walk could not read the cwd; in either
@@ -3756,6 +3799,16 @@ async fn prepare(
         jack_tools::SessionHistory::open(config_home.join("file-history").join(&plan.id))
             .ok()
             .map(Arc::new);
+
+    // #298: point the process at this session's watch record BEFORE any tool can arm a watch. The
+    // slot is process-global because the arm sites are two tools deep inside `jack-tools` while the
+    // exit is here and in `main`; a handle on every `ToolContext` literal would make one bookkeeping
+    // field the widest change in the tree. The line itself is written at the ARM (see
+    // `watches_record`'s header) — this only says where, so a `SIGKILL` or an OOM kill, neither of
+    // which runs an exit hook, still leaves the record a crash would otherwise lose.
+    jack_tools::watches_record::install(Arc::new(
+        jack_tools::watches_record::WatchLog::for_session(&config_home, &cwd, &plan.id),
+    ));
 
     // #431 + #383: the report channel is built BEFORE the tool set, because the `Monitor` sink
     // deposits on it and the registration happens while `set` is still owned here. Same channel,
@@ -4789,6 +4842,7 @@ async fn prepare(
         relay_wake,
         monitors,
         monitor_watches: monitor_sink.clone(),
+        shell_jobs,
         cwd_observation: None,
         cwd_judge,
         // #604 stage 4: the guard armed the instant the dir could exist, moved in here so the

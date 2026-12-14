@@ -18,6 +18,7 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -127,8 +128,7 @@ fn serve(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                 let is_judge = text
                     .lines()
                     .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .is_some_and(|path| path.contains("/v1/judge"));
+                    .is_some_and(|_| common::is_judge_request(&text));
                 if is_judge {
                     // `{}` is the fail-open "no check answered" reply — the maintenance intent is
                     // what this test measures, and a judge that answered would change it.

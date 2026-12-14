@@ -20,6 +20,7 @@
 //! reference tree; the fixtures are Jack-shaped recordings of this test's own scripted provider.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -101,7 +102,7 @@ fn serve(first: String) -> String {
                 // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
                 // arrives here too. `n == 0` is the one-shot first turn; a judge taking it would
                 // hand the arm under test to the judge. Answer it as JSON and take no index.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     respond(&mut sock, JUDGE_JSON);
                     return;
                 }

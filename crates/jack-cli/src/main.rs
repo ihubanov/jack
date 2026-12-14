@@ -245,6 +245,11 @@ mod judge_verify_cmd;
 // so it is an explicit command rather than anything on the turn path.
 mod dynmem_cmd;
 mod transcript_cmd;
+// #276: the mid-session verdict on subtasks a new brief superseded — `jack graph resume|drop`.
+// UNCONDITIONAL like `gc` above: it replays one journal and appends state records, so the default
+// build stays green. It is the command the arrival notice prints; without it the notice named a
+// switch that only takes effect at the next restart.
+mod graph_cmd;
 // #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
 // the live tail means. It lives here because this is the only crate that can reach the judge;
 // `jack-tools` owns the trait and the machinery. Gated with the sessions that wire it: both need a
@@ -269,6 +274,12 @@ mod watch_relay;
 // is neither, and an ungated module is dead code there — `-D warnings` reds it.
 #[cfg(feature = "live-transport")]
 mod wait_convert;
+// #298: the reader half of the watch record — what a resumed session does with the watches its
+// dead run left. Gated with the two drivers that call it (`turn`, and `interactive` which `tui`
+// pulls in; `tui` itself implies `live-transport`, so this one gate covers both): a default build
+// has neither, so an ungated module is dead code there and `-D warnings` reds it.
+#[cfg(feature = "live-transport")]
+mod watch_restore;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays
@@ -1007,11 +1018,12 @@ struct Cli {
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand.
     prompt: Option<String>,
 
-    // Subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
-    // `setup-token` manage a native auto-updater and subscription login. Jack ships a signed
-    // tarball and installs the new one, so these exist only to say so — they are here, and counted
-    // present by the surface gate, but they refuse with a named reason and never act. Jack's OWN
-    // hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
+    // Subcommands Jack REFUSES by name (#155 bucket D): `install`, `doctor`, `setup-token` manage a
+    // native auto-updater and subscription login. Jack ships a signed tarball and installs the new
+    // one, so these exist only to say so — they are here, and counted present by the surface gate,
+    // but they refuse with a named reason and never act. `update` was the fourth until #299 made it
+    // ACT on a signed manifest, so it remains in the enum while `install` now points at the tarball
+    // path. Jack's OWN hidden `sage` command (#218) also shares this slot; see [`TopSubcommand`].
     /// Available subcommands.
     #[command(subcommand)]
     command: Option<TopSubcommand>,
@@ -1281,6 +1293,18 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::dynmem_cmd::DynmemCommand,
     },
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on subtasks a new brief superseded.
+    // The arrival notice pauses those rows and prints these two commands, so until they existed the
+    // notice gave advice the operator could not follow inside the session that printed it (the only
+    // escape was `JACK_RESUME_PLAN=1` at the NEXT restart) and offered no way to retire a row at
+    // all. HIDDEN like `gc`/`dynmem`: an internal control surface, so the pinned visible-command
+    // list is unchanged; both leaves are hidden too, so `jack graph` alone cannot advertise one.
+    /// Settle subtasks a new brief superseded
+    #[command(hide = true)]
+    Graph {
+        #[command(subcommand)]
+        cmd: crate::graph_cmd::GraphCommand,
+    },
 }
 
 /// `jack config <cmd>` — the `config` subcommands (#88).
@@ -1503,6 +1527,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // means the dispatch order regressed.
             unreachable!("`dynmem` acts; refused_reason is never called with TopSubcommand::Dynmem")
         }
+        TopSubcommand::Graph { .. } => {
+            // #276: `graph` ACTS — `run()` handles it before this is ever called. Reaching here
+            // means the dispatch order regressed.
+            unreachable!("`graph` acts; refused_reason is never called with TopSubcommand::Graph")
+        }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
         }
@@ -1572,15 +1601,40 @@ fn main() -> ExitCode {
             Err(err) => report(err),
         }
     });
+    // #298: the exit finaliser for background watches, on the LAST path every exit shape shares —
+    // a `-p` turn, the held session, a `SIGTERM`-driven teardown, a refused subcommand. Both
+    // drivers already finalise on their own way out (that is where a driver still has its hooks) and
+    // a second pass finds nothing to stamp, so this is the floor: no live watch may outlive the
+    // process without its line saying the session took it, whatever path got here. Fail-open — a
+    // bookkeeping write must never abort an exit, and the kill below is what actually ends them.
+    let interrupted = jack_tools::watches_record::interrupt_all();
     // #396: no shell command a background agent started outlives the session. The kill is a
     // process GROUP signal, so a `cmd &` descendant goes with its shell; the count is printed only
     // when something was actually stopped, so a clean exit stays silent.
     #[cfg(unix)]
     {
         let stopped = jack_tools::kill_live_children();
-        if stopped > 0 {
-            eprintln!("jack: stopped {stopped} background shell process group(s) on exit");
+        if stopped > 0 || interrupted > 0 {
+            let mut line = String::new();
+            if stopped > 0 {
+                line.push_str(&format!(
+                    "stopped {stopped} background shell process group(s)"
+                ));
+            }
+            if interrupted > 0 {
+                if !line.is_empty() {
+                    line.push_str(", ");
+                }
+                line.push_str(&format!(
+                    "marked {interrupted} live watch(es) interrupted_by_exit"
+                ));
+            }
+            eprintln!("jack: {line} on exit");
         }
+    }
+    #[cfg(not(unix))]
+    if interrupted > 0 {
+        eprintln!("jack: marked {interrupted} live watch(es) interrupted_by_exit on exit");
     }
     // #396: BOUNDED teardown. A worker can still be inside a tool call (the bash drain is bounded
     // separately); joining it here would put the hang back, so the runtime gets a short grace and
@@ -2001,6 +2055,12 @@ async fn run(mut cli: Cli) -> ExitCode {
     }) = &cli.command
     {
         return update::run(*check, *now, *rollback);
+    }
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on the subtasks a new brief
+    // superseded. Below the plugin-dir guard like every acting arm (#280) and before the bucket-D
+    // block, which would otherwise print a refusal for a command that works.
+    if let Some(TopSubcommand::Graph { cmd }) = &cli.command {
+        return graph_cmd::run(cmd);
     }
     // #155 bucket D: the three remaining reference subcommands Jack refuses BY NAME. They exist
     // (and are counted present by the surface gate) only to refuse — never to act. `update` was the
