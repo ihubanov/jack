@@ -86,7 +86,16 @@ crossterm = { workspace = true, optional = true }
 # the `-p` turn and the `--invoke-tool`/`--dump-*` surfaces attach a node there as well.
 libc = "0.2"
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# #299 client updater. `sha2` is held at the 0.10 line deliberately: 0.11 declares
+# `rust-version = 1.88`, which the msrv-1.86 gate would reject. `minisign-verify` is the verifier
+# for the manifest and for its tarballs; `flate2` + `tar` unpack them. Unconditional, because the
+# updater has to exist in the default build rather than behind a feature.
+sha2 = "0.10"
+minisign-verify = "0.3"
+flate2 = "1"
+tar = "0.4"
 async-trait.workspace = true
 # #561: the sampling host drives a provider `EventStream` to its end with a no-op waker. The
 # decoders answer `Poll::Ready` from an already-open reader, so the trait must be in scope but no
@@ -121,3 +130,26 @@ jack-sage-testkit = { path = "../jack-sage-testkit" }
 # The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe
 # takes a different code path and would prove nothing about what the operator sees. Test-only.
 libc = "0.2"
+# #299: the updater's layout tests build a throwaway prefix instead of touching `~/.local`. The
+# crate's own `TempDir` cleans up on drop, so a failing assertion cannot strand a directory.
+tempdir = "0.3"
+# #299: the end-to-end updater tests SIGN with a committed fixture key rather than making CI hold
+# (or shell out to) a release secret, so a good signature can be told from a bad one for real. These
+# reproduce minisign's own signing format over the fixture key: `ed25519-dalek` for the signature,
+# `blake2` for the pre-hash the verifier checks. Whole point is that they are DEV-only — `cargo build`
+# never resolves a dev-dep, so no shipped artifact gains a signer. `ed25519-dalek` is held at the 2.x
+# line DELIBERATELY: 3.x pulls `sha2` 0.11, which declares `rust-version = 1.88` and reds the 1.86
+# msrv-floor gate that compiles every test target (`--all-targets`). The signing API used here
+# (`SigningKey::from_bytes`, `Signer::sign`) is identical between the two.
+ed25519-dalek = "2"
+blake2 = "0.10.6"
+# Base64 for the fixture key/signature lines above. Test-only for the same reason: nothing in the
+# shipped updater encodes base64 (it only decodes, inside `minisign-verify`). Pinned to 0.22, the
+# version `reqwest` already resolves, so no second copy is added to the lock.
+base64 = "0.22"
+
+[[test]]
+# Declared (not auto-discovered) so the reason it runs under a bare `cargo test` is on the record: it
+# spawns the real binary against a committed FIXTURE key via `JACK_UPDATE_PUBLIC_KEY`, which only a
+# NON-release build honours — and every build CI performs is non-release.
+name = "update_299"
