@@ -57,6 +57,34 @@ pub const BUNDLED: &[BundledSkill] = &[
         body: include_str!("../bundled/peers/SKILL.md"),
     },
     BundledSkill {
+        name: "plugin-agents",
+        body: include_str!("../bundled/plugin-agents/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-hooks",
+        body: include_str!("../bundled/plugin-hooks/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-layout",
+        body: include_str!("../bundled/plugin-layout/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-mcp",
+        body: include_str!("../bundled/plugin-mcp/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-publishing",
+        body: include_str!("../bundled/plugin-publishing/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-skills",
+        body: include_str!("../bundled/plugin-skills/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-testing",
+        body: include_str!("../bundled/plugin-testing/SKILL.md"),
+    },
+    BundledSkill {
         name: "remember",
         body: include_str!("../bundled/remember/SKILL.md"),
     },
