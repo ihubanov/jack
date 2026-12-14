@@ -1590,7 +1590,7 @@ existing plugin: read it first and say what is wrong.
 
 ## Layout — the only shape that loads
 
-    <root>/.claude-plugin/plugin.json     the manifest, REQUIRED
+    <root>/<manifest-dir>/plugin.json     the manifest, REQUIRED
     <root>/agents/<name>.md               optional
     <root>/skills/<name>/SKILL.md         optional, one dir per skill
     <root>/commands/<name>.md             optional

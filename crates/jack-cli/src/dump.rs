@@ -1067,7 +1067,11 @@ pub fn dump_agents(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
                 "own_prompt": d.system.is_some(),
                 // The RENDERED prompt (voice rename applied), not the raw document fence — the
                 // scrub stand-in must not reach this shipped surface (#230 supervisor ruling).
-                "system": jack_core::subagent_own_prompt(Some(t)),
+                // The layout fence's `<manifest-dir>` is filled here for the same reason: a
+                // reader sees the real directory, the fence keeps the placeholder (#301).
+                "system": crate::plugin_ident::fill_manifest_dir(
+                    jack_core::subagent_own_prompt(Some(t)),
+                ),
             })
         })
         .collect();

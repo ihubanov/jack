@@ -1133,13 +1133,17 @@ existing plugin: read it first and say what is wrong.
 
 ## Layout — the only shape that loads
 
-    <root>/.claude-plugin/plugin.json     the manifest, REQUIRED
+    <root>/<manifest-dir>/plugin.json     the manifest, REQUIRED
     <root>/agents/<name>.md               optional
     <root>/skills/<name>/SKILL.md         optional, one dir per skill
     <root>/commands/<name>.md             optional
     <root>/output-styles/<name>.md        optional
     <root>/hooks/hooks.json               optional
     <root>/.mcp.json                      optional
+
+`<manifest-dir>` is the manifest directory (`plugin_ident::MANIFEST_DIR`), filled in before the
+prompt is shown or sent — the fence carries the placeholder so this page never has to spell the
+name.
 
 `plugin.json` carries at least `name` (and `version`). Every markdown component carries YAML
 frontmatter with a `name` and a `description`; a skill's `description` is what makes it trigger, so
