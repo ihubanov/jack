@@ -451,9 +451,7 @@ pub(crate) fn report_request(reads: usize) -> Message {
 /// that shape was 132 of the fence's false refusals. Sharing it also keeps the two classifiers
 /// from drifting apart on what a write even is.
 fn read_only_command(command: &str) -> bool {
-    if jack_perm::writes_via_redirection(command)
-        || command.contains('`')
-        || command.contains("$(")
+    if jack_perm::writes_via_redirection(command) || command.contains('`') || command.contains("$(")
     {
         return false;
     }
@@ -509,8 +507,9 @@ fn segment_is_read_only(segment: &str) -> bool {
         // #907: the subcommand is the first POSITIONAL token, not `args[0]` — `git -C <dir> log`
         // and `git -c k=v status` are plain reads, and taking the raw first token refused them on
         // the option itself. `jack-perm` already walks it this way; the two agree again.
-        "git" => git_subcommand(&arg_refs)
-            .is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub)),
+        "git" => {
+            git_subcommand(&arg_refs).is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub))
+        }
         other => READ_ONLY_COMMANDS.contains(&other),
     }
 }

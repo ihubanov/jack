@@ -753,8 +753,16 @@ mod tests {
             assert!(is_read_only_command(harmless), "should read: {harmless}");
         }
         // A real target still denies, with or without a harmless redirect beside it.
-        for writing in ["echo x > f", "echo x >> f", "cat a 2>&1 > f", "ls >/dev/null 2>f"] {
-            assert!(writes_via_redirection(writing), "should be a write: {writing}");
+        for writing in [
+            "echo x > f",
+            "echo x >> f",
+            "cat a 2>&1 > f",
+            "ls >/dev/null 2>f",
+        ] {
+            assert!(
+                writes_via_redirection(writing),
+                "should be a write: {writing}"
+            );
         }
     }
 
