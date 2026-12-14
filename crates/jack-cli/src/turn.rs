@@ -5567,9 +5567,6 @@ fn stop_reason_of(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::ChildBound(_)
-        // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
-        // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
-        | TurnOutcome::JudgeUnreachable
         // #658: the model could not format its tool-call arguments and the corrections ran out —
         // no answer exists, so it is an error, never a finish.
         | TurnOutcome::MalformedToolCalls { .. }
@@ -5583,7 +5580,15 @@ fn stop_reason_of(outcome: &TurnOutcome) -> StopReason {
         // behind the issue is that a budget never stops the job: the run did work and then stopped
         // being able to PROVE the rest, and the named gap rides `failure_detail`. Filing it as an
         // error made every consumer of this field read — and retry — it as a defect.
-        TurnOutcome::BudgetExhausted { .. } => StopReason::BudgetExhausted,
+        //
+        // #278: `JudgeUnreachable` shares it, and for the same rule. The loop only reaches this
+        // ending after a spent budget was already held once for the missing judge, so what stopped
+        // the job is Jack's own infrastructure being absent over unproved work, not a defect in
+        // the work. The `judge_unreachable` cause still rides `failure_detail` (and `outcome`),
+        // so the two endings stay tellable apart without a new token.
+        TurnOutcome::BudgetExhausted { .. } | TurnOutcome::JudgeUnreachable => {
+            StopReason::BudgetExhausted
+        }
     }
 }
 
@@ -6759,6 +6764,11 @@ impl ToolRunner for McpRunner {
 fn terminal_subtype(result: &RunResult, verdict: TurnVerdict) -> &'static str {
     match (&result.outcome, verdict.is_success()) {
         (TurnOutcome::BudgetExhausted { .. }, false) => "evidence_gap",
+        // #278: the missing-judge ending reads the same way, by the same rule and through the same
+        // mapping — `stop_reason` files it under the spent allowance too, and the run only reaches
+        // it after that allowance was held once for the judge. `"error"` here made a harness retry
+        // a run nothing was wrong with. The `judge_unreachable` cause still rides `failure_detail`.
+        (TurnOutcome::JudgeUnreachable, false) => "evidence_gap",
         _ => verdict.subtype(),
     }
 }
@@ -8438,6 +8448,91 @@ mod engine_tests {
                 .failure_detail(1)
                 .is_some_and(|detail| detail.contains("refusal budget")),
             "the spent allowance is still named"
+        );
+    }
+
+    /// #278 — the same row for the missing-judge ending. Before this it fell into the big `Error`
+    /// arm, so a session held by Jack's own judge being down was read by every consumer as a
+    /// defect in the work and retried. The operator rule is the same one #919 applies to budgets:
+    /// Jack never stops a job because of its own infrastructure.
+    #[test]
+    fn an_unreachable_judge_ending_is_not_filed_as_an_error() {
+        let outcome = TurnOutcome::JudgeUnreachable;
+        assert_eq!(
+            stop_reason_of(&outcome),
+            StopReason::BudgetExhausted,
+            "the missing judge rides the spent-allowance token, not `Error`"
+        );
+        assert_eq!(
+            stream_json::stop_reason_str(stop_reason_of(&outcome)),
+            "budget_exhausted",
+            "and so its wire word"
+        );
+        // The endings still differ where a reader can tell them apart, which is why sharing the
+        // token costs nothing: `outcome` names the cause and `failure_detail` spells it out.
+        assert_ne!(outcome, TurnOutcome::EndTurn);
+        let detail = outcome.failure_detail(1).expect("the ending is never silent");
+        assert!(
+            detail.contains("judge_unreachable"),
+            "the cause is still named: {detail}"
+        );
+        assert!(
+            detail.contains("held once"),
+            "and says the run was held for it, not dropped: {detail}"
+        );
+    }
+
+    /// And the `result` frame's `subtype` for that run is `evidence_gap`, matching the budget arm —
+    /// `with_subtype` derives `is_error` from it, so `"error"` was the retry signal.
+    #[test]
+    fn an_unreachable_judge_ending_reports_evidence_gap() {
+        let result = run_result(TurnOutcome::JudgeUnreachable);
+        assert_eq!(
+            result.verdict("test-model"),
+            TurnVerdict::NotEndTurn,
+            "sanity: it is not a success, so the arm is the live one"
+        );
+        assert_eq!(
+            terminal_subtype(&result, result.verdict("test-model")),
+            "evidence_gap"
+        );
+    }
+
+    /// #278: the missing-judge ending was filed under `Error` exactly as the spent budget was, so a
+    /// harness that reads `stop_reason` — or the `result` frame's `subtype` — retried a run nothing
+    /// was wrong with. The run reaches this ending only after the spent allowance was already HELD
+    /// once for the judge (`crates/jack-core/src/agent.rs`, `judge_holds`), so what stops the job is
+    /// Jack's own infrastructure over unproved work: a gap with a name, not a defect.
+    #[test]
+    fn the_missing_judge_ending_is_not_filed_as_an_error() {
+        let outcome = TurnOutcome::JudgeUnreachable;
+        assert_eq!(
+            stop_reason_of(&outcome),
+            StopReason::BudgetExhausted,
+            "the missing-judge ending shares the held/gap token, never `Error`"
+        );
+        assert_eq!(
+            stream_json::stop_reason_str(stop_reason_of(&outcome)),
+            "budget_exhausted",
+            "and its wire word, so the two are tellable apart from a defective run"
+        );
+        // The subtype follows the same ruling, so `is_error` (derived from it) stops firing too.
+        let result = run_result(TurnOutcome::JudgeUnreachable);
+        assert_eq!(
+            terminal_subtype(&result, result.verdict("test-model")),
+            "evidence_gap",
+            "the frame reports an evidence gap, not an error"
+        );
+        // Sharing the token costs nothing: the CAUSE still names the missing judge, so a reader can
+        // tell this ending from a spent allowance.
+        let detail = result
+            .outcome
+            .failure_detail(1)
+            .expect("an unreachable judge still says why");
+        assert!(detail.contains("judge_unreachable"), "the cause survives: {detail}");
+        assert!(
+            detail.contains("held"),
+            "and says the run was held for it, not dropped: {detail}"
         );
     }
 
