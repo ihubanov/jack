@@ -746,21 +746,6 @@ pub fn cold_window_ms_from_env() -> u64 {
 /// next call respawns from a clean state.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
 
-// **#278**: the `reason=` tokens the library arm reports through
-// [`JudgeTransport::failure_reason`]. Each one is a distinct defect with a distinct fix, and a bare
-// `outcome=unreachable ms=7` could not tell them apart — nor say whether a request ever left the
-// process. None of these carries a path, a URL or a message, on #661's terms.
-const REASON_ADMISSION_REFUSED: u8 = 1;
-const REASON_LOCK_POISONED: u8 = 2;
-const REASON_NO_CHILD: u8 = 3;
-const REASON_TIMEOUT: u8 = 4;
-const REASON_DESYNC: u8 = 5;
-/// The call ran and the child answered with a well-correlated JSON-RPC `error`: reached, no verdict.
-const REASON_CHILD_ERROR: u8 = 6;
-/// The call **answered**. Recorded rather than reset to zero, because the field is read after the
-/// call it describes: without this a line following a recovery would still name the earlier failure.
-const REASON_ANSWERED: u8 = 7;
-
 /// The transport's **shared** state: the warm child and the last spawn failure.
 ///
 /// #443: this is the half that must exist **once per session**, not once per transport handle. The
@@ -827,11 +812,6 @@ pub struct LibraryTransport {
     /// Resolved together with `selection` on first use, so the bound and the fragments it applies
     /// come from one decision.
     gate: std::sync::OnceLock<crate::judge_provider::AdmissionGate>,
-    /// **#278**: which early return the last judgement took, as a reason index for the judge line's
-    /// `reason=` field. Every `None` below is a different defect — an admission refusal, a poisoned
-    /// lock, a child that would not spawn — and a bare `outcome=unreachable` could not tell them
-    /// apart or say whether a request was ever sent.
-    last_reason: std::sync::atomic::AtomicU8,
 }
 
 impl LibraryTransport {
@@ -858,15 +838,7 @@ impl LibraryTransport {
             spawn_timeout_ms: DEFAULT_SPAWN_TIMEOUT_MS,
             selection: std::sync::OnceLock::new(),
             gate: std::sync::OnceLock::new(),
-            last_reason: std::sync::atomic::AtomicU8::new(0),
         }
-    }
-
-    /// **#278**: record which early return the last judgement took, for the judge line's `reason=`.
-    /// A plain store: the field is per-transport and read straight after the call it describes.
-    fn note_reason(&self, reason: u8) {
-        self.last_reason
-            .store(reason, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The provider selection, resolved on first use.
@@ -1244,7 +1216,6 @@ impl JudgeTransport for LibraryTransport {
             Some(slot) => slot,
             None => {
                 let limit = gate.limit();
-                self.note_reason(REASON_ADMISSION_REFUSED);
                 self.emit(&format!(
                     "verdict: unavailable (admission refused: {limit} callers already waiting for \
                      the judge child, a hosted-backend bound from #562)"
@@ -1257,7 +1228,6 @@ impl JudgeTransport for LibraryTransport {
         let mut slot = match self.inner.child.lock() {
             Ok(slot) => slot,
             Err(_) => {
-                self.note_reason(REASON_LOCK_POISONED);
                 self.emit("verdict: unavailable (child lock poisoned)");
                 return None;
             }
@@ -1275,7 +1245,6 @@ impl JudgeTransport for LibraryTransport {
                 .spawn_failure()
                 .unwrap_or_else(|| "no provisioned judge child".to_string());
             drop(slot);
-            self.note_reason(REASON_NO_CHILD);
             self.emit(&format!("verdict: FAILED to have a child: {cause}"));
             return None;
         };
@@ -1298,9 +1267,6 @@ impl JudgeTransport for LibraryTransport {
             Ok(Some(verdict)) => {
                 // A warm child goes back: the session keeps ONE child across every site.
                 handle.mark_answered();
-                // #278: a verdict is its own reason, so a line after a recovery is not still
-                // naming the earlier failure.
-                self.note_reason(REASON_ANSWERED);
                 // The child answered, so any earlier cold-start cause no longer describes it.
                 self.record_spawn_attempt(None);
                 *slot = Some(handle);
@@ -1308,8 +1274,6 @@ impl JudgeTransport for LibraryTransport {
             }
             // A well-correlated JSON-RPC `error`: the child is still in sync, so it is kept.
             Ok(None) => {
-                // #278: reached, answered, no verdict — the child's own error reply.
-                self.note_reason(REASON_CHILD_ERROR);
                 handle.mark_answered();
                 self.record_spawn_attempt(None);
                 *slot = Some(handle);
@@ -1320,7 +1284,6 @@ impl JudgeTransport for LibraryTransport {
             // reply is discarded rather than mistaken for the next call's. Only after
             // `MAX_CONSECUTIVE_TIMEOUTS` in a row is the child treated as wedged.
             Err(ExchangeFailure::Timeout) => {
-                self.note_reason(REASON_TIMEOUT);
                 handle.consecutive_timeouts += 1;
                 if handle.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
                     failure = Some(format!(
@@ -1357,8 +1320,6 @@ impl JudgeTransport for LibraryTransport {
             // An IO error, a closed pipe, or a malformed/uncorrelated reply: the child is out of
             // sync. Drop it and respawn from a clean state on the next call.
             Err(ExchangeFailure::Desync(cause)) => {
-                // #278: the child died mid-exchange — a request was sent and the pipe broke.
-                self.note_reason(REASON_DESYNC);
                 // #815: name WHY the child died. Without this the field report had `0` verdicts in
                 // every trial and no cause at all — the death is otherwise only ever "desync".
                 let death =
@@ -1386,21 +1347,6 @@ impl JudgeTransport for LibraryTransport {
     /// them having to describe itself in a string.
     fn endpoint_class(&self) -> EndpointClass {
         EndpointClass::Library
-    }
-
-    /// **#278**: the branch the last call took, as the `reason=` token. `unknown` only if the call
-    /// never set one, so a reader can trust a token when it appears.
-    fn failure_reason(&self) -> &'static str {
-        match self.last_reason.load(std::sync::atomic::Ordering::SeqCst) {
-            REASON_ADMISSION_REFUSED => "admission_refused",
-            REASON_LOCK_POISONED => "lock_poisoned",
-            REASON_NO_CHILD => "no_child",
-            REASON_TIMEOUT => "timeout",
-            REASON_DESYNC => "desync",
-            REASON_CHILD_ERROR => "child_error",
-            REASON_ANSWERED => "answered",
-            _ => "unknown",
-        }
     }
 }
 

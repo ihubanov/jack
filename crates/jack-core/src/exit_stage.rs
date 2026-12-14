@@ -245,47 +245,12 @@ pub fn judge_line(
     outcome: JudgeOutcome,
     elapsed: Duration,
 ) -> String {
-    judge_line_reasoned(site, class, outcome, elapsed, None)
-}
-
-/// **#278**: the same line with a `reason=` token naming WHY a call produced no verdict.
-///
-/// `outcome=unreachable ms=7` said a call failed fast and could not say why, so an operator report
-/// had to be traced through the code to learn the judge wrapper had returned before making any
-/// request. A `None` at this seam collapses "no runtime", "could not spawn the thread", "caller
-/// budget elapsed", "non-2xx" and "unparsed reply" into one word; `reason=` is the one field that
-/// separates them. It is a short token, never a URL or a message, on #661's terms.
-#[must_use]
-pub fn judge_line_reasoned(
-    site: &str,
-    class: EndpointClass,
-    outcome: JudgeOutcome,
-    elapsed: Duration,
-    reason: Option<&str>,
-) -> String {
-    let base = format!(
+    format!(
         "jack-judge: site={site} class={} outcome={} ms={}",
         class.as_str(),
         outcome.as_str(),
         elapsed.as_millis()
-    );
-    match reason {
-        Some(reason) => format!("{base} reason={reason}"),
-        None => base,
-    }
-}
-
-/// Emit one judge line with a `reason=` token. See [`judge_line_reasoned`].
-pub fn log_judge_reasoned(
-    site: &str,
-    class: EndpointClass,
-    outcome: JudgeOutcome,
-    elapsed: Duration,
-    reason: &str,
-) {
-    write(enabled(), || {
-        judge_line_reasoned(site, class, outcome, elapsed, Some(reason))
-    });
+    )
 }
 
 /// Emit one judge line. See [`judge_line`] for the shape and [`EndpointClass`] for why the class is
@@ -619,51 +584,6 @@ mod tests {
         }
         // The class token is the coarse word, never the address it stands for.
         assert!(line.contains("class=http"));
-    }
-
-    #[test]
-    fn a_reason_token_is_appended_last_and_absent_when_unset() {
-        // #278: `outcome=unreachable ms=7` could not say WHY a call failed, so the cause had to be
-        // read out of the source. `reason=` is the field that separates "nothing was ever sent"
-        // from a refused connection. It is appended AFTER `ms=` so the four #661 fields keep their
-        // order and `ms=` is never displaced, and it stays a token — no URL, no message.
-        let with_reason = judge_line_reasoned(
-            "stop-axis",
-            EndpointClass::None,
-            JudgeOutcome::Unreachable,
-            Duration::from_millis(7),
-            Some("no_transport"),
-        );
-        assert_eq!(
-            with_reason,
-            "jack-judge: site=stop-axis class=none outcome=unreachable ms=7 reason=no_transport"
-        );
-        assert!(
-            with_reason
-                .starts_with("jack-judge: site=stop-axis class=none outcome=unreachable ms=7"),
-            "the #661 fields keep their order and position: {with_reason}"
-        );
-        // Absent means absent: the plain emitter must not grow an empty `reason=` field.
-        let without = judge_line(
-            "stop-axis",
-            EndpointClass::Http,
-            JudgeOutcome::Answered,
-            Duration::from_millis(12),
-        );
-        assert!(
-            !without.contains("reason="),
-            "no reason, no field: {without}"
-        );
-        assert_eq!(
-            without,
-            judge_line_reasoned(
-                "stop-axis",
-                EndpointClass::Http,
-                JudgeOutcome::Answered,
-                Duration::from_millis(12),
-                None,
-            )
-        );
     }
 
     #[test]

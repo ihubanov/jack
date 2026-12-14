@@ -24,24 +24,32 @@ use clap::Subcommand;
 // The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
-    // Not supported: Jack has no plugin registry, so there is nothing to disable.
-    /// Disable a plugin (not supported).
+    // #282: acts on the store — flips `enabled` on the pin, never removing it.
+    /// Disable a plugin: it stays installed, but no later session loads it.
     Disable {
-        // Accepted so the advertised grammar parses; the command refuses before using it.
-        /// Accepted so the grammar parses; the command refuses before using it.
-        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
+        /// The plugin's `<name>[@<source-id>]`.
+        #[arg(value_name = "plugin")]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no plugin registry, so there is nothing to enable.
-    /// Enable a plugin (not supported).
+    // #282: acts on the store — the explicit consent, without which the pin is inert bytes.
+    /// Enable a plugin, so later sessions load it.
     Enable {
-        /// Accepted so the advertised grammar parses; the command refuses before using it.
-        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
+        /// The plugin's `<name>[@<source-id>]`.
+        #[arg(value_name = "plugin")]
         rest: Vec<String>,
     },
     // #159/#160: this leaf ACTS — it writes a resolved payload into the config home and pins it.
     /// Install a plugin.
     Install {
+        /// Which store to pin the plugin in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
@@ -62,6 +70,9 @@ pub enum PluginCommand {
     // #160 §5: acts — removes every cached version, then the pin.
     /// Uninstall a plugin.
     Uninstall {
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
@@ -69,6 +80,9 @@ pub enum PluginCommand {
     // #160 §4: acts — moves a pin forwards, never backwards, never implicitly.
     /// Update a plugin.
     Update {
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
@@ -145,17 +159,17 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
     match cmd {
         // #741: both ACT now. These arms are unreachable from `run`, kept only so the match stays
         // exhaustive; the sentence says what the store does rather than claiming non-coverage.
-        PluginCommand::Disable { rest } => format!(
+        PluginCommand::Disable { rest, .. } => format!(
             "jack: `plugin disable` acts on the plugin store; there is no plugin to disable — \
              {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::Enable { rest } => format!(
+        PluginCommand::Enable { rest, .. } => format!(
             "jack: `plugin enable` acts on the plugin store; there is no plugin to enable — \
              {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::Install { rest } => format!(
+        PluginCommand::Install { rest, .. } => format!(
             "jack: `plugin install` is not supported: Jack installs nothing at runtime — \
              {WHAT_JACK_DOES}{}",
             requested(rest)
@@ -191,12 +205,12 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
                 requested(rest)
             ),
         },
-        PluginCommand::Uninstall { rest } => format!(
+        PluginCommand::Uninstall { rest, .. } => format!(
             "jack: `plugin uninstall` is not supported: Jack installs nothing at runtime, so \
              there is nothing to uninstall — {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::Update { rest } => format!(
+        PluginCommand::Update { rest, .. } => format!(
             "jack: `plugin update` is not supported: Jack installs nothing at runtime, so there \
              is nothing to update — {WHAT_JACK_DOES}{}",
             requested(rest)
@@ -216,6 +230,27 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
 /// gates whether a pin is a session root (`plugin-format-interop.md` §7: install is inert, enabling
 /// is the explicit act). `validate` still **refuses by name** — there is no manifest-format
 /// validator, and a refusal that says so is what keeps "this did something" distinguishable from
+/// The store a `--scope` names (#282). `user` is the config home's plugin store — where `install`
+/// writes and the default, so existing invocations keep meaning what they did. `project` is the
+/// current tree's own `.jack/plugin` pin set, the closer scope under `dedupe_by_name`.
+///
+/// Anything else is refused by name rather than silently falling back: a typo'd scope that quietly
+/// flipped the OTHER store would leave the operator sure they had changed the one they named.
+fn scoped_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
+    match scope {
+        "user" => Ok(crate::plugin_install::Store::at(&crate::config_home())),
+        "project" => {
+            let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+            Ok(crate::plugin_install::Store::at(
+                &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
+            ))
+        }
+        other => Err(format!(
+            "unknown scope `{other}`: pass --scope user or --scope project"
+        )),
+    }
+}
+
 /// "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let Some(cmd) = cmd else {
@@ -223,19 +258,35 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     };
     let store = crate::plugin_install::Store::at(&crate::config_home());
     let outcome: Result<String, String> = match cmd {
-        PluginCommand::Install { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::install_with_report(&store, &name)),
-        PluginCommand::Uninstall { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::uninstall(&store, &name)),
-        PluginCommand::Update { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::update(&store, &name)),
+        // #282: the mutating verbs take `--scope` too, or `project` would be a store the operator
+        // can enable into but never populate — a pin they could consent to but not create.
+        PluginCommand::Install { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::install_with_report(&store, &name))
+        }),
+        PluginCommand::Uninstall { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::uninstall(&store, &name))
+        }),
+        PluginCommand::Update { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::update(&store, &name))
+        }),
         PluginCommand::List { .. } => crate::plugin_install::list(&store),
         // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
         // session root. `validate` remains a refusal (no manifest-format validator exists).
-        PluginCommand::Enable { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::enable(&store, &name)),
-        PluginCommand::Disable { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::disable(&store, &name)),
+        //
+        // #282: `--scope` picks WHICH store. User-wide is the default because that is where an
+        // `install` with no flag writes and what the reported problem was about; `project` targets
+        // the current tree's `.jack/plugin` pin set, which is closer under `dedupe_by_name`.
+        PluginCommand::Enable { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::enable(&store, &name))
+        }),
+        PluginCommand::Disable { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::disable(&store, &name))
+        }),
         PluginCommand::Marketplace { cmd: None } => {
             Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
         }
@@ -1149,18 +1200,154 @@ mod tests {
         assert_names(None, "`plugin`");
     }
 
+    /// `scoped_store("project")` reads `current_dir()`, which is process-global, so a test that
+    /// moves the cwd must hold this. Poisoning is ignored: a panicking sibling leaves the cwd
+    /// wherever it died and the next test re-sets it anyway.
+    fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// #282: `install --scope project` puts the pin in the PROJECT store, and enabling it there
+    /// makes it a session root — the two halves the supervisor asked to be proved together.
+    ///
+    /// This is the gap the first cut left: `install` took no `--scope`, so `project` was a store
+    /// consent could be given in but no pin could ever be created in. The pin is checked in
+    /// `<cwd>/.jack/plugins` and NOT in the config home, so a scope that silently defaulted to
+    /// `user` would still pass a naive "did something get installed" assertion.
+    #[test]
+    fn install_at_project_scope_pins_there_and_the_pin_loads() {
+        let _cwd = cwd_lock();
+        let project = crate::plugin_install::tests::Scratch::new("scope-proj");
+        let home = crate::plugin_install::tests::Scratch::new("scope-home");
+        let source = crate::plugin_install::tests::local_plugin(project.path(), "widget");
+
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
+        let outcome = run(Some(&PluginCommand::Install {
+            scope: "project".into(),
+            rest: vec![source.to_string_lossy().into_owned()],
+        }));
+        let project_store = scoped_store("project").expect("project store");
+        let user_store = scoped_store("user").expect("user store");
+        let installed_here = project_store.installed().expect("project lockfile");
+        let enabled = run(Some(&PluginCommand::Enable {
+            scope: "project".into(),
+            rest: vec!["widget".into()],
+        }));
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert_eq!(
+            outcome,
+            ExitCode::SUCCESS,
+            "install at project scope failed"
+        );
+        assert_eq!(enabled, ExitCode::SUCCESS, "enable at project scope failed");
+        assert!(
+            installed_here.contains_key("widget@local"),
+            "the pin must be in the PROJECT store: {:?}",
+            installed_here.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !user_store
+                .installed()
+                .expect("user lockfile")
+                .contains_key("widget@local"),
+            "a project install must not also pin the user store"
+        );
+        assert_eq!(
+            crate::plugin_install::installed_roots(&project_store).len(),
+            1,
+            "the enabled project pin must be a session root"
+        );
+    }
+
+    /// silently defaulting — a typo that quietly flipped the OTHER store would leave the operator
+    /// certain they had changed the one they named.
+    #[test]
+    fn a_scope_resolves_to_its_own_store_and_an_unknown_one_is_refused() {
+        // Both scopes are read from process-global state (`HOME`/`JACK_CONFIG_DIR` and the cwd), so
+        // pin them: run straight from an inherited `$HOME` the two paths coincide and the identity
+        // check below passes or fails on where the runner happened to start.
+        let _cwd = cwd_lock();
+        let home = crate::plugin_install::tests::Scratch::new("scope-resolve-home");
+        let project = crate::plugin_install::tests::Scratch::new("scope-resolve-proj");
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
+        let user = scoped_store("user").expect("user scope");
+        let project_store = scoped_store("project").expect("project scope");
+        let refused = scoped_store("usre").expect_err("a typo is refused");
+        // Resolve the expectations HERE, while the scratch env is still in place: `config_home()`
+        // re-reads `JACK_CONFIG_DIR`, so computing it after the restore below compares against the
+        // real `$HOME` instead.
+        let expected_user = crate::config_home().join("plugins");
+        let expected_project = project
+            .path()
+            .join(jack_config::PROJECT_SETTINGS_DIR)
+            .join("plugins");
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert_eq!(
+            user.path(),
+            expected_user,
+            "`user` is the config home's plugin store"
+        );
+        assert_eq!(
+            project_store.path(),
+            expected_project,
+            "`project` is the current tree's own plugin store"
+        );
+        assert_ne!(
+            user.path(),
+            project_store.path(),
+            "the two scopes must never be the same store"
+        );
+        assert!(refused.contains("usre"), "{refused}");
+        assert!(refused.contains("--scope user"), "{refused}");
+    }
+
     #[test]
     fn every_leaf_names_its_own_operation() {
         assert_names(
-            Some(&PluginCommand::Disable { rest: vec![] }),
+            Some(&PluginCommand::Disable {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin disable`",
         );
         assert_names(
-            Some(&PluginCommand::Enable { rest: vec![] }),
+            Some(&PluginCommand::Enable {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin enable`",
         );
         assert_names(
-            Some(&PluginCommand::Install { rest: vec![] }),
+            Some(&PluginCommand::Install {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin install`",
         );
         assert_names(Some(&PluginCommand::List { rest: vec![] }), "`plugin list`");
@@ -1169,11 +1356,17 @@ mod tests {
             "`plugin marketplace`",
         );
         assert_names(
-            Some(&PluginCommand::Uninstall { rest: vec![] }),
+            Some(&PluginCommand::Uninstall {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin uninstall`",
         );
         assert_names(
-            Some(&PluginCommand::Update { rest: vec![] }),
+            Some(&PluginCommand::Update {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin update`",
         );
         assert_names(
@@ -1212,6 +1405,7 @@ mod tests {
         assert_eq!(requested(&[]), "");
         assert_eq!(requested(&["a".into(), "b".into()]), " (requested: a b)");
         let msg = refusal(Some(&PluginCommand::Install {
+            scope: "user".into(),
             rest: vec!["demo".into()],
         }));
         assert!(msg.ends_with("(requested: demo)"), "{msg}");
@@ -1221,7 +1415,10 @@ mod tests {
     /// sentence does not carry this one's name.
     #[test]
     fn negative_control_different_leaf_has_a_different_sentence() {
-        let install = refusal(Some(&PluginCommand::Install { rest: vec![] }));
+        let install = refusal(Some(&PluginCommand::Install {
+            scope: "user".into(),
+            rest: vec![],
+        }));
         let list = refusal(Some(&PluginCommand::List { rest: vec![] }));
         assert_ne!(install, list);
         assert!(!list.contains("`plugin install`"));
