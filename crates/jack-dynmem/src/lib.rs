@@ -221,8 +221,8 @@ pub use thread_judge::{
     WIDEN_FACTOR,
 };
 pub use vector::{
-    add_chunk, open_vector_store, search, search_scoped, set_vector, size, unnamespaced_rows,
-    Chunk, ChunkText, QueryVector, SearchHit, VectorStore,
+    add_chunk, open_vector_store, open_vector_store_with, search, search_scoped, set_vector, size,
+    unnamespaced_rows, Chunk, ChunkText, QueryVector, SearchHit, VectorStore,
 };
 pub use virtualize::{
     annotate_and_rank, bound_without_cue, chunk_candidate, combine_recall, cuelless_bound_enabled,
@@ -238,3 +238,9 @@ pub use virtualize::{
 };
 
 pub use write_epoch::{epoch as write_epoch_now, note_write as note_memory_write};
+
+// #268: the version parser, shared VERBATIM with `jack-tui` (#700) and with both build scripts — the
+// file is `include!`d from each, so the value a marker records and the value `jack --version` prints
+// come from one implementation rather than three that drift.
+#[path = "../../jack-tui/src/version_from_tag.rs"]
+pub mod version_from_tag;
