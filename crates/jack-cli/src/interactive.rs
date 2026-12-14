@@ -3655,6 +3655,40 @@ pub async fn run_interactive(
     // next turn is built from all of it, so this bounds the screen, not the context.
     replay_restored(&*ui, &history, 0).await;
 
+    // #298: a resume of THIS session inherits the watches its dead run was holding. Pushed after
+    // the restored history is painted (so it reads as this launch's context, not as a prior turn
+    // the operator wrote) and before any turn runs, which is the seat `-p` uses.
+    //
+    // The block is a judgement handed to the model, not a plan: code re-arms only the entries the
+    // record marks `read_only`, because running a `grep` or a `gh pr checks` twice costs nothing
+    // while re-running a build, deploy or push can duplicate the work. Everything else is listed
+    // for the model and the operator to decide on. `plan.resume_from` is the PARENT on a resume
+    // and is the id the record is keyed by — reading `plan.id` here would find nothing on a fork.
+    if let Some(resumed) = plan.resume_from.as_deref() {
+        let (outcome, block) = crate::watch_restore::restore(&crate::watch_restore::Restore {
+            config_home: &config_home,
+            cwd: &cwd,
+            session_id: resumed,
+            monitors: Some(Arc::clone(&monitor_sink)),
+            // A second `ShellJobs` over the SAME registry and inbox: a re-armed background shell
+            // must land in the panel and wake this loop exactly as one the lead starts itself.
+            jobs: Some(Arc::new(crate::shell_jobs::ShellJobs::new(
+                tasks.clone(),
+                reports_inbox.clone(),
+                config_home.join("jobs").join(resumed),
+            )) as Arc<dyn jack_tools::BackgroundShells>),
+        })
+        .await;
+        if let Some(block) = block {
+            ui.emit(UiEvent::Notice {
+                level: jack_tui::NoticeLevel::Info,
+                message: outcome.notice(),
+            })
+            .await;
+            history.push(crate::watch_restore::message(&block));
+        }
+    }
+
     // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph, exactly as the
     // `-p` and held drivers do. Pushed AFTER the restored history is rendered for the same reason
     // the reminder below is: the restored plan is harness context for the next turn, not a prior
@@ -4941,6 +4975,18 @@ pub async fn run_interactive(
                                                 current_session_label(session.as_ref(), &plan.id);
                                             // #763: bound to a local so the borrow of `session`
                                             // ends before the switch rebinds it.
+                                            //
+                                            // #298: the two seams the restore re-arms through —
+                                            // this loop's own sink (so a re-armed monitor reports
+                                            // into the pane it was resumed into) and a shell seam
+                                            // over the same registry and inbox.
+                                            let restore_jobs: Arc<
+                                                dyn jack_tools::BackgroundShells,
+                                            > = Arc::new(crate::shell_jobs::ShellJobs::new(
+                                                tasks.clone(),
+                                                reports_inbox.clone(),
+                                                config_home.join("jobs").join(&id),
+                                            ));
                                             let switched = resume_into(
                                                 &*ui,
                                                 &store,
@@ -4948,6 +4994,8 @@ pub async fn run_interactive(
                                                 &left,
                                                 session.as_ref(),
                                                 &peer_journal,
+                                                Some(&monitor_sink),
+                                                Some(&restore_jobs),
                                             )
                                             .await;
                                             if let Some((new_session, new_history)) = switched {
@@ -6491,6 +6539,15 @@ pub async fn run_interactive(
                             let left = current_session_label(session.as_ref(), &plan.id);
                             // #763: same choke point as `/resume <id>`, so the release cannot
                             // cover one way in and miss the other.
+                            //
+                            // #298: same two seams as the direct `/resume` arm, so the picker is
+                            // not the way in that quietly skips the restore.
+                            let restore_jobs: Arc<dyn jack_tools::BackgroundShells> =
+                                Arc::new(crate::shell_jobs::ShellJobs::new(
+                                    tasks.clone(),
+                                    reports_inbox.clone(),
+                                    config_home.join("jobs").join(&id),
+                                ));
                             let switched = resume_into(
                                 &*ui,
                                 &store,
@@ -6498,6 +6555,8 @@ pub async fn run_interactive(
                                 &left,
                                 session.as_ref(),
                                 &peer_journal,
+                                Some(&monitor_sink),
+                                Some(&restore_jobs),
                             )
                             .await;
                             if let Some((new_session, new_history)) = switched {
@@ -7555,6 +7614,10 @@ fn slash_arg<'a>(cmd: &'a str, word: &str) -> &'a str {
 /// (`/resume <id>` and the picker's resume row alike). The release happens only AFTER the incoming
 /// session has been opened: when B is held elsewhere the `WouldBlock` arms above return with the
 /// current session untouched, so the operator stays on A and A keeps its lock.
+// Eight parameters, one over the lint's limit: the two #298 seams are borrowed singletons the
+// switch already holds and must not be re-resolved from the session here, and bundling them into a
+// struct would only move the same two fields behind a name every caller already has in scope.
+#[allow(clippy::too_many_arguments)]
 async fn resume_into<U: Ui>(
     ui: &U,
     store: &SessionStore,
@@ -7562,6 +7625,11 @@ async fn resume_into<U: Ui>(
     left: &str,
     current: Option<&Arc<Mutex<Session>>>,
     peer_journal: &Arc<Mutex<Option<Session>>>,
+    // #298: the seams a restore re-arms through. A switch into a stored session is a resume of
+    // it, so it inherits the watches that session's dead run left exactly as a launch resume
+    // does; `None` keeps the block and simply proposes rather than re-arming.
+    monitors: Option<&Arc<dyn jack_tools::MonitorSink>>,
+    jobs: Option<&Arc<dyn jack_tools::BackgroundShells>>,
 ) -> Option<(Arc<Mutex<Session>>, Vec<Message>)> {
     let opened = match store.resume(id) {
         Ok(session) => session,
@@ -7599,6 +7667,30 @@ async fn resume_into<U: Ui>(
     // by quoting. Emitted before the notice so the notice lands under the history it describes.
     // #753: the tail only, for the same bounded-paint reason as start-up.
     replay_restored(ui, &history, 0).await;
+    // #298: switching INTO a stored session is a resume of it, so it inherits the watches that
+    // session's dead run left — the same restore a launch `--resume` performs, for the same
+    // reason. Pushed onto the returned history (never the outgoing one), so the block belongs to
+    // the session that owns the record and is not replayed into the one being left.
+    //
+    // `store.home()`/`store.cwd()` are the same two values the record's path is built from, and
+    // `id` is the record's own key, so this cannot read another session's file.
+    let mut history = history;
+    let (outcome, block) = crate::watch_restore::restore(&crate::watch_restore::Restore {
+        config_home: store.home(),
+        cwd: store.cwd(),
+        session_id: id,
+        monitors: monitors.cloned(),
+        jobs: jobs.cloned(),
+    })
+    .await;
+    if let Some(block) = block {
+        ui.emit(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Info,
+            message: outcome.notice(),
+        })
+        .await;
+        history.push(crate::watch_restore::message(&block));
+    }
     // Name BOTH sides, never the raw id: `notice::shorten` replaces a uuid with `<id>` (that is
     // the documented one-row form), so an id-only notice would render as `resumed <id> … left
     // <id>` — which is exactly the "which session am I in?" question §6.4 says it must answer.

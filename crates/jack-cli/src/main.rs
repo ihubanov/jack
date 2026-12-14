@@ -265,6 +265,12 @@ mod watch_relay;
 // is neither, and an ungated module is dead code there — `-D warnings` reds it.
 #[cfg(feature = "live-transport")]
 mod wait_convert;
+// #298: the reader half of the watch record — what a resumed session does with the watches its
+// dead run left. Gated with the two drivers that call it (`turn`, and `interactive` which `tui`
+// pulls in; `tui` itself implies `live-transport`, so this one gate covers both): a default build
+// has neither, so an ungated module is dead code there and `-D warnings` reds it.
+#[cfg(feature = "live-transport")]
+mod watch_restore;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays

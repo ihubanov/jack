@@ -1073,6 +1073,30 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let cwd_observation = cwd_observation_at_session_start(&prep.cwd);
     prep.cwd_observation = cwd_observation;
 
+    // #298: a resume of THIS id inherits the watches its dead run was holding. Positioned here for
+    // the same reason as the baseline above — `SessionStart` has fired, and the model has not run
+    // — and gated on the resume, so a fresh session stays byte-identical: it has no record of its
+    // own and must inherit nothing.
+    //
+    // The block is a judgement call handed to the model, not a plan: code re-arms only what the
+    // record's `read_only` says is free to run twice and lists the rest, because re-running a
+    // build, deploy or push can duplicate work or push somebody else's commit again. The notice
+    // goes out first so the counts are visible whether or not the model acts on any of them.
+    if plan.resume_from.is_some() && prep.session.is_some() {
+        let (outcome, block) = crate::watch_restore::restore(&crate::watch_restore::Restore {
+            config_home: &prep.config_home,
+            cwd: &prep.cwd,
+            session_id: &prep.session_id,
+            monitors: Some(Arc::clone(&prep.monitor_watches)),
+            jobs: prep.shell_jobs.get().cloned(),
+        })
+        .await;
+        if let Some(block) = block {
+            eprintln!("{}", outcome.notice());
+            messages.push(crate::watch_restore::message(&block));
+        }
+    }
+
     // #690: open the turn on the SAGE surface, which clears the dedupe memo — no recall answer
     // bought by a previous turn may be served to this one.
     prep.sage.begin_turn();
@@ -3533,6 +3557,11 @@ struct Prepared {
     /// `live()` is the only method this needs; nothing about the wiring changes, and the count and
     /// the names therefore cannot disagree.
     monitor_watches: Arc<dyn jack_tools::MonitorSink>,
+    /// #298: the background-shell seam, kept so a resumed session can re-arm a watch of its dead
+    /// run through the same registries a live `Bash` call uses. `prepare` already builds it for the
+    /// runner; the driver reads it back rather than building a second one, so a re-armed shell and
+    /// a live one report through one channel and one registry.
+    shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>>,
     /// #604 stage 2: the cwd observation taken at `SessionStart`, when `JACK_CWD_SNAPSHOT` is on —
     /// the walk config and the baseline it was taken with, together. `None` means the observation
     /// is off for this session, or that the session-start walk could not read the cwd; in either
@@ -4805,6 +4834,7 @@ async fn prepare(
         relay_wake,
         monitors,
         monitor_watches: monitor_sink.clone(),
+        shell_jobs,
         cwd_observation: None,
         cwd_judge,
         // #604 stage 4: the guard armed the instant the dir could exist, moved in here so the

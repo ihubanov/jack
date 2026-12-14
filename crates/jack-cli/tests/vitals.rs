@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 23] = [
+const CHECK_IDS: [&str; 24] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -101,6 +101,9 @@ const CHECK_IDS: [&str; 23] = [
     // #91 shape 6: last, as `run_all` appends it, and the only row with no host or file behind it —
     // the session publishes its own waits, so a standalone run SKIPs and it never gates here.
     "active-waits",
+    // #298: last, as `run_all` appends it — it reports what the LAST RESUME did with the watches
+    // that session's dead run left, so a session that was never resumed has nothing to report.
+    "watches",
 ];
 
 // ---- a stub HTTP service ---------------------------------------------------------------------
@@ -864,12 +867,16 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `dynmem-index` (#861) no longer skips here: since #252 the backend defaults to sqlite, so
     // with an unmigrated store the row WARNs ("no migration has started") rather than skipping on
     // a jsonl backend — one skip out, and one warn added to the two assertions above.
-    // The count therefore stays 18 of TWENTY (#859 added a row without adding a skip): `libgomp-present`
+    // `watches` (#298) skips for `language-drift`'s reason — no session, so no resume to report —
+    // and it must NEVER pass on that: a silent loss of the watches a killed run was holding is
+    // exactly what the record was introduced for.
+    // The count therefore stays `libgomp-present`'s 18 plus `watches`, i.e. 19 of TWENTY-ONE (the
+    // registry grew by one with #298): `libgomp-present`
     // joins `binary-not-replaced` and `memory-mode` as the third row that reports on an install
     // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
     // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
     // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(18));
+    assert_eq!(report["skipped"], json!(19));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
