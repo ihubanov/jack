@@ -40,6 +40,7 @@
 //! distinctive token so the negative is a real grep, not a claim.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -159,15 +160,60 @@ fn serve_gateway(child_model: &'static str, child_delay: Duration) -> String {
                     let _ = sock.flush();
                     return;
                 }
-                // #838: the judge now rides `JACK_BASE_URL`, so its `POST /v1/judge` arrives here
-                // too. Same rule as `/v1/models` above — answer it as the JSON it expects and leave
-                // the lead counter alone. Left unrouted it takes a lead index (shifting every later
-                // answer) AND is answered with an SSE turn that the judge cannot read as a verdict,
-                // so the hunch waits out its whole 20 s timeout before giving up.
-                if text.contains("/v1/judge") {
-                    // No `results` ⇒ no verdict ⇒ the judge stays unreachable, which is what this
-                    // stub is: the gate it drives is switched off here anyway (`JACK_VERIFY_GATE=0`).
-                    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                // The judge rides `JACK_BASE_URL`, so its request arrives here too, and must not
+                // take a lead index: that shifts every later answer, and with the dispatch turn
+                // moved off index 0 the child is never spawned at all, so this test sees no start
+                // line. #278 moved the judge off `POST /v1/judge` onto the **main route** — a base
+                // URL with no judge URL now means the turn's own `POST /v1/messages`, with the
+                // verdict forced through an `answer_checks` tool. That shares a path with lead
+                // turns, so the body's tool name, not the path, routes it. The `/v1/judge` arm
+                // stays for the explicit-judge case. Answer as the JSON the judge reads its verdict
+                // out of (`tool_use.input`); anything else and it waits out its whole 20 s timeout
+                // and reports the reply unusable.
+                if common::is_judge_request(&text) {
+                    // One in-range probability per check id the request itself asked for, echoed
+                    // from its forced tool schema — an id the caller cannot match reads as
+                    // unusable exactly as an empty body does. Zero checks yields `{}`, i.e.
+                    // `Answered(empty)`, which the loop already treats as done.
+                    let ids: Vec<String> = text
+                        .find("\r\n\r\n")
+                        .map(|i| &text[i + 4..])
+                        .unwrap_or_default()
+                        .parse::<serde_json::Value>()
+                        .ok()
+                        .and_then(|v| {
+                            v.get("tools")
+                                .and_then(|t| t.get(0))
+                                .and_then(|t| t.get("input_schema"))
+                                .and_then(|s| s.get("required"))
+                                .and_then(|r| r.as_array())
+                                .cloned()
+                        })
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|id| id.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut input = serde_json::Map::new();
+                    for id in ids {
+                        input.insert(id, serde_json::json!(0.9));
+                    }
+                    let verdict = serde_json::json!({
+                        "type": "message",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "judge-501",
+                            "name": "answer_checks",
+                            "input": input,
+                        }],
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        verdict.len(),
+                        verdict
+                    );
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
                     return;
@@ -247,7 +293,9 @@ fn a_background_child_leaves_a_start_and_an_end_line_naming_its_spawn() {
             debug_path.to_str().expect("debug path is UTF-8"),
         ])
         .env("JACK_BASE_URL", &base_url)
-        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        // #445: the gate's default-on fails closed on an unusable verdict, and this stub answers
+        // every check with 0.9 — met, so the gate would refuse turn 0 and the child is never
+        // dispatched. Switch the gate off; the judge is exercised by its own tests, not this one.
         .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)

@@ -16,6 +16,7 @@
 // counterpart (`background_relay_306.rs`) is.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -123,7 +124,7 @@ fn serve_gateway() -> (String, LeadLog) {
                 // here too. Answer it as JSON and keep it out of `leads` entirely: that log is both
                 // the script's index (`0` is the dispatch turn) and what the assertion scans, so a
                 // judge row would shift the script AND look like a lead request that carried no work.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
