@@ -723,6 +723,13 @@ mod tests {
                 "no-local-builds",
                 "orchestrate",
                 "peers",
+                "plugin-agents",
+                "plugin-hooks",
+                "plugin-layout",
+                "plugin-mcp",
+                "plugin-publishing",
+                "plugin-skills",
+                "plugin-testing",
                 "remember",
                 "review",
                 "run",
@@ -733,7 +740,7 @@ mod tests {
                 "team",
                 "update-config"
             ],
-            "the compiled-in bundled set (#176, #302, #851, #852, #849, #83)"
+            "the compiled-in bundled set (#176, #302, #851, #852, #849, #83, #301)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -767,6 +774,13 @@ mod tests {
                 "no-local-builds",
                 "orchestrate",
                 "peers",
+                "plugin-agents",
+                "plugin-hooks",
+                "plugin-layout",
+                "plugin-mcp",
+                "plugin-publishing",
+                "plugin-skills",
+                "plugin-testing",
                 "remember",
                 "review",
                 "run",
