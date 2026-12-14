@@ -61,8 +61,18 @@ COMPILING = re.compile(r"\sCompiling\s+([A-Za-z0-9_-]+)\s+v\d")
 # carries. `(?:^|[^\S\n])` is "start of line, or a non-newline space", which keeps the column-0
 # form cargo actually prints (`test foo ... ok`, no timestamp prefix) matchable while refusing to
 # let the match run across a line break.
+#
+# #301: a test body that WRITES to stderr glues its witness between the two halves — libtest
+# announces the arm as `test <name> ... ` with NO newline, the body's write lands on that same
+# line, and only then does `ok` follow. The whole-line rule above then refuses the break, so
+# EVERY printing test vanished from the gate. Measured on the `--test-cmd` this job runs, a
+# 3-test binary read as 1 and `a_plugin_builder_agent_call_runs_the_builder` was demanded as
+# "never ran" while the trace plainly carried it. So the STATUS half may cross AT MOST ONE break,
+# and only into a tab/space-indented continuation. Still bounded, not `\s`: a break allowed before
+# the NAME keeps swallowing the `running N tests` announcement the comment above describes.
 RESULT = re.compile(
-    r"(?:^|[^\S\n])test[ \t]+([^\n]+?)[ \t]+\.\.\.[ \t]+(?:ok|ignored|FAILED)", re.MULTILINE
+    r"(?:^|[^\S\n])test[ \t]+([^\n]+?)[ \t]+\.\.\.[ \t]+(?:(?:[^\n]*\n)[ \t]*)?(?:ok|ignored|FAILED)",
+    re.MULTILINE,
 )
 ALL_ZERO = re.compile(r"^0+$")
 
@@ -596,6 +606,35 @@ def self_test(quiet: bool = False) -> int:
                 print("   ", p)
             return 1
         print("self-test ok: accepts a compiled run that executed the new test")
+
+        # Fixture M: the same correct run, but the test PRINTS — its own stderr witness is glued
+        # between `... ` and `ok`. libtest announces an arm with no newline, so a body that writes
+        # puts its witness on the same line and `ok` only follows on the next. Measured on a real
+        # 3-test binary: the whole-line rule read that as 1 test and demanded the printer as
+        # "never ran". A greened gate must accept it, and must still not swallow the
+        # `running N tests` announcement.
+        glued = (
+            "2026-11-15T12:25:15Z 01E    Compiling jack-core v0.2.0 (/builds/x/crates/jack-core)\n"
+            "     Running tests/thing.rs (/builds/x/target/debug/deps/thing-abc123)\n"
+            "running 2 tests\n"
+            f"test agents::tests::{new_test} ... jack: trusted /tmp/x (recorded in /tmp/x/y.json)\n"
+            "ok\n"
+            "test agents::tests::some_other_test ... ok\n"
+        )
+        (tmp / "m.log").write_text(glued)
+        seen = ran_tests(glued)
+        if new_test not in seen:
+            print(f"SELFTEST FAILED: lost a result line with a glued stderr witness: {sorted(seen)}")
+            return 1
+        if "x" in seen or "tests" in seen:
+            print(f"SELFTEST FAILED: swallowed the running-announcement: {sorted(seen)}")
+            return 1
+        if check(base, "m.log", "crates"):
+            print("SELFTEST FAILED: rejected a run whose test merely printed:")
+            for p in check(base, "m.log", "crates"):
+                print("   ", p)
+            return 1
+        print("self-test ok: reads a result line whose witness is glued between the halves")
 
         # Fixture L: the new test is the FIRST result line of its binary, so it directly follows
         # the `running 1 test` announcement — the shape that false-redded pipeline 11093 (job
