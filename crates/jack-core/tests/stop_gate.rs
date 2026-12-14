@@ -684,8 +684,9 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
     // subject: it used to be reported as the same `unavailable` as "the judge timed out", leaving
     // the operator no way to count "the goal has no proving artifact AND nothing could judge it".
     //
-    // It is still a REFUSAL: `verified` is false and the turn is prevented. What changes is that
-    // the ending has its own name.
+    // It is still a REFUSAL and still ends `JudgeUnreachable`: `verified` is false and the ending
+    // has its own name. #278 changes only WHEN it ends — the spent allowance is held once and the
+    // run keeps working, so the ending is reached on the second spent allowance, not the first.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn(
@@ -701,9 +702,11 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
             .with_script(text_turn("done — the parser bug is fixed"))
             // #821: the chain refuses every claim until the allowance is spent, and a
             // judge-unreachable block does not regrant on the clock. #278: the spent allowance is
-            // then held once, so this is six refusals — the initial three, then three against the
-            // handed-back allowance — and the seventh claim is the ending. A shorter script would
-            // end the run on the empty stream instead.
+            // then HELD once — the run continues instead of ending — so this is six refusals (the
+            // initial three, then three against the handed-back allowance) and the eighth claim is
+            // the ending, reached only once the held allowance is spent too. A shorter script ends
+            // one claim early on `BudgetExhausted` instead of reaching this ending.
+            .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed"))
@@ -733,6 +736,14 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
         !result.verified,
         "an unproved goal is never a pass, whatever the ending is called"
     );
+    // #278: the hold is what the old contract had no room for. The run walks past the first spent
+    // allowance instead of ending there — seven turns is the old ending, so anything above it is the
+    // handed-back allowance being worked through — and only the second spend settles it unverified.
+    assert!(
+        result.turns > 3,
+        "the run is held and continues past the first spent allowance, got {} turns",
+        result.turns
+    );
     let text = result
         .messages
         .iter()
@@ -741,6 +752,14 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
+        text.contains("The turn continues: no judge could answer"),
+        "the hold hands the run back as a continuation, not as an ending: {text}"
+    );
+    assert!(
+        text.contains("does not end the job"),
+        "and says the missing judge is not an ending: {text}"
+    );
+    assert!(
         text.contains("judge_unreachable"),
         "the refusal names the cause, so it is countable on its own: {text}"
     );
@@ -748,7 +767,7 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
         text.contains("JACK_VERIFY_GATE=0"),
         "and keeps the operator's off switch: {text}"
     );
-    witness("WITNESS #649-S2 rung=4 outcome=judge-unreachable verified=false");
+    witness("WITNESS #649-S2 rung=4 outcome=judge-unreachable verified=false held=true");
 }
 
 /// A transport that never reaches a judge: the fail-open floor, now interpreted as *unavailable*.
@@ -1370,9 +1389,13 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
                 serde_json::json!({"path": "src/parser.rs"}),
             ))
             .with_script(claim())
-            // #821/#103: the chain refuses every claim until the allowance is spent; a short script
-            // ends the run on the empty stream instead. A judge-unreachable block does not regrant
-            // (asserted below), so the shipped three is the whole budget here, not four.
+            // #821/#103: the chain refuses every claim until the allowance is spent. A
+            // judge-unreachable block does not regrant on the clock (asserted below), so the shipped
+            // three is the whole budget for the FIRST allowance. #278 then HOLDS the spent allowance
+            // once — three more refusals against the handed-back one — so eight claims are needed in
+            // all and the eighth is the ending. A shorter script ends one claim early on
+            // `BudgetExhausted` rather than reaching this ending.
+            .with_script(claim())
             .with_script(claim())
             .with_script(claim())
             .with_script(claim())
@@ -1466,7 +1489,27 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
         !facts.verdicts().iter().any(|record| record.verdict == "ok"),
         "no evaluation of an unjudged turn may read as a pass"
     );
-    witness("WITNESS #659 ending=judge-unreachable decided=true refusals=3 last=prevented");
+    // #278: and the run got there by HOLDING, not by ending on the first spent allowance — six
+    // refusals across two allowances is more turns than the old four-turn ending ever took.
+    assert!(
+        result.turns > 3,
+        "the run is held and works through a second allowance, got {} turns",
+        result.turns
+    );
+    let text = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("The turn continues: no judge could answer"),
+        "the hold is noted as a continuation, not as an ending: {text}"
+    );
+    witness(
+        "WITNESS #659 ending=judge-unreachable decided=true refusals=6 last=prevented held=true",
+    );
 }
 
 /// #278: a judge transport that returns `None` on **every** call, and counts the calls, so the
