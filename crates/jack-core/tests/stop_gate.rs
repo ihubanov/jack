@@ -1504,15 +1504,25 @@ async fn an_unreachable_judge_holds_the_spent_allowance_once_instead_of_ending()
     //
     // So the spent allowance is HELD once (the allowance is handed back and the model is told to
     // keep working), and only the second spent allowance settles the run. The setup is the one the
-    // rung-4 row above uses — a tool round, a PROSE request so A.4 has no end-state to keep asking
-    // about, and headless dispatch — because reaching this arm at all requires it.
+    // rung-4 row above uses — a read plus a STATE-CHANGING write, a PROSE request so A.4 has no
+    // end-state to keep asking about, and headless dispatch — because reaching this arm at all
+    // requires it.
+    //
+    // The `Edit` is load-bearing and a research-only tool will not do: rung 2 exempts a run of pure
+    // research, so a lone `read_file` is refused on the WORK axis and the hold (which applies only to
+    // a run refused on nothing but the missing judge) never fires.
     let claim = || text_turn("done — the parser bug is fixed");
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(tool_turn(
                 "c0",
-                "read_file",
-                serde_json::json!({"path": "src/parser.rs"}),
+                "Bash",
+                serde_json::json!({ "command": "cat src/parser.rs" }),
+            ))
+            .with_script(tool_turn(
+                "c1",
+                "Edit",
+                serde_json::json!({ "file_path": "src/parser.rs", "old": "a", "new": "b" }),
             ))
             .with_script(claim())
             // #821 + #278: three refusals spend the first allowance, the hold hands it back, three
@@ -1528,19 +1538,23 @@ async fn an_unreachable_judge_holds_the_spent_allowance_once_instead_of_ending()
     );
     let judge = Arc::new(AlwaysSilentJudge::default());
     let recorder = Recorder::default();
-    // `config` stands auto-dispatch down so the tool call executes and the row measures the gate
-    // alone; only `headless` is added, because reaching this arm needs the #918 prose request.
-    let mut settings = config(VerificationSettings {
-        gate: true,
-        ci_waiting: false,
-        ..VerificationSettings::default()
-    });
+    // Armed through `with_verify_gate_shared(…, false)`, NOT `with_verify_judge`, and the `false`
+    // is load-bearing: `with_verify_judge` records the transport as a CONFIGURED authority
+    // (`agent.rs:4337`), which sends a silent judge down #679's conclude-and-hold path and it never
+    // reaches rung 4 at all. An armed-but-unconfigured judge — the loopback default with no
+    // `JACK_JUDGE_*` named, which is the operator's install — is the one case that does.
+    // `gate(true)` is the row helper the rung-4 case above uses, and its point is what it leaves
+    // OFF: `done_check`, `goal_kinds` and `refusal_evidence` all move the refusal onto the WORK axis,
+    // where the regrant — not this hold — is what answers.
+    // Only `headless` is added, because reaching it also needs the #918 prose request.
+    let mut settings = config(gate(true));
     settings.dispatch.headless = true;
+    let verify = settings.verify.clone();
     let executor = Agent::new(Box::new(provider), settings)
-        .with_verify_judge(Some(Arc::clone(&judge) as Arc<dyn JudgeTransport>))
+        .with_verify_gate_shared(verify, Arc::clone(&judge) as Arc<dyn JudgeTransport>, false)
         .with_tools(
-            vec![tool_definition("read_file")],
-            Box::new(StubToolRunner::returning("line 1")),
+            vec![tool_definition("Bash"), tool_definition("Edit")],
+            Box::new(StubToolRunner::returning("ok")),
         );
     let result = executor
         .run_with(
