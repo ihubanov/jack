@@ -58,6 +58,13 @@ pub enum StallCause {
     NoFirstChunk,
     /// Chunks had arrived, then the delta clock went idle for at least the stall limit.
     WedgedMidStream,
+    /// A `run_in_background` shell has printed nothing for at least the stall limit (#259).
+    ///
+    /// A shell makes no model call, so neither clock above describes its silence: the first-byte
+    /// budget belongs to a dispatch that a shell never has. Reporting a long `cargo test` as
+    /// "the model call was dispatched" sent operators to check the gateway while the real model
+    /// calls on the same lane were answering in seconds.
+    ShellSilent,
 }
 
 impl StallCause {
@@ -70,6 +77,7 @@ impl StallCause {
         match self {
             Self::NoFirstChunk => "no-first-chunk",
             Self::WedgedMidStream => "wedged-mid-stream",
+            Self::ShellSilent => "shell-silent",
         }
     }
 
@@ -83,6 +91,10 @@ impl StallCause {
             }
             Self::WedgedMidStream => {
                 "streamed text stopped for longer than the stall limit (JACK_STALL_SECS)"
+            }
+            Self::ShellSilent => {
+                "a background shell printed nothing for longer than the stall limit \
+                 (JACK_STALL_SECS); it makes no model call and is still running"
             }
         }
     }
@@ -665,6 +677,18 @@ impl TaskEntry {
             .unwrap_or("task")
     }
 
+    /// Whether this entry is a `run_in_background` shell rather than a model-call child (#259).
+    ///
+    /// A shell registers `agent_type: Some("bash")`; the other spawning forms register the agent
+    /// type they launched. Only a shell entry makes **no model call**, so it is the only kind the
+    /// first-byte clock cannot describe — its silence is the shell's, not a dispatch's.
+    #[must_use]
+    pub fn is_shell(&self) -> bool {
+        self.agent_type
+            .as_deref()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("bash"))
+    }
+
     /// The label the hold heartbeat may print: the model-supplied `description`, **never the brief**.
     ///
     /// This is deliberately NOT [`Self::label`]. The brief is the task prompt or, for a shell, the
@@ -1077,7 +1101,13 @@ impl TaskRegistry {
             let clock = clocks.get(&entry.id);
             let dispatched = clock.and_then(|clock| clock.dispatched_at());
             let delta = clock.and_then(|clock| clock.delta_at());
-            let waiting_for_first_byte = delta.is_none()
+            // #259: a shell makes no model call, so neither clock below can describe its silence —
+            // it has no dispatch and will never emit a delta. Deciding this BEFORE those clocks is
+            // what stops a quiet `cargo test` being named `no-first-chunk` (which sent operators to
+            // check the gateway while the lane's real model calls were answering in 2–4s).
+            let is_shell = entry.is_shell();
+            let waiting_for_first_byte = !is_shell
+                && delta.is_none()
                 && dispatched.is_some_and(|start| now.saturating_duration_since(start) < ttfb);
             if waiting_for_first_byte {
                 continue;
@@ -1093,8 +1123,11 @@ impl TaskRegistry {
             if idle >= limit {
                 // A delta that exists means text reached us and then stopped; its absence here
                 // means the first-byte budget already expired above. The two are distinct causes,
-                // and the id must never stand in for this fact.
-                let cause = if delta.is_some() {
+                // and the id must never stand in for this fact. A shell is neither: it is judged
+                // by the same stall limit as a wedge, but reported in its own vocabulary.
+                let cause = if is_shell {
+                    StallCause::ShellSilent
+                } else if delta.is_some() {
                     StallCause::WedgedMidStream
                 } else {
                     StallCause::NoFirstChunk
@@ -2129,6 +2162,79 @@ mod tests {
             vec![(live, 301, StallCause::NoFirstChunk)],
             "the live child must still be flagged"
         );
+    }
+
+    /// #259: a background shell quiet past the TTFB budget must not be called `no-first-chunk`.
+    ///
+    /// The reported defect: every long, quiet remote test run was announced as "the model call was
+    /// dispatched but produced no chunk". A shell has no dispatch and will never emit a delta, so
+    /// the first-byte clock describes nothing about it — operators went looking at the gateway
+    /// while the lane's real model calls were answering in 2–4s.
+    ///
+    /// The clocks here are deliberately the ones that produced the false verdict: a TTFB budget far
+    /// SHORTER than the observed silence. Under the old predicate that combination is exactly
+    /// `NoFirstChunk`.
+    #[test]
+    fn a_quiet_background_shell_is_not_reported_as_no_first_chunk() {
+        let registry = TaskRegistry::new();
+        let started = Instant::now();
+        let mut shell = entry("shell-1", "cargo test -p jack-cli", true);
+        shell.agent_type = Some("bash".into());
+        shell.started_at = Some(started);
+        shell.last_activity_at = Some(started);
+        let id = registry.register(shell);
+
+        // Silent for 400s — well past both a 30s first-byte budget and the 300s stall limit.
+        let flagged = registry.mark_stalled(
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            started + Duration::from_secs(400),
+        );
+        assert_eq!(
+            flagged,
+            vec![(id.clone(), 400, StallCause::ShellSilent)],
+            "a shell's silence is the shell's own cause, never a model one"
+        );
+        assert_ne!(flagged[0].2, StallCause::NoFirstChunk);
+        assert_eq!(flagged[0].2.label(), "shell-silent");
+
+        // Control: the same clocks on a model-call child (no agent type, no dispatch reached it)
+        // still yields the model cause, so the shell branch is not swallowing everything.
+        let mut model = entry("worker-1", "read the spec", true);
+        model.started_at = Some(started);
+        model.last_activity_at = Some(started);
+        let worker = registry.register(model);
+        let flagged = registry.mark_stalled(
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            started + Duration::from_secs(400),
+        );
+        assert_eq!(flagged, vec![(worker, 400, StallCause::NoFirstChunk)]);
+    }
+
+    /// #259: the first-byte clock must not hold a shell back — a shell is judged by the stall limit
+    /// alone, so its notice arrives when the stall budget expires rather than a TTFB later.
+    ///
+    /// This is the half the previous test cannot show: it uses a TTFB shorter than the silence, so
+    /// the dispatch gate would have passed anyway. Here the TTFB budget is LONGER than the stall
+    /// limit, which under the model rule means "still waiting for a first byte, stay quiet".
+    #[test]
+    fn a_shell_is_not_held_back_by_the_first_byte_budget() {
+        let registry = TaskRegistry::new();
+        let started = Instant::now();
+        let mut shell = entry("shell-2", "tail the deploy log", true);
+        shell.agent_type = Some("bash".into());
+        shell.started_at = Some(started);
+        shell.last_activity_at = Some(started);
+        let id = registry.register(shell);
+
+        // The stall limit (60s) is spent; the first-byte budget (600s) is nowhere near.
+        let flagged = registry.mark_stalled(
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+            started + Duration::from_secs(61),
+        );
+        assert_eq!(flagged, vec![(id, 61, StallCause::ShellSilent)]);
     }
 
     /// An instant `secs` after the process epoch the progress clocks count from.
