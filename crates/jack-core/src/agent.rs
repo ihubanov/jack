@@ -11848,7 +11848,7 @@ impl Agent {
         let ids = shown.join(" ");
         let path = journal.path().display();
         let text = format!(
-            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {}{tail}.\n\
+            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {ids}{tail}.\n\
              They stay out of the way until you decide. Bring them back:\n  \
              jack graph resume --journal {path} -- {ids}\n\
              Or retire them for good:\n  \
