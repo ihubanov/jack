@@ -97,8 +97,6 @@ pub const EAGER_CORE: &[&str] = &[
     "Glob",
     "Grep",
     "TodoWrite",
-    "EnterPlanMode",
-    "ExitPlanMode",
     "AskUserQuestion",
     "Agent",
     "SendMessage",
