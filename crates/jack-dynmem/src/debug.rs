@@ -170,19 +170,27 @@ fn tagged(body: &str) -> String {
 
 /// The per-fold recall record: which tiers contributed and how much, so a fold that recalled
 /// nothing is legible as a recall MISS rather than an invisible no-op.
+///
+/// #270: `hits` is the raw store answer before pins/standing are merged in, `backend` names the
+/// store that answered (`jsonl` or `sqlite`) and `ms` is the recall's own elapsed time — so a store
+/// A/B is readable from this one bounded line instead of needing a proxy measurement.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn recalled_line(
     sid: &str,
     tid: &str,
     total: usize,
+    hits: usize,
+    backend: &str,
+    ms: u128,
     pins: usize,
     done: usize,
     inject: usize,
     qexpand: usize,
 ) -> String {
     tagged(&format!(
-        "recalled: total={total} pins={pins} done={done} inject={inject} qexpand={qexpand} sid={sid} tid={tid}"
+        "recalled: total={total} hits={hits} backend={backend} ms={ms} pins={pins} done={done} \
+         inject={inject} qexpand={qexpand} sid={sid} tid={tid}"
     ))
 }
 
@@ -432,8 +440,9 @@ mod tests {
             "[thread] sid=s1 tid=t1 cursor: set active=\"build the table\"\n"
         );
         assert_eq!(
-            recalled_line("s1", "t1", 4, 3, 1, 2, 1),
-            "[dynmem] recalled: total=4 pins=3 done=1 inject=2 qexpand=1 sid=s1 tid=t1\n"
+            recalled_line("s1", "t1", 4, 9, "sqlite", 12, 3, 1, 2, 1),
+            "[dynmem] recalled: total=4 hits=9 backend=sqlite ms=12 pins=3 done=1 inject=2 \
+             qexpand=1 sid=s1 tid=t1\n"
         );
         assert_eq!(
             sufficiency_line("s1", "t1", Some(0.8333), 4),

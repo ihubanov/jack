@@ -13295,8 +13295,14 @@ impl Agent {
                     .collect(),
                 None => Vec::new(),
             };
+            // #270: time the store recall itself and keep the raw hit count, so the record line
+            // can show cost and hits without a proxy. Timed around the call only — the pin/standing
+            // merge below is Jack's own work, not the store's.
+            let recall_started = std::time::Instant::now();
             let (recalled, recall_path) =
                 jack_dynmem::recall_for_request_anchored_traced(cue, &anchors, deps, opts);
+            let recall_ms = recall_started.elapsed().as_millis();
+            let recall_hits = recalled.len();
             // #201 (P2, note 16164): this recall just answered `cue`, so record it as the mid-turn
             // key. On the first request of a turn there are no tool results yet, `mid_turn_cue`
             // falls back to the very same cue, and `last_cue` is `None` after the turn-boundary
@@ -13388,6 +13394,12 @@ impl Agent {
                 + count(jack_dynmem::RecallSource::Resolved);
             let counts = (
                 merged.len(),
+                recall_hits,
+                match jack_dynmem::sqlite::Backend::from_env() {
+                    jack_dynmem::sqlite::Backend::Sqlite => "sqlite",
+                    jack_dynmem::sqlite::Backend::Jsonl => "jsonl",
+                },
+                recall_ms,
                 count(jack_dynmem::RecallSource::Pin),
                 count(jack_dynmem::RecallSource::Resolved),
                 thread_items,
@@ -13587,11 +13599,11 @@ impl Agent {
                             limits.tail_token_cap,
                         ),
                     );
-                    if let Some((total, pins, done, inject, qexpand)) = counts {
+                    if let Some((total, hits, backend, ms, pins, done, inject, qexpand)) = counts {
                         jack_dynmem::emit(
                             Some(path),
                             &jack_dynmem::recalled_line(
-                                sid, label, total, pins, done, inject, qexpand,
+                                sid, label, total, hits, backend, ms, pins, done, inject, qexpand,
                             ),
                         );
                     }
