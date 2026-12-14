@@ -757,16 +757,9 @@ const REASON_TIMEOUT: u8 = 4;
 const REASON_DESYNC: u8 = 5;
 /// The call ran and the child answered with a well-correlated JSON-RPC `error`: reached, no verdict.
 const REASON_CHILD_ERROR: u8 = 6;
-
-/// **#278**: the `reason=` tokens the library arm writes. Each is a `None` the arm can return, and
-/// each has a different operator fix — a hosted-backend bound, a panic, a child that will not run, a
-/// slow model — so collapsing them into one `unreachable` word lost the answer.
-const REASON_ADMISSION_REFUSED: u8 = 1;
-const REASON_LOCK_POISONED: u8 = 2;
-const REASON_NO_CHILD: u8 = 3;
-const REASON_TIMEOUT: u8 = 4;
-const REASON_DESYNC: u8 = 5;
-const REASON_ANSWERED: u8 = 0;
+/// The call **answered**. Recorded rather than reset to zero, because the field is read after the
+/// call it describes: without this a line following a recovery would still name the earlier failure.
+const REASON_ANSWERED: u8 = 7;
 
 /// The transport's **shared** state: the warm child and the last spawn failure.
 ///
@@ -1305,6 +1298,9 @@ impl JudgeTransport for LibraryTransport {
             Ok(Some(verdict)) => {
                 // A warm child goes back: the session keeps ONE child across every site.
                 handle.mark_answered();
+                // #278: a verdict is its own reason, so a line after a recovery is not still
+                // naming the earlier failure.
+                self.note_reason(REASON_ANSWERED);
                 // The child answered, so any earlier cold-start cause no longer describes it.
                 self.record_spawn_attempt(None);
                 *slot = Some(handle);
@@ -1402,6 +1398,7 @@ impl JudgeTransport for LibraryTransport {
             REASON_TIMEOUT => "timeout",
             REASON_DESYNC => "desync",
             REASON_CHILD_ERROR => "child_error",
+            REASON_ANSWERED => "answered",
             _ => "unknown",
         }
     }

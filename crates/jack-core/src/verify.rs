@@ -6086,7 +6086,9 @@ pub fn evaluate(
     // milliseconds (a refused connection), so one refused call was deciding a turn while the judge
     // was back minutes later. A retry here is the cheapest possible fix and settles the transient
     // case before any ending is chosen; the backoff is small because the judge is local.
-    let mut judge_elapsed = std::time::Duration::ZERO;
+    // No `ZERO` initialiser: every exit from the loop below follows the assignment, so a starting
+    // value would be written once and never read (clippy's `unused_assignments`).
+    let mut judge_elapsed;
     let mut detail = String::new();
     let mut attempt = 0u32;
     let answered = loop {

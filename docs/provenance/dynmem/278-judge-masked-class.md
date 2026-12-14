@@ -21,13 +21,14 @@ running.
 | **The held wording and the retry already existed.** `judge_unreachable_held_reason` says "Still working — this did not end the turn"; `JUDGE_RETRY_BACKOFF_MS` retries the unrefused case. So the operator's correction ("the session kept running") is consistent with shipped behaviour, and `JudgeUnreachable → Error` is not the live path. | Source, and the trace's `(held)` marker. | `crates/jack-core/src/verify.rs` |
 
 **What changed.** Three things, each closing one row above. `endpoint_class`, `reply_was_unusable` and
-a new `failure_reason()` are now forwarded by every wrapper on the path (`CountingTransport`,
-`StatsTransport`, `SharedTransport`), so a class can no longer be masked by a layer. `failure_reason`
+a new `failure_reason()` are now forwarded by both wrappers on the path (`CountingTransport`,
+`SharedTransport`), so a class can no longer be masked by a layer. `failure_reason`
 is a new trait method with an honest `unknown` default, and both transports answer it with the branch
 they actually took (`no_runtime`, `spawn_failed`, `caller_budget`, `no_answer`, `unusable_reply`;
 `admission_refused`, `lock_poisoned`, `no_child`, `timeout`, `desync`, `child_error`), `NoTransport`
-answering `no_transport`. The judge line gained an optional trailing `reason=` token — last, so the
-four existing fields keep their order, and absent when unset, so no line grows an empty field.
+answering `no_transport`, and an answered call recording `answered` so a line after a recovery does
+not still name the earlier failure. The judge line gained an optional trailing `reason=` token — last,
+so the four existing fields keep their order, and absent when unset, so no line grows an empty field.
 
 **Observed vs unobserved.** *Observed*: the trace's counts, latencies and class token; every source
 fact in the table; that the held wording and the retry pre-date this change. *Unobserved*: **which of
