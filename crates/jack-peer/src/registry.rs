@@ -98,20 +98,6 @@ impl Clearance {
     }
 }
 
-/// The embedder config a live session resolved at launch (#293).
-///
-/// Only the non-secret half is recorded: the URL and the model name. The API key stays in the
-/// session's own environment, because nothing here is written with a key's care — the record is a
-/// discovery fact, not a credential store. A standalone `vitals` run judges with this instead of
-/// its own (usually empty) shell environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEmbed {
-    /// The endpoint URL the session resolved (`JACK_EMBED_URL`).
-    pub url: String,
-    /// The model name the session resolved (`JACK_EMBED_MODEL`).
-    pub model: String,
-}
-
 /// One `sessions/<pid>.json` registry entry (the observed fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryEntry {
@@ -150,20 +136,6 @@ pub struct RegistryEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub peer_protocol: Option<u32>,
-    /// The resolved `JACK_TRANSCRIPT_DENSE` switch this session is running with (#293).
-    ///
-    /// Optional so that an entry written by an older build — or by a foreign runtime — keeps the
-    /// observed shape. When absent, the switch's own default (on, #76) applies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dense: Option<bool>,
-    /// The embedder config this session resolved, when it has one (#293).
-    ///
-    /// A standalone `vitals` run has no `JACK_EMBED_*` in its own environment — only the
-    /// launcher exported them into the session — so the two env-dependent checks would judge the
-    /// caller's empty shell instead of the session. This is what they judge instead. The API key
-    /// is deliberately not recorded: url and model are discovery facts, the key is not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embed: Option<SessionEmbed>,
 }
 
 impl RegistryEntry {
@@ -570,8 +542,6 @@ mod tests {
             agent_id: None,
             status: None,
             peer_protocol: None,
-            dense: None,
-            embed: None,
         }
     }
 
@@ -601,52 +571,6 @@ mod tests {
         for key in ["\"agentId\"", "\"peerProtocol\"", "\"status\""] {
             assert!(json.contains(key), "missing {key} in {json}");
         }
-    }
-
-    /// #293: the resolved dense/embed config rides the entry under `dense`/`embed`, and BOTH keys
-    /// are omitted when absent so an old or foreign entry keeps the observed shape. The API key
-    /// must not appear — `SessionEmbed` carries only url and model.
-    #[test]
-    fn env_config_serializes_only_when_present_and_never_the_key() {
-        let bare = own_entry(42, "peerX");
-        let json = serde_json::to_string(&bare).unwrap();
-        assert!(
-            !json.contains("embed"),
-            "absent embed must be omitted: {json}"
-        );
-        assert!(
-            !json.contains("dense"),
-            "absent dense must be omitted: {json}"
-        );
-
-        let recorded = RegistryEntry {
-            dense: Some(true),
-            embed: Some(SessionEmbed {
-                url: "http://127.0.0.1:9501/v1/embeddings".into(),
-                model: "gte-Qwen2".into(),
-            }),
-            ..bare
-        };
-        let json = serde_json::to_string(&recorded).unwrap();
-        assert!(json.contains("\"dense\":true"), "{json}");
-        assert!(json.contains("\"model\":\"gte-Qwen2\""), "{json}");
-        assert!(json.contains("127.0.0.1:9501"), "{json}");
-        assert!(!json.contains("api_key"), "the key is not recorded: {json}");
-
-        // A round trip keeps both fields (the record is read back by a standalone `vitals`).
-        let back: RegistryEntry = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.dense, Some(true));
-        assert_eq!(back.embed, recorded.embed);
-    }
-
-    /// A record written before #293 carries neither key and still deserialises.
-    #[test]
-    fn a_pre_293_entry_without_the_new_keys_still_reads() {
-        let old = r#"{"pid":7,"sessionId":"s7","cwd":"/tmp","startedAt":1,"kind":"interactive",
-            "entrypoint":"cli","messagingSocketPath":"/tmp/jack-1000/7.sock"}"#;
-        let entry: RegistryEntry = serde_json::from_str(old).unwrap();
-        assert_eq!(entry.dense, None);
-        assert_eq!(entry.embed, None);
     }
 
     #[test]
@@ -782,9 +706,6 @@ mod tests {
             agent_id: Some("agent".into()),
             status: Some("shell".into()),
             peer_protocol: Some(1),
-            // A foreign runtime writes neither #293 key, so the discovery path must not need them.
-            dense: None,
-            embed: None,
         };
         write_entry(&official_home, &official_entry).unwrap();
 

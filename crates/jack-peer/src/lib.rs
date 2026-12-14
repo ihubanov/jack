@@ -52,7 +52,7 @@ pub use official::{
 pub use registry::{
     clearance_of, discover, list_peers, official_registry_home, official_socket_dir,
     parse_locations, render_list, Clearance, Peer, PeerKind, PeerLocation, RegistryEntry,
-    SessionEmbed, OFFICIAL_REGISTRY_DIR_NAMES, OFFICIAL_SOCKET_DIR_NAME, PEER_SOCKET_DIRS_KEYS,
+    OFFICIAL_REGISTRY_DIR_NAMES, OFFICIAL_SOCKET_DIR_NAME, PEER_SOCKET_DIRS_KEYS,
 };
 
 /// The per-uid directory Jack binds its peer sockets under: `/tmp/jack-<uid>`. The socket is

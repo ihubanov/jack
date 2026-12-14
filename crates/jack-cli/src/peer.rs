@@ -402,10 +402,6 @@ impl SessionPeer {
         // names THIS node, and a peer that can see the socket must already have an owner (#340).
         let _ = self.socket_identity.set(inbox.identity());
 
-        // #293: record the resolved dense/embed config so a STANDALONE `jack vitals` judges the
-        // checks against what this session actually runs, instead of the caller's bare shell —
-        // the launcher's `JACK_EMBED_*` live only in this process. Never the API key: url and
-        // model are discovery facts, the key is not.
         let entry = RegistryEntry {
             pid,
             session_id: session_id.to_owned(),
@@ -421,11 +417,6 @@ impl SessionPeer {
             agent_id: None,
             status: None,
             peer_protocol: None,
-            dense: Some(jack_core::transcript_dense::dense_enabled()),
-            embed: jack_dynmem::embed_config().map(|config| jack_peer::SessionEmbed {
-                url: config.url,
-                model: config.model,
-            }),
         };
         self.registry_path = write_entry(config_home, &entry)?;
 
@@ -696,8 +687,6 @@ mod tests {
             agent_id: None,
             status: None,
             peer_protocol: None,
-            dense: None,
-            embed: None,
         }
     }
 
