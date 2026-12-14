@@ -67,7 +67,11 @@ fn text(bytes: &[u8]) -> String {
 fn the_golden_example_validates_and_installs() {
     let scratch = Scratch::new("golden");
     let root = example();
-    assert!(root.is_dir(), "the example is missing at {}", root.display());
+    assert!(
+        root.is_dir(),
+        "the example is missing at {}",
+        root.display()
+    );
     let shown = root.display().to_string();
 
     let out = jack(&scratch.path, &["plugin", "validate", &shown]);
@@ -101,7 +105,10 @@ fn the_example_without_a_manifest_is_refused() {
     let manifest = copy.join(".claude-plugin").join("plugin.json");
     fs::remove_file(&manifest).expect("remove the manifest");
 
-    let out = jack(&scratch.path, &["plugin", "validate", &copy.display().to_string()]);
+    let out = jack(
+        &scratch.path,
+        &["plugin", "validate", &copy.display().to_string()],
+    );
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(
         text(&out.stderr).contains("manifest:"),

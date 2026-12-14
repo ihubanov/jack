@@ -415,7 +415,11 @@ fn check_frontmatter(root: &Path, out: &mut Validation) {
         let Ok(body) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let shown = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+        let shown = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
         if !body.starts_with("---\n") {
             out.findings.push(format!(
                 "frontmatter: {shown} does not open with a `---` block"
@@ -455,7 +459,8 @@ fn check_components(root: &Path, out: &mut Validation) {
 }
 
 /// `(name, path)` pairs under `dir`, sorted, ignoring an unreadable directory.
-fn read_dir_sorted(dir: &Path) -> Vec<(String, PathBuf)> {    let Ok(entries) = std::fs::read_dir(dir) else {
+fn read_dir_sorted(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out: Vec<(String, PathBuf)> = entries
@@ -551,8 +556,10 @@ mod tests {
         .unwrap();
         let report = validate(&dir);
         assert!(
-            report.findings.iter().any(|f| f.starts_with("mcp:")
-                && f.contains("no `scope`")),
+            report
+                .findings
+                .iter()
+                .any(|f| f.starts_with("mcp:") && f.contains("no `scope`")),
             "{}",
             report.render()
         );
@@ -593,13 +600,19 @@ mod tests {
         let key = dir.join("hooks");
         std::fs::create_dir_all(&key).unwrap();
         std::fs::write(key.join("authed.json"), r#"{"token": "sk-ant-abc123"}"#).unwrap();
-        assert!(validate(&dir).findings.iter().any(|f| f.contains("secrets:")));
+        assert!(validate(&dir)
+            .findings
+            .iter()
+            .any(|f| f.contains("secrets:")));
         std::fs::write(
             key.join("authed.json"),
             r#"{"token": "${JACK_PLUGIN_TOKEN}"}"#,
         )
         .unwrap();
-        assert!(!validate(&dir).findings.iter().any(|f| f.contains("secrets:")));
+        assert!(!validate(&dir)
+            .findings
+            .iter()
+            .any(|f| f.contains("secrets:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

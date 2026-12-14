@@ -467,10 +467,7 @@ fn the_plugin_validate_verb_acts() {
         err.contains("manifest:"),
         "the failure is a finding naming the check, not a non-coverage refusal: {err:?}"
     );
-    assert!(
-        !err.contains("not supported"),
-        "validate acts now: {err:?}"
-    );
+    assert!(!err.contains("not supported"), "validate acts now: {err:?}");
 
     let (code, _stdout, err) = run_isolated(&["plugin", "validate"]);
     assert_ne!(code, Some(0), "a bare `validate` names no root");
