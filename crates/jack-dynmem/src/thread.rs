@@ -81,6 +81,15 @@ pub const MAX_RESOLVED: usize = 12;
 /// `formatResolved(list, width = 160)`).
 pub const RESOLVED_WIDTH: usize = 160;
 
+/// The cap, in **escaped chars**, on one pin's preview in the `pins:` debug line (#265).
+///
+/// The line used to carry every pin's whole text, so it reached 14,328 characters on 0.2.3573 — and
+/// because that text is the operator's own prose, every substring grep against the log counted
+/// words the operator typed rather than events the binary logged (an audit counting `stall` got 10
+/// where the truth was 0: all ten were the `install` inside a prompt). The cap applies to the
+/// **escaped** text, so a pin of 80 newlines cannot become 160+ chars.
+pub const PIN_PREVIEW_CHARS: usize = 80;
+
 /// Header for the live-pin item — trusted session continuity, not external content.
 ///
 /// #789: the operator's string ends at "not external or injected content", and that ending is the
@@ -1287,15 +1296,80 @@ pub fn inject_heads_first(
     combine_recall(&head, recalled, cap)
 }
 
-/// Emit the pin **count and every pin's text together** under the one debug gate (#225). Gating
-/// the count and the text on two different flags let a session log `pins=8` while
+/// A pin's **bounded single-line preview** for the `pins:` debug line (#265): the text escaped so it
+/// cannot break the record, cut to [`PIN_PREVIEW_CHARS`] chars, and suffixed `… (+N chars)` when the
+/// whole text did not fit.
+///
+/// Escape **before** truncating, and cap the *escaped* chars: a pin of 80 newlines would otherwise
+/// become 160+ chars of `\n`. The cut is on a `char` boundary, not a byte slice — pins hold the
+/// operator's UTF-8 and a byte slice panics mid-codepoint.
+///
+/// Every control char is escaped (not just `\n`) so a stray `\r`, tab or `\x1b` cannot break or
+/// colour the record, and `"`/`\` are escaped so the quoted preview stays parseable.
+fn pin_preview(text: &str) -> String {
+    // One pass, no second copy: the escaped text is built directly, and the loop stops as soon as
+    // the escaped-chars budget is spent, so a 6 KB prompt costs no more than a full one.
+    let total = text.chars().count();
+    let mut out = String::with_capacity(PIN_PREVIEW_CHARS);
+    let mut shown = 0usize;
+    let mut consumed = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        if shown >= PIN_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        consumed += 1;
+        match ch {
+            '"' => {
+                out.push_str("\\\"");
+                shown += 2;
+            }
+            '\\' => {
+                out.push_str("\\\\");
+                shown += 2;
+            }
+            '\n' => {
+                out.push_str("\\n");
+                shown += 2;
+            }
+            '\r' => {
+                out.push_str("\\r");
+                shown += 2;
+            }
+            '\t' => {
+                out.push_str("\\t");
+                shown += 2;
+            }
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+                shown += 6;
+            }
+            c => {
+                out.push(c);
+                shown += 1;
+            }
+        }
+    }
+    if !truncated {
+        return out;
+    }
+    format!("{out}… (+{} chars)", total - consumed)
+}
+
+/// Emit the pin **count and a bounded preview of every pin together** under the one debug gate
+/// (#225). Gating the count and the text on two different flags let a session log `pins=8` while
 /// the contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
 /// dilution is legible from the log.
+///
+/// Since #265 the text is a short single-line preview ([`pin_preview`]) rather than the verbatim
+/// prompt: the whole-text echo made the line tens of thousands of characters long, and because that
+/// text is prose, a substring grep against the log counted the operator's words as events.
 pub fn log_pins(sink: Option<&std::path::Path>, sid: &str, tid: &str, pins: &[Pin]) {
     let mut body = format!("pins: n={}", pins.len());
     for p in pins {
-        // The verbatim text, quoted so a multi-word objective stays one record.
-        body.push_str(&format!(" [{}]=\"{}\"", p.topic, p.text));
+        // The preview, quoted so a multi-word objective stays one record.
+        body.push_str(&format!(" [{}]=\"{}\"", p.topic, pin_preview(&p.text)));
     }
     debug::emit(sink, &debug::thread_line(sid, tid, &body));
 }
@@ -1941,6 +2015,11 @@ mod tests {
             body.contains("\"build the widget\""),
             "text logged: {body:?}"
         );
+        assert_eq!(
+            body.matches("[thread]").count(),
+            1,
+            "count and text ride ONE line: {body:?}"
+        );
         assert!(
             body.starts_with("[thread] sid=s1 tid=x "),
             "thread-line shape (#225 prefix first; the #504 `seq=` stamp is TRAILING): {body:?}"
@@ -1948,6 +2027,105 @@ mod tests {
         // No sink => no I/O, no panic.
         log_pins(None, "s1", "x", &pins);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #265: a long, multi-line pin must stay ONE bounded, newline-free line — count and truncation
+    /// marker intact. The verbatim echo made this line 14,328 chars, so a substring grep against the
+    /// log counted the operator's prompt prose (`install` for `stall`) as logged events.
+    #[test]
+    fn a_long_multiline_pin_logs_one_bounded_line_not_the_whole_prompt() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "jack-dynmem-thread-preview-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.log");
+        // A prompt with real newlines, a quote, and enough prose to need truncating.
+        let long = format!(
+            "this install has no GPU-capable engine\nso \"summarise the three\" cases\r\n{}",
+            "and keep going for a while ".repeat(40)
+        );
+        let pins = vec![
+            Pin {
+                id: "t1".into(),
+                text: long,
+                topic: "objective".into(),
+                kind: PinKind::Objective,
+                acknowledged: false,
+                turn: 1,
+                touched: 1,
+            },
+            Pin {
+                id: "t2".into(),
+                text: "the table has 5 rows".into(),
+                topic: "fact".into(),
+                kind: PinKind::Objective,
+                acknowledged: false,
+                turn: 2,
+                touched: 2,
+            },
+        ];
+        log_pins(Some(&path), "s1", "x", &pins);
+        let body = std::fs::read_to_string(&path).unwrap();
+
+        // Exactly one record, and no raw newline inside it (only the terminating one).
+        assert_eq!(body.matches('\n').count(), 1, "one line only: {body:?}");
+        assert!(body.ends_with('\n'), "the one newline is the terminator");
+        assert!(
+            body.starts_with("[thread] sid=s1 tid=x pins: n=2 "),
+            "count intact: {body:?}"
+        );
+        // The short pin rides whole; the long one is cut to the marker.
+        assert!(body.contains("[fact]=\"the table has 5 rows\""), "{body:?}");
+        assert!(body.contains("[objective]=\""), "{body:?}");
+        assert!(
+            body.contains("… (+"),
+            "truncation is explicit, not silent: {body:?}"
+        );
+        assert!(
+            body.contains("chars)\""),
+            "the marker closes inside the quotes: {body:?}"
+        );
+        // Bounded: prefix + count + two previews + the seq stamp, nowhere near the old 14 K.
+        assert!(
+            body.chars().count() < 400,
+            "bounded: {}",
+            body.chars().count()
+        );
+        // The tail of the prompt is genuinely gone.
+        assert!(
+            !body.contains("keep going for a while and keep"),
+            "{body:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The preview escapes before it truncates, so a pin of 80 newlines cannot become 160+ chars,
+    /// and it cuts on a char boundary so UTF-8 never panics.
+    #[test]
+    fn a_pin_preview_is_bounded_in_escaped_chars() {
+        let newlines = pin_preview(&"\n".repeat(200));
+        assert!(
+            newlines.chars().count() <= PIN_PREVIEW_CHARS + 24,
+            "{newlines}"
+        );
+        assert!(!newlines.contains('\n'));
+        assert!(newlines.contains("… (+"));
+
+        // Multi-byte, cut mid-string: no panic, no broken char.
+        let utf8 = pin_preview(&"π".repeat(300));
+        assert!(utf8.chars().count() <= PIN_PREVIEW_CHARS + 24);
+        assert!(utf8.starts_with("πππ"));
+
+        // Short pins are untouched — no marker, no escaping cost.
+        assert_eq!(pin_preview("the table has 5 rows"), "the table has 5 rows");
+        assert_eq!(pin_preview("a \"quote\""), "a \\\"quote\\\"");
     }
 
     /// A pin with only the fields the ledger cares about.
