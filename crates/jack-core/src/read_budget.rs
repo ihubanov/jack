@@ -428,6 +428,12 @@ fn read_only_command(command: &str) -> bool {
     {
         return false;
     }
+    // #9: the splitter below is quote-blind, so an escaped `\|` inside a quoted remote payload
+    // (`ssh h 'grep "^fn \\|x"'`) tears the command into pieces whose first token is regex, not a
+    // program. The fence's own scan is quote-aware, so an ssh command is judged by it whole.
+    if command.split_whitespace().any(|token| token == "ssh") {
+        return jack_perm::is_read_only_command(command);
+    }
     command
         .split(['|', '&', ';', '\n'])
         .map(str::trim)
@@ -501,6 +507,10 @@ fn segment_is_read_only(segment: &str) -> bool {
         // global options in front of it need care because three of them execute: this calls the
         // fence's own walker rather than keeping a second, weaker copy that could drift.
         "git" => jack_perm::git_is_read_only(&arg_refs),
+        // #9: same reason as `git` — the payload after the destination is judged by the fence's own
+        // rules, and a second copy here would drift from them. The raw segment is passed because
+        // `tokens` above has been dequoted and would lose the payload's own separators.
+        "ssh" => jack_perm::ssh_is_read_only(segment),
         other => READ_ONLY_COMMANDS.contains(&other),
     }
 }
