@@ -34,6 +34,9 @@ jack-perm = { path = "../jack-perm" }
 # constant rather than respelling it (the name is one the publish-voice gate refuses). `jack-skills`
 # depends only on `jack-provider`, so this edge is acyclic.
 jack-skills = { path = "../jack-skills" }
+# #298: the hook payloads carry the session's live watches, and the record of them is owned by
+# `jack-tools` (where the arm sites are). The edge is acyclic — the comments above say why.
+jack-tools = { path = "../jack-tools" }
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

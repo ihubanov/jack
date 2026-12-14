@@ -112,3 +112,7 @@ linux-sandbox = ["jack-sandbox/linux-sandbox"]
 # rows spawn the tool's sampler on a std thread and assert mid-stream delivery, which is the very
 # timing the row exists to pin.
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+# #298: `tests/watches_record.rs` asserts the `SessionEnd` payload really carries the records the
+# store just produced, and the payload builders live in `jack-hooks`. DEV-only, so the shipped
+# graph is unchanged; `jack-hooks` depends on serde/serde_json alone and cannot cycle back here.
+jack-hooks = { path = "../jack-hooks" }

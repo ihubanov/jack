@@ -411,6 +411,14 @@ impl Tool for MonitorTool {
                     "exclusiveMinimum": 0,
                     "maximum": MAX_TIMEOUT_SECS,
                     "description": "Maximum runtime IN SECONDS (not ms). Defaults to 1200 (= 20 minutes). Max 86400 (= 24h). Examples: 60 = 1 minute, 600 = 10 minutes, 3600 = 1 hour."
+                },
+                // #298: optional, and only for the record. A description says WHAT is running; a
+                // purpose says what the watch is FOR ("wait for the deploy to go green"), which is
+                // the sentence a resumed session has to judge "is this still relevant?" against. It
+                // is not required, because a watch the model could not explain is still a watch.
+                "purpose": {
+                    "type": "string",
+                    "description": "Optional one-line purpose: what you are watching FOR and when it is finished, e.g. \"wait for PR 42's CI to go green\". Recorded with the watch so a session resumed on this id can judge whether re-arming it is still relevant."
                 }
             },
             "required": ["command", "description"]
@@ -577,6 +585,20 @@ impl Tool for MonitorTool {
             timeout_secs,
             process_group,
         });
+        // #298: write the watch down HERE, at arm time, and not only on the way out. An OOM kill
+        // and a `SIGKILL` run no exit hook at all, and they are the ways a session actually dies on
+        // the lanes — a record written only at exit is the one a crash never writes. Placed after
+        // `spawn` for the same reason the `armed=` line is: only a watch that really started is
+        // worth a resumed session trying again.
+        crate::watches_record::record(&crate::watches_record::WatchRecord::new(
+            id.clone(),
+            crate::watches_record::KIND_MONITOR,
+            &command,
+            &description,
+            &ctx.cwd,
+            Some(timeout_secs),
+            input.get("purpose").and_then(Value::as_str).map(str::to_string),
+        ));
         // #491: `armed=` — the first lifecycle line, emitted AFTER the spawn so it names a job that
         // really started and an id that really exists. Logging it before `spawn` could report a
         // watch for a script that failed to start.
@@ -780,6 +802,11 @@ impl Tool for MonitorTool {
             jack_provider::debug::log(&format!(
                 "tool=Monitor exit={job_id} ending={ending} code={code} timeout={timeout_secs}s"
             ));
+            // #298: the watch ended by itself, so its own line is stamped `exited` BEFORE the
+            // terminal event. Whatever ended it — the script returning, the cap firing, a stop —
+            // the session did not take it, and a resumed session must not be offered it as
+            // something the exit interrupted.
+            crate::watches_record::ended(&job_id, crate::watches_record::EXITED);
             sampler_sink.event(MonitorEvent {
                 id: job_id,
                 description: label,
