@@ -11809,7 +11809,7 @@ impl Agent {
     /// Best-effort by design: a journal that cannot be written or replayed must not abort the split,
     /// which would cost the operator the re-plan as well. The failure is logged rather than
     /// swallowed, because the silent version of this is exactly what #276 reported.
-    fn quarantine_superseded(&self, observer: Option<&dyn TurnObserver>) {
+    fn quarantine_superseded(&self, observer: Option<&dyn TurnObserver>, turns: u32) {
         let Some(journal) = self.graph_journal.as_ref() else {
             return;
         };
@@ -11828,6 +11828,12 @@ impl Agent {
         // resume already carries the one its reclaim wrote, and re-stamping it at a later instant
         // would re-quarantine the resume's own rows.
         let recorded = journal.replay().map(|graph| graph.brief_ms()).unwrap_or(0);
+        // The frontier as it stands BEFORE the quarantine, on the same replay, so the settling
+        // below costs no second read.
+        let ready_before = journal
+            .replay()
+            .map(|graph| crate::graph_workers::ready_subtasks(&graph).len())
+            .unwrap_or(0);
         let ts = if recorded > 0 {
             recorded
         } else {
@@ -11847,6 +11853,22 @@ impl Agent {
             "brief: arrival recorded ts={ts} superseded={}",
             stale.len()
         ));
+        // #285: the quarantine is pure bookkeeping and must not, by itself, cost an inference.
+        //
+        // On turn 0 the arrival has never run, so every row looks stale and the whole frontier is
+        // paused — on a LINEAR frontier (one ready row) that leaves nothing rather than a choice
+        // between rows. Pausing the only row is not a decomposition, so the nudge is held for the
+        // next turn, where §3's frontier-collapse rule would refuse it anyway. Measured as
+        // `left: 1` on `a_linear_frontier_spends_no_planner_turn`. A frontier with spare rows still
+        // plans immediately below, because there the pause genuinely did narrow it.
+        if turns == 0 && ready_before <= stale.len() {
+            jack_provider::debug::log(&format!(
+                "brief: arrival on turn 0 paused the whole linear frontier (ready={ready_before}, \
+                 paused={}) — planner held for the next turn",
+                stale.len()
+            ));
+            return;
+        }
         if stale.is_empty() {
             return;
         }
@@ -11900,6 +11922,15 @@ impl Agent {
     /// steer ahead of the bootstrap would become the turn's request and inflate the bootstrap
     /// chain. Refusing at `turns == 0` is what makes that unrepresentable: the earliest a planner
     /// turn can be spent is after one worker turn has actually completed.
+    ///
+    /// #285: the ARRIVAL BOOKKEEPING is the exception, and it sits ahead of that return. A resume's
+    /// first turn is turn 0, so while the return came first a resumed session never quarantined at
+    /// all and the worker-loop auto-dispatched an older plan's rows beside the resumed one. The
+    /// quarantine is pure journal work (replay, append, a notice) — no model call — so running it
+    /// there costs no inference. It does not *buy* one either: on turn 0 the arrival has never run,
+    /// so every row reads stale and a linear frontier is paused entire, which is not a
+    /// decomposition. That case is held for the next turn; a frontier with spare rows is narrowed
+    /// for real and still plans immediately.
     fn apply_planner_split(
         &self,
         messages: &mut Vec<Message>,
@@ -11922,22 +11953,7 @@ impl Agent {
         // still enforced below); only the arrival bookkeeping moves ahead of it.
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
-            // #276: the arrival also QUARANTINES the graph. A new brief does not adopt the rows a
-            // days-old plan left unfinished — measured, ten of them were dispatched behind a fresh
-            // brief — so the rows older than the session's own start are paused here, before the
-            // planner or the pool below can see them, and named in a notice with the switch that
-            // resumes them.
-            //
-            // #285 narrows WHAT it may take, so an EXPLICIT resume survives: `quarantine_superseded`
-            // measures against the session-start stamp the resume's own reclaim wrote, so a row the
-            // operator (or the lead) re-opened at that instant stays live and continues, while only
-            // the rows nothing re-opened are paused. Implicit auto-dispatch stops; an explicit
-            // continue does not.
-            //
-            // Recorded here rather than at the pool because the pool runs once per turn and would
-            // meet the same stale rows on every turn after the arrival; the latch fires exactly
-            // once per new message, so exactly one brief is journalled per operator ask.
-            self.quarantine_superseded(observer);
+            self.quarantine_superseded(observer, turns);
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
@@ -11985,7 +12001,10 @@ impl Agent {
             // meet the same stale rows on every turn after the arrival; the latch fires exactly
             // once per new message, so exactly one brief is journalled per operator ask. A brief
             // that arrives again is a NEW one and re-quarantines nothing already paused.
-            self.quarantine_superseded(observer);
+            // #285: the latch is already consumed by the identical block above, so this one no
+            // longer fires. Kept as the placement marker for the `turns == 0` refusal it documents:
+            // the arrival bookkeeping may run on turn 0, the planner may not.
+            self.quarantine_superseded(observer, turns);
         }
         // #774: and bounded AGAIN, per user task, and refused while the main thread is mid-step.
         // `PLANNER_TURNS_MAX` is the run's spend ceiling; this one is the operator's — how many
