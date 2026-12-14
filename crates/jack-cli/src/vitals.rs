@@ -3979,7 +3979,10 @@ mod tests {
     #[test]
     fn a_failed_migration_carries_its_reason() {
         for (recorded, needle) in [
-            (Some("the index held 899 of 900 ids"), "the index held 899 of 900 ids"),
+            (
+                Some("the index held 899 of 900 ids"),
+                "the index held 899 of 900 ids",
+            ),
             (None, "no reason was recorded"),
         ] {
             let home = temp_home(&format!("252-failed-reason-{}", recorded.is_some()));
