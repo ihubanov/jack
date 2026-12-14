@@ -2226,6 +2226,7 @@ done"#
             mode: JudgeMode::Library,
             mode_explicit: true,
             configured: true,
+            main_route: false,
         }
     }
 
