@@ -876,6 +876,14 @@ impl Tool for Bash {
         // would let the model turn the property off for its own call, which makes every refusal
         // claim vacuous. When confinement is off there is nothing to disable, so the flag is inert
         // — exactly the pre-#428 behaviour.
+        //
+        // #Cost4: the refusal names the ALLOWED ALTERNATIVE. The mistake here is one field wide
+        // (`command` unchanged, a flag added), but the old text only said "no", so the correction
+        // cost a whole model round — the model had to guess, re-issue, and burn another round when
+        // the guess was wrong. The alternative is therefore stated as a complete action the next
+        // call can be made with verbatim: drop the flag (or set it false) and the SAME command runs
+        // confined, in this same turn. The rejected form is named too, because re-sending it
+        // unchanged is what a model reaches for after a refusal.
         if self.confinement.is_on()
             && input
                 .get("dangerouslyDisableSandbox")
@@ -883,8 +891,16 @@ impl Tool for Bash {
                 .unwrap_or(false)
         {
             return Outcome::error(format!(
-                "Bash: `dangerouslyDisableSandbox` is refused: command confinement is enabled \
-                 ({SANDBOX_ENV}) and the model cannot disable it for a single call"
+                "Bash: `dangerouslyDisableSandbox` is refused while command confinement is \
+                 enabled ({SANDBOX_ENV}; the model cannot switch it off for a single call, or the \
+                 setting would be vacuous).\n\
+                 The allowed alternative: send this same `command` again with \
+                 \"dangerouslyDisableSandbox\": false, or with the field omitted — it then runs \
+                 confined, and the result carries the sandbox layer report. Keep the command \
+                 unchanged; do not repeat the rejected form.\n\
+                 When this is not enough: dropping the flag does not widen the sandbox. A command \
+                 that needs the network, or that writes outside the workspace, is still refused by \
+                 the layers afterwards — that is the sandbox doing its job, not this flag."
             ));
         }
         // #428: with confinement OFF this is `None` and `run` takes the untouched pre-#428 spawn
@@ -4362,6 +4378,56 @@ mod tests {
         assert!(
             !marker.exists(),
             "the command must NOT run when confinement is unavailable"
+        );
+    }
+
+    /// #Cost4: a refusal is a redirect. `dangerouslyDisableSandbox` is refused before anything
+    /// spawns, so this runs on every host — and the refusal must hand back the one-field fix
+    /// (the same command, the flag dropped) rather than a bare "no" that costs a model round to
+    /// get past. The rejected form is named as not to be re-sent, which is what a model otherwise
+    /// does next.
+    #[tokio::test]
+    async fn the_disable_sandbox_refusal_names_the_allowed_alternative() {
+        let dir = std::env::temp_dir();
+        let context = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "bash-disable-sandbox".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let out = Bash::new()
+            .with_confinement(true)
+            .call(
+                json!({ "command": "true", "dangerouslyDisableSandbox": true }),
+                &context,
+            )
+            .await;
+        let message = match &out {
+            Outcome::Error { message } => message.clone(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("The allowed alternative:"),
+            "the refusal must name the alternative: {message}"
+        );
+        assert!(
+            message.contains("`\"dangerouslyDisableSandbox\": false`")
+                && message.contains("with the field omitted"),
+            "the alternative must be the exact one-field fix (drop it / set it false): {message}"
+        );
+        assert!(
+            message.contains("Keep the command unchanged"),
+            "the fix must not send the model looking for a different command: {message}"
+        );
+        assert!(
+            message.contains("do not repeat the rejected form"),
+            "the rejected form must be named as not to be re-sent: {message}"
         );
     }
 

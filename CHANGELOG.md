@@ -97,6 +97,21 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Fixed
 
+- **A refusal now names the allowed alternative instead of costing a model round (Cost 4).** A
+  refusal that only says "no" is a wall: the model has to guess the way past it, spend a round on
+  the guess, and spend another when the guess was wrong — for mistakes that are one field or one
+  tool wide.
+  The read-budget refusal (a child past `READ_ONLY_BUDGET` reads, whose read-only call is refused
+  unexecuted) now states, in the same tool result, that the call was **not** run and must not be
+  re-issued, then names **the write tool that child actually holds** (`Write`, `Edit`,
+  `NotebookEdit` — read from its own tool set, not the literal "Edit/Write", half of which can be
+  absent) and keeps the plain-text report as the second way out.
+  The `dangerouslyDisableSandbox` confinement refusal likewise hands back the exact one-field fix —
+  send the *same* `command` with the flag dropped or `false` — and names the rejected form as not
+  to be repeated, plus the case where the flag is not the cause at all (a command needing the
+  network or a write outside the workspace).
+  Both refusals still fire exactly as before; only the text got a destination.
+
 - **A monitor that reprints the same output no longer wakes you every interval (#768).** The
   sampler emits a window whenever the script printed anything, so a poller whose status line had
   not moved — the documented `until <check>; do sleep 2; done` shape echoing the same line each
