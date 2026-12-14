@@ -64,3 +64,14 @@ stayed. The fix is `let last_reason = Arc::clone(&self.last_reason);` beside the
 **Observed vs unobserved.** *Observed*: every error above, at the file and line named, from the
 compiler. *Unobserved until the build below*: that no further duplicate remains past the region
 grepped by hand — only `cargo clippy --all-targets` over both crates settles that.
+
+**The build then found a third thing the test run had not.** `enum NoAnswer` held a variant
+`NoAnswerFromCall`, whose name repeats the enum's, so clippy's `enum_variant_names` fired under
+`-D warnings` and the crate would not compile (`thread_judge.rs:774`). Renamed to `NoReply`; the
+wire token stays `no_answer`, so no log line changes. This is why the earlier green test suites were
+not enough on their own: `-D warnings` over `--all-targets` is a different bar from a test run, and
+only it reached this.
+
+**Observed vs unobserved, after the third build.** *Observed*: `CLIPPY-OK` or a fresh `error:` at a
+named line, at one exact sha with a clean tree. *Still unobserved*: whether CI agrees — a local
+`-D warnings` pass and CI's toolchain are not the same compiler version.

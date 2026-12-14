@@ -763,7 +763,7 @@ struct LiveTransport {
 /// the `reason=` token each one writes.
 ///
 /// Proved by the code: `NoRuntime` and `SpawnFailed` return before any request exists, so they are
-/// the shapes a fast `unreachable` really means; `CallerBudget` is the outer backstop; `NoAnswer` and
+/// the shapes a fast `unreachable` really means; `CallerBudget` is the outer backstop; `NoReply` and
 /// `UnusableReply` come back from the call itself.
 #[cfg(feature = "live-transport")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,7 +771,7 @@ enum NoAnswer {
     NoRuntime,
     SpawnFailed,
     CallerBudget,
-    NoAnswerFromCall,
+    NoReply,
     UnusableReply,
 }
 
@@ -786,7 +786,7 @@ impl NoAnswer {
             // The caller's own deadline elapsed; the judgement thread is still parked.
             Self::CallerBudget => "caller_budget",
             // The call ran and nothing came back (refused, non-2xx, timeout, unparsed).
-            Self::NoAnswerFromCall => "no_answer",
+            Self::NoReply => "no_answer",
             // The call ran, was reached, and carried no usable verdict.
             Self::UnusableReply => "unusable_reply",
         }
@@ -799,13 +799,13 @@ impl NoAnswer {
             2 => Self::SpawnFailed,
             3 => Self::CallerBudget,
             4 => Self::UnusableReply,
-            _ => Self::NoAnswerFromCall,
+            _ => Self::NoReply,
         }
     }
 
     const fn index(self) -> u8 {
         match self {
-            Self::NoAnswerFromCall => 0,
+            Self::NoReply => 0,
             Self::NoRuntime => 1,
             Self::SpawnFailed => 2,
             Self::CallerBudget => 3,
@@ -894,7 +894,7 @@ impl JudgeTransport for LiveTransport {
                         last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
                         // #278: the call ran and nothing came back.
                         last_reason.store(
-                            NoAnswer::NoAnswerFromCall.index(),
+                            NoAnswer::NoReply.index(),
                             std::sync::atomic::Ordering::SeqCst,
                         );
                     }
@@ -1163,7 +1163,7 @@ impl SessionJudge {
             cfg,
             rt,
             last_unusable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // #278: 0 == `NoAnswerFromCall`, the default shape until a call says otherwise.
+            // #278: 0 == `NoReply`, the default shape until a call says otherwise.
             last_reason: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         });
         // #454: the HTTP arm is counted too, so a dead service reads as calls>0/verdicts=0.
