@@ -919,7 +919,11 @@ impl Database {
                 row.created_at,
                 row.meta,
                 row.text,
-                if row.vec.is_empty() { None } else { Some(&row.vec) },
+                if row.vec.is_empty() {
+                    None
+                } else {
+                    Some(&row.vec)
+                },
                 row.vec_dim,
             ],
         )
@@ -1154,7 +1158,11 @@ fn migrate_with(
                     row.created_at,
                     row.meta,
                     row.text,
-                    if row.vec.is_empty() { None } else { Some(&row.vec) },
+                    if row.vec.is_empty() {
+                        None
+                    } else {
+                        Some(&row.vec)
+                    },
                     row.vec_dim,
                 ],
             )
@@ -1580,7 +1588,9 @@ mod tests {
         let rows = PROGRESS_EVERY * 2 + 1;
         let mut text = String::new();
         for n in 0..rows {
-            text.push_str(&format!("{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"));
+            text.push_str(&format!(
+                "{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"
+            ));
         }
         std::fs::write(&jsonl, text).unwrap();
         let db = match open(&dir) {
@@ -1596,12 +1606,20 @@ mod tests {
             ticks.len() >= 3,
             "it must tick as it goes, not once: {ticks:?}"
         );
-        assert_eq!(ticks.first(), Some(&1), "the first tick follows the first row");
+        assert_eq!(
+            ticks.first(),
+            Some(&1),
+            "the first tick follows the first row"
+        );
         assert!(
             ticks.iter().any(|&t| t > 0 && t < rows),
             "a mid-run tick carries a partial figure, not 0 and not the total: {ticks:?}"
         );
-        assert_eq!(ticks.last(), Some(&rows), "the last tick is the final count");
+        assert_eq!(
+            ticks.last(),
+            Some(&rows),
+            "the last tick is the final count"
+        );
     }
 
     /// A resumed run skips everything it already has, so `imported` never moves — the tick still
@@ -1613,7 +1631,9 @@ mod tests {
         let jsonl = dir.join("chunks.jsonl");
         let mut text = String::new();
         for n in 0..PROGRESS_EVERY * 2 {
-            text.push_str(&format!("{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"));
+            text.push_str(&format!(
+                "{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"
+            ));
         }
         std::fs::write(&jsonl, text).unwrap();
         let db = match open(&dir) {
@@ -1627,7 +1647,10 @@ mod tests {
             migrate_from_jsonl_reporting(&db, &jsonl, &mut |_| ticks += 1).unwrap();
         assert_eq!(imported, 0);
         assert_eq!(skipped, PROGRESS_EVERY * 2);
-        assert!(ticks >= 2, "a skipping run still reports it is alive: {ticks}");
+        assert!(
+            ticks >= 2,
+            "a skipping run still reports it is alive: {ticks}"
+        );
     }
 
     /// A corrupt line is skipped rather than aborting the import — the same leniency the JSONL loader
