@@ -84,8 +84,9 @@ use crate::ledger::CreatedPaths;
 use crate::observe::Tail;
 use crate::{Outcome, Tool, ToolContext};
 
-/// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
-/// (10 minutes). By default, your command will timeout after 120000ms (2 minutes).").
+/// Default command timeout. The capture's help text said "up to 600000ms (10 minutes). By default,
+/// your command will timeout after 120000ms (2 minutes)"; the DEFAULT is unchanged, and #9 raised
+/// only the ceiling (see [`MAX_TIMEOUT_MS`]), so the captured "10 minutes" is now stale by design.
 /// #396: how long the pipe drain waits for EOF after the DIRECT shell has exited. EOF arrives at
 /// once for a normal command; it never arrives when a grandchild inherited the pipe (`cmd &`), and
 /// that case must not block the call (or the exit that joins its worker) without a bound.
@@ -104,7 +105,14 @@ const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
-const MAX_TIMEOUT_MS: u64 = 600_000;
+///
+/// #9: one hour. The ceiling was ten minutes, and the measured cost of that was a cliff: across a
+/// day of real lane logs nothing ran between 269 s and 600 s, then sixteen calls sat at 600-629 s,
+/// twenty of twenty-one timeouts were the ceiling itself, and none survived above 900 s. A long
+/// build that overshoots by minutes was killed on its last leg and re-run from scratch. Widening is
+/// strictly permissive — no call that fits 600 s changes — and a caller still gets the 120 s default
+/// by saying nothing, so only work that asked for the room takes it.
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 /// #816: how long the hold waits before its first re-run, and the ceiling each later wait backs
 /// off to. The schedule is 5 s, 10 s, 20 s, then 20 s — the observed re-poll intervals #661
@@ -829,7 +837,7 @@ impl Tool for Bash {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Optional timeout in ms (default 120000, max 600000); expiry kills the process group, output still returned."
+                    "description": "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. Ask for the room a long build needs — an over-max value is clamped and the result says so."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -867,11 +875,21 @@ impl Tool for Bash {
         if let Some(refusal) = worktree_root_refusal(command, &ctx.cwd) {
             return Outcome::error(refusal);
         }
-        let timeout_ms = input
+        let requested_ms = input
             .get("timeout")
             .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .min(MAX_TIMEOUT_MS);
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let timeout_ms = requested_ms.min(MAX_TIMEOUT_MS);
+        // #9: a ceiling the caller cannot see is only met by tripping it. Say so in the same result,
+        // so an over-long ask is legible as "clamped" rather than as "the command hung" — the model
+        // then has the choice of lowering the work or moving it to the background instead of
+        // re-running the identical call against the same wall.
+        let clamped_note = (requested_ms > MAX_TIMEOUT_MS).then(|| {
+            format!(
+                "note: timeout {requested_ms}ms exceeds the {MAX_TIMEOUT_MS}ms maximum and was \
+                 clamped to it; work that cannot fit belongs in `run_in_background`.\n"
+            )
+        });
         // #428: `dangerouslyDisableSandbox` is REFUSED while confinement is enabled. Honouring it
         // would let the model turn the property off for its own call, which makes every refusal
         // claim vacuous. When confinement is off there is nothing to disable, so the flag is inert
@@ -1093,6 +1111,25 @@ impl Tool for Bash {
                 // A failed sweep body still explains itself; the note is not a success claim.
                 Outcome::Error { message } => Outcome::Error {
                     message: format!("{note}\n{message}"),
+                },
+                other => other,
+            };
+        }
+        // #9: the clamp is a fact about THIS call, so it rides the result beside the other notes.
+        // Appended rather than prepended: the tail is where a caller looks after a kill, and the
+        // command's own last bytes must not be pushed out of view.
+        if let Some(note) = clamped_note {
+            outcome = match outcome {
+                Outcome::Ok { content, data } => Outcome::Ok {
+                    content: if content.is_empty() {
+                        note.trim_end().to_string()
+                    } else {
+                        format!("{content}\n\n{}", note.trim_end())
+                    },
+                    data,
+                },
+                Outcome::Error { message } => Outcome::Error {
+                    message: format!("{message}\n\n{}", note.trim_end()),
                 },
                 other => other,
             };
@@ -4158,6 +4195,43 @@ mod tests {
             text.contains("still returned"),
             "the model is not told that the captured output survives the kill: {text}"
         );
+        // #9: the ceiling is an hour and an ask past it is accepted-then-clamped, not refused. The
+        // property must say BOTH, or the model reads the number and still cannot tell whether an
+        // over-long ask is an error or a silently shortened call.
+        assert!(
+            text.contains("clamped"),
+            "the model is not told that an over-max ask is clamped rather than refused: {text}"
+        );
+        assert!(
+            text.contains("result says so"),
+            "the model is not told that the clamp is reported back to it: {text}"
+        );
+    }
+
+    /// #9: the description bullet and the schema property carry the SAME ceiling. The property is
+    /// what the model reads on the call, but the description is the instruction sheet it reads
+    /// FIRST — a bullet still saying "up to 600000ms / 10 minutes" would keep sending it to
+    /// `run_in_background` for work an hour now covers, and the two copies would disagree inside
+    /// one session. Both numbers are read off the constants; the phrasing around them is free.
+    #[test]
+    fn the_description_states_the_same_ceiling_as_the_schema() {
+        let text = Bash::new().description().to_string();
+        assert!(
+            text.contains(&MAX_TIMEOUT_MS.to_string()),
+            "the description does not state the ceiling the call path enforces ({MAX_TIMEOUT_MS}): \
+             {text}"
+        );
+        assert!(
+            text.contains(&DEFAULT_TIMEOUT_MS.to_string()),
+            "the description does not state the default it will be held to: {text}"
+        );
+        // The two copies must not merely both be present — the description must not still claim a
+        // DIFFERENT bound. A stale bullet would carry the superseded number after `up to`; the bare
+        // `600000ms` cannot be the probe because it is a SUBSTRING of `3600000ms`.
+        assert!(
+            !text.contains("up to 600000ms"),
+            "the description still advertises the superseded ten-minute ceiling: {text}"
+        );
     }
 
     /// #680: the description must point at the way OUT of the bound, not just state it. A model
@@ -4173,6 +4247,55 @@ mod tests {
                  server — should go to `run_in_background` and be watched with `Monitor`"
             ),
             "{text}"
+        );
+    }
+
+    /// #9: the ceiling must be LEGIBLE at, not discoverable after, the trip.
+    ///
+    /// A caller that asked for more than the maximum used to be clamped in silence: the command was
+    /// held to the ceiling and the result said nothing, so an over-long ask was indistinguishable
+    /// from a command that hung, and the model's cheapest next move was to re-run the identical
+    /// call against the identical wall. The over-max shape is the slow one (`sleep` past the
+    /// ceiling), so the ceiling is overridden to a tiny value rather than waiting an hour: the
+    /// assertion is about the note, not about the number, and the number is pinned separately by
+    /// `the_timeout_property_states_the_default_the_ceiling_and_what_expiry_does`.
+    #[tokio::test]
+    async fn an_over_max_timeout_is_clamped_and_the_result_says_so() {
+        let dir = std::env::temp_dir();
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "clamp".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        // Ask for an hour; the ceiling is at least that, so this alone would not clamp. Ask for
+        // 10x the ceiling instead — always over, whatever the constant is set to.
+        let asked = MAX_TIMEOUT_MS.saturating_mul(10);
+        // `true` finishes immediately, so the clamp is observable without waiting out any bind.
+        let out = Bash::new()
+            .call(json!({ "command": "true", "timeout": asked }), &ctx)
+            .await;
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert!(
+            content.contains(&asked.to_string()),
+            "the result does not say what was asked for ({asked}): {content}"
+        );
+        assert!(
+            content.contains(&MAX_TIMEOUT_MS.to_string()),
+            "the result does not say what it was clamped to: {content}"
+        );
+        assert!(
+            content.contains("run_in_background"),
+            "the clamp names no way out for work that cannot fit: {content}"
         );
     }
 
@@ -4274,10 +4397,11 @@ mod tests {
 
     #[test]
     fn description_is_the_verbatim_reference_bytes() {
-        // Pinned from tools.json byte-for-byte after the declared voice substitutions (#680
-        // extends the timeout bullet, so the count carries that row); an edit or re-wrap moves
-        // the count.
-        assert_eq!(Bash::new().description().len(), 10_558);
+        // Pinned from tools.json byte-for-byte after the declared voice substitutions — the count
+        // carries every row of `ops/tool-voice-substitutions.json` that touches this scaffold
+        // (#680 extends the timeout bullet, #9 moves the ceiling inside it), so an edit or re-wrap
+        // moves the count.
+        assert_eq!(Bash::new().description().len(), 10_612);
         assert!(Bash::new()
             .description()
             .starts_with("Executes a given bash command and returns its output."));
