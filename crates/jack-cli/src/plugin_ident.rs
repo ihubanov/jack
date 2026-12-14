@@ -78,7 +78,10 @@ mod tests {
         let prompt = crate::plugin_ident::fill_manifest_dir(
             jack_core::agents::PLUGIN_BUILDER_SUBAGENT_PROMPT.to_string(),
         );
-        assert!(!prompt.contains(MANIFEST_DIR_PLACEHOLDER), "unfilled token left in the prompt");
+        assert!(
+            !prompt.contains(MANIFEST_DIR_PLACEHOLDER),
+            "unfilled token left in the prompt"
+        );
         assert!(
             prompt.contains(MANIFEST_DIR),
             "the builder must be told the manifest directory"

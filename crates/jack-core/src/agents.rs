@@ -1598,6 +1598,10 @@ existing plugin: read it first and say what is wrong.
     <root>/hooks/hooks.json               optional
     <root>/.mcp.json                      optional
 
+`<manifest-dir>` is the manifest directory (`plugin_ident::MANIFEST_DIR`), filled in before the
+prompt is shown or sent — the fence carries the placeholder so this page never has to spell the
+name.
+
 `plugin.json` carries at least `name` (and `version`). Every markdown component carries YAML
 frontmatter with a `name` and a `description`; a skill's `description` is what makes it trigger, so
 it must contain the words a user's ask would share with it. Anything else at the top level is
