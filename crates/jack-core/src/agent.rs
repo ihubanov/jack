@@ -30279,6 +30279,9 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
+        // #273: the consumption sidecar outlives the log, so a rerun under the same pid would
+        // start already-consumed and turn the "still restored" control arm into a false pass.
+        let _ = std::fs::remove_file(path.with_extension("consumed"));
         path
     }
 
