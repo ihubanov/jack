@@ -84,11 +84,6 @@ pub enum TurnOutcome {
     /// here the gate may not have blocked at all, and what failed was the only authority that could
     /// have decided. **Never a pass** — an unproved goal with no judge is a refusal, not a
     /// self-certification.
-    ///
-    /// **#278**: reached only after the spent allowance was HELD once for the missing judge, so it
-    /// is the end of a run that kept working past the outage rather than one the outage stopped.
-    /// It maps to the same non-error stop reason as [`Self::BudgetExhausted`] for that reason: the
-    /// budget is Jack's own infrastructure, not evidence about the work.
     JudgeUnreachable,
     /// **#833**: the turn ended **WAITING on CI** — the goals that were open cited CI runs that are
     /// real and still going, and nothing in another correction turn could have changed that.
@@ -219,14 +214,9 @@ impl TurnOutcome {
             )),
             // #649 (A.2 rung 4): says the missing rung, not merely "not verified" — the code chain
             // looked at the task's own acceptance surface and the log does not reach it.
-            //
-            // #278: names the hold too. This ending is only reached after the spent allowance was
-            // already handed back once for the missing judge, so the operator can see that the job
-            // was held, not dropped, and that the gap is Jack's own authority rather than the work.
             TurnOutcome::JudgeUnreachable => Some(
                 "no judge answered and the task's own acceptance surface does not prove the goal \
-                 from this run (judge_unreachable); the turn was held once for the missing judge \
-                 and is not verified"
+                 from this run (judge_unreachable); the turn is not verified"
                     .to_string(),
             ),
             // #833: the runs are named, so the reader can go and look. "Waiting" must not read as a

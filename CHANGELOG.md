@@ -11,18 +11,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
-- **The `Bash` foreground `timeout` ceiling is an hour, and a clamp now says so (#9).** `MAX_TIMEOUT_MS`
-  was 600000 ms and is now 3600000 ms. The 120 s default is untouched, so a call that says nothing is
-  held exactly as before and only work that asks for the room takes it: widening is strictly
-  permissive. The old ceiling was a hard cliff measured over a day of real lane logs — nothing ran
-  between 269 s and 600 s, then sixteen calls sat at 600-629 s, twenty of twenty-one timeouts WERE
-  the ceiling, and nothing survived past 900 s — so a long build that overshot by minutes was killed
-  on its last leg and re-run from scratch. An over-max ask is now clamped **visibly**: the result
-  carries a note naming the figure asked for and the ceiling and pointing at `run_in_background`,
-  because a silent clamp is indistinguishable from a hung command. The schema property and the
-  description bullet both state the new bound, and a test reads both off the constants so neither
-  can drift from what the call path enforces.
-
 - **37 proven feature switches ship default-ON (#76).** Every behaviour change ships opt-in, and
   nothing promoted one after it proved itself, so "opt-in" decayed into "off forever": a fresh
   install got none of the merged improvements, and only `JACK_THEME` matched the operator's own

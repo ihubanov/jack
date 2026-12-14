@@ -233,6 +233,16 @@ pub fn is_read_only_command(command: &str) -> bool {
         .all(|segment| segment_is_read_only(segment))
 }
 
+/// Whether `command` sends output to a **file**, as opposed to a duplicated descriptor.
+///
+/// Exported so a caller that does its own accounting (the read budget, #907) shares this
+/// definition instead of testing `contains('>')`. `2>&1`, `>&2` and `2>/dev/null` create no file
+/// and write nothing, so they are not writes; `echo x > f` is.
+#[must_use]
+pub fn writes_via_redirection(command: &str) -> bool {
+    scan(command).unsafe_token
+}
+
 /// The result of a quote-aware walk over a command line.
 struct Scan {
     /// The pipeline / sequence segments, with separators removed.
@@ -299,10 +309,81 @@ fn scan(command: &str) -> Scan {
                     current.push(c);
                 }
                 '>' => {
-                    unsafe_token = true;
-                    current.push(c);
+                    // A redirection. Two things must not leak out of it: the descriptor
+                    // number already buffered (`2>` leaves a bare `2`), and the target —
+                    // `2>&1` splits at the `&` arm below, so an unconsumed `1` becomes its
+                    // own segment whose program nothing allowlists (#907).
+                    let digits = current.len()
+                        - current.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+                    let whole_word = digits == current.len()
+                        || current[..current.len() - digits].ends_with(char::is_whitespace);
+                    if digits > 0 && whole_word {
+                        current.truncate(current.len() - digits);
+                    }
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `>>`, an append
+                    }
+                    // `>&N` / `N>&M` / `N>&-`: a descriptor is duplicated or closed, so no file is
+                    // created and nothing is written. That holds ONLY when a descriptor follows
+                    // the `&` — bash spells the stdout+stderr redirects `>&` and `&>` too, and
+                    // `echo x >& f`, `echo x &> f`, `echo x &>> f` all open a real file. So fall
+                    // through to the file-target read below unless a descriptor or `-` is there.
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        if chars
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                        {
+                            while chars
+                                .peek()
+                                .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                            {
+                                chars.next();
+                            }
+                            continue;
+                        }
+                    }
+                    // A real file — except `/dev/null`, which keeps nothing.
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
                 }
-                '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
+                // `&>` and `&>>` are the stdout+stderr spellings of `>`, so unlike a bare `&`
+                // they open a FILE — `&>2` writes a file literally named `2`, where `>&2`
+                // duplicates a descriptor. Read the target here, because the `&` separator would
+                // otherwise tear them in half and leave `> f` as its own segment.
+                '&' => {
+                    if chars.peek() != Some(&'>') {
+                        segments.push(std::mem::take(&mut current));
+                        continue;
+                    }
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `&>>`, an append
+                    }
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
+                }
+                '|' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
                 _ => current.push(c),
             },
         }
@@ -501,6 +582,14 @@ fn segment_is_read_only(segment: &str) -> bool {
         return false;
     }
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    // #907: `cd <dir>` only changes which tree the NEXT segment reads; it cannot write. Without
+    // this, `cd /repo && grep …` — the canonical survey, and the opening segment of most fleet
+    // shell calls — was refused as a whole although every other segment is a read. It sits AFTER
+    // the assignment and path rules, so `PATH=x cd` stays refused, and a substitution inside it
+    // (`cd "$(rm -rf x)"`) is already flagged by `scan`.
+    if word == "cd" {
+        return true;
+    }
     if has_write_option(word, &args) {
         return false;
     }
@@ -517,7 +606,10 @@ fn segment_is_read_only(segment: &str) -> bool {
 /// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
 /// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
 /// stem (`--output-indicator-new`) is left alone.
-pub(crate) fn has_write_option(command: &str, args: &[&str]) -> bool {
+///
+/// Exported alongside [`writes_via_redirection`] so the read budget (#907) judges the same write
+/// channels the fence does instead of treating `git log --output=f` as a read.
+pub fn has_write_option(command: &str, args: &[&str]) -> bool {
     for &(cmd, options) in WRITE_OPTIONS {
         if cmd != command {
             continue;
@@ -544,21 +636,99 @@ pub(crate) fn is_assignment(token: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `-c <key>=<value>` settings that cannot execute anything. Deliberately an ALLOWLIST of display
+/// keys: a key git adds later is refused until it is named here, so a new exec hook cannot arrive
+/// silently allowed. `alias.*` is a refusal (#907).
+const HARMLESS_GIT_CONFIG_PREFIXES: &[&str] = &["color.", "log."];
+const HARMLESS_GIT_CONFIG_KEYS: &[&str] = &["core.quotepath", "core.pager"];
+/// `core.pager` runs whatever it names, so it is harmless only for the stock pagers.
+const HARMLESS_GIT_PAGERS: &[&str] = &["cat", "less"];
+
+/// Whether one `-c` setting is inert.
+fn git_config_is_harmless(setting: &str) -> bool {
+    let Some((key, value)) = setting.split_once('=') else {
+        return false;
+    };
+    // A `.cmd` / `.command` suffix names an external program, whatever the prefix.
+    if key.ends_with(".cmd") || key.ends_with(".command") {
+        return false;
+    }
+    if key == "core.pager" {
+        return HARMLESS_GIT_PAGERS.contains(&value.trim());
+    }
+    HARMLESS_GIT_CONFIG_KEYS.contains(&key)
+        || HARMLESS_GIT_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
 /// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
-pub(crate) fn git_is_read_only(args: &[&str]) -> bool {
+///
+/// Three of git's global options can run arbitrary code and are what this walks so carefully
+/// (#907): `--exec-path` points git at another binary's directory, and `-c` sets any config key —
+/// `core.pager`, `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `alias.*` and friends are
+/// all commands in disguise. So `-c` is admitted only for [`git_config_is_harmless`] keys and
+/// `--exec-path` is refused outright, in both its `=` form and its bare form.
+/// Public because the read-budget counter in `jack-core` asks the same question and must not
+/// keep a weaker second copy of it.
+pub fn git_is_read_only(args: &[&str]) -> bool {
+    match walk_git_globals(args) {
+        GitGlobal::Subcommand(sub) => READ_ONLY_GIT_SUBCOMMANDS.contains(&sub),
+        // `git --version` is no subcommand, but it neither reads nor writes; the verification
+        // engine has always allowed it, and both share the fixture, so they must agree here too.
+        GitGlobal::Nothing => git_is_version_query(args),
+        GitGlobal::Executes => false,
+    }
+}
+
+/// Where a `git` argument list lands once its global options have been walked.
+pub(crate) enum GitGlobal<'a> {
+    /// The first positional token — the subcommand, and nothing after it matters here.
+    Subcommand(&'a str),
+    /// Only global options, no positional token at all.
+    Nothing,
+    /// A global option can execute code, so nothing after it is guaranteed inert.
+    Executes,
+}
+
+/// Walk `git`'s global options up to the subcommand, policing the three that execute.
+fn walk_git_globals<'a>(args: &[&'a str]) -> GitGlobal<'a> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
+        // `--exec-path=<dir>` and `--exec-path <dir>`: both point git at another binary.
+        if arg.starts_with("--exec-path") {
+            return GitGlobal::Executes;
+        }
         match arg {
-            // Global options that take a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            // Any other option (including `--opt=value`) is a flag with no positional value.
+            // `-c k=v`: a setting, harmless only if the key cannot execute.
+            "-c" => {
+                let Some(setting) = args.get(i + 1) else {
+                    return GitGlobal::Executes;
+                };
+                if !git_config_is_harmless(setting) {
+                    return GitGlobal::Executes;
+                }
+                i += 2;
+            }
+            // `-C <dir>` and the options that only relocate the repository.
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            // `--no-pager` and any other option (`--git-dir=x` included) is a bare flag.
             _ if arg.starts_with('-') => i += 1,
             // The first positional token is the subcommand.
-            _ => return READ_ONLY_GIT_SUBCOMMANDS.contains(&arg),
+            _ => return GitGlobal::Subcommand(arg),
         }
     }
-    false
+    GitGlobal::Nothing
+}
+
+/// Whether a `git` argument list is a bare version query — `git --version`, and through
+/// exec-safe global options like `git -C dir --version`. It reads nothing and writes nothing, so
+/// it is neither a read-only-git subcommand nor a version-control write: allowed in its own
+/// right. It walks the same options as [`git_is_read_only`], so `git -c alias.x='!rm -rf y'
+/// --version` (where git runs the alias, not the version) is refused there too.
+pub(crate) fn git_is_version_query(args: &[&str]) -> bool {
+    args.last() == Some(&"--version") && matches!(walk_git_globals(args), GitGlobal::Nothing)
 }
 
 #[cfg(test)]
@@ -649,6 +819,74 @@ mod tests {
                 "should be refused: {command}"
             );
         }
+    }
+
+    #[test]
+    fn the_shared_redirect_fixture_holds() {
+        // #907: driven by the same fixture the read-budget classifier reads, so the safety
+        // posture and the accounting rule cannot drift apart again.
+        for line in include_str!("../tests/fixtures/readonly-redirect.tsv").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (expect, command) = line.split_once('\t').expect("`<expect>\\t<command>`");
+            let allowed = is_read_only_command(command);
+            assert_eq!(
+                allowed,
+                expect == "allow",
+                "{}: {command}",
+                if expect == "allow" {
+                    "should be allowed"
+                } else {
+                    "should be refused"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_harmless_descriptor_redirect_is_not_a_write() {
+        // #907: the shape that cost 132 refusals in a day of fleet logs — duplicating stderr into
+        // stdout, or discarding it, creates no file. Asserted on the predicate directly as well as
+        // through the classifier, because the read budget calls this one on its own.
+        for harmless in [
+            "cat a 2>&1",
+            "cat a >&2",
+            "cat a 2>/dev/null",
+            "cat a >/dev/null",
+            "cat a >/dev/null 2>&1",
+            "ls 2>&1 | head -5",
+        ] {
+            assert!(
+                !writes_via_redirection(harmless),
+                "should not be a write: {harmless}"
+            );
+            assert!(is_read_only_command(harmless), "should read: {harmless}");
+        }
+        // A real target still denies, with or without a harmless redirect beside it.
+        for writing in [
+            "echo x > f",
+            "echo x >> f",
+            "cat a 2>&1 > f",
+            "ls >/dev/null 2>f",
+        ] {
+            assert!(
+                writes_via_redirection(writing),
+                "should be a write: {writing}"
+            );
+        }
+    }
+
+    #[test]
+    fn cd_is_not_a_write_but_an_assignment_before_it_still_refuses() {
+        // #907: `cd` cannot write; it was refused only because it is not in the program list, and
+        // that refused the canonical `cd /repo && grep …` survey whole.
+        assert!(is_read_only_command("cd /repo && grep -r x src"));
+        assert!(is_read_only_command("cd /repo && git log --oneline -3"));
+        // The assignment rule still applies in front of it, and a substitution inside still denies.
+        assert!(!is_read_only_command("PATH=/tmp/evil cd /repo"));
+        assert!(!is_read_only_command("cd $(rm -rf x) && ls"));
     }
 
     #[test]

@@ -350,13 +350,12 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
 
     let (exporting_end, control_end) = (terminal(&exporting), terminal(&control));
 
-    // (1) Both block, and neither is a success — which it could not be if the export had reached the
-    // gate. The arms no longer stop on the SAME turn, and #278 is why: the control arm is refused only
-    // on the unavailable axis, so when its allowance is spent it is HELD once (a missing judge is
-    // Jack's own infrastructure, not a finding about the work) and walks a whole second allowance.
-    // The exporting arm was refused on rung 2's evidence finding, where the work — not the judge —
-    // spent the budget, so it ends on that allowance with no extra hold. The control arm must
-    // therefore walk strictly MORE turns; asserting equality here would re-bake the pre-#278 shape.
+    // (1) Both block at the same point. Neither is a success, and the pair stops in the same place
+    // in the run — which it could not if the export had reached the gate. "The same point" is
+    // measured by the TURN COUNT alone: #649 names each refusal for the rung that produced it, so
+    // the two arms legitimately end differently, and since #919 the emitter's `subtype` is
+    // rung-named as well (`evidence_gap` for the spent allowance, `error` for the unreachable
+    // judge). The subtypes are therefore pinned PER ARM below rather than compared across the pair.
     for (label, end) in [("exporting", &exporting_end), ("control", &control_end)] {
         assert_ne!(
             end.get("subtype").and_then(|v| v.as_str()),
@@ -364,19 +363,12 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
             "the {label} arm must not finish: the gate is not escapable by a command"
         );
     }
-    let turns_of = |end: &serde_json::Value| {
-        end.get("num_turns")
-            .and_then(serde_json::Value::as_u64)
-            .expect("both records carry a turn count")
-    };
-    assert!(
-        turns_of(&control_end) > turns_of(&exporting_end),
-        "the control arm is held for a second allowance (#278), so it must outlast the exporting \
-         arm, which only ever spent one: control={} exporting={}",
-        turns_of(&control_end),
-        turns_of(&exporting_end)
+    assert_eq!(
+        exporting_end.get("num_turns"),
+        control_end.get("num_turns"),
+        "the two arms must stop on the same turn of the run"
     );
-    // `subtype` carries the same rung information `outcome` does, so it is asserted per arm.
+    // #919: `subtype` carries the same rung information `outcome` does, so it is asserted per arm.
     // `evidence_gap` is the spent-allowance ending — not a success (nothing proved the rest) and
     // deliberately not an error either, so a harness does not retry a run that did its work.
     assert_eq!(
@@ -386,19 +378,8 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
     );
     assert_eq!(
         control_end.get("subtype").and_then(|v| v.as_str()),
-        Some("evidence_gap"),
-        "the control arm ends on rung 4 (no judge answered), which #278 files the same way — a \
-         missing judge is Jack's infrastructure, not a defect in the work, so a harness must not \
-         retry it as one"
-    );
-    // The two endings are still tellable apart on the field that NAMES them, which is what sharing
-    // the subtype costs and why it still costs nothing.
-    assert!(
-        control_end
-            .get("outcome")
-            .and_then(|v| v.as_str())
-            .is_some_and(|outcome| outcome.contains("JudgeUnreachable")),
-        "the control arm still names the missing authority on `outcome`: {control_end}"
+        Some("error"),
+        "the control arm is refused on rung 4 (no judge answered), which stays an error"
     );
 
     // The ending names the rung, and the arms no longer share one (#649 A.2). This is the fact the
