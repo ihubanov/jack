@@ -250,6 +250,13 @@ pub enum Expectation {
     /// registries, so this row is only as fresh as the last publish and SKIPs in a process with no
     /// session.
     ActiveWaits,
+    /// What the last resume did with the watches the session's dead run left (#298).
+    ///
+    /// A resume is the one moment a killed run's in-flight work is either picked back up or quietly
+    /// lost, and the loss is silent: the script is reaped with the process and nothing else records
+    /// that it existed. The row carries both numbers so a resume that dropped a deploy is legible
+    /// afterwards, from outside the session, without re-reading the transcript.
+    WatchesRestored,
 }
 
 impl Expectation {
@@ -280,6 +287,7 @@ impl Expectation {
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
             Self::ActiveWaits => "active-waits",
+            Self::WatchesRestored => "watches",
         }
     }
 
@@ -354,6 +362,10 @@ impl Expectation {
             }
             Self::ActiveWaits => {
                 "the session's waits are counted and aged, so a long one is visible (#91)"
+            }
+            Self::WatchesRestored => {
+                "the last resume's interrupted watches are counted, and the ones code re-armed are \
+                 separated from the ones left for a judge (#298)"
             }
         }
     }
@@ -461,6 +473,11 @@ impl Expectation {
                 "a wait old enough to be a stall: read the row's own names to see which watch, \
                  monitor or agent is holding the session, and its age — then end the turn and let \
                  the wait wake you instead of polling it",
+            ),
+            Self::WatchesRestored => Some(
+                "a resumed session left watches un-re-armed: read the restore block in that \
+                 transcript to see each command and why it was held back — a build, deploy or push \
+                 is never re-run on its own, so arm the ones still worth running",
             ),
         }
     }
@@ -637,6 +654,7 @@ pub fn run_all() -> Vec<Check> {
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
+        check_watches_restored(),
     ]
 }
 
@@ -2367,6 +2385,47 @@ fn active_waits_check(waits: Option<Vec<(String, u64)>>, warn_after: u64) -> Che
             expectation,
             format!("{line} — past the {}m mark", warn_after / 60),
         );
+    }
+    Check::pass(expectation, line)
+}
+
+/// The last resume's watch counts (#298).
+///
+/// A resume is when a killed run's in-flight work is either picked back up or lost, and the loss is
+/// otherwise silent: the script is reaped with the process and nothing but the record says it was
+/// ever there. The value therefore comes from the record the restore writes, not from this process —
+/// a standalone `jack vitals` has no session and still has to be able to read what happened.
+fn check_watches_restored() -> Check {
+    #[cfg(feature = "live-transport")]
+    {
+        let last = config_home()
+            .as_deref()
+            .and_then(crate::watch_restore::last_restore);
+        watches_restored_check(last)
+    }
+    // The reader is compiled with the transport it shares with both drivers. A build without it
+    // cannot have resumed anything, so the row SKIPs rather than claiming a quiet resume.
+    #[cfg(not(feature = "live-transport"))]
+    {
+        watches_restored_check(None)
+    }
+}
+
+/// The pure core of [`check_watches_restored`], so both arms are testable without a session.
+fn watches_restored_check(last: Option<(u64, u64)>) -> Check {
+    let expectation = Expectation::WatchesRestored;
+    let Some((restorable, restored)) = last else {
+        return Check::skip(
+            expectation,
+            "this box has not resumed a session since the record was introduced",
+        );
+    };
+    if restorable == 0 {
+        return Check::pass(expectation, "the last resume had no watches in flight");
+    }
+    let line = format!("{restorable} restorable / {restored} restored on last resume");
+    if restored < restorable {
+        return Check::warn(expectation, line);
     }
     Check::pass(expectation, line)
 }
@@ -4678,6 +4737,53 @@ mod tests {
                 check.evidence
             );
         }
+    }
+
+    // ---- #298: the last resume's watch counts -------------------------------------------------
+    //
+    // The counts come from the record a restore writes, so the row cannot report a number the
+    // restore did not produce. A lost watch is otherwise silent — the script dies with the process
+    // and only this line says it was ever there.
+
+    /// No record at all is not a quiet resume: a standalone `vitals` cannot tell, so the row SKIPs.
+    #[test]
+    fn no_watch_record_skips_rather_than_passing() {
+        let check = watches_restored_check(None);
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// A resume with nothing in flight is a real answer, and a clean one.
+    #[test]
+    fn a_resume_with_no_watches_in_flight_passes() {
+        let check = watches_restored_check(Some((0, 0)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+    }
+
+    /// Everything offered came back: PASS, and both halves are on the line so each is readable.
+    #[test]
+    fn a_fully_restored_resume_passes_and_shows_both_counts() {
+        let check = watches_restored_check(Some((2, 2)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("2 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
+    }
+
+    /// A watch offered and NOT brought back WARNs — that is the loss the row exists for — and still
+    /// names both counts rather than only the shortfall.
+    #[test]
+    fn a_partly_dropped_resume_warns_and_shows_both_counts() {
+        let check = watches_restored_check(Some((3, 2)));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("3 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
     }
 
     // ---- #252/#257: the migration marker, arm by arm -----------------------------------------
