@@ -117,6 +117,18 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "sha512sum",
     "jq",
     "git",
+    // Liveness / environment probes (#9): every ssh payload in a 24 h corpus was one of these,
+    // and none of them touches a file. `date` reads the clock (`-s` sets it, not counted here).
+    "hostname",
+    "uptime",
+    "ps",
+    "pgrep",
+    "fuser",
+    "nproc",
+    "free",
+    "getconf",
+    "locale",
+    "date",
 ];
 
 /// `find` predicates that write or run a command — refused even though `find` is read-only.
@@ -595,9 +607,193 @@ fn segment_is_read_only(segment: &str) -> bool {
     }
     match word.as_str() {
         "git" => git_is_read_only(&args),
+        "ssh" => ssh_is_read_only(segment),
         "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
         _ => READ_ONLY_COMMANDS.contains(&word.as_str()),
     }
+}
+
+/// `-o Key=Value` keys that cannot run a local program. `ProxyCommand`, `LocalCommand` and
+/// `KnownHostsCommand` name programs, so they are refused by omission — this is an allowlist.
+const HARMLESS_SSH_OPTION_KEYS: &[&str] = &[
+    "batchmode",
+    "connecttimeout",
+    "identitiesonly",
+    "loglevel",
+    "port",
+    "proxyjump",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "stricthostkeychecking",
+    "userknownhostsfile",
+];
+
+/// `ssh` options that are refused outright, because something beyond a read happens.
+///
+/// Each one either loads code that runs on THIS machine or leaves a lasting side effect:
+///
+/// - `-I <lib>` loads a PKCS#11 shared library — arbitrary native code, inside this process.
+/// - `-L`/`-R`/`-D`/`-w`/`-W` forward ports, so a tunnel survives the command; `-W` hands stdio to
+///   one.
+/// - `-f`/`-N` background the process, which is the tunnel's usual spelling — the call returns
+///   while something is still running.
+/// - `-M`/`-S`/`-O` are connection-master control: `-O exit`/`stop`/`forward`/`cancel` act on an
+///   existing master rather than on a new connection.
+/// - `-E` appends a client log and `-F` swaps the whole config, which may carry a `ProxyCommand`.
+const REFUSED_SSH_LETTERS: &[char] = &[
+    'D', 'E', 'F', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'W', 'f', 'w',
+];
+
+/// Single-letter `ssh` options that consume the next word as their value.
+const SSH_LETTER_OPTS_WITH_ARG: &[char] = &[
+    'b', 'c', 'D', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W', 'w',
+];
+
+/// Whether an `ssh` invocation reads (#9).
+///
+/// `ssh` was not allowlisted at all, so every remote probe was refused — 158 in one 24 h corpus,
+/// all of them `hostname`/`true`/`uptime`-shaped. Two things make an ssh call safe to call a read:
+/// nothing it can run **locally** executes (that is what the option walk polices), and the payload
+/// it hands the remote shell is itself read-only — judged by this same function, so `ssh h
+/// 'rm -rf x'` is refused by the identical rules a local `rm -rf x` would be.
+///
+/// A bare `ssh host` with no payload is refused: ssh then starts an interactive session, whose
+/// contents this cannot see. `ssh -V`/`-G`/`-Q` connect to nothing and are allowed.
+pub fn ssh_is_read_only(segment: &str) -> bool {
+    let tokens = shell_words(segment);
+    let args: Vec<&str> = tokens.iter().map(|(raw, _, _)| *raw).collect();
+    let mut i = 1; // tokens[0] is the `ssh` word itself
+    let mut connects = true;
+    let mut seen_destination = false;
+    let mut payload_at: Option<usize> = None;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            i += 1;
+            if seen_destination {
+                payload_at = tokens.get(i).map(|token| token.1);
+                break;
+            }
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if matches!(long, "version" | "help") {
+                connects = false;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let letters: Vec<char> = arg[1..].chars().collect();
+            // Anything that executes locally or outlives the call. `-I` loads a library, the
+            // forwarding and master-control letters act beyond a read, and `-f`/`-N` background the
+            // process. `-E` writes a log and `-F` swaps the config out from under every other rule
+            // here — see REFUSED_SSH_LETTERS.
+            if letters.iter().any(|c| REFUSED_SSH_LETTERS.contains(c)) {
+                return false;
+            }
+            for (j, c) in letters.iter().enumerate() {
+                if matches!(c, 'V' | 'h' | 'G' | 'Q') {
+                    connects = false;
+                }
+                if *c == 'o' {
+                    // Attached (`-oKey=value`) or the following word — and `i` is advanced only
+                    // by the valued-option branch below, never here, or the destination is skipped.
+                    let value: String = if j + 1 < letters.len() {
+                        letters[j + 1..].iter().collect()
+                    } else {
+                        match args.get(i + 1) {
+                            Some(value) => (*value).to_string(),
+                            None => return false,
+                        }
+                    };
+                    let (key, setting) = match value.split_once('=') {
+                        Some((key, setting)) => (key, setting),
+                        None => (value.as_str(), ""),
+                    };
+                    let key = key.to_ascii_lowercase();
+                    if !HARMLESS_SSH_OPTION_KEYS.contains(&key.as_str()) {
+                        return false;
+                    }
+                    // Two allowlisted keys are only inert at one particular value. Both decide
+                    // whether a HOST KEY IS WRITTEN DOWN: a non-`/dev/null` known_hosts is opened
+                    // for writing, and any StrictHostKeyChecking other than `yes` (`ask`,
+                    // `accept-new`, `no`) either prompts or writes the key. So the pair is allowed
+                    // only in the spelling that provably writes nothing.
+                    match key.as_str() {
+                        "userknownhostsfile" if setting != "/dev/null" => return false,
+                        "stricthostkeychecking" if setting != "yes" => return false,
+                        _ => {}
+                    }
+                }
+                if SSH_LETTER_OPTS_WITH_ARG.contains(c) {
+                    if j + 1 == letters.len() {
+                        i += 1; // the value is the following word
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if seen_destination {
+            payload_at = Some(tokens[i].1); // start of the payload token
+            break;
+        }
+        seen_destination = true; // the destination; options may still follow it before the payload
+        i += 1;
+    }
+    let Some(at) = payload_at else {
+        return !connects;
+    };
+    if i >= args.len() {
+        return !connects;
+    }
+    // The rest is the remote payload, taken from the RAW segment so its own quoting survives — a
+    // token re-join loses it and `grep -n "^fn \|^#\[test\]"` then splits on its own `|`. One
+    // layer of surrounding quotes is stripped because that quoting was ssh's, not the shell's.
+    let payload = segment[at..].trim();
+    let payload = payload
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .or_else(|| {
+            payload
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .unwrap_or(payload);
+    is_read_only_command(payload)
+}
+
+/// Split `segment` into `(raw token, start, end)` on whitespace, keeping a quoted run whole.
+/// The offsets are byte positions into `segment`, so a caller can slice the original text.
+fn shell_words(segment: &str) -> Vec<(&str, usize, usize)> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        out.push((&segment[start..i], start, i));
+    }
+    out
 }
 
 /// Whether an otherwise-read-only `command` is invoked with one of its write-capable options
