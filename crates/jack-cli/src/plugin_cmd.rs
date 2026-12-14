@@ -217,7 +217,7 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
         ),
         PluginCommand::Validate { rest } => format!(
             "jack: `plugin validate` names no root: expected `jack plugin validate <dir>` where \
-             <dir> is a plugin root carrying `{dir}/{file}`{}",
+             <dir> is a plugin root carrying `{dir}/{file}` — {WHAT_JACK_DOES}{}",
             requested(rest),
             dir = crate::plugin_ident::MANIFEST_DIR,
             file = crate::plugin_ident::PLUGIN_FILE,
