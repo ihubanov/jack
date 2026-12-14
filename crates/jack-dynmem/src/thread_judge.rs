@@ -831,10 +831,7 @@ impl JudgeTransport for LiveTransport {
 
     /// **#278**: the branch the last call took, as the `reason=` token.
     fn failure_reason(&self) -> &'static str {
-        NoAnswer::from_index(
-            self.last_reason.load(std::sync::atomic::Ordering::SeqCst),
-        )
-        .token()
+        NoAnswer::from_index(self.last_reason.load(std::sync::atomic::Ordering::SeqCst)).token()
     }
 
     /// **#278**: which early return the last call took, for the line's `reason=` token.
@@ -855,8 +852,10 @@ impl JudgeTransport for LiveTransport {
         let Some(rt) = self.rt.as_ref() else {
             // #278: NOTHING is sent on this path — the transport has no runtime at all. An
             // `outcome=unreachable` here would blame the network for a local defect.
-            self.last_reason
-                .store(NoAnswer::NoRuntime.index(), std::sync::atomic::Ordering::SeqCst);
+            self.last_reason.store(
+                NoAnswer::NoRuntime.index(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             emit_judge(&self.cfg.mode, "verdict: unavailable (no runtime)");
             return None;
         };

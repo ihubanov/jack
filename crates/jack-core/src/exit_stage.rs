@@ -639,7 +639,8 @@ mod tests {
             "jack-judge: site=stop-axis class=none outcome=unreachable ms=7 reason=no_transport"
         );
         assert!(
-            with_reason.starts_with("jack-judge: site=stop-axis class=none outcome=unreachable ms=7"),
+            with_reason
+                .starts_with("jack-judge: site=stop-axis class=none outcome=unreachable ms=7"),
             "the #661 fields keep their order and position: {with_reason}"
         );
         // Absent means absent: the plain emitter must not grow an empty `reason=` field.
@@ -649,14 +650,20 @@ mod tests {
             JudgeOutcome::Answered,
             Duration::from_millis(12),
         );
-        assert!(!without.contains("reason="), "no reason, no field: {without}");
-        assert_eq!(without, judge_line_reasoned(
-            "stop-axis",
-            EndpointClass::Http,
-            JudgeOutcome::Answered,
-            Duration::from_millis(12),
-            None,
-        ));
+        assert!(
+            !without.contains("reason="),
+            "no reason, no field: {without}"
+        );
+        assert_eq!(
+            without,
+            judge_line_reasoned(
+                "stop-axis",
+                EndpointClass::Http,
+                JudgeOutcome::Answered,
+                Duration::from_millis(12),
+                None,
+            )
+        );
     }
 
     #[test]
