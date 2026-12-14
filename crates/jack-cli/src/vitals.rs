@@ -1809,15 +1809,15 @@ fn migration_state_row(
                 .map(|(started, now)| format!(", started {} ago", humanise((now - started) / 60)))
                 .unwrap_or_default();
             // The store's own rule, carried into the row: a `running` marker left by a process that
-            // DIED is indistinguishable from a live one and is deliberately treated the same, since
-            // the import is idempotent and resumes at the first missing id. Without that a crashed
-            // migrator and a hung one read alike, and only one of them needs an operator.
+            // DIED is indistinguishable from a live one and is deliberately treated the same, because
+            // the importer skips an id the index already holds. Without that a crashed migrator and a
+            // hung one read alike, and only one of them needs an operator.
             Check::warn(
                 expectation,
                 format!(
                     "migration in progress, {progress}{age}; recall reads the flat store until it \
                      completes and verifies, and a run whose process died reads the same — the \
-                     import resumes at the first missing id, so neither needs an operator"
+                     importer skips ids the index already holds, so neither needs an operator"
                 ),
             )
         }
@@ -4273,11 +4273,11 @@ mod tests {
             check.evidence
         );
         // A marker left `running` by a process that died reads the same, and that is the store's own
-        // rule rather than an oversight: the import is idempotent and resumes at the first missing
-        // id, so neither case needs an operator.
+        // rule rather than an oversight: the importer skips an id the index already holds, so a
+        // restarted run picks up at the first id it lacks. Neither case needs an operator.
         assert!(
             check.evidence.contains("process died reads the same")
-                && check.evidence.contains("resumes at the first missing id")
+                && check.evidence.contains("skips ids the index already holds")
                 && check.evidence.contains("neither needs an operator"),
             "a running row must not send an operator after a crashed migrator: {}",
             check.evidence
