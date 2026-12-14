@@ -2634,6 +2634,11 @@ mod tests {
     /// over 13545 ids. The index holds one row per id, so a line-count id set always read as
     /// "0 missing, 0 extra" only by luck and otherwise failed the migration every start. The
     /// effective id set is last-wins, exactly the loader's rule, so this passes.
+    ///
+    /// Every row repeats the token `chunk` so the probe's recall half is comparable at all: the
+    /// index nominates through FTS and the flat side through a full scan, so a store whose texts
+    /// share nothing makes the index nominate only its exact match while the scan still returns
+    /// everything up to `k`.
     #[test]
     fn a_store_with_rewritten_ids_passes_parity() {
         let d = tmpdir("parity-rewritten");
@@ -2642,9 +2647,9 @@ mod tests {
         // `a` is written twice (a supersede) and `b` once: two ids, three lines.
         let mut text = String::new();
         for line in [
-            row_json("a", "first", &[1.0, 0.0]),
-            row_json("b", "only", &[0.0, 1.0]),
-            row_json("a", "rewritten", &[1.0, 0.0]),
+            row_json("a", "chunk first", &[1.0, 0.0]),
+            row_json("b", "chunk only", &[0.0, 1.0]),
+            row_json("a", "chunk rewritten", &[1.0, 0.0]),
         ] {
             text.push_str(&line);
             text.push('\n');
@@ -2675,9 +2680,9 @@ mod tests {
         let jsonl = crate::migration::jsonl_path(&d);
         let mut text = String::new();
         for line in [
-            row_json("a", "first", &[1.0, 0.0]),
-            row_json("b", "only", &[0.0, 1.0]),
-            row_json("a", "rewritten", &[1.0, 0.0]),
+            row_json("a", "chunk first", &[1.0, 0.0]),
+            row_json("b", "chunk only", &[0.0, 1.0]),
+            row_json("a", "chunk rewritten", &[1.0, 0.0]),
         ] {
             text.push_str(&line);
             text.push('\n');
@@ -2697,7 +2702,7 @@ mod tests {
         match crate::sqlite::open(&d) {
             crate::sqlite::Open::Ok(db) => {
                 let row = db.rows().unwrap().into_iter().find(|(_, r)| r.id == "a");
-                assert_eq!(row.map(|(_, r)| r.text), Some("rewritten".to_string()));
+                assert_eq!(row.map(|(_, r)| r.text), Some("chunk rewritten".to_string()));
             }
             crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
         }
