@@ -716,9 +716,9 @@ fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
     );
 
     assert_eq!(report["failed"], json!(0));
-    assert_eq!(report["warned"], json!(1));
-
-    // The plain rendering: a PASS line per check, and NO `vitals:` prefix on any of them — a healthy
+    // Two WARNs, not one: `judge-off-host` as before, plus `dynmem-index` — with the backend now
+    // sqlite by default and this install's store unmigrated, that row warns instead of skipping.
+    assert_eq!(report["warned"], json!(2));
     // run stays quiet and greppable (`render_line`).
     let (code, text) = scratch.vitals_text(&envs);
     assert_eq!(code, Some(0), "text mode: {text}");
@@ -825,14 +825,15 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // with no node there is no arm to name and no window to count. `forward-intent-consent` (#863)
     // skips for `language-drift`'s reason: a fresh `jack vitals` process has armed no agent, so
     // there are no consent counters to read.
-    // `dynmem-index` (#861) skips for the same reason one step further out: this install leaves
-    // `JACK_DYNMEM_STORE` unset, so the backend is jsonl and there is no index to be fresh.
-    // The count stays 17 of TWENTY (#859 added a row without adding a skip): `libgomp-present`
+    // `dynmem-index` (#861) no longer skips here: since #252 the backend defaults to sqlite, so
+    // with an unmigrated store the row WARNs ("no migration has started") rather than skipping on
+    // a jsonl backend — one skip out, and one warn added to the two assertions above.
+    // The count therefore stays 18 of TWENTY (#859 added a row without adding a skip): `libgomp-present`
     // joins `binary-not-replaced` and `memory-mode` as the third row that reports on an install
     // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
     // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
     // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(19));
+    assert_eq!(report["skipped"], json!(18));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
@@ -1229,7 +1230,9 @@ fn a_loopback_judge_warns_without_changing_the_exit_code() {
 
     assert_eq!(level(&report, "judge-off-host"), "WARN");
     assert_eq!(report["failed"], json!(0));
-    assert_eq!(report["warned"], json!(1));
+    // `dynmem-index` warns alongside it: sqlite is the default backend and this install has not
+    // migrated, which is a degrade to name rather than a gate.
+    assert_eq!(report["warned"], json!(2));
 
     let judge_evidence = evidence(&report, "judge-off-host");
     assert!(
