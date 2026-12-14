@@ -1812,6 +1812,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             jack_core::exit_stage::log_start("session-end-hook-start");
+            // #298: stamp every watch this session still holds `interrupted_by_exit` BEFORE the
+            // hook fires, because the hook payload carries them: a hook that cleans up after the
+            // session sees the watches the teardown is about to kill, already marked as taken
+            // rather than as ones that finished on their own. Fail-open — the run is ending either
+            // way, and a bookkeeping write must not turn a finished turn into a failed one.
+            jack_tools::watches_record::interrupt_all();
             let session_end_hook_start = Instant::now();
             prep.hooks.session_end("other");
             jack_core::exit_stage::log_exit("session-end-hook", session_end_hook_start);
@@ -3756,6 +3762,16 @@ async fn prepare(
         jack_tools::SessionHistory::open(config_home.join("file-history").join(&plan.id))
             .ok()
             .map(Arc::new);
+
+    // #298: point the process at this session's watch record BEFORE any tool can arm a watch. The
+    // slot is process-global because the arm sites are two tools deep inside `jack-tools` while the
+    // exit is here and in `main`; a handle on every `ToolContext` literal would make one bookkeeping
+    // field the widest change in the tree. The line itself is written at the ARM (see
+    // `watches_record`'s header) — this only says where, so a `SIGKILL` or an OOM kill, neither of
+    // which runs an exit hook, still leaves the record a crash would otherwise lose.
+    jack_tools::watches_record::install(Arc::new(
+        jack_tools::watches_record::WatchLog::for_session(&config_home, &cwd, &plan.id),
+    ));
 
     // #431 + #383: the report channel is built BEFORE the tool set, because the `Monitor` sink
     // deposits on it and the registration happens while `set` is still owned here. Same channel,
