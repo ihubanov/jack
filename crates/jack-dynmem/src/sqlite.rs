@@ -876,6 +876,83 @@ impl Database {
         Ok(out)
     }
 
+    /// Replace an existing row wholesale with `row`, returning `false` when the id is absent.
+    ///
+    /// A store that appends a second line for an id means the later line wins (#706), and a line
+    /// can change more than its vector — the text, the metadata, the namespace. `set_vector` only
+    /// moves the vector, so a migration that used it alone would leave a superseded line's `text`
+    /// behind and the parity probe would then rank the index differently from the store.
+    ///
+    /// The `vec0` entry is moved only when the vector or its width actually changed: a backfill
+    /// that re-sends the same vector should not churn the dense index (and a width change has to
+    /// drop the old table's row, which `set_vector` already knows how to do).
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn replace(&self, row: &Row) -> std::io::Result<bool> {
+        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+        // `vec` is nullable (a sparse row has none), so the old value is an `Option` too.
+        let existing: Option<(i64, Option<Vec<u8>>, Option<i64>)> = conn
+            .query_row(
+                "SELECT rowid, vec, vec_dim FROM chunks WHERE id = ?1",
+                params![row.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(bad(&self.path, other)),
+            })?;
+        let Some((rowid, old_vec, old_dim)) = existing else {
+            return Ok(false);
+        };
+        // The text is in the UPDATE below and the `chunks_au` trigger rewrites the FTS entry from
+        // it, so search follows the supersede for free.
+        conn.execute(
+            "UPDATE chunks SET session_id = ?2, producer = ?3, model = ?4, created_at = ?5, \
+             meta = ?6, text = ?7, vec = ?8, vec_dim = ?9 WHERE id = ?1",
+            params![
+                row.id,
+                row.session_id,
+                row.producer,
+                row.model,
+                row.created_at,
+                row.meta,
+                row.text,
+                if row.vec.is_empty() { None } else { Some(&row.vec) },
+                row.vec_dim,
+            ],
+        )
+        .map_err(|e| bad(&self.path, e))?;
+        // `vec0` is churned only on a real change: a backfill that re-sends the same vector would
+        // otherwise delete and re-insert the whole dense index for nothing.
+        if old_vec.as_deref() == Some(row.vec.as_slice()) && old_dim == row.vec_dim {
+            return Ok(true);
+        }
+        let had_vector = old_vec.is_some_and(|v| !v.is_empty());
+        if let Some(old_dim) = old_dim.filter(|_| had_vector) {
+            let _ = conn.execute(
+                &format!(
+                    "DELETE FROM {} WHERE rowid = ?1",
+                    vec_table(old_dim as usize)
+                ),
+                params![rowid],
+            );
+        }
+        if !row.vec.is_empty() {
+            ensure_vec_table(&conn, row.vec.len()).map_err(|e| bad(&self.path, e))?;
+            conn.execute(
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(row.vec.len())
+                ),
+                params![rowid, &row.vec],
+            )
+            .map_err(|e| bad(&self.path, e))?;
+        }
+        Ok(true)
+    }
+
     /// Replace one row's vector in place (the `set_vector` path), keeping the text and every other
     /// column untouched.
     ///
@@ -959,13 +1036,35 @@ pub fn migrate_from_jsonl(
     db: &Database,
     jsonl: impl AsRef<Path>,
 ) -> std::io::Result<(usize, usize)> {
+    migrate_from_jsonl_reporting(db, jsonl, &mut |_| {})
+}
+
+/// How many lines pass between [`migrate_from_jsonl_reporting`]'s progress calls. Small enough that
+/// a real store's figure moves every few seconds, large enough that the marker's
+/// temp-file-and-rename is nowhere near the import's cost.
+const PROGRESS_EVERY: usize = 32;
+
+/// [`migrate_from_jsonl`], calling `on_progress` with the running `imported` count as it goes.
+///
+/// The caller renders the figure (the migration marker), so this stays a plain loop over an
+/// owned callback and the importer keeps knowing nothing about the marker. Without it `imported`
+/// was only ever written when the run ENDED — 0 for the whole of a 20-minute import, so an
+/// operator watching vitals saw no progress at all while the run was alive (#271).
+///
+/// # Errors
+/// Propagates a database failure or an unreadable `chunks.jsonl`.
+pub fn migrate_from_jsonl_reporting(
+    db: &Database,
+    jsonl: impl AsRef<Path>,
+    on_progress: &mut dyn FnMut(usize),
+) -> std::io::Result<(usize, usize)> {
     use std::io::BufRead;
 
     let file = std::fs::File::open(jsonl.as_ref())?;
     let reader = std::io::BufReader::new(file);
     let mut imported = 0;
     let mut skipped = 0;
-    for line in reader.lines() {
+    for (index, line) in reader.lines().enumerate() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -974,26 +1073,26 @@ pub fn migrate_from_jsonl(
         let Some(row) = row_from_json(trimmed) else {
             continue;
         };
-        if db.contains(&row.id)? {
-            // A repeated id is a SUPERSEDE (#706): the loader's rule is last-wins, so the index must
-            // take the later line's vector rather than keep the earlier one. This matters during a
-            // migration, where a vector written mid-run is in the JSONL but may not be in the index
-            // yet; `set_vector` is a no-op for a row that is genuinely absent, which the next line
-            // then inserts.
-            if !row.vec.is_empty() {
-                db.set_vector(
-                    &row.id,
-                    &decode_vec(&row.vec),
-                    row.model.as_deref().unwrap_or_default(),
-                    row.producer.as_deref().unwrap_or_default(),
-                )?;
-            }
+        // A repeated id is a SUPERSEDE (#706): the loader's rule is last-wins, so the index must
+        // take the later line rather than keep the earlier one. This matters during a migration,
+        // where a line written mid-run is in the JSONL but may not be in the index yet. The whole
+        // row moves, not only the vector — a superseded line can change its text — so the parity
+        // probe ranks the same thing from both stores. `replace` doubles as the presence test, and
+        // a `false` means the id never landed (a row removed mid-run) so this line inserts it.
+        if db.replace(&row)? {
             skipped += 1;
-            continue;
+        } else {
+            db.insert(&row)?;
+            imported += 1;
         }
-        db.insert(&row)?;
-        imported += 1;
+        // Reported on LINES read, not rows imported: a resumed run skips everything it already
+        // has and would otherwise never tick, and a line position that keeps moving is what tells a
+        // slow run apart from a stalled one.
+        if index % PROGRESS_EVERY == 0 {
+            on_progress(imported);
+        }
     }
+    on_progress(imported);
     Ok((imported, skipped))
 }
 
@@ -1027,12 +1126,61 @@ fn migrate_with(
         let Some(row) = row_from_json(trimmed) else {
             continue;
         };
-        let present = tx
-            .query_row("SELECT 1 FROM chunks WHERE id = ?1", params![row.id], |r| {
-                r.get::<_, i64>(0)
-            })
-            .is_ok();
-        if present {
+        let present: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT rowid, vec_dim FROM chunks WHERE id = ?1",
+                params![row.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(std::io::Error::other(other.to_string())),
+            })?;
+        // A repeated id is a SUPERSEDE (#706, #271): last-wins, as the loader serves it. The
+        // rebuild has to agree with that or a reindex would rank a store differently from the one
+        // it was told to mirror. The whole row moves, and the `vec0` entry follows only when the
+        // vector or its width actually changed — the old width's table has to lose the row before
+        // the new one gains it, since a `vec0` key is the rowid.
+        if let Some((rowid, old_dim)) = present {
+            tx.execute(
+                "UPDATE chunks SET session_id = ?2, producer = ?3, model = ?4, created_at = ?5, \
+                 meta = ?6, text = ?7, vec = ?8, vec_dim = ?9 WHERE id = ?1",
+                params![
+                    row.id,
+                    row.session_id,
+                    row.producer,
+                    row.model,
+                    row.created_at,
+                    row.meta,
+                    row.text,
+                    if row.vec.is_empty() { None } else { Some(&row.vec) },
+                    row.vec_dim,
+                ],
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Some(old_dim) = old_dim {
+                let _ = tx.execute(
+                    &format!(
+                        "DELETE FROM {} WHERE rowid = ?1",
+                        vec_table(old_dim as usize)
+                    ),
+                    params![rowid],
+                );
+            }
+            if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
+                ensure_vec_table(tx, dim as usize)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                        vec_table(dim as usize)
+                    ),
+                    params![rowid, &row.vec],
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                restored += 1;
+            }
             skipped += 1;
             continue;
         }
@@ -1420,6 +1568,68 @@ mod tests {
         assert!(jsonl.exists());
     }
 
+    /// The progress callback sees the figure move BEFORE the import is over (#271): a run that
+    /// only reported at the end showed `0` for the whole of a 20-minute import. It reports on
+    /// lines read, so a resumed run — which imports nothing while it skips what it already has —
+    /// still ticks.
+    #[test]
+    fn the_migration_reports_its_progress_before_it_ends() {
+        let dir = tmpdir("migrate-progress");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        let rows = PROGRESS_EVERY * 2 + 1;
+        let mut text = String::new();
+        for n in 0..rows {
+            text.push_str(&format!("{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"));
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+
+        let mut ticks: Vec<usize> = Vec::new();
+        let (imported, skipped) =
+            migrate_from_jsonl_reporting(&db, &jsonl, &mut |i| ticks.push(i)).unwrap();
+        assert_eq!((imported, skipped), (rows, 0));
+        assert!(
+            ticks.len() >= 3,
+            "it must tick as it goes, not once: {ticks:?}"
+        );
+        assert_eq!(ticks.first(), Some(&1), "the first tick follows the first row");
+        assert!(
+            ticks.iter().any(|&t| t > 0 && t < rows),
+            "a mid-run tick carries a partial figure, not 0 and not the total: {ticks:?}"
+        );
+        assert_eq!(ticks.last(), Some(&rows), "the last tick is the final count");
+    }
+
+    /// A resumed run skips everything it already has, so `imported` never moves — the tick still
+    /// has to fire, or a resumed run looks exactly like a hung one.
+    #[test]
+    fn a_resumed_migration_still_ticks_while_it_skips() {
+        let dir = tmpdir("migrate-progress-resume");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        let mut text = String::new();
+        for n in 0..PROGRESS_EVERY * 2 {
+            text.push_str(&format!("{{\"id\":\"id-{n}\",\"text\":\"t\",\"vec\":[]}}\n"));
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        migrate_from_jsonl(&db, &jsonl).unwrap();
+
+        let mut ticks = 0;
+        let (imported, skipped) =
+            migrate_from_jsonl_reporting(&db, &jsonl, &mut |_| ticks += 1).unwrap();
+        assert_eq!(imported, 0);
+        assert_eq!(skipped, PROGRESS_EVERY * 2);
+        assert!(ticks >= 2, "a skipping run still reports it is alive: {ticks}");
+    }
+
     /// A corrupt line is skipped rather than aborting the import — the same leniency the JSONL loader
     /// shows.
     #[test]
@@ -1476,6 +1686,31 @@ mod tests {
         reindex_from_jsonl(&dir, &jsonl).unwrap();
         let ids: Vec<String> = db.rows().unwrap().into_iter().map(|(_, r)| r.id).collect();
         assert_eq!(ids, vec!["keep".to_string()]);
+    }
+
+    /// A rebuild applies last-wins too (#271): the id set it produces must be the one the parity
+    /// gate and the loader agree on, so a rewritten line's second record replaces the first
+    /// rather than being skipped as "already present".
+    #[test]
+    fn a_reindex_supersedes_a_rewritten_line_instead_of_skipping_it() {
+        let dir = tmpdir("reindex-supersede");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        std::fs::write(
+            &jsonl,
+            "{\"id\":\"a\",\"text\":\"first\",\"vec\":[]}\n\
+             {\"id\":\"a\",\"text\":\"rewritten\",\"vec\":[]}\n",
+        )
+        .unwrap();
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        let report = reindex_from_jsonl(&dir, &jsonl).unwrap();
+        let rows = db.rows().unwrap();
+        assert_eq!(rows.len(), 1, "one row per id, not one per line");
+        assert_eq!(rows[0].1.text, "rewritten", "the later line wins");
+        assert_eq!(report.imported, 1, "the id landed once");
     }
 
     /// Every `vec0` table the old index had is dropped, so a rebuild cannot inherit a stale width.
