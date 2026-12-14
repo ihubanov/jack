@@ -36,7 +36,7 @@ Commands:
   marketplace  Manage plugin marketplaces (not supported)
   uninstall    Uninstall a plugin (not supported)
   update       Update a plugin (not supported)
-  validate     Validate a plugin manifest (not supported)
+  validate     Validate a plugin root
   help         Print this message or the help of the given subcommand(s)
 
 $ jack plugin remove jack-dev
@@ -78,7 +78,7 @@ closed, `timeout 20`, arguments passed as separate argv elements:
 | `plugin remove` | 1 | `error: unrecognized subcommand 'remove'` (clap) |
 | `plugin remove jack-dev` | 1 | `error: unrecognized subcommand 'remove'` (clap) |
 | `plugin list` | 1 | ``jack: `plugin list` is not supported: Jack has no plugin registry, so there is nothing to list — …`` |
-| `plugin validate` | 1 | ``jack: `plugin validate` is not supported: Jack has no plugin manifest format to validate — …`` |
+| `plugin validate` | 1 | ``jack: `plugin validate` names no root: expected `jack plugin validate <dir>` where <dir> is a plugin root carrying `.claude-plugin/plugin.json` — Jack runs the tools and commands it ships`` |
 | `plugin --help` | **0** | the listing in §0 |
 | `plugin marketplace --help` | **0** | the four marketplace leaves |
 
