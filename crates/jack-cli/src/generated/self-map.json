@@ -1131,6 +1131,10 @@
           "path": "crates/jack-cli/src/interactive.rs"
         },
         {
+          "name": "JACK_UPDATE_PUBLIC_KEY",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
           "name": "JACK_UPDATE_URL",
           "path": "crates/jack-cli/src/update.rs"
         },
