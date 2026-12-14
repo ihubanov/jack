@@ -8471,7 +8471,9 @@ mod engine_tests {
         // The endings still differ where a reader can tell them apart, which is why sharing the
         // token costs nothing: `outcome` names the cause and `failure_detail` spells it out.
         assert_ne!(outcome, TurnOutcome::EndTurn);
-        let detail = outcome.failure_detail(1).expect("the ending is never silent");
+        let detail = outcome
+            .failure_detail(1)
+            .expect("the ending is never silent");
         assert!(
             detail.contains("judge_unreachable"),
             "the cause is still named: {detail}"
@@ -8529,7 +8531,10 @@ mod engine_tests {
             .outcome
             .failure_detail(1)
             .expect("an unreachable judge still says why");
-        assert!(detail.contains("judge_unreachable"), "the cause survives: {detail}");
+        assert!(
+            detail.contains("judge_unreachable"),
+            "the cause survives: {detail}"
+        );
         assert!(
             detail.contains("held"),
             "and says the run was held for it, not dropped: {detail}"

@@ -1539,11 +1539,14 @@ async fn an_unreachable_judge_holds_the_spent_allowance_once_instead_of_ending()
     let executor = Agent::new(Box::new(provider), settings)
         .with_verify_judge(Some(Arc::clone(&judge) as Arc<dyn JudgeTransport>))
         .with_tools(
-        vec![tool_definition("read_file")],
-        Box::new(StubToolRunner::returning("line 1")),
-    );
+            vec![tool_definition("read_file")],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
     let result = executor
-        .run_with(vec![user("look into the flaky release gate")], Some(&recorder))
+        .run_with(
+            vec![user("look into the flaky release gate")],
+            Some(&recorder),
+        )
         .await
         .expect("the run terminates");
 
