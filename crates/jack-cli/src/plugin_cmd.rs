@@ -1185,7 +1185,7 @@ fn parse_tools(value: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A refusal names the operation and names what Jack does instead.
@@ -1203,7 +1203,7 @@ mod tests {
     /// `scoped_store("project")` reads `current_dir()`, which is process-global, so a test that
     /// moves the cwd must hold this. Poisoning is ignored: a panicking sibling leaves the cwd
     /// wherever it died and the next test re-sets it anyway.
-    fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

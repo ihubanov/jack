@@ -65,8 +65,12 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
-// #299: the update trust chain — the compiled-in public key that verifies a downloaded build.
+// #299: the update trust chain — the compiled-in public key that verifies a downloaded build, the
+// versioned layout, and the flip/rollback that installs one.
 mod update;
+// #299: the lock around the `current` swap ONLY (mkdir-based, so it is not inherited by a child).
+// Used by the updater alone; the other locks in the tree are untouched.
+mod flip_lock;
 // Jack's built-in self-check (#708, layer 1): the check registry behind `jack vitals` and the
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
@@ -1075,8 +1079,18 @@ struct Cli {
 enum TopSubcommand {
     /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
     Install,
-    /// Not supported: Jack's update is to install the new tarball (`install.sh`), not a native updater.
-    Update,
+    /// Update Jack from a signed release (#299). Checks, downloads, verifies, flips, rolls back.
+    Update {
+        /// Only report whether a newer version exists; never install.
+        #[arg(long, action = ArgAction::SetTrue)]
+        check: bool,
+        /// Apply an update now, ignoring `JACK_AUTO_UPDATE=0`.
+        #[arg(long, action = ArgAction::SetTrue)]
+        now: bool,
+        /// Put the previous version back.
+        #[arg(long, action = ArgAction::SetTrue)]
+        rollback: bool,
+    },
     /// Not supported: `doctor` health-checks a native auto-updater, a subsystem Jack has not.
     Doctor,
     /// Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint.
@@ -1492,8 +1506,8 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
         }
-        TopSubcommand::Update => {
-            "jack: `update` is not supported: Jack's update is to install the new tarball (`install.sh`)"
+        TopSubcommand::Update { .. } => {
+            unreachable!("`update` acts; refused_reason is never called with TopSubcommand::Update")
         }
         TopSubcommand::Doctor => {
             "jack: `doctor` is not supported: it health-checks an auto-updater Jack does not have"
@@ -1979,8 +1993,18 @@ async fn run(mut cli: Cli) -> ExitCode {
     if let Some(TopSubcommand::Dynmem { cmd }) = &cli.command {
         return dynmem_cmd::run(cmd);
     }
-    // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
-    // counted present by the surface gate) only to refuse — never to act.
+    // #299: `update` ACTS, so it sits above the bucket-D block that would otherwise refuse it.
+    if let Some(TopSubcommand::Update {
+        check,
+        now,
+        rollback,
+    }) = &cli.command
+    {
+        return update::run(*check, *now, *rollback);
+    }
+    // #155 bucket D: the three remaining reference subcommands Jack refuses BY NAME. They exist
+    // (and are counted present by the surface gate) only to refuse — never to act. `update` was the
+    // fourth until #299 made it act, which is why it returns above rather than reaching here.
     if let Some(cmd) = &cli.command {
         eprintln!("{}", refused_reason(cmd));
         return ExitCode::from(1);

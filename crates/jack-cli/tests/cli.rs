@@ -402,12 +402,12 @@ fn the_mcp_help_surface_does_not_advertise_noops() {
 }
 
 #[test]
-fn the_four_refused_commands_refuse_by_name() {
+fn the_remaining_refused_commands_refuse_by_name() {
     // #155 bucket D. They exist (so the surface gate counts them present) only to refuse, naming
-    // what Jack does INSTEAD — never to act.
+    // what Jack does INSTEAD — never to act. `update` has LEFT this set (#299): it now downloads
+    // and installs, covered by `the_update_command_acts_on_a_manifest` below.
     for (cmd, needle) in [
         ("install", "signed tarball"),
-        ("update", "install the new tarball"),
         ("doctor", "auto-updater"),
         ("setup-token", "local endpoint"),
     ] {
@@ -418,6 +418,23 @@ fn the_four_refused_commands_refuse_by_name() {
             "`{cmd}` must name what Jack does instead: {err:?}"
         );
     }
+}
+
+#[test]
+fn the_update_command_acts_on_a_manifest() {
+    // #299: `update` no longer refuses. `--check` reports the layout and never touches the network,
+    // so it is the one form that runs hermetically in a test; it must SUCCEED and speak in terms of
+    // versions, which is the whole difference from the refusal arm it left.
+    let (code, out, err) = run(&["update", "--check"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "`update --check` must act, not refuse: {err:?}"
+    );
+    assert!(
+        out.contains("current version") || out.contains("no versioned install"),
+        "`update --check` must report the install: {out:?}"
+    );
 }
 
 #[test]

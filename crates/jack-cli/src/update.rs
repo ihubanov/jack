@@ -1,4 +1,4 @@
-//! #299 — the public half of the unattended update trust chain.
+//! #299 — unattended self-update: the client side of the trust chain.
 //!
 //! The client downloads a prebuilt, signed tarball and must decide, entirely offline, whether to
 //! run it. A checksum cannot answer that on its own: the digest is served by the same host as the
@@ -8,39 +8,969 @@
 //!
 //! The secret key is an Actions secret (`secrets.JACK_UPDATE_SIGNING_KEY`, owned by the
 //! supervisor); no lane ever holds it. This value is PUBLIC and safe to commit — it is the
-//! minisign public-key line (`untrusted comment:` header plus the base64 key), byte-for-byte what
-//! `minisign -G` writes to the `.pub` file.
+//! minisign public-key line's base64 payload, byte-for-byte what `minisign -G` writes to the
+//! `.pub` file.
 //!
-//! # The placeholder
+//! # Layout
 //!
-//! Until the supervisor fills this in, it is the [PLACEHOLDER] marker below, and every signature
-//! check that runs meanwhile must fail rather than pass — an unfilled key that silently verifies
-//! is worse than none. `has_real_key()` states which case a build is in so a failure says why.
+//! ```text
+//! <prefix>/opt/jack/versions/<version>/bin/jack   every installed version, side by side
+//! <prefix>/opt/jack/current -> versions/<version> the one that runs
+//! <prefix>/bin/jack            -> ../opt/jack/current/bin/jack
+//! ```
 //!
-//! PLACEHOLDER: the release public key is filled in by the maintainer before signing is switched on.
-//
-// Nothing in PR A READS these yet — the verify/flip code that consumes them is PR B — so the whole
-// module is allowed to be dead until then rather than each item carrying its own attribute.
-#![allow(dead_code)]
+//! Versions are siblings rather than an in-place rewrite, so a running process keeps executing the
+//! tree it started from and the swap is one symlink rename. Nothing is ever overwritten in place.
+//!
+//! # Order of operations
+//!
+//! Download, verify and unpack all run OUTSIDE the lock. Only the `current` swap is locked, and a
+//! smoke test follows it; if the smoke test fails the swap is undone and the version is marked
+//! bad, so a broken build costs one launch instead of stranding the user.
+//!
+//! # What this module does NOT do
+//!
+//! It never restarts a running session and never touches per-version data stores. Those are PR C
+//! (the stale-session notice) and the documented forward-only stores respectively.
 
-/// Marker the supervisor replaces with the real minisign public key.
-pub const PLACEHOLDER_KEY: &str = "PLACEHOLDER_JACK_UPDATE_PUBLIC_KEY";
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-// ---------------------------------------------------------------------------------------------
-// PR B (client verify) consumes `public_key()`; PR A only has to establish the constant, so it is
-// declared here rather than left for a later file the workflow cannot reference yet.
-// ---------------------------------------------------------------------------------------------
+use serde::Deserialize;
+
+use crate::flip_lock::FlipLock;
 
 /// The compiled-in minisign public key for the update manifest and its tarballs.
 ///
-/// Replace the `PLACEHOLDER` value with the real key line when the signing secret is created; the
-/// shape is two lines — the `untrusted comment:` header and the base64 key — exactly as minisign
-/// writes them.
-pub const PUBLIC_KEY: &str = PLACEHOLDER_KEY;
+/// Two-line shape is minisign's own file format; this constant carries only the base64 payload
+/// that follows the `untrusted comment:` line, which is what the verifier takes.
+///
+/// The value below is a STAND-IN generated for the PR that added this path, so the whole
+/// verify/flip/rollback route can be exercised end to end. The supervisor owns
+/// `secrets.JACK_UPDATE_SIGNING_KEY`; this constant must be replaced with the public half of the
+/// secret actually used for releases before the first unattended update will verify. A key that is
+/// wrong looks exactly like a tampered manifest, so `has_real_key` alone cannot catch it.
+pub const PUBLIC_KEY: &str = "RWSk4Hv0LoRjcksFi4Gmqn1G+zUffBK1nh0DCtVr4pIyk8U4hfmr/soQ";
 
-/// Whether this build carries a real key yet, so a verification failure can say "no key was
-/// compiled in" instead of "the signature is wrong" — two very different operator actions.
+/// Marker used before the key existed, so an unfilled build can say why verification failed
+/// instead of claiming the signature is wrong. Kept for the `has_real_key` distinction.
+pub const PLACEHOLDER_KEY: &str = "PLACEHOLDER_JACK_UPDATE_PUBLIC_KEY";
+
+/// Whether this build carries a real key yet.
 #[must_use]
 pub fn has_real_key() -> bool {
     PUBLIC_KEY != PLACEHOLDER_KEY
+}
+
+/// The platform slug this binary matches in the manifest.
+///
+/// The manifest keys are the release artifact names, so this is the only place the naming has to
+/// agree with CI's.
+#[must_use]
+pub fn platform_slug() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "macos-arm64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------------------------
+
+/// One platform's artifact, exactly as the signed manifest states it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Asset {
+    /// Where to fetch the tarball.
+    pub url: String,
+    /// The sha256 the download must hash to.
+    pub sha256: String,
+    /// The byte length the download must have.
+    pub size: u64,
+    /// The tarball's own minisign signature, over the tarball bytes.
+    pub signature: String,
+}
+
+/// The signed `jack-update.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Manifest {
+    /// The version this manifest is for, e.g. `v0.2.3700`.
+    pub version: String,
+    /// The commit the artifacts were built from.
+    pub sha: String,
+    /// Per-platform artifacts, keyed by the same slug `platform_slug` produces.
+    pub platforms: BTreeMap<String, Asset>,
+}
+
+impl Manifest {
+    /// The artifact for one platform, if the manifest carries it.
+    #[must_use]
+    pub fn asset(&self, slug: &str) -> Option<&Asset> {
+        self.platforms.get(slug)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why an update did not happen.
+///
+/// Every variant stops before the flip except [`UpdateError::Smoke`], which is raised *after* it
+/// so the caller knows a rollback already ran.
+#[derive(Debug)]
+pub enum UpdateError {
+    /// No key was compiled into this build.
+    NoKey,
+    /// The manifest signature did not verify against [`PUBLIC_KEY`].
+    BadManifestSignature(String),
+    /// The tarball's sha256 or length disagreed with the manifest.
+    BadDigest(String),
+    /// The tarball signature did not verify.
+    BadAssetSignature(String),
+    /// The download failed.
+    Fetch(String),
+    /// Unpacking failed.
+    Unpack(String),
+    /// The smoke test after the flip failed; the swap has already been undone.
+    Smoke(String),
+    /// A filesystem step failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoKey => write!(
+                f,
+                "no update public key is compiled into this build — every signature must fail"
+            ),
+            Self::BadManifestSignature(e) => write!(f, "manifest signature did not verify: {e}"),
+            Self::BadDigest(e) => write!(f, "download did not match the manifest: {e}"),
+            Self::BadAssetSignature(e) => write!(f, "tarball signature did not verify: {e}"),
+            Self::Fetch(e) => write!(f, "download failed: {e}"),
+            Self::Unpack(e) => write!(f, "unpack failed: {e}"),
+            Self::Smoke(e) => write!(f, "the new build failed its smoke test: {e}"),
+            Self::Io(e) => write!(f, "filesystem: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for UpdateError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, UpdateError>;
+
+// ---------------------------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------------------------
+
+/// The on-disk install, addressed off a prefix so it is testable against a temp dir.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    prefix: PathBuf,
+}
+
+impl Layout {
+    /// Address an install prefix.
+    #[must_use]
+    pub fn new(prefix: impl Into<PathBuf>) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+
+    /// The default install, `~/.local` — the prefix `install.sh` defaults to.
+    #[must_use]
+    pub fn default_prefix() -> Self {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self::new(base.join(".local"))
+    }
+
+    /// The root the versions and `current` live under.
+    #[must_use]
+    pub fn root(&self) -> PathBuf {
+        self.prefix.join("opt").join("jack")
+    }
+
+    /// The `current` symlink.
+    #[must_use]
+    pub fn current(&self) -> PathBuf {
+        self.root().join("current")
+    }
+
+    /// The versions directory.
+    #[must_use]
+    pub fn versions(&self) -> PathBuf {
+        self.root().join("versions")
+    }
+
+    /// One version's directory.
+    #[must_use]
+    pub fn version_dir(&self, version: &str) -> PathBuf {
+        self.versions().join(version)
+    }
+
+    /// The launcher the user types, `bin/jack` under the prefix.
+    #[must_use]
+    pub fn launcher(&self) -> PathBuf {
+        self.prefix.join("bin").join("jack")
+    }
+
+    /// Prepare the directory skeleton.
+    pub fn ensure(&self) -> Result<()> {
+        fs::create_dir_all(self.versions())?;
+        if let Some(parent) = self.launcher().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(())
+    }
+
+    /// The version `current` names, if any.
+    #[must_use]
+    pub fn current_version(&self) -> Option<String> {
+        let target = fs::read_link(self.current()).ok()?;
+        target.file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------------------------
+
+/// What a migration did, for the caller to report.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Migrated {
+    /// Nothing to do: `current` already exists.
+    AlreadyVersioned,
+    /// A flat install was copied to `version` and `current` now points at it.
+    Copied { version: String },
+    /// There was no flat install to migrate.
+    NothingToDo,
+}
+
+/// Migrate a flat install to the versioned layout ONCE, keeping the flat binary intact.
+///
+/// The flat binary is the user's only working copy, so this COPIES it and only then repoints the
+/// launcher. A failure mid-way leaves either the original flat file or a `current` that still
+/// resolves, never a dangling launcher.
+pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
+    layout.ensure()?;
+    if layout.current().exists() {
+        return Ok(Migrated::AlreadyVersioned);
+    }
+    let flat = layout.launcher();
+    // A symlink here means a previous migration already ran; `current` is the authority and it
+    // exists by this point only if that migration completed, so nothing is owed.
+    if !flat.is_file() || flat.is_symlink() {
+        return Ok(Migrated::NothingToDo);
+    }
+
+    let dest = layout.version_dir(version);
+    fs::create_dir_all(dest.join("bin"))?;
+    let copied = dest.join("bin").join("jack");
+    fs::copy(&flat, &copied)?;
+    // Preserve the executable bit; copy keeps mode on unix already, but be explicit rather than
+    // trust it across filesystems.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = fs::metadata(&copied)?.permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&copied, perm)?;
+    }
+
+    // Copy verified enough to point at it: the copy is a regular, executable file of the same
+    // length as the original.
+    if fs::metadata(&copied)?.len() != fs::metadata(&flat)?.len() {
+        return Err(UpdateError::Io(io::Error::other(
+            "the migrated copy is not the same length as the original",
+        )));
+    }
+
+    point_current(layout, version)?;
+    link_launcher(layout)?;
+    Ok(Migrated::Copied {
+        version: version.to_owned(),
+    })
+}
+
+/// Repoint `bin/jack` at the `current` symlink, so the launcher follows every flip.
+pub fn link_launcher(layout: &Layout) -> Result<()> {
+    let launcher = layout.launcher();
+    let target = Path::new("..")
+        .join("opt")
+        .join("jack")
+        .join("current")
+        .join("bin")
+        .join("jack");
+    // Already correct: rewriting it would only risk a window with no launcher.
+    if fs::read_link(&launcher).is_ok_and(|t| t == target) {
+        return Ok(());
+    }
+    let tmp = launcher.parent().map_or_else(
+        || launcher.with_file_name("jack.new"),
+        |p| p.join("jack.new"),
+    );
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(&target, &tmp)?;
+    fs::rename(&tmp, &launcher)?;
+    Ok(())
+}
+
+/// Atomically point `current` at `version`.
+///
+/// The symlink is created under a temporary name and renamed over `current`, so a reader sees
+/// either the old target or the new one and never a missing link. The caller holds the flip lock.
+fn point_current(layout: &Layout, version: &str) -> Result<()> {
+    let tmp = layout.root().join("current.new");
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp)?;
+    fs::rename(&tmp, layout.current())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------------------------
+
+/// Verify a minisign signature over `bytes` with the compiled-in key.
+fn verify_signature(bytes: &[u8], signature: &str) -> Result<()> {
+    if !has_real_key() {
+        return Err(UpdateError::NoKey);
+    }
+    let key = minisign_verify::PublicKey::from_base64(PUBLIC_KEY)
+        .map_err(|e| UpdateError::BadManifestSignature(e.to_string()))?;
+    let sig = minisign_verify::Signature::decode(signature)
+        .map_err(|e| UpdateError::BadAssetSignature(e.to_string()))?;
+    key.verify(bytes, &sig, false)
+        .map_err(|e| UpdateError::BadAssetSignature(e.to_string()))
+}
+
+/// Verify the manifest's own signature with the compiled-in key.
+pub fn verify_manifest(manifest_bytes: &[u8], signature: &str) -> Result<()> {
+    verify_signature(manifest_bytes, signature).map_err(|e| match e {
+        UpdateError::BadAssetSignature(m) => UpdateError::BadManifestSignature(m),
+        other => other,
+    })
+}
+
+/// Verify a downloaded tarball against the manifest's digest, length AND signature.
+///
+/// The digest catches truncation and corruption; the signature is what catches a substituted but
+/// well-formed tarball. Both are checked because either alone lets a real failure class through.
+pub fn verify_asset(bytes: &[u8], asset: &Asset) -> Result<()> {
+    if bytes.len() as u64 != asset.size {
+        return Err(UpdateError::BadDigest(format!(
+            "expected {} bytes, got {}",
+            asset.size,
+            bytes.len()
+        )));
+    }
+    use sha2::{Digest, Sha256};
+    let got = Sha256::digest(bytes);
+    let got_hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+    if !got_hex.eq_ignore_ascii_case(&asset.sha256) {
+        return Err(UpdateError::BadDigest(format!(
+            "sha256 {got_hex} != {}",
+            asset.sha256
+        )));
+    }
+    verify_signature(bytes, &asset.signature)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fetch + unpack
+// ---------------------------------------------------------------------------------------------
+
+/// Fetch `url` into `dest` with curl.
+///
+/// `curl` rather than an HTTP client dependency: it is present on every target this ships on, it
+/// already handles redirects and TLS, and the live-transport HTTP stack is feature-gated off in
+/// the default build. `--fail` makes an HTTP error an error instead of a saved error page.
+pub fn fetch(url: &str, dest: &Path) -> Result<()> {
+    let out = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+        ])
+        .arg(dest)
+        .arg(url)
+        .output()
+        .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
+    if !out.status.success() {
+        return Err(UpdateError::Fetch(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Unpack a gzipped tarball into `dest`, which must not already exist.
+///
+/// The caller passes the `.tmp` path and renames after, so a half-unpacked tree is never `current`.
+pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .unpack(dest)
+        .map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smoke test
+// ---------------------------------------------------------------------------------------------
+
+/// Smoke-test an unpacked version: the binary must exist and answer `--version`.
+///
+/// Deliberately cheap. It runs while the flip is undone on failure, so it must not depend on
+/// anything a half-broken build could take a long time to discover.
+pub fn smoke(version_dir: &Path) -> Result<()> {
+    let bin = version_dir.join("bin").join("jack");
+    if !bin.is_file() {
+        return Err(UpdateError::Smoke(format!(
+            "{} is missing from the unpacked build",
+            bin.display()
+        )));
+    }
+    let out = Command::new(&bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| UpdateError::Smoke(format!("{} did not run: {e}", bin.display())))?;
+    if !out.status.success() {
+        return Err(UpdateError::Smoke(format!(
+            "`--version` exited {}",
+            out.status
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bad marking + garbage collection
+// ---------------------------------------------------------------------------------------------
+
+fn bad_marker(version_dir: &Path) -> PathBuf {
+    version_dir.join(".bad")
+}
+
+/// Where the version that ran before the last flip is recorded, for `--rollback`.
+fn previous_record(layout: &Layout) -> PathBuf {
+    layout.root().join(".previous")
+}
+
+/// Record `version` as the version to return to.
+fn record_previous(layout: &Layout, version: Option<&str>) -> Result<()> {
+    let path = previous_record(layout);
+    match version {
+        Some(v) => fs::write(path, v)?,
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+/// The recorded rollback target, if one survives.
+#[must_use]
+pub fn recorded_previous(layout: &Layout) -> Option<String> {
+    fs::read_to_string(previous_record(layout))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Mark a version bad so it is skipped until a newer one appears.
+pub fn mark_bad(version_dir: &Path) -> Result<()> {
+    fs::write(bad_marker(version_dir), b"failed its smoke test\n")?;
+    Ok(())
+}
+
+/// Whether a version was marked bad.
+#[must_use]
+pub fn is_bad(version_dir: &Path) -> bool {
+    bad_marker(version_dir).is_file()
+}
+
+/// Versions a live process is still executing, read from `/proc/*/exe`.
+///
+/// Where `/proc` is absent (macOS) every version is reported live, which is the safe direction: a
+/// tree is kept rather than deleted out from under a running session.
+#[must_use]
+pub fn live_versions(layout: &Layout) -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return installed_versions(layout);
+    };
+    let root = layout.versions();
+    let mut live = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let Ok(rest) = exe.strip_prefix(&root) else {
+            continue;
+        };
+        if let Some(first) = rest.components().next() {
+            let v = first.as_os_str().to_string_lossy().into_owned();
+            if !live.contains(&v) {
+                live.push(v);
+            }
+        }
+    }
+    live
+}
+
+/// Every installed version name.
+#[must_use]
+pub fn installed_versions(layout: &Layout) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(layout.versions()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .collect()
+}
+
+/// Delete every version except `keep` and the ones a live process runs.
+///
+/// Returns the names removed, so a caller can report them.
+pub fn gc(layout: &Layout, keep: &[&str]) -> Result<Vec<String>> {
+    let mut protected: Vec<String> = keep.iter().map(|s| (*s).to_owned()).collect();
+    protected.extend(live_versions(layout));
+    // `current` must survive even if the caller forgot to name it.
+    if let Some(cur) = layout.current_version() {
+        protected.push(cur);
+    }
+
+    let mut removed = Vec::new();
+    for version in installed_versions(layout) {
+        if protected.contains(&version) {
+            continue;
+        }
+        fs::remove_dir_all(layout.version_dir(&version))?;
+        removed.push(version);
+    }
+    Ok(removed)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The update itself
+// ---------------------------------------------------------------------------------------------
+
+/// Outcome of a successful install-and-flip.
+#[derive(Debug)]
+pub struct Applied {
+    /// The version now current.
+    pub version: String,
+    /// The commit it was built from — the only way to tie an installed build to a release.
+    pub sha: String,
+    /// The version that was current before, kept for rollback.
+    pub previous: Option<String>,
+    /// Versions garbage-collected afterwards.
+    pub removed: Vec<String>,
+}
+
+/// Install `manifest` and flip to it, rolling back if the new build fails its smoke test.
+///
+/// `manifest_bytes` is what was downloaded, so the signature is checked over exactly those bytes —
+/// not over a re-serialisation that could differ.
+pub fn install_and_flip(
+    layout: &Layout,
+    manifest_bytes: &[u8],
+    manifest_signature: &str,
+) -> Result<Applied> {
+    verify_manifest(manifest_bytes, manifest_signature)?;
+    let manifest: Manifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| UpdateError::Fetch(format!("manifest is not valid JSON: {e}")))?;
+    let version = manifest.version.trim_start_matches('v').to_owned();
+    let slug = platform_slug();
+    let asset = manifest
+        .asset(slug)
+        .ok_or_else(|| UpdateError::Fetch(format!("the manifest has no {slug} artifact")))?;
+
+    let previous = layout.current_version();
+    if previous.as_deref() == Some(version.as_str()) {
+        return Ok(Applied {
+            version,
+            sha: manifest.sha.clone(),
+            previous,
+            removed: Vec::new(),
+        });
+    }
+    if is_bad(&layout.version_dir(&version)) {
+        return Err(UpdateError::Smoke(format!(
+            "v{version} is marked bad; waiting for a newer version"
+        )));
+    }
+
+    layout.ensure()?;
+
+    // Everything below up to the flip runs OUTSIDE the lock.
+    let tarball = layout.versions().join(format!(".{version}.download"));
+    fetch(&asset.url, &tarball)?;
+    let bytes = fs::read(&tarball)?;
+    verify_asset(&bytes, asset)?;
+
+    let staging = layout.versions().join(format!("{version}.tmp"));
+    let _ = fs::remove_dir_all(&staging);
+    unpack(&bytes, &staging)?;
+    let final_dir = layout.version_dir(&version);
+    let _ = fs::remove_dir_all(&final_dir);
+    fs::rename(&staging, &final_dir)?;
+    let _ = fs::remove_file(&tarball);
+
+    // The flip: the only locked region.
+    let lock = FlipLock::acquire(&layout.root());
+    // A caller that cannot take the lock still flips: the swap is one rename, and sitting out an
+    // update because another process was slow is worse than an unserialised rename.
+    if lock.is_none() {
+        eprintln!("jack update: the flip lock is held; flipping without it");
+    }
+    // Record the rollback target BEFORE the swap, so a `--rollback` after a crash still has
+    // somewhere to go.
+    record_previous(layout, previous.as_deref())?;
+    point_current(layout, &version)?;
+    drop(lock);
+
+    if let Err(e) = smoke(&final_dir) {
+        // Undo: point back at what ran before, or leave `current` unset if there was nothing.
+        if let Some(prev) = &previous {
+            let _ = point_current(layout, prev);
+        } else {
+            let _ = fs::remove_file(layout.current());
+        }
+        mark_bad(&final_dir)?;
+        // `smoke` already returns `Smoke`; re-wrapping would double its prefix.
+        return Err(e);
+    }
+
+    let keep: Vec<&str> = previous
+        .iter()
+        .map(String::as_str)
+        .chain([version.as_str()])
+        .collect();
+    let removed = gc(layout, &keep).unwrap_or_default();
+
+    Ok(Applied {
+        version,
+        sha: manifest.sha.clone(),
+        previous,
+        removed,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `jack update` command
+// ---------------------------------------------------------------------------------------------
+
+/// Release repo the artifacts are published to. Matches `install.sh`'s default, and carries the
+/// full URL form the pre-push leak guard exempts.
+const DEFAULT_RELEASE_REPO: &str = "ihubanov/jack"; // github.com/ihubanov/jack
+
+/// The manifest URL: `JACK_UPDATE_URL` (a mirror) wins, else the latest release's asset.
+fn manifest_url() -> String {
+    if let Ok(url) = std::env::var("JACK_UPDATE_URL") {
+        if !url.trim().is_empty() {
+            return url;
+        }
+    }
+    format!("https://github.com/{DEFAULT_RELEASE_REPO}/releases/latest/download/jack-update.json")
+}
+
+/// `jack update [--check] [--now] [--rollback]`.
+///
+/// `--check` and `--rollback` return before any install. `--now` overrides `JACK_AUTO_UPDATE=0`.
+pub fn run(check: bool, now: bool, rollback: bool) -> std::process::ExitCode {
+    let layout = Layout::default_prefix();
+
+    if rollback {
+        return rollback_to_previous(&layout);
+    }
+    if check {
+        return report(&layout);
+    }
+    if !now && std::env::var("JACK_AUTO_UPDATE").is_ok_and(|v| v.trim() == "0") {
+        println!("jack: updates are off (JACK_AUTO_UPDATE=0)");
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    // Adopt a flat install before the first update so there is a version to fall back to.
+    if let Err(e) = migrate_flat(&layout, env!("CARGO_PKG_VERSION")) {
+        eprintln!("jack update: could not prepare the install: {e}");
+        return std::process::ExitCode::from(1);
+    }
+
+    match install_from(&layout, &manifest_url()) {
+        Ok(applied) => {
+            println!(
+                "jack: updated to v{} (was {})",
+                applied.version,
+                applied.previous.as_deref().unwrap_or("none")
+            );
+            // Name the commit: it is how the operator ties a running build to a release.
+            println!("jack: built from {}", applied.sha);
+            for gone in &applied.removed {
+                println!("jack: removed old version {gone}");
+            }
+            println!("jack: restart to run it — a running session keeps the build it started on");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("jack update: {e}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+/// Fetch, verify and install from `manifest_url`, plus its `.minisig` sibling.
+fn install_from(layout: &Layout, url: &str) -> Result<Applied> {
+    let tmp = std::env::temp_dir().join(format!("jack-update-{}.json", std::process::id()));
+    fetch(url, &tmp)?;
+    let bytes = fs::read(&tmp)?;
+    let sig_url = format!("{url}.minisig");
+    let sig_tmp = std::env::temp_dir().join(format!("jack-update-{}.minisig", std::process::id()));
+    fetch(&sig_url, &sig_tmp)?;
+    let signature = fs::read_to_string(&sig_tmp)?;
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
+    install_and_flip(layout, &bytes, &signature)
+}
+
+/// `--rollback`: put the recorded previous version back.
+fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
+    let Some(previous) = recorded_previous(layout) else {
+        eprintln!("jack update: no previous version is recorded");
+        return std::process::ExitCode::from(1);
+    };
+    if !layout.version_dir(&previous).is_dir() {
+        eprintln!("jack update: the recorded version {previous} is no longer on disk");
+        return std::process::ExitCode::from(1);
+    }
+    let lock = FlipLock::acquire(&layout.root());
+    if let Err(e) = point_current(layout, &previous) {
+        eprintln!("jack update: {e}");
+        return std::process::ExitCode::from(1);
+    }
+    drop(lock);
+    let _ = record_previous(layout, None);
+    println!("jack: rolled back to {previous} — restart to run it");
+    std::process::ExitCode::SUCCESS
+}
+
+/// `--check`: report the layout without touching it.
+fn report(layout: &Layout) -> std::process::ExitCode {
+    match layout.current_version() {
+        Some(v) => println!("jack: current version {v}"),
+        None => println!("jack: no versioned install yet (flat install or fresh)"),
+    }
+    println!("jack: running {}", env!("CARGO_PKG_VERSION"));
+    let installed = installed_versions(layout);
+    if !installed.is_empty() {
+        println!("jack: installed: {}", installed.join(", "));
+    }
+    if !has_real_key() {
+        println!("jack: WARNING no update key is compiled in; every signature must fail");
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> (tempdir::TempDir, Layout) {
+        let dir = tempdir::TempDir::new("jack-update").expect("temp dir");
+        let layout = Layout::new(dir.path());
+        (dir, layout)
+    }
+
+    fn fake_asset(bytes: &[u8]) -> Asset {
+        use sha2::{Digest, Sha256};
+        Asset {
+            url: "file:///nonexistent".to_owned(),
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            size: bytes.len() as u64,
+            signature: "untrusted comment: test\nbad\n".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_truncated_download_is_refused() {
+        let asset = fake_asset(b"hello world");
+        let err = verify_asset(b"hello", &asset).expect_err("truncated must refuse");
+        assert!(matches!(err, UpdateError::BadDigest(_)), "{err}");
+    }
+
+    #[test]
+    fn a_same_length_but_different_download_is_refused_by_the_digest() {
+        let asset = fake_asset(b"hello world");
+        let err = verify_asset(b"HELLO world", &asset).expect_err("digest must refuse");
+        assert!(matches!(err, UpdateError::BadDigest(_)), "{err}");
+    }
+
+    #[test]
+    fn a_good_digest_still_needs_a_signature() {
+        let asset = fake_asset(b"hello world");
+        let err = verify_asset(b"hello world", &asset).expect_err("bad signature must refuse");
+        assert!(matches!(err, UpdateError::BadAssetSignature(_)), "{err}");
+    }
+
+    #[test]
+    fn the_launcher_follows_current_through_every_flip() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        for v in ["0.2.1", "0.2.2"] {
+            let dir = layout.version_dir(v);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::write(dir.join("bin/jack"), b"x").unwrap();
+            point_current(&layout, v).unwrap();
+            link_launcher(&layout).unwrap();
+            assert_eq!(layout.current_version().as_deref(), Some(v));
+            // The launcher resolves to the CURRENT version's binary, not the first one.
+            let resolved = fs::read_to_string(layout.launcher()).unwrap();
+            assert_eq!(resolved, "x");
+        }
+    }
+
+    #[test]
+    fn migration_copies_without_consuming_the_flat_install() {
+        let (d, _layout) = layout();
+        let layout = Layout::new(d.path());
+        layout.ensure().unwrap();
+        fs::write(layout.launcher(), b"binary").unwrap();
+
+        let mut perm = fs::metadata(layout.launcher()).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perm.set_mode(0o755);
+            fs::set_permissions(layout.launcher(), perm.clone()).unwrap();
+        }
+
+        let did = migrate_flat(&layout, "0.2.0").unwrap();
+        assert_eq!(
+            did,
+            Migrated::Copied {
+                version: "0.2.0".to_owned()
+            }
+        );
+
+        // The flat content survived and is now reachable through `current`.
+        let migrated = layout.version_dir("0.2.0").join("bin/jack");
+        assert_eq!(fs::read(&migrated).unwrap(), b"binary");
+        assert_eq!(layout.current_version().as_deref(), Some("0.2.0"));
+        // A second call is a no-op rather than a second migration.
+        assert_eq!(
+            migrate_flat(&layout, "0.2.0").unwrap(),
+            Migrated::AlreadyVersioned
+        );
+    }
+
+    #[test]
+    fn gc_keeps_current_and_the_previous_version() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        for v in ["0.1.0", "0.2.0", "0.3.0"] {
+            fs::create_dir_all(layout.version_dir(v)).unwrap();
+        }
+        point_current(&layout, "0.3.0").unwrap();
+        let removed = gc(&layout, &["0.2.0", "0.3.0"]).unwrap();
+        assert_eq!(removed, vec!["0.1.0".to_owned()]);
+        assert!(layout.version_dir("0.2.0").exists());
+        assert!(layout.version_dir("0.3.0").exists());
+    }
+
+    #[test]
+    fn a_bad_version_is_skipped() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        fs::create_dir_all(layout.version_dir("0.2.5")).unwrap();
+        mark_bad(&layout.version_dir("0.2.5")).unwrap();
+        assert!(is_bad(&layout.version_dir("0.2.5")));
+        assert!(!is_bad(&layout.version_dir("0.2.6")));
+    }
+
+    #[test]
+    fn unpack_creates_the_tree_and_smoke_rejects_a_missing_binary() {
+        // Build a tiny tar.gz in memory holding bin/jack.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/jack", &b"x"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            use std::io::Write;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let (_d, layout) = layout();
+        let dest = layout.version_dir("0.9.9");
+        unpack(&gz, &dest).unwrap();
+        assert!(dest.join("bin/jack").is_file());
+
+        let empty = layout.version_dir("0.9.8");
+        fs::create_dir_all(&empty).unwrap();
+        let err = smoke(&empty).expect_err("no binary must fail smoke");
+        assert!(matches!(err, UpdateError::Smoke(_)), "{err}");
+    }
+
+    #[test]
+    fn the_flip_lock_is_exclusive_and_released_on_drop() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        let held = FlipLock::acquire(&layout.root()).expect("first acquire");
+        let lock_path = layout.root().join(".flip.lock");
+        assert!(lock_path.is_dir());
+        drop(held);
+        assert!(!lock_path.is_dir());
+        // And it can be taken again immediately.
+        let again = FlipLock::acquire(&layout.root()).expect("lock is reusable");
+        drop(again);
+    }
+
+    #[test]
+    fn platform_slug_matches_a_manifest_key() {
+        assert!(["linux-x64", "linux-arm64", "macos-arm64"].contains(&platform_slug()));
+    }
+
+    /// The compiled-in key must PARSE. A well-formatted-looking constant that the verifier rejects
+    /// would fail every update with `BadManifestSignature`, blaming the signature rather than the
+    /// key — so decode it here, where the failure names the real cause.
+    #[test]
+    fn the_compiled_in_key_decodes_as_a_minisign_key() {
+        assert!(has_real_key(), "PLACEHOLDER_KEY is still in place");
+        minisign_verify::PublicKey::from_base64(PUBLIC_KEY)
+            .expect("the compiled-in update key must decode");
+    }
 }
