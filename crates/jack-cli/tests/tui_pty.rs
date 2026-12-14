@@ -1956,15 +1956,21 @@ const READY_ROW: &str = "jack ready";
 /// `PTY_DEADLINE_SECS` so a boundary wait can never consume a gate's whole budget.
 const STARTUP_SETTLE_SECS: u64 = 5;
 
-/// How many times a mouse press is re-aimed at the `run:` chip before the gate calls it a miss
+/// How often a mouse press is re-aimed at the `run:` chip while the gate waits for the panel
 /// (#247).
 ///
 /// The chip's confirmation dots animate INSIDE its cell ahead of `run: ` and its hit rect is
 /// recomputed from the drawn spans on every render, so a press aimed from a frame the dots have
 /// since stepped on lands beside the chip and is swallowed. Invisible while the host is idle, red
-/// under CI parallelism. A re-aim, not a retry loop: each attempt probes for 3 s and any hit opens
-/// the panel and ends it, so the loop stays well inside the shared deadline.
-const CLICK_ATTEMPTS: usize = 4;
+/// under CI parallelism. So the press is not fired once: it is re-aimed from a fresh read each time
+/// this elapses, and any hit ends the wait.
+///
+/// A cadence rather than an attempt COUNT because the whole loop now runs inside one
+/// [`Session::wait_until`] (#209): `POLL_MS` (25 ms) is finer than a chip repaint needs, so pressing
+/// on every poll would flood the pty, and a count would bound the gate by the host's speed again.
+/// 120 ms is ~5 polls — quick enough to catch a payload that opens the panel within a frame or two,
+/// slow enough to leave the bytes room to be read.
+const CLICK_REAIM_EVERY: Duration = Duration::from_millis(120);
 
 /// How long the grid must stay **byte-identical** before a frame counts as settled (#442).
 ///
@@ -15864,31 +15870,36 @@ fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
     // The press, on the chip's first character, from ONE read of the grid taken immediately before
     // the bytes go out, so the row and column cannot come from two different frames. The row is
     // whichever carries the chip, and `char_col` counts characters rather than bytes.
-    let mut opened = false;
-    for _ in 0..CLICK_ATTEMPTS {
-        if let Some((row, col)) = sess
-            .grid_rows()
-            .iter()
-            .enumerate()
-            .find_map(|(y, r)| char_col(r, "run: ").map(|c| (y, c)))
-        {
-            send_mouse(&sess, 0, col, row as u16, true);
-            send_mouse(&sess, 0, col, row as u16, false);
+    //
+    // The whole retry runs INSIDE one `wait_until` (#209): the shared deadline is the budget, the
+    // predicate is the panel, and the press is re-aimed on a cadence rather than a tick count — so
+    // a slow runner gets the same window a single wait would have had, not four of them end to end.
+    let mut last_press: Option<Instant> = None;
+    let opened = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if squashed.contains("toclose") {
+            return true;
         }
-        // A short look between presses: a hit opens the panel within a frame or two, so a long wait
-        // per attempt would stack up against the shared deadline over the retries.
-        opened = sess.wait_for(3, |s| {
-            let squashed: String = s
-                .grid_text()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            squashed.contains("toclose")
-        });
-        if opened {
-            break;
+        // Re-aim from a fresh read before re-pressing: the dots move inside the cell, so the row
+        // and column from an older frame may now miss.
+        if last_press.is_none_or(|at| at.elapsed() >= CLICK_REAIM_EVERY) {
+            if let Some((row, col)) = s
+                .grid_rows()
+                .iter()
+                .enumerate()
+                .find_map(|(y, r)| char_col(r, "run: ").map(|c| (y, c)))
+            {
+                send_mouse(s, 0, col, row as u16, true);
+                send_mouse(s, 0, col, row as u16, false);
+            }
+            last_press = Some(Instant::now());
         }
-    }
+        false
+    });
     assert!(
         opened,
         "a click on the `run:` chip did not open the background panel (#913 item 1): the chip is \
@@ -22283,6 +22294,297 @@ fn gate161_a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
         "the operator's own resumed turn lost its attribution (#846):\n{grid}"
     );
     sess.quit();
+}
+
+/// GATE 264 (#120 criterion 1, #246) — a plan interrupted by a kill resumes PAUSED, and the pty
+/// screen says so.
+///
+/// The policy is #246/#251's and already has a process witness
+/// (`graph_resume_610::an_interrupted_subtask_does_not_restart_until_resumed`, which SIGKILLs a
+/// `--print` run and inspects the resumed lead's REQUEST bodies). What no gate covered was the
+/// SURFACE: the paused arm's only operator-facing notice is a stderr note (`turn.rs:3114`), and a
+/// resumed TUI session that wrongly restarted the plan and one that correctly paused it both leave
+/// `gate31` green — it asserts only that history RENDERS.
+///
+/// So this drives the same two-process kill through the real TUI and judges the RENDERED SCREEN:
+///
+/// 1. turn 1 submits a `TodoWrite` plan and the child is SIGKILLed once the in-progress row is
+///    durably `Running` in the journal — the same wait `graph_resume_610` uses, for the same
+///    reason (a kill before the state append leaves a legitimately `Open` row the reclaim skips);
+/// 2. `--resume` against the same home reaches the paused arm, whose stderr note rides the #791
+///    capture and therefore arrives as a NOTICE row rather than raw bytes under the frame (the
+///    mark itself is theme-dependent: `[note] ` under the default theme, `-!- ` under `irc`);
+/// 3. the resumed session runs a TURN (the pool is only offered subtasks from inside the agent
+///    loop, so silence from an idle pane would be vacuous) and NO `graph subtask ` row appears on
+///    it, so "no restart" is observed on the frame instead of inferred from a transcript;
+/// 4. the control leg resumes with `JACK_RESUME_PLAN=1`, re-opens the row and DOES get it claimed,
+///    so leg 2 cannot pass on a harness where the pool simply never runs.
+///
+/// The durable STATE is checked alongside the screen in both legs (`graph_resumable`): `Paused`
+/// (`- [-]`) must hold before and after leg 2's turn, which is what the frontier actually reads.
+#[test]
+fn gate264_an_interrupted_plan_resumes_paused_without_restarting() {
+    let _serial = pty_lock();
+    // Distinctive items: the whole claim is about rows the operator can SEE, so they must not
+    // collide with anything else that could sit on a 40-row frame.
+    const ITEM_DONE_264: &str = "G264 wire the resume path";
+    const ITEM_LIVE_264: &str = "G264 prove the pause";
+    // The first leg's prompt, replayed from the transcript across the kill.
+    const PROMPT_264: &str = "plan g264";
+
+    let home = scratch_home("jack-tui-pty-paused");
+    let todos = serde_json::json!({
+        "todos": [
+            {"content": ITEM_DONE_264, "status": "completed", "activeForm": "wiring"},
+            {"content": ITEM_LIVE_264, "status": "in_progress", "activeForm": "proving"},
+        ]
+    })
+    .to_string();
+    // TWO gateways, because the two legs need opposite things from the child:
+    //
+    // * leg 1's child must still be WORKING when the kill lands. A bare text ACK finishes in
+    //   milliseconds, so the subtask row is `Done` long before the harness reacts and the resume
+    //   has nothing to reclaim. A `sleep` holds it `Running` for the whole window instead.
+    // * legs 2 and 3 need their turn to COMPLETE, so the pool reaches its dispatch point and the
+    //   absence of a `graph subtask` row means something. A sleeping child there would just block
+    //   the assertion.
+    //
+    // Splitting them also keeps the resumed turn from re-calling `TodoWrite` (which would append
+    // fresh `Open` rows and muddy what is on screen): later calls are served the last body, and on
+    // the second gateway the last body touches no tools at all.
+    let base_interrupted = serve_seq(vec![
+        text_tool_body("G264_PLANNING", "g264_todo", "TodoWrite", &todos),
+        text_tool_body(
+            "G264_WORKING",
+            "g264_sleep",
+            "Bash",
+            "{\"command\":\"sleep 30\"}",
+        ),
+    ]);
+    let base_resumed = serve_seq(vec![text_turn_body("G264_KILL_ME")]);
+
+    let id: String;
+    {
+        let sess = Session::start(&base_interrupted, &home);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared (turn 1):\n{}",
+            sess.grid_text()
+        );
+        sess.submit_prompt(PROMPT_264);
+        // Wait for the journal to REPLAY to a `Running` in-progress row, then drop the session,
+        // whose `Drop` SIGKILLs the child. A graceful exit would let the pool's own sweep rewrite
+        // the state before `reclaim_dead_leases` ever saw it.
+        await_or_block!(
+            wait_graph_running(&home, ITEM_LIVE_264),
+            "the in-progress row never became a replayable `Running` graph record, so a kill here \
+             would leave it `Open` and prove nothing:\n{}",
+            sess.grid_text()
+        );
+        // Read the id BEFORE the kill: the transcript file is what `--resume` takes, and `Drop`
+        // kills without giving the child a chance to write it afterwards.
+        id = sole_session_id(&home);
+    }
+    // `wait_lock_free` is the probe the successor needs: the session must be gone AND its flock
+    // released, or the resume dies on the "is open in pid N" refusal (#828).
+    await_or_block!(
+        wait_lock_free(&home, &id),
+        "the killed session never released {id}'s lock, so the resume could not open it"
+    );
+
+    // ── Leg 2: the default resume. Paused, so nothing may start. ──────────────────────────────
+    let sess = Session::start_with(&base_resumed, &home, &["--resume", id.as_str()]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (resume):\n{}",
+        sess.grid_text()
+    );
+    // The paused arm's stderr note is the ONLY operator-facing notice the fix has, and it is the
+    // one thing the pre-#246 code cannot produce at all. Two separate claims, because the note is
+    // ~200 chars and wraps: that it is drawn as a NOTICE row at all (the mark is theme-dependent
+    // — `[note] ` by default, `-!- ` under `irc` — and either is fine, raw bytes under the frame
+    // are not), and that its body says what happened. Pinning both to one line would couple this
+    // to the pane width.
+    let rowed = |grid: &str| -> bool {
+        grid.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("[note] ")
+                .or_else(|| trimmed.strip_prefix("-!- "))
+                .is_some_and(|body| body.starts_with("note: #246:"))
+        }) && grid.contains("are PAUSED")
+    };
+    await_or_block!(
+        sess.wait_until(|s| rowed(&s.grid_text())),
+        "no PAUSED notice reached the frame, so the resume never took the paused arm:\n{}",
+        sess.grid_text()
+    );
+    // It names the way out; a notice that does not say how to undo itself is a dead end.
+    assert!(
+        sess.grid_text().contains("JACK_RESUME_PLAN=1"),
+        "the PAUSED notice dropped its `JACK_RESUME_PLAN=1` remedy:\n{}",
+        sess.grid_text()
+    );
+    // The note is the RENDER, the journal is the STATE — and the state is what the frontier reads,
+    // so the pause has to be real and not only painted. `- [-]` is `resumable_todos`' paused
+    // marker; the pre-fix row is `- [~]` (still claimed Running) or `- [ ]` (re-opened).
+    let listed = graph_resumable(&home).unwrap_or_default();
+    assert!(
+        listed.contains(&format!("- [-] {ITEM_LIVE_264}")),
+        "the row did not end up Paused in the graph, so the notice describes nothing:\n{listed}"
+    );
+
+    // Leg 2 needs a TURN for the pool to be exercised at all: `run_graph_pool` is called from the
+    // agent loop, not at launch, so "no subtask row" from an idle session would be vacuous.
+    sess.submit_prompt(PROMPT_264);
+    // The ACK proves the turn ran to completion WITH the pool having had its chance. If the plan
+    // restarted, the `graph subtask` row is drawn before this reply lands.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G264_KILL_ME")),
+        "the resumed turn never completed:\n{}",
+        sess.grid_text()
+    );
+    // THE ASSERTION THIS GATE EXISTS FOR: no pooled subtask started. Only the pool draws a
+    // `graph subtask <id>` row, so its absence on a completed turn is the rendered form of "the
+    // interrupted plan did not restart".
+    assert!(
+        !sess.grid_text().contains(jack_tui::GRAPH_SUBTASK_LABEL),
+        "a graph subtask started behind the resumed turn, so the interrupted plan restarted \
+         itself (#246/#120):\n{}",
+        sess.grid_text()
+    );
+    // And the row is still Paused afterwards — the pool's own sweep must not have revived it.
+    let listed = graph_resumable(&home).unwrap_or_default();
+    assert!(
+        listed.contains(&format!("- [-] {ITEM_LIVE_264}")),
+        "the completed turn revived the paused row:\n{listed}"
+    );
+    sess.quit();
+    assert!(
+        sess.wait_exit(15),
+        "the resumed session did not exit on the Ctrl-C double-press; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        wait_lock_free(&home, &id),
+        "the resumed session never released {id}'s lock for the control leg"
+    );
+
+    // ── Leg 3: the control. `JACK_RESUME_PLAN=1` re-opens the row, so a child MUST appear. ─────
+    // Without it, leg 2's silence would also pass on a harness where the pool can never run. The
+    // leg has to run a TURN for the same reason leg 2 does — the pool is only offered subtasks
+    // from inside the agent loop, so no dispatch can happen at launch.
+    let sess = Session::start_full(
+        &base_resumed,
+        &home,
+        &["--resume", id.as_str()],
+        true,
+        &[("JACK_RESUME_PLAN", "1")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (control leg):\n{}",
+        sess.grid_text()
+    );
+    // The re-opened row is `- [ ]` now, not `- [-]`: the arming is observable before any dispatch
+    // and is what tells this leg apart from leaf 2 rather than relying on the pool alone.
+    let rearmed = graph_resumable(&home).unwrap_or_default();
+    assert!(
+        rearmed.contains(&format!("- [ ] {ITEM_LIVE_264}")),
+        "JACK_RESUME_PLAN=1 did not re-open the paused row, so the control proves nothing:\n{rearmed}"
+    );
+    sess.submit_prompt(PROMPT_264);
+    // The rendered row is transient: this gateway answers at once, so the child finishes in
+    // milliseconds and the `graph subtask ` row can come and go between two samples. The journal
+    // is the durable witness — the pool moved the row OFF `Open`, which nothing else can do.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut dispatched = false;
+    while Instant::now() < deadline {
+        if !graph_resumable(&home)
+            .unwrap_or_default()
+            .contains(&format!("- [ ] {ITEM_LIVE_264}"))
+        {
+            dispatched = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        dispatched,
+        "with JACK_RESUME_PLAN=1 the re-opened row was never claimed, so the paused leg proved \
+         nothing about the pool:\n{grid}",
+        grid = sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// Whether the graph journal under `home` replays to a `Running` subtask carrying `content`.
+///
+/// Deliberately the SAME read the resume performs, not a byte scan: `TodoWrite` appends the node
+/// records first and the `running` state after, so a substring hit can be true on a torn line that
+/// `Journal::replay` drops or on a row still legitimately `Open`.
+fn wait_graph_running(home: &std::path::Path, content: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        for journal in graph_journals_264(home) {
+            if let Ok(graph) = jack_graph::Journal::new(&journal).replay() {
+                let running = graph.nodes().any(|node| {
+                    node.kind == jack_graph::NodeKind::Subtask
+                        && node.fields["content"].as_str() == Some(content)
+                        && graph.state(&node.id) == Some(jack_graph::NodeState::Running)
+                });
+                if running {
+                    return true;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The restored todo list the NEXT resume would hand the model, read off the graph.
+///
+/// The same `resumable_todos()` the driver folds into the context, so the assertion is on the
+/// state the frontier and the model both read rather than on a rendered copy — the note is pushed
+/// into `history` after `replay_restored` has already painted, so it is not reliably on screen.
+fn graph_resumable(home: &std::path::Path) -> Option<String> {
+    for journal in graph_journals_264(home) {
+        if let Ok(graph) = jack_graph::Journal::new(journal.as_path()).replay() {
+            if let Some(list) = graph.resumable_todos() {
+                return Some(list);
+            }
+        }
+    }
+    None
+}
+
+/// Every `.graph.ndjson` under the home's project dirs — the per-session plan journals.
+fn graph_journals_264(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(projects) = std::fs::read_dir(home.join("projects")) else {
+        return found;
+    };
+    for project in projects.flatten() {
+        let Ok(entries) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".graph.ndjson"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// GATE 162 (#796) — `/vitals` is a TABLE, not a blob.
