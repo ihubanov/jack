@@ -1803,25 +1803,38 @@ fn migration_state_row(
                 .filter(|(started, now)| now >= started)
                 .map(|(started, now)| format!(", started {} ago", humanise((now - started) / 60)))
                 .unwrap_or_default();
+            // The store's own rule, carried into the row: a `running` marker left by a process that
+            // DIED is indistinguishable from a live one and is deliberately treated the same, since
+            // the import is idempotent and resumes at the first missing id. Without that a crashed
+            // migrator and a hung one read alike, and only one of them needs an operator.
             Check::warn(
                 expectation,
                 format!(
                     "migration in progress, {progress}{age}; recall reads the flat store until it \
-                     completes and verifies"
+                     completes and verifies, and a run whose process died reads the same — the \
+                     import resumes at the first missing id, so neither needs an operator"
                 ),
             )
         }
+        // `failed` is terminal for THIS run only: the marker is not cleared, so the next start
+        // retries. A parity failure is the common one and it is the safe direction — the index was
+        // built but not trusted, so guidance is a rebuild, not a manual edit of the marker.
         MigrationState::Failed => Check::warn(
             expectation,
             format!(
-                "migration failed: {}; recall stays on the flat store and the next start retries",
+                "migration failed: {}; recall stays on the flat store, the next start retries, and \
+                 `jack dynmem reindex` clears the marker and rebuilds",
                 reason_or(&migration)
             ),
         ),
+        // A refusal with no fault in it: it is retried when there is room, so the row states the
+        // cause and does not ask for anything. `dynmem reindex` is the way past it if the operator
+        // has made room, since it bypasses the automatic gate.
         MigrationState::SkippedLowDisk => Check::warn(
             expectation,
             format!(
-                "migration skipped for disk space: {}; the next start retries",
+                "migration skipped for disk space: {}; nothing is attempted while there is not room \
+                 for two copies, and the next start retries once there is",
                 reason_or(&migration)
             ),
         ),
@@ -4254,6 +4267,16 @@ mod tests {
             "a running migration must say recall is still on the flat store: {}",
             check.evidence
         );
+        // A marker left `running` by a process that died reads the same, and that is the store's own
+        // rule rather than an oversight: the import is idempotent and resumes at the first missing
+        // id, so neither case needs an operator.
+        assert!(
+            check.evidence.contains("process died reads the same")
+                && check.evidence.contains("resumes at the first missing id")
+                && check.evidence.contains("neither needs an operator"),
+            "a running row must not send an operator after a crashed migrator: {}",
+            check.evidence
+        );
     }
 
     /// A running migration with no counters yet is still running, not "0/0".
@@ -4369,6 +4392,14 @@ mod tests {
             "it must say reads stayed on the flat store: {}",
             check.evidence
         );
+        // `failed` is terminal for the run, not the store: the next start retries, and the verb that
+        // clears the marker is named so a parity failure does not send an operator editing JSON.
+        assert!(
+            check.evidence.contains("the next start retries")
+                && check.evidence.contains("dynmem reindex` clears the marker and rebuilds"),
+            "a failure must name the automatic retry and the rebuild: {}",
+            check.evidence
+        );
     }
 
     /// A disk skip is a WARN carrying its reason too, so an operator knows why the index is not
@@ -4388,6 +4419,14 @@ mod tests {
             check.evidence.contains("skipped for disk"),
             "{}",
             check.evidence,
+        );
+        // A refusal, not a fault: nothing is attempted while there is not room, and it is retried on
+        // its own once there is — the row states the cause and asks nothing of the operator.
+        assert!(
+            check.evidence.contains("nothing is attempted")
+                && check.evidence.contains("retries once there is"),
+            "a disk skip is a refusal, not an alarm: {}",
+            check.evidence
         );
     }
 
