@@ -175,6 +175,16 @@ pub struct JudgeConfig {
     /// answer, but a missing one is #649's case (a refusal, never a pass). The stop gate keys on
     /// this rather than on "a transport object exists", because one always does.
     pub configured: bool,
+    /// #278: [`JudgeConfig::url`] is the session's **main route**, not a judge service. The operator
+    /// ruling is that the stop axes reuse the model, auth and gateway the turn already uses, so no
+    /// separate judge service has to exist; the local judge is an explicit opt-in, and the loopback
+    /// default is only for a caller that armed no route at all.
+    ///
+    /// It also picks the **body shape**. A Hunch judge service takes the `{context, checks}` object;
+    /// a gateway takes a Messages request and the verdict is forced out through a tool call. Sending
+    /// the wrong one gets a 200 with no `results`, which reads as a broken judge rather than a
+    /// mis-addressed one.
+    pub main_route: bool,
 }
 
 /// Resolve the judge config through a caller-supplied key getter — the pure, testable core of
@@ -184,18 +194,35 @@ pub struct JudgeConfig {
 pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig {
     // #838: the judge rides the **main route** when nothing judge-specific is named. The loopback
     // default is only correct on a machine that actually runs the service there; on an install whose
-    // only reachable endpoint is the gateway, a loopback judge is unreachable, every check returns
-    // `None`, and the verdicts that were supposed to steer the fold never arrive. The base URL is
-    // the same endpoint the turn itself uses, so falling back to it is the one guess that is not a
-    // guess. An explicit judge URL still wins.
+    // only reachable endpoint is the gateway, a loopback judge is unreachable and the verdicts that
+    // were supposed to steer the fold never arrive. The base URL is the same endpoint the turn
+    // itself uses, so riding it is the one guess that is not a guess.
     //
-    // `configured` deliberately stays keyed on the judge selectors: it answers "did the operator
-    // name an authority for this judge", which the stop gate reads, and a gateway the operator set
-    // for a different purpose does not become one by being borrowed here.
-    let url = get(JUDGE_URL_KEYS)
-        .or_else(|| get(jack_config::BASE_URL_KEYS))
-        .map(|u| u.trim().trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
+    // #278: **the main route by default.** The operator ruling is that the stop axes reuse the
+    // model, auth and gateway the turn already uses, so no separate judge service has to exist, and
+    // the local judge becomes an explicit opt-in (`JACK_JUDGE_URL` for the service, or
+    // `JACK_JUDGE_MODE=library` for the child). Before this, an install with a gateway but no
+    // `JACK_JUDGE_URL` sent every check to the loopback default, where nothing listens, and
+    // collected a ~7 ms refusal per axis with no request ever on the wire (#278).
+    //
+    // The loopback default survives only for a caller that armed no route at all — and with no
+    // route and no selector it stays unconfigured, so #649's "no judge is armed" still holds there.
+    let trimmed = |v: Option<String>| {
+        v.map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+    };
+    let judge_url = trimmed(get(JUDGE_URL_KEYS));
+    let base_url = trimmed(get(jack_config::BASE_URL_KEYS));
+    let mode_env = get(JUDGE_MODE_KEYS);
+    let mode_explicit = mode_env.is_some();
+    let mode = mode_env.map(|m| parse_judge_mode(&m)).unwrap_or_default();
+    // Captured before `judge_url` is moved into `url` below, and read again by `configured`.
+    let judge_named = judge_url.is_some();
+    // A named judge service, or a named child, is the operator's explicit local choice — even when a
+    // base URL is also set. Anything else that has a route rides it.
+    let main_route = !judge_named && mode != JudgeMode::Library && base_url.is_some();
+    let url = judge_url
+        .or(base_url)
         .unwrap_or_else(|| DEFAULT_JUDGE_URL.to_string());
     let model = get(JUDGE_MODEL_KEYS)
         .filter(|m| !m.is_empty())
@@ -203,21 +230,25 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
         // session's model, which is the model the session is already paying for.
         .or_else(|| get(jack_config::MODEL_KEYS).filter(|m| !m.is_empty()));
     let api_key = get(JUDGE_API_KEY_KEYS).filter(|k| !k.is_empty());
-    let mode_env = get(JUDGE_MODE_KEYS);
-    let mode_explicit = mode_env.is_some();
-    let mode = mode_env.map(|m| parse_judge_mode(&m)).unwrap_or_default();
-    // #679: any judge selector named by the environment is an authority the operator configured.
-    // With none named, the URL above is merely a default — `DEFAULT_JUDGE_URL`, or the borrowed main
-    // route — not a selection — so nothing was configured and the gate must keep #649's "no judge is
-    // armed" refusal instead of concluding the turn as if a configured judge had failed.
+    // #278: on the main route the credential is the session's own — the gateway the turn already
+    // authenticates to is the gateway being posted, so borrowing its key is the same reasoning as
+    // borrowing the URL. A judge-specific key still wins.
+    let api_key = if main_route {
+        api_key.or_else(|| trimmed(get(jack_config::API_KEY_KEYS)))
+    } else {
+        api_key
+    };
+    // #679/#278: the gate wants an answer and keys "was a judge ARMED" on this. The main route
+    // counts now — an operator who set a gateway and a model has an authority whether or not they
+    // ever heard of the judge — so a missing verdict there is #679's conclude-and-hold, not #649's
+    // "no judge is armed" refusal.
     //
-    // #838: this is why `model` above is not read here directly. Borrowing the session's model makes
-    // `model` non-`None` on virtually every install, and counting it would arm the stop gate
-    // everywhere and spend a refusal budget on a judge nobody asked for.
-    let configured = get(JUDGE_URL_KEYS).is_some_and(|u| !u.trim().is_empty())
-        || get(JUDGE_MODEL_KEYS).is_some_and(|m| !m.is_empty())
+    // A borrowed base URL with no model is still unconfigured: nothing told the gateway whom to
+    // answer as, so that is a mis-addressed judge rather than an armed one.
+    let configured = judge_named
+        || mode_explicit
         || api_key.is_some()
-        || mode_explicit;
+        || (main_route && get(jack_config::MODEL_KEYS).is_some_and(|m| !m.trim().is_empty()));
     JudgeConfig {
         url,
         model,
@@ -225,6 +256,7 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
         mode,
         mode_explicit,
         configured,
+        main_route,
     }
 }
 
@@ -268,6 +300,107 @@ pub fn judge_request_body(
     }
     body.insert("checks".into(), Value::Object(check_map));
     Value::Object(body)
+}
+
+/// The tool the main-route request forces the verdict through (#278).
+///
+/// A gateway has no `/v1/judge`, so the checks arrive as an ordinary Messages request and the answer
+/// comes back as data rather than prose. One forced tool with a number per check is that: exactly one
+/// entry per id, no parsing of sentences, and a model that writes "yes" in words cannot be mistaken
+/// for 0.9.
+pub const MAIN_ROUTE_TOOL: &str = "answer_checks";
+
+/// The Messages path the main route is posted to (#278) — the turn's own endpoint, not a judge one.
+pub const MAIN_ROUTE_PATH: &str = "/v1/messages";
+
+/// #278: the `/v1/messages` body that asks the main route the same checks.
+///
+/// Deliberately **not** [`judge_request_body`]: a judge service is told about checks in its own
+/// `{context, checks}` vocabulary, and a gateway answers a 200 to that shape with no `results` —
+/// the "judge looks configured and broken" failure. The verdict is forced with `tool_choice`, so the
+/// reply carries it in a `tool_use` block whatever the model's prose habits are.
+#[must_use]
+pub fn main_route_request_body(
+    context: &Value,
+    checks: &BTreeMap<String, YesNoCheck>,
+    model: Option<&str>,
+) -> Value {
+    let mut props = serde_json::Map::new();
+    let mut required = Vec::new();
+    for (id, c) in checks {
+        props.insert(
+            id.clone(),
+            serde_json::json!({
+                "type": "number",
+                "description": format!("P(yes) in 0..=1. {} Otherwise: {}", c.question, c.no_if),
+                "minimum": 0.0,
+                "maximum": 1.0,
+            }),
+        );
+        required.push(Value::String(id.clone()));
+    }
+    let mut answers = serde_json::Map::new();
+    answers.insert("type".into(), Value::String("object".into()));
+    answers.insert("properties".into(), Value::Object(props));
+    answers.insert("required".into(), Value::Array(required));
+
+    let instruction = checks
+        .iter()
+        .map(|(id, c)| {
+            format!(
+                "- {id}: {} (yes if: {}; no if: {})",
+                c.question, c.yes_if, c.no_if
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "Judge the run below by answering every check with a probability in 0..=1.\n\n{instruction}\n\n\
+         Context:\n{}",
+        context
+    );
+
+    serde_json::json!({
+        "model": model.unwrap_or_default(),
+        "max_tokens": 1024,
+        "tools": [{
+            "name": MAIN_ROUTE_TOOL,
+            "description": "Return one probability per check id.",
+            "input_schema": answers,
+        }],
+        "tool_choice": { "type": "tool", "name": MAIN_ROUTE_TOOL },
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": text }] }],
+    })
+}
+
+/// #278: `{ id → p }` out of a main-route reply's forced `tool_use` input.
+///
+/// Fail-open on the same terms as [`parse_yes_no_results`]: no `tool_use` block, no `input`, or
+/// nothing in range is `None`, so the caller reports the reply unusable rather than reading an
+/// omission as "met". An entry outside `0..=1` is dropped, not clamped — a clamped 1.4 would be a
+/// confident yes nobody wrote.
+#[must_use]
+pub fn parse_tool_answers(body: &Value) -> Option<BTreeMap<String, f64>> {
+    let input = body
+        .get("content")?
+        .as_array()?
+        .iter()
+        .find(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))?
+        .get("input")?;
+    let mut out = BTreeMap::new();
+    for (id, v) in input.as_object()? {
+        if let Some(p) = v
+            .as_f64()
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        {
+            out.insert(id.clone(), p);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// One check's P(yes), accepted across Hunch's two result shapes.
@@ -375,9 +508,21 @@ pub async fn judge_yes_no_outcome(
     if checks.is_empty() {
         return JudgeCall::Answered(BTreeMap::new());
     }
-    let url = format!("{}/v1/judge", cfg.url);
-    let body = judge_request_body(context, checks, cfg.model.as_deref(), effort);
-    // #455: capture the exact HTTP body the judge service receives (`{id, context, checks, …}`;
+    // #278: the route decides both the path and the body vocabulary. A judged service is posted the
+    // `{context, checks}` object at `/v1/judge`; the main route is posted an ordinary Messages
+    // request at `/v1/messages` and its verdict is read back out of the forced tool call.
+    let (url, body) = if cfg.main_route {
+        (
+            format!("{}{}", cfg.url, MAIN_ROUTE_PATH),
+            main_route_request_body(context, checks, cfg.model.as_deref()),
+        )
+    } else {
+        (
+            format!("{}/v1/judge", cfg.url),
+            judge_request_body(context, checks, cfg.model.as_deref(), effort),
+        )
+    };
+    // #455: capture the exact HTTP body the service receives (`{id, context, checks, …}`;
     // the HTTP arm has no correlation id). Activation is the same as the library seam —
     // `JACK_JUDGE_CAPTURE`, else `--debug`. A `None` path does no I/O.
     if let Some(fields) = body.as_object() {
@@ -409,7 +554,11 @@ pub async fn judge_yes_no_outcome(
     let Some(body) = resp.json::<Value>().await.ok() else {
         return JudgeCall::Unusable;
     };
-    match parse_yes_no_results(&body) {
+    match if cfg.main_route {
+        parse_tool_answers(&body)
+    } else {
+        parse_yes_no_results(&body)
+    } {
         Some(map) => JudgeCall::Answered(map),
         None => JudgeCall::Unusable,
     }
@@ -537,44 +686,148 @@ mod tests {
         assert_eq!(cfg.url, "http://judge:9");
         assert_eq!(cfg.model.as_deref(), Some("judge-model"));
 
-        // A whitespace-only judge URL is not a selection, so it loses to whatever `or_else` falls
-        // back to. Note the order: the filter runs AFTER the borrow, so a blank judge URL does not
-        // hand over to the main route — it falls to the loopback default, exactly as a blank judge
-        // URL did before #838. The main route is only reached when the key is absent outright.
-        assert_eq!(
-            judge_config_with(|keys| match keys {
-                k if k == JUDGE_URL_KEYS => Some("  ".into()),
-                k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
-                _ => None,
-            })
-            .url,
-            DEFAULT_JUDGE_URL
-        );
+        // A whitespace-only judge URL is not a selection: it is trimmed away before the choice, so
+        // it hands over to the main route rather than stranding the judge on the loopback default
+        // (#278). The `trim` helper filters before `or`, which is what makes the blank case behave
+        // like the absent one.
+        let cfg = judge_config_with(|keys| match keys {
+            k if k == JUDGE_URL_KEYS => Some("  ".into()),
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.url, "http://gateway:4000");
+        assert!(cfg.main_route);
     }
 
-    /// #838: `configured` stays keyed on the **judge** selectors alone.
+    /// #278: the route flags. The **main route is the default**; a named judge service, or a named
+    /// library child, is an explicit local opt-in and takes the judge off the main route.
     ///
-    /// It answers "did the operator name an authority for this judge", which the stop gate reads. A
-    /// gateway set for some other purpose does not become a judge authority by being borrowed, so a
-    /// borrowed judge must still report itself unconfigured on that flag.
+    /// `main_route` is load-bearing, not merely descriptive: it picks the request path and the body
+    /// vocabulary, so a wrong value posts a judge-service body to a gateway (a 200 with no
+    /// `results`) or a Messages body to a judge service.
     #[test]
-    fn a_borrowed_route_does_not_make_the_judge_configured() {
+    fn the_main_route_is_the_default_and_a_named_judge_leaves_it() {
+        // Nothing named but a route: the route is ridden and flagged.
+        let cfg = judge_config_with(|keys| {
+            (keys == jack_config::BASE_URL_KEYS).then(|| "http://gateway:4000".into())
+        });
+        assert!(cfg.main_route, "a bare gateway is the main route");
+
+        // A named judge service leaves it, even beside a gateway.
         let cfg = judge_config_with(|keys| match keys {
+            k if k == JUDGE_URL_KEYS => Some("http://judge:9".into()),
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+            _ => None,
+        });
+        assert!(
+            !cfg.main_route,
+            "an explicit judge URL is not the main route"
+        );
+
+        // So does a named library child: it is local, so there is no gateway to post to.
+        let cfg = judge_config_with(|keys| match keys {
+            k if k == JUDGE_MODE_KEYS => Some("library".into()),
+            k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
+            _ => None,
+        });
+        assert!(!cfg.main_route, "the library child is never the main route");
+
+        // With no route and no selector at all there is nothing to ride.
+        assert!(!judge_config_with(|_| None).main_route);
+    }
+
+    /// #278: `configured` — the flag the stop gate reads to tell #649's "no judge is armed" from
+    /// #679's conclude-and-hold.
+    ///
+    /// The main route **counts**: an operator who set a gateway and a model has an authority whether
+    /// or not they ever heard of the judge. A borrowed route alone does not, because nothing told the
+    /// gateway whom to answer as — that is a mis-addressed judge, not an armed one.
+    #[test]
+    fn the_main_route_arms_the_judge_but_a_bare_route_does_not() {
+        let armed = judge_config_with(|keys| match keys {
             k if k == jack_config::BASE_URL_KEYS => Some("http://gateway:4000".into()),
             k if k == jack_config::MODEL_KEYS => Some("main-model".into()),
             _ => None,
         });
-        assert_eq!(cfg.url, "http://gateway:4000", "the route was borrowed");
+        assert!(armed.main_route, "the route was borrowed");
         assert!(
-            !cfg.configured,
-            "a borrowed route is not an configured judge authority"
+            armed.configured,
+            "a gateway plus a model is an armed judge (#278)"
         );
 
-        // Naming the judge makes it configured, as before.
+        // The route with no model: nothing to answer as, so not armed.
+        assert!(
+            !judge_config_with(|keys| {
+                (keys == jack_config::BASE_URL_KEYS).then(|| "http://gateway:4000".into())
+            })
+            .configured,
+            "a borrowed route with no model cannot answer and is not armed"
+        );
+
+        // Every explicit selector still arms it, as before.
         assert!(
             judge_config_with(|keys| (keys == JUDGE_URL_KEYS).then(|| "http://judge:9".into()))
                 .configured,
             "an explicit judge URL is a configured authority"
+        );
+        assert!(
+            judge_config_with(|keys| { (keys == JUDGE_MODE_KEYS).then(|| "library".into()) })
+                .configured,
+            "an explicit mode is a configured authority"
+        );
+    }
+
+    /// #278: the main-route body is a Messages request with the verdict forced through the tool, and
+    /// its reply is read from the `tool_use` input. Both halves are the inverse of each other here,
+    /// so a change to one that the other does not follow is caught.
+    #[test]
+    fn the_main_route_body_forces_the_tool_and_its_reply_is_read_back() {
+        let body =
+            main_route_request_body(&serde_json::json!({ "turn": "x" }), &checks(), Some("m"));
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["tool_choice"]["type"], "tool");
+        assert_eq!(body["tool_choice"]["name"], MAIN_ROUTE_TOOL);
+        let schema = &body["tools"][0]["input_schema"];
+        assert_eq!(schema["type"], "object");
+        assert!(
+            schema["required"].as_array().is_some_and(|r| !r.is_empty()),
+            "every check is required, or an omission reads as a verdict: {body}"
+        );
+        // The judge-service vocabulary must NOT be here: that shape gets a 200 with no `results`.
+        assert!(body.get("checks").is_none());
+        assert!(body.get("context").is_none());
+
+        // The reply: the forced tool's input, read back as a map.
+        let reply = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "here you go" },
+                { "type": "tool_use", "name": MAIN_ROUTE_TOOL, "input": { "pin": 0.8 } },
+            ]
+        });
+        assert_eq!(
+            parse_tool_answers(&reply).and_then(|m| m.get("pin").copied()),
+            Some(0.8)
+        );
+
+        // Fail-open on every unusable shape: prose-only, out of range, and empty.
+        assert_eq!(
+            parse_tool_answers(&serde_json::json!({
+                "content": [{ "type": "text", "text": "yes" }]
+            })),
+            None
+        );
+        assert_eq!(
+            parse_tool_answers(&serde_json::json!({
+                "content": [{ "type": "tool_use", "input": { "pin": 1.4 } }]
+            })),
+            None,
+            "out of range is dropped, not clamped"
+        );
+        assert_eq!(
+            parse_tool_answers(&serde_json::json!({
+                "content": [{ "type": "tool_use", "input": {} }]
+            })),
+            None
         );
     }
 
@@ -729,6 +982,7 @@ mod tests {
             mode: JudgeMode::Http,
             mode_explicit: true,
             configured: true,
+            main_route: false,
         };
         let empty = BTreeMap::new();
         assert_eq!(
@@ -747,6 +1001,7 @@ mod tests {
             mode: JudgeMode::Http,
             mode_explicit: true,
             configured: true,
+            main_route: false,
         };
         assert_eq!(
             judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await,
