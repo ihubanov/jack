@@ -2092,9 +2092,16 @@ mod tests {
             "the marker closes inside the quotes: {body:?}"
         );
         // Bounded: prefix + count + two previews + the seq stamp, nowhere near the old 14 K.
-        assert!(body.chars().count() < 400, "bounded: {}", body.chars().count());
+        assert!(
+            body.chars().count() < 400,
+            "bounded: {}",
+            body.chars().count()
+        );
         // The tail of the prompt is genuinely gone.
-        assert!(!body.contains("keep going for a while and keep"), "{body:?}");
+        assert!(
+            !body.contains("keep going for a while and keep"),
+            "{body:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2104,7 +2111,10 @@ mod tests {
     #[test]
     fn a_pin_preview_is_bounded_in_escaped_chars() {
         let newlines = pin_preview(&"\n".repeat(200));
-        assert!(newlines.chars().count() <= PIN_PREVIEW_CHARS + 24, "{newlines}");
+        assert!(
+            newlines.chars().count() <= PIN_PREVIEW_CHARS + 24,
+            "{newlines}"
+        );
         assert!(!newlines.contains('\n'));
         assert!(newlines.contains("… (+"));
 
