@@ -528,16 +528,72 @@ pub fn user_prompt_submit_payload(
     payload
 }
 
+/// Which subagent a tool call belongs to (#310).
+///
+/// Carried as one parameter so the payload builders stay within clippy's argument budget, and so the
+/// two halves can never be supplied apart. `None` — the lead's own turn — inserts neither key.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentIdentity<'a> {
+    /// The same opaque id the child's spawned event carries.
+    pub id: &'a str,
+    /// The spawn's agent type.
+    pub agent_type: &'a str,
+}
+
 /// Add the subagent identity to a tool-call payload (#310).
 ///
 /// A tool call made **inside** a subagent carries the same opaque `agent_id` its `SubagentStart`
 /// carried and the spawn's `agent_type`, so a guard can tell a child's call from the lead's. The
 /// lead's calls carry neither key, so existing hooks see an unchanged payload: a hook tests for the
 /// key's presence, never for a value.
-fn insert_agent_fields(payload: &mut Value, agent: Option<(&str, &str)>) {
-    if let (Some((id, kind)), Some(map)) = (agent, payload.as_object_mut()) {
-        map.insert("agent_id".to_owned(), Value::String(id.to_owned()));
-        map.insert("agent_type".to_owned(), Value::String(kind.to_owned()));
+fn insert_agent_fields(payload: &mut Value, agent: Option<AgentIdentity<'_>>) {
+    if let (Some(agent), Some(map)) = (agent, payload.as_object_mut()) {
+        map.insert("agent_id".to_owned(), Value::String(agent.id.to_owned()));
+        map.insert(
+            "agent_type".to_owned(),
+            Value::String(agent.agent_type.to_owned()),
+        );
+    }
+}
+
+/// The fields every tool-call payload shares, in one parameter (#310).
+///
+/// Grouped so the three builders stay within clippy's argument budget without an allow attribute: the
+/// common spine is the same for all of them, and only the event-specific extras differ.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCall<'a> {
+    /// The session the call belongs to.
+    pub session_id: &'a str,
+    /// The transcript file the session is recording to.
+    pub transcript_path: &'a str,
+    /// The session's working directory.
+    pub cwd: &'a str,
+    /// Included only when the effective mode is known; `None` omits the field.
+    pub permission_mode: Option<&'a str>,
+    /// The tool being called.
+    pub tool_name: &'a str,
+    /// The arguments the model passed.
+    pub tool_input: &'a Value,
+    /// The call's opaque id, passed through unchanged.
+    pub tool_use_id: &'a str,
+}
+
+impl ToolCall<'_> {
+    /// The shared spine of the emitted object.
+    fn seed(&self, event: &str) -> Value {
+        let mut payload = serde_json::json!({
+            "session_id": self.session_id,
+            "transcript_path": self.transcript_path,
+            "cwd": self.cwd,
+            "hook_event_name": event,
+            "tool_name": self.tool_name,
+            "tool_input": self.tool_input,
+            "tool_use_id": self.tool_use_id,
+        });
+        if let (Some(mode), Some(map)) = (self.permission_mode, payload.as_object_mut()) {
+            map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+        }
+        payload
     }
 }
 
@@ -549,31 +605,11 @@ fn insert_agent_fields(payload: &mut Value, agent: Option<(&str, &str)>) {
 /// field), matching the `UserPromptSubmit` precedent. There is **no** `tool_response` here — the
 /// tool has not run yet.
 ///
-/// `agent` is `Some((agent_id, agent_type))` when the call runs inside a subagent (#310) and
-/// `None` on the lead's own turn; see [`insert_agent_fields`].
+/// `agent` is `Some` when the call runs inside a subagent (#310) and `None` on the lead's own turn;
+/// see [`insert_agent_fields`].
 #[must_use]
-pub fn pre_tool_use_payload(
-    session_id: &str,
-    transcript_path: &str,
-    cwd: &str,
-    permission_mode: Option<&str>,
-    tool_name: &str,
-    tool_input: &Value,
-    tool_use_id: &str,
-    agent: Option<(&str, &str)>,
-) -> Value {
-    let mut payload = serde_json::json!({
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "hook_event_name": PRE_TOOL_USE,
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "tool_use_id": tool_use_id,
-    });
-    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
-        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
-    }
+pub fn pre_tool_use_payload(call: ToolCall<'_>, agent: Option<AgentIdentity<'_>>) -> Value {
+    let mut payload = call.seed(PRE_TOOL_USE);
     insert_agent_fields(&mut payload, agent);
     payload
 }
@@ -617,34 +653,18 @@ pub fn post_tool_use_response<'a>(
 /// `crates/jack-core/src/hooks.rs::tests::a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam`,
 /// which reads the payload the child process actually received.
 ///
-/// `agent` is `Some((agent_id, agent_type))` inside a subagent and `None` on the lead (#310).
-#[allow(clippy::too_many_arguments)]
+/// `agent` is `Some` inside a subagent and `None` on the lead (#310).
 #[must_use]
 pub fn post_tool_use_payload(
-    session_id: &str,
-    transcript_path: &str,
-    cwd: &str,
-    permission_mode: Option<&str>,
-    tool_name: &str,
-    tool_input: &Value,
+    call: ToolCall<'_>,
     content: &Value,
     tool_outcome: Option<&Value>,
-    tool_use_id: &str,
-    agent: Option<(&str, &str)>,
+    agent: Option<AgentIdentity<'_>>,
 ) -> Value {
-    let tool_response = post_tool_use_response(tool_name, content, tool_outcome);
-    let mut payload = serde_json::json!({
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "hook_event_name": POST_TOOL_USE,
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "tool_response": tool_response,
-        "tool_use_id": tool_use_id,
-    });
-    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
-        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    let tool_response = post_tool_use_response(call.tool_name, content, tool_outcome);
+    let mut payload = call.seed(POST_TOOL_USE);
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("tool_response".to_owned(), serde_json::json!(tool_response));
     }
     insert_agent_fields(&mut payload, agent);
     payload
@@ -657,34 +677,18 @@ pub fn post_tool_use_payload(
 /// success arm rather than joining it. `error` is the human-readable reason ("Exit code 2");
 /// `is_interrupt` marks a call the user cut short rather than one that failed on its own.
 ///
-/// `agent` is `Some((agent_id, agent_type))` inside a subagent and `None` on the lead (#310).
-#[allow(clippy::too_many_arguments)]
+/// `agent` is `Some` inside a subagent and `None` on the lead (#310).
 #[must_use]
 pub fn post_tool_use_failure_payload(
-    session_id: &str,
-    transcript_path: &str,
-    cwd: &str,
-    permission_mode: Option<&str>,
-    tool_name: &str,
-    tool_input: &Value,
+    call: ToolCall<'_>,
     error: &str,
     is_interrupt: bool,
-    tool_use_id: &str,
-    agent: Option<(&str, &str)>,
+    agent: Option<AgentIdentity<'_>>,
 ) -> Value {
-    let mut payload = serde_json::json!({
-        "session_id": session_id,
-        "transcript_path": transcript_path,
-        "cwd": cwd,
-        "hook_event_name": POST_TOOL_USE_FAILURE,
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "tool_use_id": tool_use_id,
-        "error": error,
-        "is_interrupt": is_interrupt,
-    });
-    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
-        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    let mut payload = call.seed(POST_TOOL_USE_FAILURE);
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("error".to_owned(), serde_json::json!(error));
+        map.insert("is_interrupt".to_owned(), serde_json::json!(is_interrupt));
     }
     insert_agent_fields(&mut payload, agent);
     payload
@@ -1857,15 +1861,17 @@ mod tests {
             "noOutputExpected": false,
         });
         let payload = post_tool_use_payload(
-            "s",
-            "/t",
-            "/cwd",
-            Some("bypassPermissions"),
-            BASH_TOOL,
-            &json!({"command": "echo hook6", "description": "Echo hook6"}),
+            ToolCall {
+                session_id: "s",
+                transcript_path: "/t",
+                cwd: "/cwd",
+                permission_mode: Some("bypassPermissions"),
+                tool_name: BASH_TOOL,
+                tool_input: &json!({"command": "echo hook6", "description": "Echo hook6"}),
+                tool_use_id: "chatcmpl-tool-8faf8b3be0bababa",
+            },
             &content,
             Some(&outcome),
-            "chatcmpl-tool-8faf8b3be0bababa",
             None,
         );
         assert_eq!(
@@ -1889,15 +1895,17 @@ mod tests {
     fn a_tool_without_a_structured_outcome_keeps_the_content_string() {
         let content = json!("plain output");
         let payload = post_tool_use_payload(
-            "s",
-            "/t",
-            "/cwd",
-            None,
-            "Read",
-            &json!({}),
+            ToolCall {
+                session_id: "s",
+                transcript_path: "/t",
+                cwd: "/cwd",
+                permission_mode: None,
+                tool_name: "Read",
+                tool_input: &json!({}),
+                tool_use_id: "id",
+            },
             &content,
             None,
-            "id",
             None,
         );
         assert_eq!(payload["tool_response"], content);
@@ -1910,15 +1918,17 @@ mod tests {
     fn a_non_object_bash_outcome_keeps_the_content_string() {
         let content = json!("Exit code 1");
         let payload = post_tool_use_payload(
-            "s",
-            "/t",
-            "/cwd",
-            None,
-            BASH_TOOL,
-            &json!({}),
+            ToolCall {
+                session_id: "s",
+                transcript_path: "/t",
+                cwd: "/cwd",
+                permission_mode: None,
+                tool_name: BASH_TOOL,
+                tool_input: &json!({}),
+                tool_use_id: "id",
+            },
             &content,
             Some(&json!("not-an-object")),
-            "id",
             None,
         );
         assert_eq!(payload["tool_response"], content);

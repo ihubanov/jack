@@ -732,9 +732,31 @@ impl SubagentHookSeam {
         self
     }
 
-    /// The `(agent_id, agent_type)` pair a tool payload should carry, or `None` on the lead.
-    fn agent_fields(&self) -> Option<(&str, &str)> {
-        self.agent.as_ref().map(|a| (a.0.as_str(), a.1.as_str()))
+    /// The identity a tool payload should carry, or `None` on the lead.
+    fn agent_fields(&self) -> Option<jack_hooks::AgentIdentity<'_>> {
+        self.agent.as_ref().map(|a| jack_hooks::AgentIdentity {
+            id: a.0.as_str(),
+            agent_type: a.1.as_str(),
+        })
+    }
+
+    /// The shared spine of a tool-call payload (#310).
+    fn tool_call<'s>(
+        &'s self,
+        permission_mode: Option<&'s str>,
+        tool_name: &'s str,
+        tool_input: &'s Value,
+        tool_use_id: &'s str,
+    ) -> jack_hooks::ToolCall<'s> {
+        jack_hooks::ToolCall {
+            session_id: &self.session_id,
+            transcript_path: &self.transcript_path,
+            cwd: &self.cwd,
+            permission_mode,
+            tool_name,
+            tool_input,
+            tool_use_id,
+        }
     }
 
     /// #878: hold every `ContextAdded` in `outcomes` for the next model-visible seam (§8.2).
@@ -870,13 +892,7 @@ impl SubagentHookSeam {
         tool_use_id: &str,
     ) {
         let payload = jack_hooks::pre_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
-            tool_use_id,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
             self.agent_fields(),
         );
         // #878 review: `emit` is fire-and-forget and returns nothing, so a `PreToolUse`
@@ -911,13 +927,7 @@ impl SubagentHookSeam {
         tool_use_id: &str,
     ) -> PreToolGate {
         let payload = jack_hooks::pre_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
-            tool_use_id,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
             self.agent_fields(),
         );
         let mut gate = PreToolGate::default();
@@ -983,12 +993,7 @@ impl SubagentHookSeam {
             // already puts its error text there.
             let error = content.as_str().unwrap_or("tool call failed");
             let payload = jack_hooks::post_tool_use_failure_payload(
-                &self.session_id,
-                &self.transcript_path,
-                &self.cwd,
-                permission_mode,
-                tool_name,
-                tool_input,
+                self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
                 error,
                 // A cancelled call reports it in its own outcome; read it rather than claiming
                 // every failure was a self-caused one.
@@ -996,7 +1001,6 @@ impl SubagentHookSeam {
                     .and_then(|o| o.get("interrupted"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                tool_use_id,
                 self.agent_fields(),
             );
             let outcomes = self.emitter.collect(POST_TOOL_USE_FAILURE, &payload);
@@ -1004,15 +1008,9 @@ impl SubagentHookSeam {
             return;
         }
         let payload = jack_hooks::post_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
             content,
             outcome,
-            tool_use_id,
             self.agent_fields(),
         );
         // #878: §8.2's measured arm. The text must NOT be appended to the tool result (the
