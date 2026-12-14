@@ -54,10 +54,35 @@ pub const JSONL_BAK: &str = "chunks.jsonl.bak";
 /// leaves headroom for the WAL and the copy-on-write churn of a running import.
 pub const FREE_SPACE_FACTOR: u64 = 2;
 
-/// The version that wrote a marker — this build's own by default.
-#[must_use]
+/// The version recorded on a build that could not derive one — the manifest literal of the era
+/// this fallback was introduced in (#268).
+///
+/// A marker carrying this is "from the unstamped era" and retires under any stamped build. The
+/// workspace has not bumped past it, so `current_version`'s fallback equals it today; the constant
+/// is spelled out rather than derived so that stays a fact about markers already on disk, and keeps
+/// recognising them after a bump.
+pub const LEGACY_MIGRATED_BY: &str = "0.2.0";
+
+/// The version that wrote a marker: the BUILD STAMP's version, falling back to the manifest
+/// literal when the build could not derive one (#268).
+///
+/// It used to be plainly `env!("CARGO_PKG_VERSION")`, and the workspace pins `version = "0.2.0"`
+/// for every build. `should_remove_jsonl` compares `migrated_by` against this, so both sides were
+/// always `0.2.0` and **no later build could ever retire `chunks.jsonl`** — req 4 broke in the
+/// opposite direction, leaving the flat store and its dual-writes in place forever.
+///
+/// `JACK_BUILD_VERSION` is baked in by `build.rs` from the same `git describe`/`VERSION` inputs
+/// `jack --version` uses (#700), so a marker now records the identity the running binary prints.
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    // Only a DERIVED value is trusted, the same `is_derived` gate `build.rs` forwards through:
+    // a malformed one must not reach a marker dressed as a build.
+    match option_env!("JACK_BUILD_VERSION") {
+        Some(v) if crate::version_from_tag::is_derived(v.trim()) => v.trim(),
+        // The manifest literal, NOT `LEGACY_MIGRATED_BY`: once the workspace bumps, an unstamped
+        // build records the new number and so retires properly, while the constant keeps
+        // recognising the markers already written as `0.2.0`.
+        _ => env!("CARGO_PKG_VERSION"),
+    }
 }
 
 /// The machine-readable migration state. Every field is written every time, so a reader never has to
@@ -284,7 +309,25 @@ pub fn should_remove_jsonl(dir: impl AsRef<Path>) -> bool {
     if !jsonl_path(dir).is_file() && !dir.join(JSONL_BAK).is_file() {
         return false;
     }
-    read(dir).is_some_and(|s| s.is_verified() && s.migrated_by != current_version())
+    read(dir).is_some_and(|s| s.is_verified() && may_retire(&s.migrated_by))
+}
+
+/// Is `marker` a version this build may retire the flat store on behalf of?
+///
+/// "Different build" is the whole rule, but two cases mean it literally rather than uselessly
+/// (#268):
+///
+/// * a marker from the **unstamped** era (`0.2.0`) is older than ANY stamped build, so it retires
+///   as soon as a stamped binary starts — otherwise every install migrating today would never
+///   retire, which is the bug this fixes;
+/// * an **unstamped** build retires nothing it did not itself write, because it cannot tell its own
+///   markers from a later build's: both read `0.2.0`.
+///
+/// Both sides unstamped is therefore a hold ("the migrating version never deletes"), and a marker
+/// equal to this build is a hold too.
+fn may_retire(marker: &str) -> bool {
+    marker != current_version()
+        && (marker != LEGACY_MIGRATED_BY || current_version() != LEGACY_MIGRATED_BY)
 }
 
 /// Remove the flat store the way requirement 4 asks: rename to [`JSONL_BAK`], and delete a `.bak`
@@ -500,6 +543,9 @@ mod tests {
     }
 
     /// The deletion rule in one place: not the migrating version, and not without `verified`.
+    ///
+    /// #268: "another version" is decided against the REAL source — `current_version()`, the
+    /// build stamp — not a hand-set string that can drift from what a marker actually records.
     #[test]
     fn deletion_needs_a_verified_marker_from_another_version() {
         let dir = tmpdir("delete");
@@ -510,20 +556,80 @@ mod tests {
         let mut same = State::running(1);
         same.state = "complete".to_string();
         same.verified = true;
+        same.migrated_by = current_version().to_string();
         write(&dir, &same).unwrap();
         assert!(
             !should_remove_jsonl(&dir),
             "the version that migrated it never deletes"
         );
 
+        // A LATER build, taken from the same source the marker records from. It must differ from
+        // this one or the test would pass by comparing a build with itself (the #268 defect).
         let mut other = same.clone();
-        other.migrated_by = "0.0.0-other".to_string();
+        other.migrated_by = format!("{}.0", current_version());
+        assert_ne!(other.migrated_by, current_version());
         write(&dir, &other).unwrap();
         assert!(should_remove_jsonl(&dir));
 
         other.verified = false;
         write(&dir, &other).unwrap();
         assert!(!should_remove_jsonl(&dir), "and never unverified");
+    }
+
+    /// #268: a marker from the UNSTAMPED era retires as soon as a STAMPED build starts, and an
+    /// unstamped build holds its own era's markers.
+    ///
+    /// The first half is what fixes the reported bug — installs migrating today record `0.2.0`,
+    /// and a plain `"0.2.0" != "0.2.0"` compare would leave their flat stores in place forever.
+    #[test]
+    fn a_legacy_marker_retires_only_under_a_stamped_build() {
+        assert_eq!(
+            may_retire(LEGACY_MIGRATED_BY),
+            current_version() != LEGACY_MIGRATED_BY,
+            "a 0.2.0 marker retires exactly when this build records something else"
+        );
+        assert!(
+            !may_retire(current_version()),
+            "and a build holds its own marker"
+        );
+
+        // The rule stated as the two halves, so it is pinned whichever kind of build runs the
+        // suite (a CI build is stamped, a plain checkout's `cargo build` is not).
+        if current_version() == LEGACY_MIGRATED_BY {
+            assert!(
+                !may_retire(LEGACY_MIGRATED_BY),
+                "an unstamped build cannot tell an older marker from its own"
+            );
+            assert!(may_retire("0.3.1"), "but it still retires a stamped marker");
+        } else {
+            assert!(
+                may_retire(LEGACY_MIGRATED_BY),
+                "a stamped build retires the unstamped era"
+            );
+        }
+    }
+
+    /// #268: the recorded version is the build stamp's, and it parses as a version.
+    ///
+    /// The regression was that it was `CARGO_PKG_VERSION` — the same `0.2.0` literal for every
+    /// build, so nothing ever differed. A value that is at least well-formed is the floor.
+    #[test]
+    fn the_recorded_version_is_the_build_stamp_and_is_well_formed() {
+        let recorded = State::running(1).migrated_by;
+        assert_eq!(
+            recorded,
+            current_version(),
+            "State records current_version()"
+        );
+        assert!(
+            crate::version_from_tag::is_derived(&recorded),
+            "a marker must carry a version-shaped build identity, got {recorded:?}"
+        );
+        assert_eq!(
+            LEGACY_MIGRATED_BY,
+            env!("CARGO_PKG_VERSION"),
+            "the fallback IS the manifest literal, which is why it can be recognised"
+        );
     }
 
     /// Rename first, delete the older `.bak` only on the NEXT start — a rollback in between still

@@ -60,9 +60,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
-    add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, set_vector,
-    Chunk, Edge, Link, QueryVector, RecallDeps, RecallProvenance, RecallSource, RecalledItem,
-    VectorStore, EDGE_CANDIDATES,
+    add_chunk, chunk_candidate, classify_edges, open_vector_store, open_vector_store_with,
+    search_scoped, set_vector, Chunk, Edge, Link, QueryVector, RecallDeps, RecallProvenance,
+    RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -933,13 +933,23 @@ impl DynmemStore {
     /// [`store_recall`] reads.
     #[must_use]
     pub fn open(config_home: impl AsRef<Path>) -> Self {
+        Self::open_with(config_home, jack_dynmem::sqlite::Backend::from_env())
+    }
+
+    /// [`DynmemStore::open`] with the backend STATED rather than read from `JACK_DYNMEM_STORE`.
+    ///
+    /// #252 made sqlite the default, so a case that breaks the flat store to provoke a write failure
+    /// is only that case while the backend is pinned — on sqlite the same write is one `UPDATE` and
+    /// the `chunks.jsonl` it stands in for is never touched.
+    #[must_use]
+    pub fn open_with(config_home: impl AsRef<Path>, backend: jack_dynmem::sqlite::Backend) -> Self {
         let dir = config_home.as_ref().join("dynmem");
         // #801: the backlog cursor is PERSISTED, so a bounded pass that stops — or a session that
         // exits mid-sweep — resumes where it left off instead of re-embedding (and re-billing) the
         // prefix it already did. Read it before `dir` is moved into the struct below.
         let sweep_cursor = read_cursor(&dir);
         Self {
-            store: Arc::new(Mutex::new(open_vector_store(&dir))),
+            store: Arc::new(Mutex::new(open_vector_store_with(&dir, backend))),
             dir,
             workspace: None,
             // #706: unset is ON since #76. An explicit falsy switch is "no dense tier", not a
@@ -3313,13 +3323,22 @@ mod tests {
 
     /// Seed `rows` as sparse rows on disk, so a later open reads them as `OnDisk`.
     fn seed(home: &Path, rows: &[(&str, &str)]) -> DynmemStore {
-        let mut raw = open_vector_store(home.join("dynmem"));
+        seed_on(home, rows, jack_dynmem::sqlite::Backend::from_env())
+    }
+
+    /// [`seed`] with the backend stated: for a case whose premise is about ONE store's own file.
+    fn seed_on(
+        home: &Path,
+        rows: &[(&str, &str)],
+        backend: jack_dynmem::sqlite::Backend,
+    ) -> DynmemStore {
+        let mut raw = open_vector_store_with(home.join("dynmem"), backend);
         for (id, text) in rows {
             let chunk = Chunk::new(*id, *text, Vec::new(), None, None, None);
             add_chunk(&mut raw, chunk).expect("seed row");
         }
         drop(raw);
-        DynmemStore::open(home)
+        DynmemStore::open_with(home, backend)
     }
 
     /// Drive `maybe_sweep` until it actually fires.
@@ -4035,13 +4054,18 @@ mod tests {
         // bytes of the string and the row is addressed RESIDENT — its text is then readable from
         // memory with no file access. That is what lets the file be taken away entirely and still
         // leave the batch able to read its rows and only fail on the WRITE.
-        let store = seed(
+        let store = seed_on(
             &dir,
             &[
                 ("a", "a \"chunk\" long enough to be real"),
                 ("b", "another \"chunk\" long enough"),
                 ("c", "a third \"chunk\" long enough"),
             ],
+            // Pinned: the failure below is the FLAT store's, so the premise needs jsonl. On the
+            // default sqlite backend these rows would be written with one `UPDATE` to
+            // `index.sqlite` and `chunks.jsonl` would never be opened, so unlinking it would land
+            // every vector and the test would pass by accident (#252).
+            jack_dynmem::sqlite::Backend::Jsonl,
         )
         .with_dense(dense());
         // Rows are readable but the file cannot be appended to, so every `set_vector` errors.
