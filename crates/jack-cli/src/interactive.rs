@@ -6878,9 +6878,6 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::ChildBound(_)
-        // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn is
-        // not a finish. The cause travels in `failure_detail`.
-        | TurnOutcome::JudgeUnreachable
         // §4.4 (#543): the reply was discarded as degenerate and its one retry was too, so the turn
         // has no answer at all. The plain-English cause travels in `failure_detail`.
         | TurnOutcome::Degenerate(_)
@@ -6892,7 +6889,16 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::Waiting { .. } => StopReason::Error,
         // #919: a spent verify allowance is its own token: the turn did work and stopped being
         // able to prove the rest, which is a gap with a name, not a defect (`Error`).
-        TurnOutcome::BudgetExhausted { .. } => StopReason::BudgetExhausted,
+        //
+        // #278: `JudgeUnreachable` shares it. The run held once already (the loop only ends here
+        // after the hold is spent), so what ended it is Jack's own judge being absent while the
+        // work stood unproved — not a defect in the work, which is exactly `BudgetExhausted`'s
+        // meaning. Filing it as `Error` made every consumer retry a run nothing was wrong with;
+        // the `judge_unreachable` cause still rides `failure_detail`, so the two stay tellable
+        // apart without a new token.
+        TurnOutcome::BudgetExhausted { .. } | TurnOutcome::JudgeUnreachable => {
+            StopReason::BudgetExhausted
+        }
     }
 }
 
