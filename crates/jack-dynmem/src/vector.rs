@@ -3397,4 +3397,105 @@ mod tests {
             Some("written mid-migration")
         );
     }
+
+    /// #289, the invariant every writer owes: **the index stays level with the store**.
+    ///
+    /// The idle backfill, the transcript backfill and the late embed all write through `set_vector`,
+    /// so whichever one runs, the count of `vec0` entries must equal the count of vector-carrying
+    /// rows. The hole is a row the STORE holds and the INDEX does not: the indexed arm treated that
+    /// as a row that was gone (`Ok(false)`, nothing written) or, once the text read failed, refused
+    /// it outright. Either way an embed round trip the writer had already paid for was discarded and
+    /// the dense side stayed short, which is the lag `vitals` then failed and blamed on the operator.
+    ///
+    /// The rows are re-embedded through the one API the three writers share; a writer that bypassed
+    /// it would show up here as a short index. **RED on base** at the delete case: the row torn out
+    /// of the index behind the store's back made the text read fail, which base answered with `Err`
+    /// and stranded the slot.
+    ///
+    /// The re-created row comes back dense-only with empty text, and the case asserts that rather
+    /// than a recovered text: the words lived in the index row that was deleted, so only re-recording
+    /// the row restores the BM25 half. Base lost the vector too, which is the worse half.
+    #[test]
+    fn every_writer_leaves_the_dense_index_level_with_the_store() {
+        let d = seeded("289-parity", &["a", "b", "c"]);
+        hold(&d);
+        let _s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(s.reads_from_index, "a verified marker is the read switch");
+        let db = s.db.clone().expect("the index is open");
+        assert_eq!(db.dense_len().unwrap(), 3, "the fixture starts level");
+
+        // A late embed's row, added sparse behind the store's back and then re-embedded through the
+        // writer: the index has the row but no vector for it, and both sides must end up carrying
+        // one — the write is the writer's, not a memory-only update that the next open forgets.
+        db.insert_chunk("d", "a later row", &[], None, None, None)
+            .unwrap();
+        assert!(set_vector(&mut s, "d", &[0.0, 0.0], TEST_MODEL).unwrap());
+        assert_eq!(
+            db.dense_len().unwrap(),
+            4,
+            "the vector the writer was handed reached the dense index"
+        );
+
+        // The defect itself: the index loses a row the store still holds (a rebuild shrank, an
+        // older process tore it). The text can no longer be read back, so base gives up here; the
+        // writer must instead CREATE the row, text and all, and keep the store level.
+        let victim = s
+            .chunks
+            .iter()
+            .position(|c| c.id == "b")
+            .expect("the store still holds b");
+        let lost_rowid = s.chunks[victim].rowid_of().expect("b is indexed");
+        assert!(db.delete("b").unwrap());
+        assert_eq!(db.dense_len().unwrap(), 3, "b was torn out of the index");
+        assert!(
+            !s.chunks[victim].vec.is_empty(),
+            "the store still believes b carries a vector — that is the drift"
+        );
+        assert!(
+            set_vector(&mut s, "b", &[0.0, 1.0], TEST_MODEL).unwrap(),
+            "a row the index lacks is one to create, not one that is gone"
+        );
+        assert_eq!(
+            db.dense_len().unwrap(),
+            4,
+            "so b is back in the dense index instead of being dropped"
+        );
+        // The resident locator moved to the row that now exists; the torn rowid must not still
+        // resolve, or the store would rank b through a dangling lookup.
+        assert_ne!(
+            s.chunks[victim].rowid_of(),
+            Some(lost_rowid),
+            "the locator follows the re-created row"
+        );
+
+        // Both counts are level, and they survive a reopen: the level is on disk, not in memory.
+        let stored = || s.chunks.iter().filter(|c| !c.vec.is_empty()).count();
+        assert_eq!(stored(), 4);
+        assert_eq!(db.dense_len().unwrap(), stored(), "index == with_vectors");
+        let reopened = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(reopened.reads_from_index);
+        assert_eq!(
+            reopened.chunks.iter().filter(|c| !c.vec.is_empty()).count(),
+            4,
+            "and the reopen sees the same level the writer left"
+        );
+        let rd = reopened.db.clone().unwrap();
+        assert_eq!(rd.dense_len().unwrap(), 4, "on both sides");
+        // By id, not by `victim`: the re-created `b` took a new row and sorts last on the reopen.
+        let back = reopened
+            .chunks
+            .iter()
+            .find(|c| c.id == "b")
+            .expect("the reopened store holds b");
+        assert_eq!(
+            rd.text(back.rowid_of().unwrap()).unwrap().as_deref(),
+            Some(""),
+            "the row the index lost comes back with its vector but NO text: the words lived in the \
+             row that was deleted, and a vector alone cannot rebuild them. Base lost both — it \
+             errored and stranded the slot — so a dense-only row is still the better trade, and the \
+             BM25 half is restored by re-recording the row"
+        );
+    }
 }

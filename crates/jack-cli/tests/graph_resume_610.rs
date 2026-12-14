@@ -19,6 +19,7 @@
 //! no list. Without it, arm A could pass on a transcript that happened to contain the items.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -147,7 +148,7 @@ fn serve(first: String, hold_after_first: Duration) -> (String, Arc<Mutex<Vec<St
                 // per-model-turn record — a judge body in it would sit where a turn is expected.
                 // For the same reason it must not take a `served` index: that would answer the
                 // first real turn with the ACK and leave `first` for a later one.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     respond(&mut sock, "{}");
                     return;
                 }

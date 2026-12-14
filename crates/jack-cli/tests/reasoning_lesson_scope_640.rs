@@ -21,6 +21,7 @@
 //! directory and no arm, and must still read the config home exactly as before.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -136,7 +137,7 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 // CONSULT is also a `/v1/judge` call, and the reply below is chosen by body
                 // marker — so a consult keeps the scripted path, and only a generic judge is
                 // answered with an empty verdict here (it must still be pushed to `log`).
-                if !consult && text.contains("/v1/judge") {
+                if !consult && common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
