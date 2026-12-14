@@ -94,6 +94,20 @@ pub const AXIS_TIMEOUT_MS: u64 = 20_000;
 /// The confirm pass's budget — max effort, the re-ask/overturn setting (spec :269, :317).
 pub const CONFIRM_TIMEOUT_MS: u64 = 30_000;
 
+/// **#278**: how many TIMES the stop-axis judge is asked before its silence is believed.
+///
+/// The operator's outages arrive in a few milliseconds
+/// (`site=stop-axis class=none outcome=unreachable ms=7`), so they are refused or failed calls, not
+/// slow ones — and they are transient: /health answered 200 minutes later. One refused call was
+/// deciding a turn. A retry costs a fraction of a second against the 20 s axis budget the call
+/// already has, so three attempts is affordable on every turn and settles the transient case before
+/// anything is concluded.
+pub const JUDGE_ATTEMPTS: u32 = 3;
+/// **#278**: the wait before each retry, indexed by attempt, so the gaps grow (200 ms, then 400 ms).
+/// Small on purpose: a local judge that is briefly busy needs no more, and a judge that is really
+/// down must not cost the turn more than ~0.6 s before the chain takes over.
+pub const JUDGE_RETRY_BACKOFF_MS: [u64; 2] = [200, 400];
+
 /// The judge check id for axis (A) — verification.
 pub const AXIS_A_CHECK: &str = "verify_a";
 /// The judge check id for axis (B) — belief revision.
@@ -5940,10 +5954,11 @@ pub fn judge_reply_unusable_reason(detail: &str) -> String {
 #[must_use]
 pub fn judge_unreachable_held_reason(detail: &str) -> String {
     format!(
-        "({axis}) {marker} (held): {detail}. A judge IS configured for this run but it could not be \
-         reached, so nothing could be judged. The turn completes with its answer; only the memory \
-         write that depended on a verdict is held. Check that the judge endpoint serves the \
-         /v1/judge route and that it is up.",
+        "({axis}) {marker} (held): {detail}. Still working — this did not end the turn. A judge IS \
+         configured for this run but it could not be reached even after a retry, so nothing could \
+         be judged and the ALREADY GIVEN answer could not be confirmed done yet. The turn completes \
+         with its answer; only the memory write that depended on a verdict is held. Check that the \
+         judge endpoint serves the /v1/judge route and that it is up.",
         axis = AXIS_UNAVAILABLE,
         marker = JUDGE_UNREACHABLE,
     )
@@ -6066,11 +6081,25 @@ pub fn evaluate(
     // #661: one line per judge call, carrying the coarse endpoint class, the outcome and the real
     // elapsed. OBSERVATION ONLY — the call, its budget and its result are untouched; the line is
     // written after the call has returned, on both the answered and the absent path.
-    let judge_start = std::time::Instant::now();
-    let verdict = transport.judge(context, &asked, Some(Effort::High), AXIS_TIMEOUT_MS);
-    let judge_elapsed = judge_start.elapsed();
-    let Some(verdicts) = verdict else {
-        crate::exit_stage::log_judge(
+    //
+    // **#278**: the call is retried before its silence is believed. The operator's outages arrive in
+    // milliseconds (a refused connection), so one refused call was deciding a turn while the judge
+    // was back minutes later. A retry here is the cheapest possible fix and settles the transient
+    // case before any ending is chosen; the backoff is small because the judge is local.
+    // No `ZERO` initialiser: every exit from the loop below follows the assignment, so a starting
+    // value would be written once and never read (clippy's `unused_assignments`).
+    let mut judge_elapsed;
+    let mut detail = String::new();
+    let mut attempt = 0u32;
+    let answered = loop {
+        attempt += 1;
+        let judge_start = std::time::Instant::now();
+        let verdict = transport.judge(context, &asked, Some(Effort::High), AXIS_TIMEOUT_MS);
+        judge_elapsed = judge_start.elapsed();
+        if let Some(verdicts) = verdict {
+            break Some(verdicts);
+        }
+        crate::exit_stage::log_judge_reasoned(
             "stop-axis",
             transport.endpoint_class(),
             crate::exit_stage::JudgeOutcome::classify(
@@ -6079,19 +6108,44 @@ pub fn evaluate(
                 std::time::Duration::from_millis(AXIS_TIMEOUT_MS),
             ),
             judge_elapsed,
+            // #278: `class=none outcome=unreachable ms=7` alone could not say WHY. The transport
+            // names the branch it took, so a "nothing was ever sent" defect can be told from a
+            // refused connection without reading the source.
+            transport.failure_reason(),
         );
         // #679: `None` alone cannot say WHY there was no verdict. The transport knows whether the
         // service was reached, so ask it — a reached-but-empty reply (a reasoning judge spending its
         // whole budget before any content token: `finish_reason=length`, `content=null`) is named
         // "reply unusable", and only a genuine no-answer stays "unreachable". Both are non-answers;
         // they are different facts, and only the second one is about the network.
-        let detail = if transport.reply_was_unusable() {
-            UNUSABLE_REPLY_PREFIX.to_string()
-        } else {
-            "the judge returned no answer (unreachable, timed out, or unparsed)".to_string()
+        //
+        // #278: only the UNREACHED case is retried. A reached-but-unusable reply has already spent
+        // the whole axis budget before giving nothing, so asking again triples the wait for a
+        // failure that is about the judge's token budget rather than the network — the caller's
+        // next action differs too, so it is not the transient case this retry is for.
+        if transport.reply_was_unusable() {
+            detail = UNUSABLE_REPLY_PREFIX.to_string();
+            break None;
+        }
+        detail = "the judge returned no answer (unreachable, timed out, or unparsed)".to_string();
+        let Some(wait) = JUDGE_RETRY_BACKOFF_MS.get(attempt as usize - 1) else {
+            break None;
         };
+        std::thread::sleep(std::time::Duration::from_millis(*wait));
+    };
+    let Some(verdicts) = answered else {
         return Evaluation::Unavailable(Unavailable { detail });
     };
+    // The retry notice names the recovery, so a judge that came back is legible in the trace and a
+    // repeated outage is not mistaken for a single unlucky call.
+    if attempt > 1 {
+        crate::exit_stage::log_judge(
+            "stop-retry-recovered",
+            transport.endpoint_class(),
+            crate::exit_stage::JudgeOutcome::Answered,
+            judge_elapsed,
+        );
+    }
     // Validate BEFORE the line is written, so `answered` is only ever logged for an answer this
     // call actually uses. Logging first and returning `Unavailable` afterwards made the line say
     // `outcome=answered` for a call that produced no usable verdict.
