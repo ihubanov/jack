@@ -116,7 +116,11 @@ fn apply(args: &GraphIdsArgs, verdict: Verdict) -> ExitCode {
             continue;
         };
         if node.kind != jack_graph::NodeKind::Subtask {
-            eprintln!("graph {}: {id}: is a {:?}, not a subtask", verdict.word(), node.kind);
+            eprintln!(
+                "graph {}: {id}: is a {:?}, not a subtask",
+                verdict.word(),
+                node.kind
+            );
             refused += 1;
             continue;
         }
@@ -149,10 +153,8 @@ mod tests {
     /// A unique scratch dir under the system temp dir (`tempfile` is not a `jack-cli` dependency).
     /// Leaked on purpose: a test dir is a few lines of ndjson and the process is about to exit.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-graph-cmd-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("jack-graph-cmd-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -188,13 +190,22 @@ mod tests {
     fn each_verb_writes_its_own_state() {
         let dir = scratch("verbs");
         let journal = journal(&dir);
-        assert_eq!(apply(&args(&journal, &["todo-a"]), Verdict::Resume), ExitCode::SUCCESS);
-        assert_eq!(apply(&args(&journal, &["todo-b"]), Verdict::Drop), ExitCode::SUCCESS);
+        assert_eq!(
+            apply(&args(&journal, &["todo-a"]), Verdict::Resume),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            apply(&args(&journal, &["todo-b"]), Verdict::Drop),
+            ExitCode::SUCCESS
+        );
         let graph = journal.replay().expect("replay");
         assert_eq!(graph.state("todo-a"), Some(jack_graph::NodeState::Open));
         assert_eq!(graph.state("todo-b"), Some(jack_graph::NodeState::Dropped));
         // Dropped is terminal: a later resume must not resurrect it.
-        assert_eq!(apply(&args(&journal, &["todo-b"]), Verdict::Resume), ExitCode::SUCCESS);
+        assert_eq!(
+            apply(&args(&journal, &["todo-b"]), Verdict::Resume),
+            ExitCode::SUCCESS
+        );
         assert_eq!(
             journal.replay().expect("replay").state("todo-b"),
             Some(jack_graph::NodeState::Open)
@@ -212,7 +223,10 @@ mod tests {
             journal.replay().expect("replay").stale_subtasks_for(10),
             vec!["todo-a".to_string(), "todo-b".to_string()]
         );
-        assert_eq!(apply(&args(&journal, &["todo-a"]), Verdict::Resume), ExitCode::SUCCESS);
+        assert_eq!(
+            apply(&args(&journal, &["todo-a"]), Verdict::Resume),
+            ExitCode::SUCCESS
+        );
         assert_eq!(
             journal.replay().expect("replay").stale_subtasks_for(10),
             vec!["todo-b".to_string()]
