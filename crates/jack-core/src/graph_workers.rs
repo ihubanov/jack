@@ -165,11 +165,12 @@ where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
     let graph = journal.replay()?;
-    // #276: and this is the guarantee, not a second opinion. `record_brief` pauses the stale rows,
-    // but the pool is also reached on turns that never run the planner seam (a resumed session's
-    // first request returns before it, by design), and a graph written before this feature has a
-    // brief with no matching pauses. Both reduce to the same filter, so it is applied to every
-    // frontier rather than trusted to have been applied already.
+    // #276: and this is the guarantee. `record_brief` names the stale rows, but it does not pause
+    // them (#285) — the filter is the sole enforcement, deliberately, so the arrival cannot hollow
+    // out the frontier and make a planner turn look justified. It is applied here rather than
+    // trusted to have been applied at the arrival because the pool is also reached on turns that
+    // never run the planner seam (a resumed session's first request returns before it, by design)
+    // and against graphs whose brief was written by an older build.
     let ready = stale_filtered(&graph, ready_subtasks(&graph));
     // Nothing ready is not a failure, and it is not worth standing up a pool to prove it: the
     // scope, the sweep and the worker threads all cost more than the answer.
@@ -1110,8 +1111,9 @@ mod tests {
         );
     }
 
-    /// The resume half: a row paused by the arrival is stale, and re-opening it after the brief
-    /// makes it work again — otherwise "resume" would be a no-op and the row parked for ever.
+    /// The resume half: a row the arrival superseded is withheld by the filter, and re-opening it
+    /// after the brief makes it work again — otherwise "resume" would be a no-op and the row
+    /// withheld for ever.
     #[test]
     fn a_row_resumed_after_the_brief_is_dispatched_again() {
         let dir = scratch("arrival-resume");
@@ -1129,9 +1131,14 @@ mod tests {
             journal.record_brief(brief).expect("brief"),
             vec!["old".to_string()]
         );
-        assert!(
-            ready_subtasks(&journal.replay().expect("replay")).is_empty(),
-            "quarantined at the arrival"
+        // #285: the row is still `ready` work — the filter withholds it, so the assertion is on the
+        // pool's round rather than on `ready_subtasks`.
+        assert_eq!(
+            run_ready(&journal, dir.join("claims"), |_id| Ok(Spent::default()))
+                .expect("no store fault")
+                .claimed,
+            0,
+            "superseded at the arrival, so the pool withholds it"
         );
 
         // `JACK_RESUME_PLAN=1` re-opens it, at the resume instant.

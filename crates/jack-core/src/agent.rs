@@ -11828,12 +11828,6 @@ impl Agent {
         // resume already carries the one its reclaim wrote, and re-stamping it at a later instant
         // would re-quarantine the resume's own rows.
         let recorded = journal.replay().map(|graph| graph.brief_ms()).unwrap_or(0);
-        // The frontier as it stands BEFORE the quarantine, on the same replay, so the settling
-        // below costs no second read.
-        let ready_before = journal
-            .replay()
-            .map(|graph| crate::graph_workers::ready_subtasks(&graph).len())
-            .unwrap_or(0);
         let ts = if recorded > 0 {
             recorded
         } else {
@@ -11842,19 +11836,17 @@ impl Agent {
                 .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0)
         };
-        // #285: a LINEAR frontier (one ready row, or none) is left alone.
+        // #285: the brief is recorded on EVERY arrival — no frontier gate, no turn gate.
         //
-        // Pausing its only row does not narrow anything into a choice — it empties the frontier, and
-        // an empty frontier is itself a reason to plan, so the inference is spent either way.
-        // Measured as `left: 1` on `a_linear_frontier_spends_no_planner_turn`. Nothing is
-        // journalled in this case, so there is no stamp for a later turn to re-measure against.
-        if ready_before <= 1 {
-            jack_provider::debug::log(&format!(
-                "brief: arrival left the linear frontier alone (ready={ready_before})"
-            ));
-            return;
-        }
-        // Two or more ready rows: the pause is a real narrowing, so it runs even on turn 0.
+        // The quarantine is pure bookkeeping now (`record_brief` no longer pauses), so it cannot
+        // narrow the frontier and cannot manufacture an inference. That is the whole point: pausing
+        // did not shrink the frontier below the branch threshold, it emptied it — and an empty
+        // frontier is what makes the arrival's own upgrade (`fresh`) fire.
+        //
+        // Recording unconditionally is also what the pool needs: `stale_filtered` keeps superseded
+        // rows out of the frontier by comparing them against the brief on the graph, so a run that
+        // skipped recording would offer them again. The pause was only ever a second enforcement of
+        // a rule that already holds without it.
         let stale = match journal.record_brief(ts) {
             Ok(stale) => stale,
             Err(err) => {
@@ -11863,21 +11855,9 @@ impl Agent {
             }
         };
         jack_provider::debug::log(&format!(
-            "brief: arrival recorded ts={ts} superseded={}",
+            "brief: arrival recorded ts={ts} turns={turns} superseded={}",
             stale.len()
         ));
-        // #285: and on turn 0, a pause that took the WHOLE frontier is held rather than planned for.
-        //
-        // Narrowing to nothing is not a decomposition: the frontier is empty either way, and the
-        // next turn can look at it without the pre-arrival stamp confusing `stale` for a choice.
-        if turns == 0 && ready_before <= stale.len() {
-            jack_provider::debug::log(&format!(
-                "brief: arrival on turn 0 paused the whole linear frontier (ready={ready_before}, \
-                 paused={}) — planner held for the next turn",
-                stale.len()
-            ));
-            return;
-        }
         if stale.is_empty() {
             return;
         }

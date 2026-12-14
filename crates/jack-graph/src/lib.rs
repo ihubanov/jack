@@ -1090,36 +1090,28 @@ impl Journal {
         self.append(&GraphEvent::Brief { ts })
     }
 
-    /// Record that a **brief arrived** at `ts` (#276): quarantine what it superseded, and report it.
+    /// Record that a **brief arrived** at `ts` (#276), and report the rows it superseded.
     ///
-    /// The stale rows are PAUSED as part of this, not merely listed. That is what makes "never run
-    /// implicitly" true rather than advisory: [`Graph::stale_subtasks_for`] excludes `paused`, so
-    /// once this returns the pool's frontier no longer offers them, and only a deliberate resume
-    /// (`JACK_RESUME_PLAN=1`, which re-opens them) puts them back.
+    /// Pure bookkeeping: the `brief` record is appended and nothing else. The rows are NOT paused
+    /// (#285). Pausing empties the frontier, and an empty frontier is itself a reason to plan, so
+    /// the quarantine manufactured a planner inference it had no cause to spend — measured as an
+    /// `arrival` re-plan in `774_planner_replan_replay`. Leaving the rows `open` also keeps the
+    /// count honest: the arrival's own upgrade then fires only on a frontier that is genuinely
+    /// empty (`fresh`), never on one it emptied itself.
     ///
-    /// The list is computed **before** the pauses are appended, because after them the rows no
-    /// longer answer as stale. Pausing also stamps each row's `touched`, so a row resumed later
-    /// stays fresh against this brief instead of dropping straight back into the stale set.
+    /// "Never run implicitly" is carried by [`Graph::stale_subtasks_for`] instead: the pool's
+    /// frontier is `stale_filtered`, which excludes every row this names against the brief recorded
+    /// here, and only a deliberate resume (which stamps the row past the brief) puts one back.
     ///
     /// Returned rather than re-queried: the arrival is the only moment both facts exist at once,
     /// and it is the caller's list to report.
     ///
     /// # Errors
     ///
-    /// [`GraphError`] from the append (an I/O fault on the journal). A failure part-way leaves the
-    /// `brief` record written behind whatever pauses landed, which under-quarantines but never
-    /// dispatches anything the arrival did not permit.
+    /// [`GraphError`] from the append or the replay.
     pub fn record_brief(&self, ts: u64) -> Result<Vec<String>, GraphError> {
         self.append(&GraphEvent::Brief { ts })?;
-        let stale = self.replay()?.stale_subtasks_for(ts);
-        for id in &stale {
-            self.append(&GraphEvent::State {
-                id: id.clone(),
-                state: NodeState::Paused,
-                ts,
-            })?;
-        }
-        Ok(stale)
+        Ok(self.replay()?.stale_subtasks_for(ts))
     }
 
     /// Establish the session's root `goal` node if the journal does not already hold one.
@@ -1292,13 +1284,13 @@ mod tests {
     ///
     /// The `Open` state is what makes the touch stamp load-bearing: `Open` is NOT one of the states
     /// the stale set excludes, so without the stamp the resumed row would answer as stale on the
-    /// strength of its creation instant and be parked for ever.
+    /// strength of its creation instant and stay withheld for ever.
     #[test]
     fn a_row_touched_after_the_brief_is_no_longer_stale() {
         let mut graph = Graph::default();
         graph.apply(&node("s", NodeKind::Subtask)).expect("subtask");
-        // A earlier arrival already parked it, so this one has nothing left to name: a paused row
-        // is out of the frontier by the operator's own hand.
+        // `paused` is out of the stale set whatever its age — an operator's own hand, like
+        // `dropped` — so this older row is not named even though it predates the brief.
         graph
             .apply(&GraphEvent::State {
                 id: "s".into(),
@@ -1360,12 +1352,20 @@ mod tests {
             Some(NodeState::Open),
             "the explicit resume must still be inside the frontier"
         );
-        assert_eq!(graph.state("older"), Some(NodeState::Paused));
+        // #285: the older row is withheld by the filter, not by a parked state — its state stays
+        // unassigned (`None` reads as open), so the stale query is what has to name it.
+        assert!(matches!(graph.state("older"), None | Some(NodeState::Open)));
+        assert!(
+            graph
+                .stale_subtasks_for(START)
+                .contains(&"older".to_string()),
+            "the row nothing re-opened is withheld"
+        );
         assert!(
             !graph
                 .stale_subtasks_for(START)
                 .contains(&"resumed".to_string()),
-            "so the pool, which offers only non-paused rows, dispatches the continued one"
+            "so the pool dispatches the continued one and withholds the other"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1409,10 +1409,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `record_brief` reports what it quarantined and leaves the rows paused, so a second arrival
-    /// over the same graph finds nothing new to report.
+    /// `record_brief` reports the rows it superseded, without pausing them: the exclusion is the
+    /// pool's `stale_filtered`, so a later brief names them again rather than finding nothing.
     #[test]
-    fn record_brief_reports_the_rows_it_paused_only_once() {
+    fn record_brief_reports_the_rows_it_superseded_without_pausing_them() {
         let dir = scratch("brief-once");
         let journal = Journal::new(dir.join("g.ndjson"));
         journal
@@ -1423,14 +1423,19 @@ mod tests {
             journal.record_brief(10).expect("first arrival"),
             vec!["s".to_string()]
         );
-        assert_eq!(
-            journal.replay().expect("replay").state("s"),
-            Some(NodeState::Paused),
-            "quarantined, not merely listed"
-        );
+        // #285: bookkeeping only — the row keeps its own state (`None` reads as `open`), so the
+        // frontier the pool builds is the one it already had and no planner turn is manufactured.
         assert!(
-            journal.record_brief(20).expect("second arrival").is_empty(),
-            "the row is already parked; there is nothing left to take out of the frontier"
+            matches!(
+                journal.replay().expect("replay").state("s"),
+                None | Some(NodeState::Open)
+            ),
+            "superseded and reported, but not parked"
+        );
+        assert_eq!(
+            journal.record_brief(20).expect("second arrival"),
+            vec!["s".to_string()],
+            "still outstanding and still older than the line, so still named"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

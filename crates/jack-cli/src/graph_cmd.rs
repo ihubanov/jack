@@ -212,30 +212,29 @@ mod tests {
         );
     }
 
-    /// A resumed row is dispatchable again, and stops reading as stale against the brief — both
-    /// things `resume` is supposed to achieve, and the reason the verb exists rather than a label
-    /// change.
+    /// A resumed row is dispatchable, and stops reading as stale against the brief — the reason the
+    /// verb exists rather than a label change.
     ///
-    /// The arrival itself already parked both rows, so the fresh-list assertion has to be made
-    /// against the *frontier*, not the stale query alone: `paused` is out of both, so the stale
-    /// list answers empty before the resume too. What makes the post-resume `Open` mean something
-    /// is the stamp — a row left at its creation instant (`ts: 2`, older than the brief at 10) would
-    /// come back as stale and be parked for ever — so the stale query is asserted after the resume
-    /// as well, where it can only pass on the touch stamp.
+    /// #285: the arrival no longer parks the rows, so they stay `Open` and stay in `ready_subtasks`;
+    /// what keeps them out of the *pool* is `stale_filtered`, which reads the stale set. So the
+    /// stale query is the assertion that matters here, before and after. `resume` achieves it by
+    /// stamping the row past the brief — a row left at its creation instant (`ts: 2`, older than
+    /// the brief at 10) would otherwise read as stale for ever and never be dispatchable.
     #[test]
     fn a_resumed_row_is_dispatchable_and_no_longer_stale() {
         let dir = scratch("unstick");
         let journal = journal(&dir);
         journal.record_brief(10).expect("brief");
         let parked = journal.replay().expect("replay");
-        assert!(
-            jack_core::graph_workers::ready_subtasks(&parked).is_empty(),
-            "the arrival quarantines both rows, so neither is dispatchable yet"
+        assert_eq!(
+            parked.stale_subtasks_for(10),
+            vec!["todo-a".to_string(), "todo-b".to_string()],
+            "both rows predate the brief, so the pool's filter withholds both"
         );
-        assert!(
-            parked.stale_subtasks_for(10).is_empty(),
-            "and neither reads as stale: `paused` is out of that set as it is out of the frontier"
-        );
+        assert!(matches!(
+            parked.state("todo-a"),
+            None | Some(jack_graph::NodeState::Open)
+        ));
 
         assert_eq!(
             apply(&args(&journal, &["todo-a"]), Verdict::Resume),
@@ -245,17 +244,20 @@ mod tests {
         assert_eq!(resumed.state("todo-a"), Some(jack_graph::NodeState::Open));
         assert_eq!(
             jack_core::graph_workers::ready_subtasks(&resumed),
-            vec!["todo-a".to_string()],
-            "the resumed row is back in the frontier for the pool's next round"
-        );
-        assert_eq!(
-            resumed.state("todo-b"),
-            Some(jack_graph::NodeState::Paused),
-            "the sibling the operator left alone stays parked"
+            vec!["todo-a".to_string(), "todo-b".to_string()],
+            "both are ready work; the filter is what picks them"
         );
         assert!(
-            resumed.stale_subtasks_for(10).is_empty(),
-            "the resume stamped the row after the brief, so it does not fall straight back to stale"
+            matches!(
+                resumed.state("todo-b"),
+                None | Some(jack_graph::NodeState::Open)
+            ),
+            "the sibling the operator left alone keeps its own state"
+        );
+        assert_eq!(
+            resumed.stale_subtasks_for(10),
+            vec!["todo-b".to_string()],
+            "the resume stamped todo-a past the brief; the untouched sibling stays withheld"
         );
     }
 
