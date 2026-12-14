@@ -11842,6 +11842,19 @@ impl Agent {
                 .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0)
         };
+        // #285: a LINEAR frontier (one ready row, or none) is left alone.
+        //
+        // Pausing its only row does not narrow anything into a choice — it empties the frontier, and
+        // an empty frontier is itself a reason to plan, so the inference is spent either way.
+        // Measured as `left: 1` on `a_linear_frontier_spends_no_planner_turn`. Nothing is
+        // journalled in this case, so there is no stamp for a later turn to re-measure against.
+        if ready_before <= 1 {
+            jack_provider::debug::log(&format!(
+                "brief: arrival left the linear frontier alone (ready={ready_before})"
+            ));
+            return;
+        }
+        // Two or more ready rows: the pause is a real narrowing, so it runs even on turn 0.
         let stale = match journal.record_brief(ts) {
             Ok(stale) => stale,
             Err(err) => {
@@ -11853,14 +11866,10 @@ impl Agent {
             "brief: arrival recorded ts={ts} superseded={}",
             stale.len()
         ));
-        // #285: the quarantine is pure bookkeeping and must not, by itself, cost an inference.
+        // #285: and on turn 0, a pause that took the WHOLE frontier is held rather than planned for.
         //
-        // On turn 0 the arrival has never run, so every row looks stale and the whole frontier is
-        // paused — on a LINEAR frontier (one ready row) that leaves nothing rather than a choice
-        // between rows. Pausing the only row is not a decomposition, so the nudge is held for the
-        // next turn, where §3's frontier-collapse rule would refuse it anyway. Measured as
-        // `left: 1` on `a_linear_frontier_spends_no_planner_turn`. A frontier with spare rows still
-        // plans immediately below, because there the pause genuinely did narrow it.
+        // Narrowing to nothing is not a decomposition: the frontier is empty either way, and the
+        // next turn can look at it without the pre-arrival stamp confusing `stale` for a choice.
         if turns == 0 && ready_before <= stale.len() {
             jack_provider::debug::log(&format!(
                 "brief: arrival on turn 0 paused the whole linear frontier (ready={ready_before}, \
@@ -11927,10 +11936,9 @@ impl Agent {
     /// first turn is turn 0, so while the return came first a resumed session never quarantined at
     /// all and the worker-loop auto-dispatched an older plan's rows beside the resumed one. The
     /// quarantine is pure journal work (replay, append, a notice) — no model call — so running it
-    /// there costs no inference. It does not *buy* one either: on turn 0 the arrival has never run,
-    /// so every row reads stale and a linear frontier is paused entire, which is not a
-    /// decomposition. That case is held for the next turn; a frontier with spare rows is narrowed
-    /// for real and still plans immediately.
+    /// there costs no inference. It does not spend one either: a frontier that is already linear is
+    /// left untouched, and a pause that took a wider frontier entire is held for the next turn.
+    /// Only a real narrowing, of two or more ready rows down to fewer, plans immediately.
     fn apply_planner_split(
         &self,
         messages: &mut Vec<Message>,

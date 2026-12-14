@@ -2863,17 +2863,24 @@ mod tests {
             crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
         };
         let conn = rusqlite::Connection::open(db.path()).unwrap();
-        let (rowid, dim): (i64, Option<i64>) = conn
+        // `vec_dim` is nullable, and `insert_chunk` here leaves it unset, so the blob's own length is
+        // the width — the same fallback the production restore makes.
+        let (rowid, dim, bytes): (i64, Option<i64>, Vec<u8>) = conn
             .query_row(
-                "SELECT rowid, vec_dim FROM chunks WHERE id = ?1",
+                "SELECT rowid, vec_dim, vec FROM chunks WHERE id = ?1",
                 rusqlite::params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
+        assert_eq!(bytes.len() % 4, 0, "a vector blob is f32-wide");
+        let width = match dim {
+            Some(dim) if dim > 0 => dim as usize,
+            _ => bytes.len() / 4,
+        };
         conn.execute(
             &format!(
                 "DELETE FROM {} WHERE rowid = ?1",
-                crate::sqlite::vec_table(dim.expect("the row is vector-carrying") as usize)
+                crate::sqlite::vec_table(width)
             ),
             rusqlite::params![rowid],
         )
@@ -2918,28 +2925,16 @@ mod tests {
     #[test]
     fn a_mid_write_kill_is_caught_up_on_the_next_start() {
         let d = verified_sparse("catch-up-start", &["kept", "torn"]);
-        match crate::sqlite::open(&d) {
-            crate::sqlite::Open::Ok(db) => {
-                db.insert_chunk(
-                    "kept",
-                    "text of kept",
-                    &[1.0, 0.0],
-                    Some(TEST_MODEL),
-                    None,
-                    None,
-                )
-                .unwrap();
-                db.insert_chunk(
-                    "torn",
-                    "text of torn",
-                    &[0.0, 1.0],
-                    Some(TEST_MODEL),
-                    None,
-                    None,
-                )
-                .unwrap();
-            }
-            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        // Through `set_vector`, not `insert_chunk`: `verified_sparse` has already created both rows,
+        // and `insert` returns early on an id it finds, so a second `insert_chunk` would never set
+        // the vector. Both rows start empty, so both inserts here take the INSERT branch of the
+        // index and the store ends level; the kill below then takes `torn`'s entry back out.
+        {
+            let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+            assert!(s.reads_from_index, "the marker is the read switch");
+            assert!(set_vector(&mut s, "kept", &[1.0, 0.0], TEST_MODEL).unwrap());
+            assert!(set_vector(&mut s, "torn", &[0.0, 1.0], TEST_MODEL).unwrap());
+            unindex_vec0(&d, "torn");
         }
         // The kill: `torn`'s vector committed, its `vec0` entry did not.
         unindex_vec0(&d, "torn");
