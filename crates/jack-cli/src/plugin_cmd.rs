@@ -24,19 +24,24 @@ use clap::Subcommand;
 // The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
-    // Not supported: Jack has no plugin registry, so there is nothing to disable.
-    /// Disable a plugin (not supported).
+    // #282: acts on the store — flips `enabled` on the pin, never removing it.
+    /// Disable a plugin: it stays installed, but no later session loads it.
     Disable {
-        // Accepted so the advertised grammar parses; the command refuses before using it.
-        /// Accepted so the grammar parses; the command refuses before using it.
-        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
+        /// The plugin's `<name>[@<source-id>]`.
+        #[arg(value_name = "plugin")]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no plugin registry, so there is nothing to enable.
-    /// Enable a plugin (not supported).
+    // #282: acts on the store — the explicit consent, without which the pin is inert bytes.
+    /// Enable a plugin, so later sessions load it.
     Enable {
-        /// Accepted so the advertised grammar parses; the command refuses before using it.
-        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        /// Which store the plugin is pinned in: the user-wide one, or this project's.
+        #[arg(long, value_name = "user|project", default_value = "user")]
+        scope: String,
+        /// The plugin's `<name>[@<source-id>]`.
+        #[arg(value_name = "plugin")]
         rest: Vec<String>,
     },
     // #159/#160: this leaf ACTS — it writes a resolved payload into the config home and pins it.
@@ -145,12 +150,12 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
     match cmd {
         // #741: both ACT now. These arms are unreachable from `run`, kept only so the match stays
         // exhaustive; the sentence says what the store does rather than claiming non-coverage.
-        PluginCommand::Disable { rest } => format!(
+        PluginCommand::Disable { rest, .. } => format!(
             "jack: `plugin disable` acts on the plugin store; there is no plugin to disable — \
              {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::Enable { rest } => format!(
+        PluginCommand::Enable { rest, .. } => format!(
             "jack: `plugin enable` acts on the plugin store; there is no plugin to enable — \
              {WHAT_JACK_DOES}{}",
             requested(rest)
@@ -216,6 +221,27 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
 /// gates whether a pin is a session root (`plugin-format-interop.md` §7: install is inert, enabling
 /// is the explicit act). `validate` still **refuses by name** — there is no manifest-format
 /// validator, and a refusal that says so is what keeps "this did something" distinguishable from
+/// The store a `--scope` names (#282). `user` is the config home's plugin store — where `install`
+/// writes and the default, so existing invocations keep meaning what they did. `project` is the
+/// current tree's own `.jack/plugin` pin set, the closer scope under `dedupe_by_name`.
+///
+/// Anything else is refused by name rather than silently falling back: a typo'd scope that quietly
+/// flipped the OTHER store would leave the operator sure they had changed the one they named.
+fn scoped_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
+    match scope {
+        "user" => Ok(crate::plugin_install::Store::at(&crate::config_home())),
+        "project" => {
+            let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+            Ok(crate::plugin_install::Store::at(
+                &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
+            ))
+        }
+        other => Err(format!(
+            "unknown scope `{other}`: pass --scope user or --scope project"
+        )),
+    }
+}
+
 /// "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let Some(cmd) = cmd else {
@@ -232,10 +258,18 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
         PluginCommand::List { .. } => crate::plugin_install::list(&store),
         // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
         // session root. `validate` remains a refusal (no manifest-format validator exists).
-        PluginCommand::Enable { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::enable(&store, &name)),
-        PluginCommand::Disable { rest } => one_argument(rest, "plugin")
-            .and_then(|name| crate::plugin_install::disable(&store, &name)),
+        //
+        // #282: `--scope` picks WHICH store. User-wide is the default because that is where an
+        // `install` with no flag writes and what the reported problem was about; `project` targets
+        // the current tree's `.jack/plugin` pin set, which is closer under `dedupe_by_name`.
+        PluginCommand::Enable { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::enable(&store, &name))
+        }),
+        PluginCommand::Disable { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::disable(&store, &name))
+        }),
         PluginCommand::Marketplace { cmd: None } => {
             Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
         }
@@ -1149,14 +1183,50 @@ mod tests {
         assert_names(None, "`plugin`");
     }
 
+    /// #282: `--scope` names a store, and a scope nobody defined is refused by name rather than
+    /// silently defaulting — a typo that quietly flipped the OTHER store would leave the operator
+    /// certain they had changed the one they named.
+    #[test]
+    fn a_scope_resolves_to_its_own_store_and_an_unknown_one_is_refused() {
+        let user = scoped_store("user").expect("user scope");
+        let project = scoped_store("project").expect("project scope");
+        assert_eq!(
+            user.path(),
+            crate::config_home().join("plugins"),
+            "`user` is the config home's plugin store"
+        );
+        assert_eq!(
+            project.path(),
+            std::env::current_dir()
+                .expect("cwd")
+                .join(jack_config::PROJECT_SETTINGS_DIR)
+                .join("plugins"),
+            "`project` is the current tree's own plugin store"
+        );
+        assert_ne!(
+            user.path(),
+            project.path(),
+            "the two scopes must never be the same store"
+        );
+        let refused = scoped_store("usre").expect_err("a typo is refused");
+        assert!(refused.contains("usre"), "{refused}");
+        assert!(refused.contains("--scope user"), "{refused}");
+    }
+
     #[test]
     fn every_leaf_names_its_own_operation() {
         assert_names(
-            Some(&PluginCommand::Disable { rest: vec![] }),
+            Some(&PluginCommand::Disable {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin disable`",
         );
         assert_names(
-            Some(&PluginCommand::Enable { rest: vec![] }),
+            Some(&PluginCommand::Enable {
+                scope: "user".into(),
+                rest: vec![],
+            }),
             "`plugin enable`",
         );
         assert_names(

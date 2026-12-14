@@ -182,6 +182,15 @@ impl Store {
         }
     }
 
+    /// The config home this store reads and writes (#282).
+    ///
+    /// Exposed so a caller that resolved a scope can say which store it got — the `--scope` test
+    /// asserts the two scopes are different directories, which it cannot do through a private field.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        plugins_dir(&self.home)
+    }
+
     /// The subscribed sources, in the order `marketplaces.json` records them.
     ///
     /// A missing file is an **empty** subscription set (nothing has been added yet), not an error.

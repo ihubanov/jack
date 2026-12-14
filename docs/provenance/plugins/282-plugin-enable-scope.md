@@ -1,0 +1,20 @@
+Capture for issue #282 (make `jack plugin enable|disable <name>` act, with `--scope user|project`).
+
+Every row below is one of three kinds, and the kind is stated in the row.
+
+- **OBSERVED** — the built binary was executed and its output or on-disk effect is what establishes
+  the row. The exact command is named.
+- **JACK-SIDE** — a read of the shipped implementation. No reference CLI was run for this page, so
+  these rows carry no reference comparison.
+- **NOT MEASURED HERE** — stated as such.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-14 | **OBSERVED — `--scope <user\|project>` is now on both verbs, defaults to `user`, and `--help` names each store.** `jack plugin disable --help` and `jack plugin enable --help` both print `--scope <user\|project>  Which store the plugin is pinned in: the user-wide one, or this project's [default: user]`. Before this the verbs printed "not supported" and took no option at all. | `$B plugin disable --help`, `$B plugin enable --help` against the built binary | `plugin-install-verbs.md` (verb surface) | — (help text; no conformance fixture) |
+| 2026-12-14 | **OBSERVED — an undefined scope is REFUSED by name rather than defaulting.** `plugin enable --scope usre widget` → ``unknown scope `usre`: pass --scope user or --scope project``. A typo that silently fell back to `user` would leave the operator certain they had changed the project store. | `$B plugin enable --scope usre widget` | — | — |
+| 2026-12-14 | **OBSERVED — the two scopes are genuinely DIFFERENT stores, proved by the on-disk lockfiles diverging.** With `HOME` in a scratch dir and cwd in a scratch project, `enable --scope project widget` wrote `"enabled":true` into `<cwd>/.jack/plugins/installed.json` while the user store `<home>/.jack/plugins/installed.json` still read `"enabled":false` for the same `widget@local`. Both files share the same `digest`, so one payload backs two independent consent records. | `enable --scope project widget` with the user-store pin pre-seeded disabled, then `cat` of both `installed.json` | `plugin-install-verbs.md` | — |
+| 2026-12-14 | **OBSERVED — an uninstalled name is the unchanged refusal in EITHER scope.** `plugin disable --scope project widget` with no project pin → ``` `widget` is not installed — `jack plugin list` shows everything that is ```. The scope selects which store is consulted; it does not change the missing-pin message. | `$B plugin disable --scope project widget` against an empty project store | — | — |
+| 2026-12-14 | **OBSERVED — the bare-argument refusal is retained.** `jack plugin enable` with no name → ``no plugin named: expected `jack plugin <verb> <name>[@<source-id>]` ``. | `$B plugin enable` | — | — |
+| 2026-12-14 | **JACK-SIDE — `--scope project` targets `<cwd>/.jack/plugins`, i.e. the same `.jack` directory the project settings live in.** `jack_config::PROJECT_SETTINGS_DIR` is `.jack`; the scope resolves `current_dir().join(PROJECT_SETTINGS_DIR)` and opens a `plugin_install::Store` there. | Read of `plugin_cmd::scoped_store` and `jack_config::PROJECT_SETTINGS_DIR` | — | — |
+| 2026-12-14 | **NOT MEASURED HERE / open gap — `install` takes no `--scope`, so nothing populates the project store in ordinary use.** `jack plugin install --help` lists only `-h`. An `install` run with cwd inside a project wrote to the USER store (`$HOME/.jack/plugins`), and `--scope project` then reported the plugin as not installed. The project-store rows above were produced by copying the lockfile into `<cwd>/.jack/plugins` by hand. Whether `install`/`uninstall`/`update` should also take `--scope` is not covered by this change. | `$B plugin install --help`; `install` with project cwd, then `find` of the resulting plugin trees | — | — |
+| 2026-12-14 | **NOT MEASURED HERE — the reference CLI was not executed.** Its own scope spelling, default and unknown-scope wording are unobserved; they are Jack's decisions here. | No reference execution in this MR | — | — |
