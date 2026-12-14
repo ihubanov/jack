@@ -3219,12 +3219,12 @@ mod tests {
             file.push('\n');
         }
         std::fs::write(crate::migration::jsonl_path(&d), file).unwrap();
-        // 1536 floats are 6144 BYTES, and the bug named the table from the byte count.
-        let stale = crate::sqlite::vec_width(&crate::sqlite::encode_vec(&vec));
-        assert_eq!(
-            stale, 6144,
-            "the bug's own arithmetic: 1536 floats are 6144 bytes"
-        );
+        // The width a 1536-float vector really is, and the table name the bug derived from its BYTE
+        // length — 6144. `vec_width` gets the first right; the stale table carries the second.
+        let width = crate::sqlite::vec_width(&crate::sqlite::encode_vec(&vec));
+        assert_eq!(width, 1536, "1536 floats are a 1536-dim vector");
+        let stale = width * 4;
+        assert_eq!(stale, 6144, "the bug named the table from the byte count");
         match crate::sqlite::open(&d) {
             crate::sqlite::Open::Ok(db) => db.create_vec_table(stale).unwrap(),
             crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
