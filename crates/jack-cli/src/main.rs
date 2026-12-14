@@ -239,6 +239,11 @@ mod judge_verify_cmd;
 // so it is an explicit command rather than anything on the turn path.
 mod dynmem_cmd;
 mod transcript_cmd;
+// #276: the mid-session verdict on subtasks a new brief superseded — `jack graph resume|drop`.
+// UNCONDITIONAL like `gc` above: it replays one journal and appends state records, so the default
+// build stays green. It is the command the arrival notice prints; without it the notice named a
+// switch that only takes effect at the next restart.
+mod graph_cmd;
 // #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
 // the live tail means. It lives here because this is the only crate that can reach the judge;
 // `jack-tools` owns the trait and the machinery. Gated with the sessions that wire it: both need a
@@ -1265,6 +1270,18 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::dynmem_cmd::DynmemCommand,
     },
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on subtasks a new brief superseded.
+    // The arrival notice pauses those rows and prints these two commands, so until they existed the
+    // notice gave advice the operator could not follow inside the session that printed it (the only
+    // escape was `JACK_RESUME_PLAN=1` at the NEXT restart) and offered no way to retire a row at
+    // all. HIDDEN like `gc`/`dynmem`: an internal control surface, so the pinned visible-command
+    // list is unchanged; both leaves are hidden too, so `jack graph` alone cannot advertise one.
+    /// Settle subtasks a new brief superseded
+    #[command(hide = true)]
+    Graph {
+        #[command(subcommand)]
+        cmd: crate::graph_cmd::GraphCommand,
+    },
 }
 
 /// `jack config <cmd>` — the `config` subcommands (#88).
@@ -1486,6 +1503,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #861: `dynmem` ACTS — `run()` handles it before this is ever called. Reaching here
             // means the dispatch order regressed.
             unreachable!("`dynmem` acts; refused_reason is never called with TopSubcommand::Dynmem")
+        }
+        TopSubcommand::Graph { .. } => {
+            // #276: `graph` ACTS — `run()` handles it before this is ever called. Reaching here
+            // means the dispatch order regressed.
+            unreachable!("`graph` acts; refused_reason is never called with TopSubcommand::Graph")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1976,6 +1998,12 @@ async fn run(mut cli: Cli) -> ExitCode {
     }
     if let Some(TopSubcommand::Dynmem { cmd }) = &cli.command {
         return dynmem_cmd::run(cmd);
+    }
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on the subtasks a new brief
+    // superseded. Below the plugin-dir guard like every acting arm (#280) and before the bucket-D
+    // block, which would otherwise print a refusal for a command that works.
+    if let Some(TopSubcommand::Graph { cmd }) = &cli.command {
+        return graph_cmd::run(cmd);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

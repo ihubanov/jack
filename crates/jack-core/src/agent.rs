@@ -11802,9 +11802,9 @@ impl Agent {
     /// The whole fix for the issue: the arrival is recorded (so staleness survives a restart and is
     /// measured against the operator's actual ask), the stale rows are paused (so the pool, which
     /// has no notion of "which brief is this", cannot dispatch them beside the new work), and they
-    /// are NAMED to the operator together with the switch that brings them back. Nothing resumes
+    /// are NAMED to the operator together with the two commands that settle them. Nothing resumes
     /// implicitly — that was the defect — and nothing is lost either, because a paused row is still
-    /// on the graph and `JACK_RESUME_PLAN=1` re-opens it.
+    /// on the graph: `jack graph resume` re-opens it, `jack graph drop` retires it.
     ///
     /// Best-effort by design: a journal that cannot be written or replayed must not abort the split,
     /// which would cost the operator the re-plan as well. The failure is logged rather than
@@ -11834,6 +11834,10 @@ impl Agent {
         // Names the command, not just the count: a count alone leaves the operator to work out what
         // the rows were and how to get them back. Clipped at ten anyway, because the measured case
         // was ten and a graph of forty rows would otherwise print all forty into the transcript.
+        //
+        // The commands carry the ids AND the journal, so the notice is something to paste rather
+        // than a riddle. They are the same ids the line above names — the sweep's own list, never
+        // a re-queried one — and `--` keeps an id from ever parsing as a flag.
         let shown: Vec<&str> = stale.iter().take(10).map(String::as_str).collect();
         let more = stale.len().saturating_sub(shown.len());
         let tail = if more > 0 {
@@ -11841,15 +11845,23 @@ impl Agent {
         } else {
             String::new()
         };
+        let ids = shown.join(" ");
+        let path = journal.path().display();
         let text = format!(
-            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {}{tail}. \
-             They stay out of the way until you decide: restart with JACK_RESUME_PLAN=1 to run \
-             them, or re-plan without them.",
+            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {}{tail}.\n\
+             They stay out of the way until you decide. Bring them back:\n  \
+             jack graph resume --journal {path} -- {ids}\n\
+             Or retire them for good:\n  \
+             jack graph drop --journal {path} -- {ids}",
             stale.len(),
-            shown.join(", "),
         );
-        if let Some(observer) = observer {
-            observer.notice(&text);
+        // An unobserved run (headless, no TUI sink) still has to see this on stderr: it is the only
+        // statement that the plan it is about to be given is not the whole outstanding work, and a
+        // silent quarantine is exactly the #276 shape. `observer.notice` and `eprintln` say the same
+        // sentence; only the sink differs.
+        match observer {
+            Some(observer) => observer.notice(&text),
+            None => eprintln!("note: {text}"),
         }
     }
 
