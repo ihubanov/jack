@@ -673,9 +673,14 @@ impl Database {
     ///
     /// The width a table actually holds is measured from the rows, never assumed from its name: a row
     /// counts for a width when its recorded `vec_dim` is that width, or (when `vec_dim` is absent) its
-    /// BLOB is that many floats long. The table's own shadow tables go with it, since a `vec0` parent
-    /// dropped alone leaves `_chunks`/`_rowids`/`_vector_chunksNN`/`_info` behind to be re-created
-    /// against stale contents.
+    /// BLOB is that many floats long.
+    ///
+    /// Only the parent is dropped first, and the shadows are swept AFTER it. `vec0`'s `xDestroy`
+    /// takes its `_chunks` / `_rowids` / `_vector_chunksNN` / `_info` shadows with it, so dropping
+    /// them first left the parent's own teardown looking for tables already gone — the `SQL logic
+    /// error` the first cut hit and the read polluted every row of (#314). Sweeping afterwards is the
+    /// belt to that brace: `IF EXISTS` means it costs nothing where `xDestroy` did its job, and still
+    /// clears a shadow if some `vec0` build leaves one behind.
     ///
     /// # Errors
     /// Propagates a database failure.
@@ -697,12 +702,14 @@ impl Database {
             if held > 0 {
                 continue;
             }
-            for shadow in self.shadow_tables(&conn, &table)? {
+            // Read the shadow names first — once the parent is gone they can no longer be found.
+            let shadows = self.shadow_tables(&conn, &table)?;
+            conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
+                .map_err(|e| bad(&self.path, e))?;
+            for shadow in shadows {
                 conn.execute(&format!("DROP TABLE IF EXISTS {shadow}"), [])
                     .map_err(|e| bad(&self.path, e))?;
             }
-            conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
-                .map_err(|e| bad(&self.path, e))?;
             jack_provider::diag::emit(&format!(
                 "jack: dropped stale dynmem vector table {table} — no row in the index is {width}-dim"
             ));

@@ -28,6 +28,25 @@ by hand — which is why the issue's fourth ask is about the operator not being 
 migration path dropped nothing, so a failed run retried into the same stale table forever. The prune
 also covers a genuine embedder swap, where the old width's table is correctly empty-and-stale.
 
+## Two things the Jetson run corrected, both mine
+
+Neither was knowable from reading; both came back as `test result: FAILED` on the arm.
+
+- **`vec_width` returns the float count (1536); 6144 is the stale TABLE'S NAME.** The test asserted
+  `vec_width(encode_vec(&[0.0; 1536])) == 6144`, which is wrong — `encode_vec` produces 6144 bytes,
+  `vec_width` divides by four and gives back 1536. The comment said "the bug's own arithmetic" where
+  the code did the bug's own conversion, and 6144 belongs to the name. `left: 1536, right: 6144`.
+- **Dropping the shadow tables BEFORE the `vec0` parent is a `SQL logic error`.** The first prune
+  walked `shadow_tables` and dropped each, then the parent; the parent's own `xDestroy` then went
+  looking for shadows already gone. Nothing was dropped, `diag` reported
+  `jack: dynmem could not prune stale vector tables: …index.sqlite: SQL logic error`, and the marker
+  failed. Now the shadow names are read first (they cannot be found once the parent is gone), the
+  parent is dropped, and only the shadows that SURVIVED it are swept with `IF EXISTS`.
+
+Both were caught by the same arm, on a second run, after the first run's filtered invocation was a
+false green of its own: `--exact` against a bare test name matched nothing, so the run printed
+`0 passed; 0 failed; 490 filtered out` and read as success. The rerun uses a substring filter.
+
 ## Deliberately not done
 
 `vitals` still offers `jack dynmem reindex` on a `failed` marker, but no longer as the first answer:
