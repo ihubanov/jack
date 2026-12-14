@@ -373,6 +373,9 @@ async fn an_attended_run_still_ends_at_the_fast_ladder() {
 /// past unseen. Core cannot know which push an install has, so the channel is a command and this
 /// drives a real `/bin/sh` one that records its stdin — the stall, its model and its attempt count
 /// must reach it, and the row must claim the send only because one happened.
+// The env lock is a test-only window held deliberately across the await: the variables it guards
+// must stay ours for the whole run, not just the setup.
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
     // Poison-tolerant: one failing row must not cascade into the sibling.
@@ -448,6 +451,9 @@ async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
 ///
 /// §3.4 makes the pane row the floor, and the failure this pins is a run that says "notified" on a
 /// deployment that has nowhere to notify.
+// The env lock is a test-only window held deliberately across the await: the variables it guards
+// must stay ours for the whole run, not just the setup.
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
