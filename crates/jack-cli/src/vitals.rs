@@ -4991,14 +4991,21 @@ mod tests {
             "it must say reads stayed on the flat store: {}",
             check.evidence
         );
-        // `failed` is terminal for the run, not the store: the next start retries, and the verb that
-        // clears the marker is named so a parity failure does not send an operator editing JSON.
+        // `failed` is terminal for the run, not the store: the next start retries, and that retry is
+        // the ANSWER rather than a footnote (#314) — a Jack-side cause is fixed by the build that
+        // retries, so the row leads with it. `dynmem reindex` is still named, but as the way out only
+        // for a retry that fails the same way on the same build.
         assert!(
-            check.evidence.contains("the next start retries")
+            check.evidence.contains("the next start retries automatically"),
+            "a failure must lead with the automatic retry: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("dynmem reindex")
                 && check
                     .evidence
-                    .contains("dynmem reindex` clears the marker and rebuilds"),
-            "a failure must name the automatic retry and the rebuild: {}",
+                    .contains("only if a retry on the same build fails the same way"),
+            "the rebuild is offered only for a retry that fails again: {}",
             check.evidence
         );
     }
