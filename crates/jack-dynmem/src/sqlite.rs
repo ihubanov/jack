@@ -734,15 +734,6 @@ impl Database {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Create an EMPTY `vec0` table at `dim` without recording any row at that width — the shape a
-    /// stale table has, and what a fixture needs to reproduce one (#314).
-    ///
-    /// # Errors
-    /// Propagates a database failure, including a `vec0` module that is not registered.
-    pub fn create_vec_table(&self, dim: usize) -> std::io::Result<()> {
-        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
-        ensure_vec_table(&conn, dim).map_err(|e| bad(&self.path, e))
-    }
 }
 
 /// One row as stored — the durable shape, independent of the resident [`crate::vector::Chunk`].
