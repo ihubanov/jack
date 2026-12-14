@@ -186,7 +186,9 @@
         "commands",
         "hooks",
         "tools",
-        "mcp"
+        "mcp",
+        "brain",
+        "links"
       ],
       "non_interactive": {
         "builtins": [],
@@ -833,6 +835,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_RESUME_PLAN",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-core/src/agent.rs"
         },
@@ -1003,6 +1009,14 @@
         {
           "name": "JACK_STAGNATION",
           "path": "crates/jack-core/src/planner.rs"
+        },
+        {
+          "name": "JACK_STALL_NOTIFY_CMD",
+          "path": "crates/jack-core/src/agent.rs"
+        },
+        {
+          "name": "JACK_STALL_NOTIFY_TITLE",
+          "path": "crates/jack-core/src/agent.rs"
         },
         {
           "name": "JACK_STALL_SECS",
@@ -1453,6 +1467,7 @@
         "remember",
         "review",
         "run",
+        "sage-federation",
         "security-review",
         "simplify",
         "skillify",

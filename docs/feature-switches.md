@@ -34,9 +34,13 @@ polarity in the house wording and names its issue, add a row to
 `ops/feature-switches.tsv`, and regenerate with `ops/feature-switches-gen.py`.
 `ops/feature-switches-gate.sh` fails while either half is missing.
 
+## FAILING
+
+- 3 switch(es) have NO curated row: JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE
+
 ## The switches
 
-224 switches.
+227 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -182,6 +186,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_RERANK_KIND` | #676 | unset | The env name for the remote reranker's dialect (#676): JACK_RERANK_KIND. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_MODEL` | #676 | unset | The env name for the remote reranker's model label (#676): JACK_RERANK_MODEL. | none | run-ending or operator-only (never default) |
 | `JACK_RERANK_URL` | #676 | unset | The env name for the remote reranker endpoint (#676): JACK_RERANK_URL. | none | run-ending or operator-only (never default) |
+| `JACK_RESUME_PLAN` | none | ? | The live -p turn (M1 acceptance, issue #33). | none |  |
 | `JACK_RETRY_WAIT_CAP_MS` | #297 | unset | #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal retry sentence against a mock gateway. | none | run-ending or operator-only (never default) |
 | `JACK_ROUTE_ENFORCE` | #794 | on | The operator's switch: JACK_ROUTE_ENFORCE. | none | proven (propose default-on) |
 | `JACK_SAGE_BIN` | #708 | unset | #708 layer 4 — Jack's self-repair, behind JACK_SELF_HEAL (default ON, opt out with an explicit falsy value). | none | run-ending or operator-only (never default) |
@@ -221,6 +226,8 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SQUIRE_VERSION` | #315 | latest | The operator's escape hatch: JACK_SQUIRE_VERSION=1.31.2 pins that exact release. | none | run-ending or operator-only (never default) |
 | `JACK_SSH_ALLOW_HOSTS` | #426 | unset | The operator/brief override: a comma- or whitespace-separated list of additional allowed hosts. | none | run-ending or operator-only (never default) |
 | `JACK_STAGNATION` | #611 | on | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | proven (propose default-on) |
+| `JACK_STALL_NOTIFY_CMD` | #169 | ? | #169 §3.4: the deployment's out-of-band channel — a shell command that delivers a push. | none |  |
+| `JACK_STALL_NOTIFY_TITLE` | none | ? | The agent loop: prompt → provider stream → tool calls → results → repeat. | none |  |
 | `JACK_STALL_SECS` | #306 | 300 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
 | `JACK_STALL_TERMINATE` | #680 | unset | The operator's switch for the terminating stall arm. | none | run-ending or operator-only (never default) |
 | `JACK_SYSTEM_PLACEMENT` | #826 | system | The env name for the system-prompt placement (#826): JACK_SYSTEM_PLACEMENT, one of system (the default) or user. | none | experimental |
