@@ -1251,7 +1251,7 @@ impl ReportLog {
     }
 
     /// #273: the sidecar that records which reports have already been **delivered**. A sibling
-    /// rather than a rewrite of the ndjson: the record must stay byte-identical to what
+    /// rather than rewriting the ndjson: the record must stay byte-identical to what
     /// [`Self::records`] decodes, and appending a consumption line keeps the deposit's
     /// append-only, fsynced shape.
     ///
