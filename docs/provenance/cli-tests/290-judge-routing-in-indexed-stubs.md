@@ -72,6 +72,37 @@ the bodies they record — `cache_ledger_680`'s `.first()` reads a ledger row, n
 are correct as they stand and are left alone.
 
 
+## The third class: a guard keyed on the BODY SHAPE
+
+`monitor_in_print_467.rs` did have a judge branch and did read the body — and it still missed. Its
+predicate was:
+
+```rust
+if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+```
+
+That is the pre-#278 picture: judge JSON, model SSE. Since #278 the judge rides the main route, so the
+judge request *is* an ordinary `POST /v1/messages` carrying its own `messages` array — it satisfies the
+shape test for a model turn and falls through to the recording arm. Both tests went red at
+`5366c772d` on exactly that: `:274` "the relay request does not carry the script's output
+(MONITOR-DONE-467)" and `:333` "no lead request carries the early line (EARLY-467)" — a judge in the
+lead log shifts the script, the consult takes `monitor_turn`, and the model's first real request gets
+`FIRST_ANSWER`, which carries no `tool_use`, so no monitor is ever armed.
+
+The discriminator is the **forced tool name**, never the shape and never the path:
+
+```rust
+if text.contains("answer_checks") || text.contains("/v1/judge") {
+```
+
+`text` here is the whole raw request, so both halves are reachable. A lead turn never carries
+`answer_checks`; the `/v1/judge` arm stays for an explicitly configured judge URL.
+
+**The generalised lesson.** "Is it JSON" is a shape proxy for a fact that moved. Any stub guard written
+before #278 that still passes today is passing because its body happened to be SSE-only, not because
+the guard is right. The three classes are one rule seen from three angles — *the judge is identified by
+`answer_checks` in the whole request, always*.
+
 ## Also in this branch
 
 `needless_borrows_for_generic_args` at eleven sites passing `&String::from_utf8_lossy(..)` or
