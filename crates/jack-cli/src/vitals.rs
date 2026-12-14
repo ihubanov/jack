@@ -4559,8 +4559,13 @@ mod tests {
     /// A reason recorded by the migration reaches the operator; a missing one is said, not left as
     /// a dangling `: ;`.
     ///
-    /// Both go through the store's own writer for the same reason as the test above: a hand-written
-    /// literal without `State`'s required fields deserializes to nothing and reads as no marker.
+    /// The marker is the store's OWN terminal shape —
+    /// [`jack_dynmem::migration::State::ended`] in the `failed` state, written through
+    /// [`jack_dynmem::migration::write`] — rather than a mutated `running` one or a hand-written
+    /// literal. Both of those alternatives have already burned this test: a literal without
+    /// `State`'s required fields deserializes to nothing and reads as NO marker at all, so the row
+    /// answered "no migration has started" about a failure and the assertion below could never see
+    /// the reason.
     #[test]
     fn a_failed_migration_carries_its_reason() {
         for (recorded, needle) in [
@@ -4574,9 +4579,14 @@ mod tests {
             let dir = home.join("dynmem");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("chunks.jsonl"), "{\"id\":\"c1\"}\n").unwrap();
-            let mut marker = jack_dynmem::migration::State::running(1);
-            marker.state = "failed".to_string();
-            marker.reason = recorded.map(str::to_string);
+            // The imported/total pair is the parity failure's own shape — 899 of 900 rows made it,
+            // which is exactly the count the recorded reason names.
+            let marker = jack_dynmem::migration::State::ended(
+                "failed",
+                recorded.map(str::to_string),
+                899,
+                900,
+            );
             jack_dynmem::migration::write(&dir, &marker).unwrap();
             let check = index_fresh(true, Some(&home));
             assert_eq!(check.level, Level::Warn, "{}", check.evidence);
