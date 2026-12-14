@@ -96,6 +96,11 @@ pub mod judge_provider;
 /// over the configured judge model and provider. Behind `JACK_JUDGE_PROVIDER_AUTO` and reached
 /// only from the explicit command, never the turn path.
 pub mod judge_qualify;
+/// #252 — the **silent JSONL → index migration**: the one-migrator lock, the atomic `migration.json`
+/// marker with its `verified` gate, the parity check and the free-space floor. Everything an operator
+/// or the vitals row reads about a migration lives here, weighed against the read switch in
+/// [`vector::open_vector_store_with`].
+pub mod migration;
 /// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
 /// while the done file keeps the finished ones context-only.
 pub mod open;

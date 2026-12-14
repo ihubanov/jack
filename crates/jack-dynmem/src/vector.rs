@@ -403,6 +403,10 @@ pub struct VectorStore {
     /// It is a path handle, not a live connection: a connection opened per operation keeps this
     /// struct `Clone` and pins nothing across a session.
     db: Option<crate::sqlite::Database>,
+    /// #252: whether READS come from the index. Distinct from `db.is_some()`, which says only
+    /// whether there is an index to write to: during a migration and until it is verified, the index
+    /// is open and dual-written while recall still answers from the JSONL.
+    reads_from_index: bool,
     /// #862: `rowid` → resident index, for resolving the index's own hits (FTS5 and `vec0` both
     /// answer in rowids) back to a [`Chunk`]. Empty on the JSONL backend, which ranks every candidate
     /// directly and so never needs the reverse lookup.
@@ -511,6 +515,18 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 /// [`open_vector_store`] with the backend stated instead of read from the environment — the form the
 /// tests drive, so a case cannot be decided by whatever `JACK_DYNMEM_STORE` the runner happens to
 /// carry.
+///
+/// # The switch and the migration (#252)
+///
+/// This is where "sqlite by default" is made seamless. On the sqlite backend:
+///
+/// * a **verified** marker (`migration.json`) means the index is trusted and reads come from it;
+/// * otherwise the JSONL is loaded and — if nothing else holds the migrator lock — a background
+///   thread starts the migration. The thread is never joined here, so the store is handed back with
+///   the first turn free to run against JSONL. A process that loses the try-lock simply starts on
+///   JSONL and retries next start.
+/// * dual-writes are armed meanwhile (the index is open, reads are not switched), so chunks written
+///   before the switch land in both stores and a downgrade stays lossless.
 #[must_use]
 pub fn open_vector_store_with(
     dir: impl AsRef<Path>,
@@ -526,46 +542,377 @@ pub fn open_vector_store_with(
         stats: CorpusStats::new(),
         db: None,
         by_rowid: HashMap::new(),
+        reads_from_index: false,
     };
-    // #861: the backend switch. `sqlite` loads the index (migrating an existing chunks.jsonl into it
-    // once, idempotently) and falls back to the JSONL load below — with ONE notice — when the index
-    // cannot be opened. `jsonl` (the default) is exactly the old path.
     if backend == crate::sqlite::Backend::Sqlite {
+        // #252 requirement 4: only a LATER version removes the flat store, and only once the marker
+        // it inherits is verified. Done before the load, so the load sees the file that is actually
+        // there.
+        maybe_remove_flat_store(&store.dir);
+        let verified = crate::migration::is_verified(&store.dir);
         match crate::sqlite::open(&store.dir) {
             crate::sqlite::Open::Ok(db) => {
-                // #861: migrate the flat store in, once. A JSONL that is not there is not an error —
-                // a fresh sqlite install simply has nothing to import.
-                if let Ok((imported, skipped)) = crate::sqlite::migrate_from_jsonl(&db, &store.file)
-                {
-                    if imported > 0 || skipped > 0 {
-                        crate::debug::emit(
-                            crate::debug::sink().as_deref(),
-                            &format!(
-                                "[store] migrated_jsonl imported={imported} skipped={skipped}"
-                            ),
-                        );
-                    }
-                }
-                let loaded = store.load_from(&db);
-                if loaded.is_ok() {
+                if verified && store.load_from(&db).is_ok() {
                     store.db = Some(db);
+                    store.reads_from_index = true;
                     return store;
                 }
-                crate::debug::emit(
-                    crate::debug::sink().as_deref(),
-                    &format!("[store] index_unreadable err={}", loaded.unwrap_err()),
-                );
+                if verified {
+                    // The marker said verified and the index will not read. That is exactly the
+                    // fail-open case: one notice, JSONL, and the marker is demoted so the next start
+                    // migrates again instead of believing it.
+                    jack_provider::diag::emit(&format!(
+                        "jack: dynmem index {} would not load despite a verified marker; \
+                         serving chunks.jsonl and re-migrating next start",
+                        crate::sqlite::index_path(&store.dir).display()
+                    ));
+                    crate::migration::write(
+                        &store.dir,
+                        &crate::migration::State::ended(
+                            "failed",
+                            Some("the index would not load".to_string()),
+                            0,
+                            0,
+                        ),
+                    )
+                    .ok();
+                } else {
+                    // Reads stay on the JSONL, writes go to both. The migration runs behind the
+                    // turn, on its own thread and its own try-lock.
+                    store.db = Some(db);
+                    spawn_migration(store.dir.clone());
+                }
             }
             crate::sqlite::Open::FellBack(notice) => {
-                // The operator must be able to see this without the debug sink being on: the switch
-                // says `sqlite` and they are getting the JSONL store. Through the seam, so a live
-                // TUI shows it as a notice instead of writing under the frame (#791).
+                // One notice, and only one: the switch says sqlite and the operator is getting the
+                // JSONL store. Through the seam, so a live TUI shows it instead of writing under the
+                // frame (#791).
                 jack_provider::diag::emit(&format!("jack: {notice}"));
             }
         }
     }
     store.load_from_jsonl();
     store
+}
+
+/// Start [`run_migration`] on its own thread. Never joined: the store is returned to the caller as
+/// soon as this is spawned, so the first turn is never made to wait for a 365 MB import.
+fn spawn_migration(dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("dynmem-migration".to_string())
+        .spawn(move || run_migration(dir));
+    if let Err(err) = spawned {
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!("[store] migration_thread_failed err={err}"),
+        );
+    }
+}
+
+/// The migration itself: one try-lock, the disk check, the import, and the parity gate that decides
+/// whether the marker may say `verified`.
+///
+/// Every exit writes a terminal marker, so a reader always learns what happened. A failure that is
+/// not the parity gate's (an unreadable store, a disk that filled mid-import) is the same `failed`
+/// state: stays on JSONL, retried next start.
+fn run_migration(dir: PathBuf) {
+    use crate::migration::{jsonl_path, State};
+    let Some(_lock) = crate::migration::try_lock(&dir) else {
+        // Another process migrates. It stays on JSONL and asks again next start.
+        return;
+    };
+    // The deterministic pause the tests (and an operator diagnosing with the hold file) use.
+    crate::migration::respect_hold(&dir, std::time::Duration::from_secs(60));
+    let jsonl = jsonl_path(&dir);
+    let total = crate::migration::jsonl_ids(&jsonl)
+        .map(|ids| ids.len())
+        .unwrap_or(0);
+    // Requirement 7: two full copies exist for a release cycle, so there must be room for the second
+    // one. A skip is not a failure — it is retried next start when there is room.
+    if let Err(reason) = crate::migration::has_room(&dir) {
+        crate::migration::write(
+            &dir,
+            &State::ended("skipped_low_disk", Some(reason), 0, total),
+        )
+        .ok();
+        return;
+    }
+    crate::migration::write(&dir, &State::running(total)).ok();
+    // A fresh install has no flat store at all: nothing to import, and the index is trivially what
+    // the store says it is. Verified with an empty probe rather than a "missing file" failure, so a
+    // brand-new deployment switches on its SECOND start instead of failing every start forever.
+    if !jsonl.is_file() {
+        let mut done = State::ended("complete", None, 0, 0);
+        done.verified = true;
+        // `count`/`index_sha` are still filled: the deletion rule's freshness check compares them
+        // against the index, and a marker that left them empty would describe nothing — so a later
+        // version could never delete the flat store this run's dual-writes then create.
+        done.count = 0;
+        done.index_sha = Some(crate::migration::ids_sha(std::iter::empty::<String>()));
+        crate::migration::write(&dir, &done).ok();
+        return;
+    }
+    let db = match crate::sqlite::open(&dir) {
+        crate::sqlite::Open::Ok(db) => db,
+        crate::sqlite::Open::FellBack(notice) => {
+            crate::migration::write(&dir, &State::ended("failed", Some(notice), 0, total)).ok();
+            return;
+        }
+    };
+    let imported = match crate::sqlite::migrate_from_jsonl(&db, &jsonl) {
+        Ok((imported, _skipped)) => imported,
+        Err(err) => {
+            crate::migration::write(
+                &dir,
+                &State::ended(
+                    "failed",
+                    Some(format!("the import stopped: {err}")),
+                    db.len().unwrap_or(0),
+                    total,
+                ),
+            )
+            .ok();
+            return;
+        }
+    };
+    // Requirement 3: nothing is trusted until the index is proven to mirror the store. A mismatch
+    // keeps JSONL, records why, and is retried next start.
+    match verify_parity(&dir, &db, &jsonl) {
+        Ok(count) => {
+            let mut done = State::ended("complete", None, imported, total);
+            done.verified = true;
+            done.count = count;
+            done.index_sha = Some(crate::migration::ids_sha(
+                db.rows()
+                    .map(|rows| rows.into_iter().map(|(_, row)| row.id).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ));
+            crate::migration::write(&dir, &done).ok();
+        }
+        Err(reason) => {
+            crate::migration::write(&dir, &State::ended("failed", Some(reason), imported, total))
+                .ok();
+        }
+    }
+}
+
+/// How many query samples the parity probe replays, and the `k` it compares at.
+const PARITY_SAMPLES: usize = 3;
+const PARITY_K: usize = 5;
+/// How many times a `parity mismatch` is re-probed before it is believed (see [`verify_parity`]).
+const PARITY_ATTEMPTS: usize = 3;
+
+/// Prove the index mirrors the flat store before reads may be switched to it.
+///
+/// Two halves, both required:
+///
+/// * **the id set and its count** — the index holds exactly the chunk ids the store holds;
+/// * **a sample recall parity probe** — for up to [`PARITY_SAMPLES`] chunk texts, the same sparse
+///   query at the same `k` returns the same hit ids in the same order from both. This slice keeps
+///   ranking identical by design, so any difference is a real defect in the import and worth refusing.
+///
+/// A `parity mismatch` is retried a few times before it is believed. The block being verified is
+/// still live: another session's dual-write lands a row in the index and the JSONL at two instants,
+/// so a single-shot compare can catch the two stores either side of one write and read a genuine
+/// agreement as a defect. A persistent mismatch is still refused — the retry only absorbs the race.
+///
+/// Returns the index's row count on success.
+fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Result<usize, String> {
+    let mut last = String::new();
+    for attempt in 0..PARITY_ATTEMPTS {
+        match verify_parity_once(dir, db, jsonl) {
+            Ok(count) => return Ok(count),
+            Err(err) => {
+                if !err.starts_with("parity mismatch") {
+                    return Err(err);
+                }
+                last = err;
+                if attempt + 1 < PARITY_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn verify_parity_once(
+    dir: &Path,
+    db: &crate::sqlite::Database,
+    jsonl: &Path,
+) -> Result<usize, String> {
+    // The frozen copy is taken first and BOTH halves read it. The block is dual-written from the
+    // start of the run, so the live file can gain a row while this check runs — a row that is
+    // (correctly) in both stores, but which the id-set compare would still read as "one extra in the
+    // store" if it read the live file. Copying first and using the copy for the id set as well as the
+    // probe keeps the two halves one instant; `verify_parity` retries the residual race.
+    let copy = dir.join(format!(".migration-probe-{}", std::process::id()));
+    std::fs::copy(jsonl, &copy).map_err(|e| format!("the probe copy failed: {e}"))?;
+    let index_ids: Vec<String> = match db.rows() {
+        Ok(rows) => rows.into_iter().map(|(_, row)| row.id).collect(),
+        Err(err) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(format!(
+                "the index could not be read for verification: {err}"
+            ));
+        }
+    };
+    let mut sorted_index = index_ids.clone();
+    sorted_index.sort_unstable();
+    let mut sorted_jsonl = match crate::migration::jsonl_ids(&copy) {
+        Ok(ids) => ids,
+        Err(err) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(format!("chunks.jsonl is unreadable: {err}"));
+        }
+    };
+    sorted_jsonl.sort_unstable();
+    if sorted_index != sorted_jsonl {
+        let _ = std::fs::remove_file(&copy);
+        return Err(format!(
+            "parity mismatch: the index holds {} id(s), the store {} — {} missing, {} extra",
+            sorted_index.len(),
+            sorted_jsonl.len(),
+            sorted_jsonl
+                .iter()
+                .filter(|id| !sorted_index.binary_search(id).is_ok())
+                .count(),
+            sorted_index
+                .iter()
+                .filter(|id| sorted_jsonl.binary_search(id).is_err())
+                .count(),
+        ));
+    }
+    // The recall half, over the SAME frozen copy the id set was taken from — one instant, so a row
+    // dual-written while this runs cannot make the two halves disagree with each other.
+    let mut flat = VectorStore {
+        dir: dir.to_path_buf(),
+        file: copy.clone(),
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+        db: None,
+        by_rowid: HashMap::new(),
+        reads_from_index: false,
+    };
+    flat.load_from_jsonl();
+    let mut indexed = VectorStore {
+        dir: dir.to_path_buf(),
+        file: copy.clone(),
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+        db: Some(db.clone()),
+        by_rowid: HashMap::new(),
+        reads_from_index: true,
+    };
+    let loaded = indexed.load_from(db);
+    if let Err(err) = loaded {
+        let _ = std::fs::remove_file(&copy);
+        return Err(format!(
+            "the index could not be loaded for verification: {err}"
+        ));
+    }
+    let queries: Vec<String> = flat
+        .chunks
+        .iter()
+        .filter_map(|chunk| flat.text(chunk).map(Cow::into_owned))
+        .filter(|text| !text.trim().is_empty())
+        .take(PARITY_SAMPLES)
+        .map(|text| text.chars().take(120).collect())
+        .collect();
+    let mut outcome = Ok(index_ids.len());
+    for query in queries {
+        let got: Vec<String> = search(&indexed, None, &query, PARITY_K)
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        let want: Vec<String> = search(&flat, None, &query, PARITY_K)
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        if got != want {
+            outcome = Err(format!(
+                "recall parity mismatch for {query:?}: index {got:?}, store {want:?}"
+            ));
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&copy);
+    outcome
+}
+
+/// Requirement 4: drop the flat store once a LATER version finds a verified marker — rename
+/// `chunks.jsonl` to `chunks.jsonl.bak` on the first such start, and delete the `.bak` on the start
+/// after that. When the JSONL is already gone, only the second half applies.
+///
+/// The marker's `count` and `index_sha` are re-checked against the index itself ("fresh") because a
+/// verified marker describes the index its run wrote, not any index that later replaced it: a
+/// `reindex` or a downgrade can leave the marker standing beside different rows. Deleting the flat
+/// store under an index that is not the one verified is the only unrecoverable mistake available
+/// here, so it is a gate rather than a check.
+fn maybe_remove_flat_store(dir: &Path) {
+    let bak = dir.join(crate::migration::JSONL_BAK);
+    let has_jsonl = dir.join(crate::migration::JSONL_FILE).is_file();
+    if !has_jsonl && !bak.exists() {
+        return;
+    }
+    if !crate::migration::should_remove_jsonl(dir) {
+        return;
+    }
+    let Some(state) = crate::migration::read(dir) else {
+        return;
+    };
+    // Freshness: the index must still be the one the marker verified.
+    match crate::sqlite::open(dir) {
+        crate::sqlite::Open::Ok(db) => {
+            let fresh = db.len().is_ok_and(|len| len == state.count)
+                && db.rows().is_ok_and(|rows| {
+                    state.index_sha.as_deref()
+                        == Some(
+                            crate::migration::ids_sha(rows.into_iter().map(|(_, r)| r.id)).as_str(),
+                        )
+                });
+            if !fresh {
+                return;
+            }
+        }
+        crate::sqlite::Open::FellBack(err) => {
+            crate::debug::emit(
+                crate::debug::sink().as_deref(),
+                &format!("[store] jsonl_remove_skipped index_unusable err={err}"),
+            );
+            return;
+        }
+    }
+    // A JSONL that is already gone cannot be renamed; the `.bak` from that rename is just completed
+    // now. `remove_flat_store` does both in one step and reports which half it did.
+    if !has_jsonl {
+        let outcome = if std::fs::remove_file(&bak).is_ok() {
+            crate::migration::RemoveOutcome::DeletedAfterRename
+        } else {
+            crate::migration::RemoveOutcome::Failed("the .bak could not be removed".to_string())
+        };
+        report_removal(outcome);
+        return;
+    }
+    report_removal(crate::migration::remove_flat_store(dir));
+}
+
+/// The one notice per removal outcome.
+fn report_removal(outcome: crate::migration::RemoveOutcome) {
+    use crate::migration::RemoveOutcome;
+    match outcome {
+        RemoveOutcome::Renamed => jack_provider::diag::emit(
+            "jack: the dynmem index is verified; chunks.jsonl renamed to chunks.jsonl.bak \
+             (removed on a later start)",
+        ),
+        RemoveOutcome::DeletedAfterRename => jack_provider::diag::emit(
+            "jack: the dynmem index is verified; the superseded chunks.jsonl.bak was removed",
+        ),
+        RemoveOutcome::Failed(err) => crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!("[store] jsonl_remove_failed err={err}"),
+        ),
+    }
 }
 
 impl VectorStore {
@@ -622,7 +969,19 @@ impl VectorStore {
 
     /// #861: the JSONL load, unchanged — the body of the old `open_vector_store` past the struct.
     fn load_from_jsonl(&mut self) {
-        if let Ok(f) = std::fs::File::open(&self.file) {
+        let file = self.file.clone();
+        self.load_from_jsonl_file(&file);
+    }
+
+    /// [`load_from_jsonl`](Self::load_from_jsonl) over an explicit `path`.
+    ///
+    /// The parity probe (#252) reads the flat store one last time at its *new* end, and by then the
+    /// block it is holding is being dual-written: a read of `self.file` would see rows appended
+    /// after the import and a genuine id-set difference would read as a mismatch. The probe points
+    /// this at a frozen copy instead. Locators are byte ranges into `path`, so a probe store must
+    /// only ever be searched and dropped, never written through.
+    fn load_from_jsonl_file(&mut self, file: &Path) {
+        if let Ok(f) = std::fs::File::open(file) {
             let mut reader = std::io::BufReader::new(f);
             let mut line = String::new();
             // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
@@ -803,7 +1162,38 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
     // #861: the row goes to whichever backend this store opened. Only the locator differs between
     // them — a `rowid` for sqlite, a byte range for JSONL — so the chunk shape, the statistics and
     // the in-memory push below are identical.
+    //
+    // #252 adds the third case: an index that is open but not yet READ. Requirement 4 wants the row
+    // in both stores then, and the locator must stay the JSONL one because the JSONL is still what
+    // recall reads. The index copy is best-effort — the row is already durable in the JSONL, so a
+    // failed index write must not fail the turn; the migration's parity gate refuses to switch if
+    // the two ever disagree.
     chunk.text = match store.db.as_ref() {
+        Some(db) if !store.reads_from_index => {
+            let locator = write_row(
+                store,
+                &chunk.id,
+                &text,
+                &chunk.vec,
+                chunk.model.as_deref(),
+                chunk.producer.as_deref(),
+                chunk.meta.as_deref(),
+            )?;
+            if let Err(err) = db.insert_chunk(
+                &chunk.id,
+                &text,
+                &chunk.vec,
+                chunk.model.as_deref(),
+                chunk.producer.as_deref(),
+                chunk.meta.as_deref(),
+            ) {
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] dual_write_failed id={} err={err}", chunk.id),
+                );
+            }
+            locator
+        }
         Some(db) => {
             let rowid = db.insert_chunk(
                 &chunk.id,
@@ -891,7 +1281,30 @@ pub fn set_vector(
     // #861: sqlite rewrites the vector in place (one UPDATE) where JSONL must append a superseding
     // line for the loader to collapse. The in-memory update below is the same either way, so a new
     // vector is recallable immediately on both.
+    //
+    // #252: the same dual-write rule as [`add_chunk`] — while the index is open but not yet read, the
+    // superseding line goes to the JSONL (which recall is still reading, so its locator is the one
+    // kept) AND the vector is rewritten in the index. Best-effort on the index half for the same
+    // reason: the JSONL row is already durable.
     let text_locator = match store.db.as_ref() {
+        Some(db) if !store.reads_from_index => {
+            let locator = write_row(
+                store,
+                id,
+                &text,
+                vec,
+                Some(&namespace),
+                Some(model),
+                meta.as_deref(),
+            )?;
+            if let Err(err) = db.set_vector(id, vec, &namespace, model) {
+                crate::debug::emit(
+                    crate::debug::sink().as_deref(),
+                    &format!("[store] dual_write_failed id={id} err={err}"),
+                );
+            }
+            locator
+        }
         Some(db) => {
             db.set_vector(id, vec, &namespace, model)?;
             ChunkText::Rowid(store.chunks[index].rowid_of().unwrap_or(0))
@@ -1080,9 +1493,13 @@ pub fn search_scoped<'a>(
     // the result of a fused ranking is the same ranking. `None` means the index nominated nothing
     // (no `vec0` table at this width, or no FTS match) and the scan below answers exactly as it did
     // before this backend existed.
+    // #252: the index nominates candidates only once reads have actually been SWITCHED to it. While
+    // the migration runs the resident index is the JSONL one and the scan below is the answer, so a
+    // `by_rowid` map filled from a half-built index must not start deciding rankings early.
     let ranked: Vec<usize> = match store
         .db
         .as_ref()
+        .filter(|_| store.reads_from_index)
         .and_then(|db| index_rank(store, db, query, query_text, k, &eligible))
     {
         Some(ranked) => ranked,
@@ -1313,6 +1730,17 @@ mod tests {
     /// The fixture embedder these unit tests write through (#227).
     const TEST_MODEL: &str = "test-embed-model";
 
+    /// The **flat** store, stated rather than inherited.
+    ///
+    /// #252 made Sqlite the default, and on the sqlite backend reads keep answering from the JSONL
+    /// until a migration verifies — which is what most of these cases are about, but only once: a
+    /// test that opened twice would get the index the second time and start measuring a different
+    /// code path. Stating `Jsonl` here keeps every one of them on the store it was written for, and
+    /// the migration has its own cases below.
+    fn open_flat(dir: impl AsRef<Path>) -> VectorStore {
+        open_vector_store_with(dir, crate::sqlite::Backend::Jsonl)
+    }
+
     fn mk(id: &str, text: &str, vec: Vec<f32>) -> Chunk {
         // A vector is written with its producing model, exactly as `add_chunk` requires.
         let model = if vec.is_empty() {
@@ -1347,14 +1775,14 @@ mod tests {
     #[test]
     fn open_create_append_and_dedupe_by_id() {
         let d = tmpdir("open");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         assert_eq!(size(&s), 0);
         add_chunk(&mut s, mk("a", "hello world", vec![1.0, 0.0])).unwrap();
         add_chunk(&mut s, mk("a", "hello world", vec![1.0, 0.0])).unwrap(); // dedupe
         add_chunk(&mut s, mk("b", "second", vec![0.0, 1.0])).unwrap();
         assert_eq!(size(&s), 2);
         // Reopen: the two chunks persisted.
-        let s2 = open_vector_store(&d);
+        let s2 = open_flat(&d);
         assert_eq!(size(&s2), 2);
         assert_eq!(s2.chunks[0].id, "a");
     }
@@ -1365,7 +1793,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let good = row_json("ok", "fine", &[1.0]);
         std::fs::write(d.join("chunks.jsonl"), format!("not json\n{good}\n{{}}\n")).unwrap();
-        let s = open_vector_store(&d);
+        let s = open_flat(&d);
         assert_eq!(size(&s), 1);
         assert_eq!(s.chunks[0].id, "ok");
     }
@@ -1382,7 +1810,7 @@ mod tests {
         let b = row_json("b", "last", &[0.0, 1.0]);
         // No "\n" after `b`: the last record is unterminated.
         std::fs::write(d.join("chunks.jsonl"), format!("{a}\n{b}")).unwrap();
-        let s = open_vector_store(&d);
+        let s = open_flat(&d);
         assert_eq!(
             size(&s),
             2,
@@ -1394,7 +1822,7 @@ mod tests {
     #[test]
     fn search_with_a_query_vector_fuses_dense_and_sparse() {
         let d = tmpdir("search");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         // doc "tabs" is the lexical match; doc "alpha" is the dense match.
         add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
         add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
@@ -1417,7 +1845,7 @@ mod tests {
     #[test]
     fn search_with_no_embedding_degrades_to_token_overlap() {
         let d = tmpdir("degrade");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
         add_chunk(&mut s, mk("tabs", "the convention is tabs", vec![0.0, 1.0])).unwrap();
         // query_vec = None is the fail-open path: rank by BM25 (token overlap) alone.
@@ -1439,7 +1867,7 @@ mod tests {
             let mut s = if sqlite {
                 open_vector_store_with(d, crate::sqlite::Backend::Sqlite)
             } else {
-                open_vector_store(d)
+                open_flat(d)
             };
             assert_eq!(s.db.is_some(), sqlite, "the backend under test");
             add_chunk(&mut s, mk("alpha", "nothing relevant here", vec![1.0, 0.0])).unwrap();
@@ -1522,7 +1950,7 @@ mod tests {
     #[test]
     fn no_embedding_search_orders_chunks_best_first() {
         let d = tmpdir("degrade-order");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         // Deliberately un-sorted: the weakest chunk is added first, the strongest second.
         add_chunk(&mut s, mk("noise", "weather forecast", vec![])).unwrap();
         add_chunk(&mut s, mk("heavy", "tabs tabs tabs x", vec![])).unwrap();
@@ -1539,7 +1967,7 @@ mod tests {
     #[test]
     fn search_on_an_empty_store_is_empty() {
         let d = tmpdir("empty");
-        let s = open_vector_store(&d);
+        let s = open_flat(&d);
         assert!(search(&s, None, "x", 5).is_empty());
     }
 
@@ -1549,7 +1977,7 @@ mod tests {
     #[test]
     fn equal_meta_is_shared_between_rows() {
         let d = tmpdir("meta-shared");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         let mut a = mk("a", "first", vec![1.0]);
         let mut b = mk("b", "second", vec![2.0]);
         a.meta = Some(Arc::new(json!({ "sessionId": "one", "role": "user" })));
@@ -1557,7 +1985,7 @@ mod tests {
         add_chunk(&mut s, a).unwrap();
         add_chunk(&mut s, b).unwrap();
         // Reopen: the load path is where the interning happens, not the write path.
-        let s2 = open_vector_store(&d);
+        let s2 = open_flat(&d);
         assert_eq!(s2.chunks.len(), 2);
         let a = s2.chunks[0].meta.as_ref().expect("a keeps its meta");
         let b = s2.chunks[1].meta.as_ref().expect("b keeps its meta");
@@ -1568,9 +1996,9 @@ mod tests {
         // The sharing must not lose or merge a value: distinct meta stays distinct.
         let mut c = mk("c", "third", vec![3.0]);
         c.meta = Some(Arc::new(json!({ "sessionId": "two" })));
-        let mut s3 = open_vector_store(&d);
+        let mut s3 = open_flat(&d);
         add_chunk(&mut s3, c).unwrap();
-        let s4 = open_vector_store(&d);
+        let s4 = open_flat(&d);
         let c = s4.chunks[2].meta.as_ref().expect("c keeps its meta");
         assert!(!Arc::ptr_eq(a, c), "distinct meta must not be aliased");
         assert_eq!(c.get("sessionId").and_then(|v| v.as_str()), Some("two"));
@@ -1579,11 +2007,11 @@ mod tests {
     #[test]
     fn meta_round_trips() {
         let d = tmpdir("meta");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         let mut c = mk("m", "x", vec![1.0]);
         c.meta = Some(Arc::new(json!({ "turn": 3 })));
         add_chunk(&mut s, c).unwrap();
-        let s2 = open_vector_store(&d);
+        let s2 = open_flat(&d);
         assert_eq!(s2.chunks[0].meta, Some(Arc::new(json!({ "turn": 3 }))));
     }
 
@@ -1672,7 +2100,7 @@ mod tests {
     #[test]
     fn a_remote_written_vector_is_found_by_a_locally_embedded_query() {
         let d = tmpdir("canonical-ns");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
 
         // Written on the fleet host (the HuggingFace id the vLLM endpoint serves).
         let mut remote = mk("remote", "the convention is tabs", vec![1.0, 0.0]);
@@ -1752,7 +2180,7 @@ mod tests {
     #[test]
     fn a_different_gte_size_is_not_merged_with_the_canonical_space() {
         let d = tmpdir("canonical-negative");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         let mut big = mk("big", "the convention is tabs", vec![1.0, 0.0]);
         big.model = Some("Alibaba-NLP/gte-Qwen2-7B-instruct".into());
         add_chunk(&mut s, big).unwrap();
@@ -1777,7 +2205,7 @@ mod tests {
     #[test]
     fn a_blank_namespace_is_stored_as_null_and_counted() {
         let d = tmpdir("blank-ns");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         let mut blank = mk("blank", "text with a blank namespace", vec![]);
         blank.model = Some(String::new());
         add_chunk(&mut s, blank).unwrap();
@@ -1790,7 +2218,7 @@ mod tests {
     #[test]
     fn scoped_search_never_returns_an_ineligible_candidate() {
         let d = tmpdir("scope-exclude");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         add_chunk(&mut s, mk_session("a1", "the convention is tabs", "A")).unwrap();
         add_chunk(&mut s, mk_session("b1", "the convention is tabs too", "B")).unwrap();
         // eligible = session A only: the matching B chunk must never surface.
@@ -1813,7 +2241,7 @@ mod tests {
     fn scoped_search_keeps_bm25_stats_store_wide() {
         let d = tmpdir("scope-stats");
         let long_a2 = format!("apple apple {}", "w ".repeat(18).trim()); // tf(apple)=2, len=20
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         add_chunk(&mut s, mk_session("A1", "apple x", "A")).unwrap(); // tf(apple)=1, len=2
         add_chunk(&mut s, mk_session("A2", &long_a2, "A")).unwrap();
         // Many long out-of-scope (session B) chunks, none containing "apple": they move the
@@ -1833,7 +2261,7 @@ mod tests {
 
         // Control: statistics over ONLY the eligible docs rank A1 first — so A2-first above proves
         // the stats are store-wide, not subset-local.
-        let mut only = open_vector_store(tmpdir("scope-stats-only"));
+        let mut only = open_flat(tmpdir("scope-stats-only"));
         add_chunk(&mut only, mk_session("A1", "apple x", "A")).unwrap();
         add_chunk(&mut only, mk_session("A2", &long_a2, "A")).unwrap();
         let local = search_scoped(&only, None, "apple", 2, |_| true);
@@ -1889,7 +2317,7 @@ mod tests {
     #[test]
     fn a_backfilled_vector_supersedes_the_row_without_duplicating_it() {
         let d = tmpdir("set-vector");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
         add_chunk(&mut s, mk("b", "unrelated filler about weather", vec![])).unwrap();
         add_chunk(&mut s, mk("c", "another note", vec![])).unwrap();
@@ -1904,7 +2332,7 @@ mod tests {
         assert_eq!(size(&s), 3, "a supersede is not an append");
 
         // The next open must collapse the two lines for "a" into one row, in place.
-        let s2 = open_vector_store(&d);
+        let s2 = open_flat(&d);
         assert_eq!(size(&s2), 3, "the superseded line must not become a row");
         let order: Vec<&str> = s2.chunks.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(order, vec!["a", "b", "c"], "row order is preserved");
@@ -1918,7 +2346,7 @@ mod tests {
         assert_eq!(unnamespaced_rows(&s2), 2, "only 'a' gained a namespace");
 
         // …and the statistics count the surviving text once, exactly as a fresh corpus would.
-        let fresh = open_vector_store(tmpdir("set-vector-fresh"));
+        let fresh = open_flat(tmpdir("set-vector-fresh"));
         let _ = fresh;
         let mut reference = CorpusStats::new();
         for text in [
@@ -1968,7 +2396,7 @@ mod tests {
         )
         .unwrap();
 
-        let s = open_vector_store(&d);
+        let s = open_flat(&d);
         assert_eq!(
             size(&s),
             2,
@@ -2007,7 +2435,7 @@ mod tests {
     #[test]
     fn set_vector_is_a_no_op_for_a_missing_row_and_refuses_a_bad_vector() {
         let d = tmpdir("set-vector-refuse");
-        let mut s = open_vector_store(&d);
+        let mut s = open_flat(&d);
         add_chunk(&mut s, mk("a", "the convention is tabs", vec![])).unwrap();
         assert!(
             !set_vector(&mut s, "absent", &[1.0], TEST_MODEL).unwrap(),
@@ -2017,5 +2445,286 @@ mod tests {
         assert!(set_vector(&mut s, "a", &[], TEST_MODEL).is_err());
         assert!(set_vector(&mut s, "a", &[1.0], "").is_err());
         assert_eq!(s.chunks[0].model, None, "a refused write must not relabel");
+    }
+
+    // ---------------------------------------------------------------- #252: the silent migration
+
+    /// Seed a flat store with `ids` rows, returning the directory. Held through the hold file by
+    /// [`hold`] so a test drives the migrator's phases instead of racing its clock.
+    fn seeded(name: &str, ids: &[&str]) -> PathBuf {
+        let d = tmpdir(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut file = String::new();
+        for id in ids {
+            file.push_str(&row_json(id, &format!("text of {id}"), &[1.0, 0.0]));
+            file.push('\n');
+        }
+        std::fs::write(crate::migration::jsonl_path(&d), file).unwrap();
+        d
+    }
+
+    /// Put the deterministic pause in place: a migrator that reaches the lock waits here.
+    fn hold(dir: &Path) {
+        std::fs::write(crate::migration::hold_path(dir), b"").unwrap();
+    }
+
+    /// Release it, and wait for the held migrator to be done.
+    fn release_and_wait(dir: &Path) {
+        let _ = std::fs::remove_file(crate::migration::hold_path(dir));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if crate::migration::read(dir).is_some_and(|s| !s.is_running()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the migration never reached a terminal state");
+    }
+
+    fn index_rows(dir: &Path) -> usize {
+        match crate::sqlite::open(dir) {
+            crate::sqlite::Open::Ok(db) => db.len().unwrap(),
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
+    }
+
+    fn lines(dir: &Path) -> usize {
+        std::fs::read_to_string(crate::migration::jsonl_path(dir))
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    /// Requirement 2, the whole point: on the first start the store is handed back with the turn
+    /// free to run — the import is behind it, on a thread nobody joins — and recall answers from the
+    /// JSONL until a LATER open sees the marker verified. Only then does it switch.
+    #[test]
+    fn the_first_start_does_not_block_and_recall_reads_jsonl_until_the_switch() {
+        let d = seeded("first-start", &["a", "b"]);
+        hold(&d);
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            !s.reads_from_index,
+            "an unverified index must not be the read store yet"
+        );
+        // The turn runs: recall answers, out of the JSONL that was loaded.
+        let hits = search(&s, None, "text of a", 2);
+        assert_eq!(hits.len(), 2, "recall must answer while the import runs");
+        assert_eq!(hits[0].id(), "a");
+        // The import is still parked on the hold, i.e. it really is off this path.
+        assert_eq!(
+            index_rows(&d),
+            0,
+            "nothing is imported while the hold is up"
+        );
+
+        release_and_wait(&d);
+        let after = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            after.reads_from_index,
+            "a verified marker is the switch: reads must come from the index now"
+        );
+        assert_eq!(search(&after, None, "text of b", 2)[0].id(), "b");
+    }
+
+    /// Requirement 2's other half: a session that cannot take the lock stays on the JSONL and asks
+    /// again next start — it never waits. And with the lock free, two sessions race it and the store
+    /// is still imported exactly once (never two migrators at once, never a doubled row).
+    #[test]
+    fn only_one_session_migrates_and_the_other_stays_on_jsonl() {
+        let d = seeded("one-migrator", &["a", "b", "c"]);
+        let held = crate::migration::try_lock(&d).expect("the test takes the lock");
+        let loser = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(!loser.reads_from_index);
+        assert_eq!(index_rows(&d), 0, "it must not interleave with the holder");
+        drop(held);
+
+        // Now free: two concurrent starts, both spawning a migrator.
+        hold(&d);
+        let one = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        let two = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        // `release_and_wait` only observes the marker; a second migrator arriving later would be
+        // idempotent, so the assertion that matters is the absence of a DOUBLE import.
+        assert_eq!(index_rows(&d), 3, "three source rows, three index rows");
+        assert_eq!(lines(&d), 3, "and the source is untouched");
+        assert!(crate::migration::is_verified(&d));
+        drop((one, two));
+    }
+
+    /// Requirement 3's resumability: a migrator killed part-way leaves its committed rows, and the
+    /// next run picks up exactly the ones that are missing rather than starting over.
+    #[test]
+    fn a_killed_migration_resumes_from_where_it_stopped() {
+        let d = seeded("resume", &["a", "b", "c", "d"]);
+        // The crash: a first half was committed by a process that then died — marker `running`, no
+        // terminal state.
+        let partial = d.join("partial.jsonl");
+        let all = crate::migration::jsonl_path(&d);
+        let mut text = std::fs::read_to_string(&all).unwrap();
+        let keep: usize = text.lines().take(2).map(|l| l.len() + 1).sum();
+        text.truncate(keep);
+        std::fs::write(&partial, text).unwrap();
+        match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => {
+                let (imported, _) = crate::sqlite::migrate_from_jsonl(&db, &partial).unwrap();
+                assert_eq!(imported, 2);
+            }
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
+        crate::migration::write(&d, &crate::migration::State::running(4)).unwrap();
+        assert_eq!(index_rows(&d), 2);
+        assert!(
+            !crate::migration::is_verified(&d),
+            "a running marker is not a switch"
+        );
+
+        // The resume.
+        hold(&d);
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(!s.reads_from_index);
+        release_and_wait(&d);
+
+        assert_eq!(index_rows(&d), 4, "all four, none doubled");
+        let state = crate::migration::read(&d).expect("a terminal marker");
+        assert!(state.is_verified(), "{state:?}");
+        assert_eq!(
+            state.imported, 2,
+            "only the two missing rows were imported — it resumed, it did not restart"
+        );
+    }
+
+    /// Requirement 3's gate, called directly: an id the index does not have, or one it has
+    /// spuriously, is a mismatch; agreement is not.
+    #[test]
+    fn the_parity_gate_refuses_a_different_id_set() {
+        let d = seeded("parity", &["a", "b"]);
+        let jsonl = crate::migration::jsonl_path(&d);
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        assert_eq!(
+            verify_parity(&d, &db, &jsonl).unwrap(),
+            2,
+            "agreement passes"
+        );
+
+        // The index gains a row the store does not have.
+        db.insert_chunk("ghost", "not in the store", &[], None, None, None)
+            .unwrap();
+        let err = verify_parity(&d, &db, &jsonl).unwrap_err();
+        assert!(err.contains("parity mismatch"), "{err}");
+        assert!(
+            err.contains("1 extra"),
+            "the direction must be named: {err}"
+        );
+    }
+
+    /// Requirement 4, first half: the version that migrated never deletes — and the next one does,
+    /// but only from a VERIFIED marker.
+    #[test]
+    fn the_migrating_version_never_deletes_and_the_next_one_needs_verified() {
+        let d = seeded("delete-rule", &["a"]);
+        hold(&d);
+        let _s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        let jsonl = crate::migration::jsonl_path(&d);
+        assert!(jsonl.is_file());
+
+        // Same version: still there, even though it is verified.
+        maybe_remove_flat_store(&d);
+        assert!(jsonl.is_file(), "the migrating version never deletes");
+
+        // A later version, but the marker is not verified: not yet.
+        let mut state = crate::migration::read(&d).unwrap();
+        state.migrated_by = "0.0.0-a-later-build".to_string();
+        state.verified = false;
+        crate::migration::write(&d, &state).unwrap();
+        maybe_remove_flat_store(&d);
+        assert!(jsonl.is_file(), "an unverified marker deletes nothing");
+
+        // A later version and verified: renamed, and only the `.bak` now.
+        state.verified = true;
+        crate::migration::write(&d, &state).unwrap();
+        maybe_remove_flat_store(&d);
+        assert!(!jsonl.is_file());
+        assert!(
+            d.join(crate::migration::JSONL_BAK).is_file(),
+            "kept to roll back"
+        );
+    }
+
+    /// Requirement 4, second half: a verified marker describes the index its run wrote. A rebuild that
+    /// changed the rows leaves the marker standing, and the flat store must survive under it.
+    #[test]
+    fn a_stale_marker_does_not_delete_the_flat_store() {
+        let d = seeded("stale-marker", &["a", "b"]);
+        hold(&d);
+        let _s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        let mut state = crate::migration::read(&d).unwrap();
+        assert!(state.is_verified());
+        state.migrated_by = "0.0.0-a-later-build".to_string();
+        crate::migration::write(&d, &state).unwrap();
+
+        // Someone rebuilt the index and it no longer matches the marker.
+        match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => {
+                db.insert_chunk("extra", "added after the marker", &[], None, None, None)
+                    .unwrap();
+            }
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
+        maybe_remove_flat_store(&d);
+        assert!(
+            crate::migration::jsonl_path(&d).is_file(),
+            "the marker no longer describes this index, so the source must be kept"
+        );
+    }
+
+    /// Requirement 4's dual-write, i.e. the downgrade story: while the index is open but not yet
+    /// read, a new chunk lands in BOTH stores, so dropping the switch loses nothing.
+    #[test]
+    fn a_chunk_written_during_the_migration_is_in_both_stores() {
+        let d = seeded("dual-write", &["a"]);
+        hold(&d);
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(!s.reads_from_index);
+        add_chunk(&mut s, mk("b", "written mid-migration", vec![0.0, 1.0])).unwrap();
+        set_vector(&mut s, "a", &[1.0, 0.0], TEST_MODEL)
+            .ok()
+            .filter(|found| *found)
+            .expect("a is present");
+
+        assert_eq!(
+            lines(&d),
+            3,
+            "the seed, the new row and the supersede line are all in the JSONL"
+        );
+        assert_eq!(
+            index_rows(&d),
+            1,
+            "the index has the new row too — the supersede rewrote `a`'s vector in place"
+        );
+        release_and_wait(&d);
+        assert_eq!(index_rows(&d), 2, "and the import finished over both");
+
+        // The downgrade: the JSONL alone recovers the store, with the mid-migration write present.
+        let mut flat = VectorStore {
+            dir: d.clone(),
+            file: crate::migration::jsonl_path(&d),
+            chunks: Vec::new(),
+            stats: CorpusStats::new(),
+            db: None,
+            by_rowid: HashMap::new(),
+            reads_from_index: false,
+        };
+        flat.load_from_jsonl();
+        assert_eq!(size(&flat), 2);
+        assert_eq!(
+            flat.text(&flat.chunks[1]).as_deref(),
+            Some("written mid-migration")
+        );
     }
 }
