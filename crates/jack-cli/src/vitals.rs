@@ -188,13 +188,17 @@ pub enum Expectation {
     /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
     /// has a row that explains why.
     MemoryMode,
-    /// On the sqlite backend, the index exists, holds the store, and is not stale — #861.
+    /// On the sqlite backend, an index that exists holds the store and is not stale — #861, as
+    /// re-levelled by #252/#258.
     ///
-    /// The index is derived, so it can be wrong in ways the flat store cannot: it can be missing
-    /// after the switch was set, or it can lag the JSONL that is still the source of truth. Both
-    /// read as recall simply being thinner, which is the Oct 18 shape this branch's other row
-    /// (#705) already exists for. This is the index's own version of it, and it SKIPs on the jsonl
-    /// backend because an install that has not switched has nothing to have built.
+    /// The index is derived, so it can be wrong in ways the flat store cannot: it can lag the JSONL
+    /// that is still the source of truth, which reads as recall simply being thinner — the Oct 18
+    /// shape this branch's other row (#705) already exists for. What #252 changed is that it can
+    /// also simply be ABSENT without anything being wrong: sqlite became the default, so "there is
+    /// an index" stopped being the same fact as "the switch is set", and no index is the ordinary
+    /// state before the background migration finishes. The row therefore reports the migration's own
+    /// marker there instead of FAILing, and SKIPs on the jsonl backend, which is the explicit opt-out
+    /// and reads the flat store by request.
     IndexFresh,
     /// No memory write is sitting in the held-write outbox — #125.
     ///
@@ -330,8 +334,9 @@ impl Expectation {
                  request (#726)"
             }
             Self::IndexFresh => {
-                "on the sqlite backend the index exists and is not behind the store it is built \
-                 from (#861)"
+                "on the sqlite backend an index that exists holds the store it is built from and \
+                 is not behind it — and before the migration has built one, its progress is stated \
+                 rather than failed (#861, re-levelled by #252)"
             }
             Self::HeldWriteOutbox => "no memory write is waiting in the held-write outbox (#125)",
             Self::LibgompPresent => {
