@@ -555,6 +555,14 @@ pub fn open_vector_store_with(
                 if verified && store.load_from(&db).is_ok() {
                     store.db = Some(db);
                     store.reads_from_index = true;
+                    // #289: the vector and its `vec0` entry are two writes, so a process killed
+                    // between them leaves a row that is durable and unrankable. Every start is
+                    // therefore also the catch-up for the start before it — off this path, on the
+                    // same thread shape the migration uses, and inserting only the ids the index is
+                    // missing. The store has just been loaded, so the count it gates on is free, and
+                    // a level index never pays for the diff.
+                    let expected = store.chunks.iter().filter(|c| !c.vec.is_empty()).count();
+                    spawn_index_catch_up(store.dir.clone(), expected);
                     return store;
                 }
                 if verified {
@@ -593,6 +601,179 @@ pub fn open_vector_store_with(
     }
     store.load_from_jsonl();
     store
+}
+
+/// The catch-up's own record, so a `vitals` in ANOTHER process can report "catching up" instead of
+/// sending the operator to `jack dynmem reindex` at a store that is repairing itself (#289).
+pub const CATCH_UP_FILE: &str = "catch-up.json";
+
+/// How long a `running` record may stand before its process is presumed dead. A catch-up is a handful
+/// of INSERTs, so minutes is already generous; past this a stale record must not keep claiming the
+/// repair is in hand.
+const CATCH_UP_STALE_SECS: u64 = 300;
+
+/// What a lag is doing, as `vitals` needs it stated: nothing recorded, being repaired, or a repair
+/// that has already failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatchUpVerdict {
+    /// No record, or a finished one, and the index is still short — the lag stands un-answered.
+    Unrecorded,
+    /// A catch-up is in hand right now, with how much was found behind when it started.
+    CatchingUp {
+        /// Vectors found missing when the attempt began.
+        behind: usize,
+        /// How many of them have been placed so far (0 while it is still diffing).
+        restored: usize,
+    },
+    /// The last attempt ended in an error. The rows and their text are untouched; the repair did not
+    /// happen.
+    Failed {
+        /// The error the attempt ended on.
+        reason: String,
+    },
+}
+
+/// The path of the catch-up record in `dir`.
+#[must_use]
+pub fn catch_up_path(dir: impl AsRef<Path>) -> PathBuf {
+    dir.as_ref().join(CATCH_UP_FILE)
+}
+
+/// Unix seconds for the record's `at`.
+fn catch_up_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Write the record. Fail-open: a record that will not write never fails the catch-up it describes.
+fn record_catch_up(dir: &Path, state: &str, behind: usize, restored: usize, reason: Option<&str>) {
+    #[derive(Serialize)]
+    struct Owned<'a> {
+        state: &'a str,
+        behind: usize,
+        restored: usize,
+        at: u64,
+        reason: Option<&'a str>,
+    }
+    let text = serde_json::to_string(&Owned {
+        state,
+        behind,
+        restored,
+        at: catch_up_now(),
+        reason,
+    });
+    if let Ok(text) = text {
+        let _ = std::fs::write(catch_up_path(dir), text);
+    }
+}
+
+/// Read [`CATCH_UP_FILE`] into a verdict, with a `running` record older than
+/// [`CATCH_UP_STALE_SECS`] read as failed rather than as a repair that is still coming.
+#[must_use]
+pub fn catch_up_verdict(dir: impl AsRef<Path>) -> CatchUpVerdict {
+    #[derive(Deserialize)]
+    struct Owned {
+        state: String,
+        behind: usize,
+        restored: usize,
+        at: u64,
+        reason: Option<String>,
+    }
+    let Ok(text) = std::fs::read_to_string(catch_up_path(dir)) else {
+        return CatchUpVerdict::Unrecorded;
+    };
+    let Ok(rec) = serde_json::from_str::<Owned>(&text) else {
+        return CatchUpVerdict::Unrecorded;
+    };
+    match rec.state.as_str() {
+        "running" if catch_up_now().saturating_sub(rec.at) <= CATCH_UP_STALE_SECS => {
+            CatchUpVerdict::CatchingUp {
+                behind: rec.behind,
+                restored: rec.restored,
+            }
+        }
+        "running" => CatchUpVerdict::Failed {
+            reason: format!(
+                "an attempt started {} second(s) ago and never finished",
+                catch_up_now().saturating_sub(rec.at)
+            ),
+        },
+        "failed" => CatchUpVerdict::Failed {
+            reason: rec
+                .reason
+                .unwrap_or_else(|| "no reason recorded".to_string()),
+        },
+        // `done` and anything a later build adds: the lag was answered or will be, and the caller's
+        // own counts are the truth about whether it still stands.
+        _ => CatchUpVerdict::Unrecorded,
+    }
+}
+
+/// Catch the dense index up behind the turn (#289).
+///
+/// The repair for a lag the store did not commit in one step: the row's `vec` reached `chunks` and
+/// its `vec0` entry did not — a kill between the two writes, the index half of a dual-write that
+/// failed while the flat half landed, anything that got the vector durable and then died. This is
+/// **not** a reindex: [`crate::sqlite::Database::ensure_indexed`] diffs the ids and INSERTs only the
+/// absent entries, so it is cheap beside a live session and never touches a rankable row.
+///
+/// `expected` is how many rows carry a vector — counted off the store this thread's caller has just
+/// loaded, so the gate costs no extra read. `ensure_indexed` materialises every vector in the store,
+/// which is not a price to pay on every start of a healthy 365 MB store, and the two counts answer
+/// "is there anything to do" without touching a blob.
+///
+/// Spawned rather than awaited, for the reason the migration is: the store must come back to the
+/// caller with its first turn free. Fail-open in both directions — a thread that will not spawn, or
+/// a catch-up that errors, leaves the rows and their text exactly as they were, so the only loss is
+/// that those rows rank on text alone until the next start tries again.
+fn spawn_index_catch_up(dir: PathBuf, expected: usize) {
+    let spawned = std::thread::Builder::new()
+        .name("dynmem-index-catch-up".to_string())
+        .spawn(move || {
+            // Re-opened on this thread rather than moved: the store holds the same `Database` clone
+            // and a second handle is what the per-operation connection model expects anyway.
+            let crate::sqlite::Open::Ok(db) = crate::sqlite::open(&dir) else {
+                return;
+            };
+            let behind_count = match db.dense_len() {
+                Ok(dense) => expected.saturating_sub(dense),
+                // A count that will not read is treated as a lag: the catch-up is fail-open, so a
+                // store that turns out to be level pays one no-op diff and nothing else.
+                Err(_) => expected.max(1),
+            };
+            if behind_count == 0 {
+                return;
+            }
+            // Stated BEFORE the work, so a `vitals` during it reads "catching up" rather than a bare
+            // lag and sends nobody to the reindex command.
+            record_catch_up(&dir, "running", behind_count, 0, None);
+            match db.ensure_indexed() {
+                Ok(restored) => {
+                    record_catch_up(&dir, "done", behind_count, restored, None);
+                    if restored > 0 {
+                        jack_provider::diag::emit(&format!(
+                            "jack: dynmem dense index was {restored} vector(s) behind; caught it up \
+                             (no manual reindex needed)"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    record_catch_up(&dir, "failed", behind_count, 0, Some(&err.to_string()));
+                    crate::debug::emit(
+                        crate::debug::sink().as_deref(),
+                        &format!("[store] index_catch_up_failed err={err}"),
+                    );
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!("[store] catch_up_thread_failed err={err}"),
+        );
+    }
 }
 
 /// Start [`run_migration`] on its own thread. Never joined: the store is returned to the caller as
@@ -1247,16 +1428,20 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
 /// vector was re-produced by that model, so the namespace describes it truthfully. A row that already
 /// carries a vector is re-pointed, not duplicated — a re-embed supersedes the old vector.
 ///
-/// Returns `Ok(false)` when there is no row with that id: a backfill runs off the turn path against a
-/// store that may have moved on, and a missing row is a no-op rather than a failure. The in-memory
+/// Returns `Ok(false)` when there is no row with that id **and the backend cannot create one**: a
+/// backfill runs off the turn path against a store that may have moved on, so a missing row in the
+/// JSONL is a no-op rather than a failure. On a store that reads from the index a row the index has
+/// lost is **re-inserted** instead (#289) — the index is the store there, so "absent from the index"
+/// is not "absent", and the vector has already been paid for by an embed round trip. The in-memory
 /// index is updated in the same call, so the new vector is recallable immediately, not only at the
 /// next open.
 ///
 /// # Errors
 /// Propagates any I/O error from appending to the JSONL file; returns
 /// [`std::io::ErrorKind::InvalidInput`] for an empty `vec`, a blank `model` (an unattributable
-/// vector, #227), or a row whose text cannot be read back — there is nothing to re-emit for it, and
-/// writing a row without its text would corrupt the store.
+/// vector, #227), or — on a backend that must repeat the text — a row whose text cannot be read
+/// back, because there is nothing to re-emit for it and a row without its text would corrupt the
+/// store.
 pub fn set_vector(
     store: &mut VectorStore,
     id: &str,
@@ -1276,17 +1461,57 @@ pub fn set_vector(
         ));
     };
     let Some(index) = store.chunks.iter().position(|c| c.id == id) else {
-        return Ok(false);
+        // #289: a store that reads from the index has no flat file to fall back on — the index *is*
+        // the row storage, and its `text` may legitimately be empty. So an id it lacks is a row to
+        // create rather than a row that is gone, and the vector (already paid for by an embed round
+        // trip) must not be dropped. On the JSONL the text lives in a line that is gone and nothing
+        // can be rebuilt from a vector alone, so `Ok(false)` stands there.
+        let Some(db) = store.db.clone().filter(|_| store.reads_from_index) else {
+            return Ok(false);
+        };
+        // The text is read BACK rather than assumed empty: an id another process had written since
+        // this store was loaded is recovered with its real text, and only an id absent everywhere
+        // stays blank. Dense recall on a paid-for vector beats no recall at all.
+        let rowid = reinsert_indexed(&db, id, "", vec, &namespace, model, None)?;
+        let text = db.text(rowid)?.unwrap_or_default();
+        store.stats.add_doc(&text);
+        store.by_rowid.insert(rowid, store.chunks.len());
+        store.chunks.push(Chunk {
+            id: id.to_string(),
+            text: ChunkText::Rowid(rowid),
+            vec: vec.to_vec(),
+            model: Some(namespace),
+            producer: Some(model.to_string()),
+            meta: None,
+        });
+        return Ok(true);
     };
     // The text is already on disk and the superseding line must repeat it verbatim, or the next open
     // would rank the row on different words than the ones it was written with.
-    let Some(text) = store.text(&store.chunks[index]).map(Cow::into_owned) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "#706: refusing to supersede a row whose text cannot be read back",
-        ));
-    };
     let meta = store.chunks[index].meta.clone();
+    let text = store.text(&store.chunks[index]).map(Cow::into_owned);
+    // #289: the store still holds the row but the index lost it behind its back, so there is no text
+    // to read back. That is the same hole as an absent id and takes the same repair — but in place,
+    // because this store already has the row at `index`, and with its `meta` intact.
+    let Some(text) = text else {
+        let Some(db) = store.db.clone().filter(|_| store.reads_from_index) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "#706: refusing to supersede a row whose text cannot be read back",
+            ));
+        };
+        let rowid = reinsert_indexed(&db, id, "", vec, &namespace, model, meta.as_deref())?;
+        if let Some(old) = store.chunks[index].rowid_of() {
+            store.by_rowid.remove(&old);
+        }
+        store.by_rowid.insert(rowid, index);
+        let chunk = &mut store.chunks[index];
+        chunk.text = ChunkText::Rowid(rowid);
+        chunk.vec = vec.to_vec();
+        chunk.model = Some(namespace);
+        chunk.producer = Some(model.to_string());
+        return Ok(true);
+    };
     // #861: sqlite rewrites the vector in place (one UPDATE) where JSONL must append a superseding
     // line for the loader to collapse. The in-memory update below is the same either way, so a new
     // vector is recallable immediately on both.
@@ -1314,9 +1539,29 @@ pub fn set_vector(
             }
             locator
         }
+        // The text read fine, so the row is normally there. It can still vanish between that read
+        // and this write, and `set_vector` then answers `false` over a row that no longer exists —
+        // where the vector would be applied to memory and lost again at the next open. The text is
+        // in hand, so it goes back exactly as it was.
         Some(db) => {
-            db.set_vector(id, vec, &namespace, model)?;
-            ChunkText::Rowid(store.chunks[index].rowid_of().unwrap_or(0))
+            if db.set_vector(id, vec, &namespace, model)? {
+                ChunkText::Rowid(store.chunks[index].rowid_of().unwrap_or(0))
+            } else {
+                let rowid = db.insert_chunk(
+                    id,
+                    &text,
+                    vec,
+                    Some(&namespace),
+                    Some(model),
+                    meta.as_deref(),
+                )?;
+                // The resident locator pointed at the row that is gone, so it moves with the new one.
+                if let Some(old) = store.chunks[index].rowid_of() {
+                    store.by_rowid.remove(&old);
+                }
+                store.by_rowid.insert(rowid, index);
+                ChunkText::Rowid(rowid)
+            }
         }
         None => write_row(
             store,
@@ -1337,6 +1582,30 @@ pub fn set_vector(
     chunk.model = Some(namespace);
     chunk.producer = Some(model.to_string());
     Ok(true)
+}
+
+/// Put a row the index has lost back, carrying `vec` (#289) — returning the rowid the index gave it.
+///
+/// The index is the row storage on that backend, so an id it no longer holds has to be **created**
+/// for the backfill's vector to have anywhere to land. The row goes in vector-carrying, so the
+/// `vec0` entry is placed in the same transaction as the row and the vector is never half-written
+/// (`Database::insert` maintains both); the caller reads the text back afterwards and, when the id
+/// turns out to have been written by somebody else in the meantime, `insert_chunk`'s idempotence
+/// means this lands on that row instead of duplicating it.
+fn reinsert_indexed(
+    db: &crate::sqlite::Database,
+    id: &str,
+    text: &str,
+    vec: &[f32],
+    namespace: &str,
+    model: &str,
+    meta: Option<&Value>,
+) -> std::io::Result<u64> {
+    let rowid = db.insert_chunk(id, text, vec, Some(namespace), Some(model), meta)?;
+    // `insert_chunk` is a no-op when the id is already back, so the vector is applied again on top;
+    // that is one UPDATE to an existing row, not a second row.
+    let _ = db.set_vector(id, vec, namespace, model)?;
+    Ok(rowid)
 }
 
 /// The namespace a write records: the **canonical** space id (#475), with a blank name collapsed to
@@ -2454,6 +2723,317 @@ mod tests {
         assert!(set_vector(&mut s, "a", &[], TEST_MODEL).is_err());
         assert!(set_vector(&mut s, "a", &[1.0], "").is_err());
         assert_eq!(s.chunks[0].model, None, "a refused write must not relabel");
+    }
+
+    /// An index-reading store whose row storage is `d`, with `chunks` preloaded by the caller — the
+    /// shape the sqlite arm of `set_vector` takes, without a migration to get there.
+    fn open_indexed(d: &Path, chunks: Vec<Chunk>) -> VectorStore {
+        let db = match crate::sqlite::open(d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        let mut store = VectorStore {
+            dir: d.to_path_buf(),
+            file: d.join("chunks.jsonl"),
+            chunks,
+            stats: CorpusStats::new(),
+            db: Some(db),
+            by_rowid: HashMap::new(),
+            reads_from_index: true,
+        };
+        let indexed: Vec<(u64, String)> = store
+            .chunks
+            .iter()
+            .filter_map(|c| Some((c.rowid_of()?, store.text(c)?.into_owned())))
+            .collect();
+        for (i, (rowid, text)) in indexed.into_iter().enumerate() {
+            store.by_rowid.insert(rowid, i);
+            store.stats.add_doc(&text);
+        }
+        store
+    }
+
+    /// #289: on the index there is no flat line to be missing from, so an id it does not hold is a
+    /// row to **create**, not a row that is gone — the vector was already paid for by an embed round
+    /// trip and dropping it is the one thing the drain must not do.
+    #[test]
+    fn set_vector_inserts_a_row_the_index_lacks() {
+        let d = tmpdir("set-vector-insert");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut s = open_indexed(&d, Vec::new());
+        assert_eq!(size(&s), 0);
+
+        assert!(
+            set_vector(&mut s, "backfilled", &[1.0, 0.0], TEST_MODEL).unwrap(),
+            "the row is created rather than reported gone"
+        );
+        assert_eq!(
+            size(&s),
+            1,
+            "and it is resident, so the same turn recalls it"
+        );
+        assert_eq!(s.chunks[0].id, "backfilled");
+        assert_eq!(s.chunks[0].vec, vec![1.0, 0.0]);
+        let db = s.db.clone().unwrap();
+        assert_eq!(
+            db.len().unwrap(),
+            1,
+            "the row is durable, not only resident"
+        );
+        // Placed in the dense index, which is the whole point of keeping the vector.
+        assert_eq!(
+            db.dense_len().unwrap(),
+            1,
+            "and it is rankable, not just stored"
+        );
+
+        // A second pass over the same id supersedes in place, exactly as on a present row.
+        assert!(set_vector(&mut s, "backfilled", &[0.0, 1.0], TEST_MODEL).unwrap());
+        assert_eq!(db.len().unwrap(), 1, "a repeat is not a second row");
+    }
+
+    /// #289's sibling hole: the store still holds the row but the index lost it behind its back. The
+    /// `UPDATE` matched nothing and answered `true` anyway, so the vector went into memory and was
+    /// lost again at the next open.
+    #[test]
+    fn set_vector_reinserts_a_row_the_index_lost_behind_the_store() {
+        let d = tmpdir("set-vector-reinsert");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut seed = open_indexed(&d, Vec::new());
+        add_chunk(&mut seed, mk("a", "the convention is tabs", vec![])).unwrap();
+        let db = seed.db.clone().unwrap();
+        // The index loses the row; this store does not re-read, so it still holds it — and its
+        // locator now reads back nothing, which is the state that used to error the write.
+        assert!(db.delete("a").unwrap());
+        assert_eq!(db.len().unwrap(), 0);
+        let mut s = open_indexed(&d, seed.chunks);
+        assert!(s.text(&s.chunks[0]).is_none(), "its text is unreachable");
+
+        assert!(set_vector(&mut s, "a", &[1.0, 0.0], TEST_MODEL).unwrap());
+        assert_eq!(db.len().unwrap(), 1, "the row is back in the index");
+        assert_eq!(size(&s), 1, "and still exactly once in memory");
+        let (_, row) = db.rows().unwrap().into_iter().next().unwrap();
+        assert_eq!(row.vec, crate::sqlite::encode_vec(&[1.0, 0.0]));
+        assert_eq!(db.dense_len().unwrap(), 1, "with its dense entry");
+        // The text went with the hosting a deleted row, so the re-created one is blank — sparse
+        // recall on it is lost, which is honest, and the dense half still ranks the row.
+        let locator = s.chunks[0].rowid_of().unwrap();
+        assert_eq!(
+            s.by_rowid.get(&locator),
+            Some(&0),
+            "the locator is the new row"
+        );
+        assert_eq!(s.text(&s.chunks[0]).as_deref(), Some(""));
+    }
+
+    // ---------------------------------------------------------------- #289: the index never lags
+
+    /// Build an index holding `ids` as SPARSE rows, write a verified marker over it, and return the
+    /// directory — the state right before a backfill, which is where #289's lag is created.
+    fn verified_sparse(name: &str, ids: &[&str]) -> PathBuf {
+        let d = tmpdir(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut file = String::new();
+        for id in ids {
+            file.push_str(&row_json(id, &format!("text of {id}"), &[]));
+            file.push('\n');
+        }
+        std::fs::write(crate::migration::jsonl_path(&d), file).unwrap();
+        match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => {
+                for (i, id) in ids.iter().enumerate() {
+                    db.insert_chunk(id, &format!("text of {i}"), &[], None, None, None)
+                        .unwrap();
+                }
+            }
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
+        let mut marker = crate::migration::State::running(ids.len());
+        marker.state = "complete".to_string();
+        marker.verified = true;
+        crate::migration::write(&d, &marker).unwrap();
+        d
+    }
+
+    /// Drop one row's `vec0` entry behind the store's back, with an already-committed vector in
+    /// `chunks` — exactly the half-write a kill between the two transactions leaves.
+    fn unindex_vec0(d: &Path, id: &str) {
+        let db = match crate::sqlite::open(d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        // `vec_dim` is nullable, and `insert_chunk` here leaves it unset, so the blob's own length is
+        // the width — the same fallback the production restore makes.
+        let (rowid, dim, bytes): (i64, Option<i64>, Vec<u8>) = conn
+            .query_row(
+                "SELECT rowid, vec_dim, vec FROM chunks WHERE id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(bytes.len() % 4, 0, "a vector blob is f32-wide");
+        let width = match dim {
+            Some(dim) if dim > 0 => dim as usize,
+            _ => bytes.len() / 4,
+        };
+        conn.execute(
+            &format!(
+                "DELETE FROM {} WHERE rowid = ?1",
+                crate::sqlite::vec_table(width)
+            ),
+            rusqlite::params![rowid],
+        )
+        .unwrap();
+    }
+
+    fn indexed_vectors(s: &VectorStore) -> usize {
+        s.chunks.iter().filter(|c| !c.vec.is_empty()).count()
+    }
+
+    /// #289's first half: a store that started SPARSE and was then backfilled must end with the
+    /// dense index exactly as long as the store. Before the upsert the backfill's vector reached the
+    /// row and never the `vec0` table, so a run of them left vitals FAILing on a lag nothing had
+    /// caught up.
+    #[test]
+    fn a_sparse_row_backfilled_leaves_the_dense_index_level_with_the_store() {
+        let d = verified_sparse("backfill-level", &["a", "b"]);
+        let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(s.reads_from_index, "the marker is the read switch");
+        let db = s.db.clone().unwrap();
+        assert_eq!(db.dense_len().unwrap(), 0, "both rows start sparse");
+
+        assert!(set_vector(&mut s, "a", &[1.0, 0.0], TEST_MODEL).unwrap());
+        assert!(set_vector(&mut s, "b", &[0.0, 1.0], TEST_MODEL).unwrap());
+
+        assert_eq!(indexed_vectors(&s), 2);
+        assert_eq!(
+            db.dense_len().unwrap(),
+            indexed_vectors(&s),
+            "every vector the store holds is in the index, so vitals can only pass"
+        );
+        assert_eq!(
+            db.knn(&[1.0, 0.0], Some(TEST_MODEL), 5).unwrap().len(),
+            2,
+            "and both are rankable"
+        );
+    }
+
+    /// #289's second half, and the one the upsert cannot cover: the process died BETWEEN a row's two
+    /// writes, so the vector is durable and the `vec0` entry is not. The next start has to notice and
+    /// insert only the missing entry — without a reindex, and without a second copy of any row.
+    #[test]
+    fn a_mid_write_kill_is_caught_up_on_the_next_start() {
+        let d = verified_sparse("catch-up-start", &["kept", "torn"]);
+        // Through `set_vector`, not `insert_chunk`: `verified_sparse` has already created both rows,
+        // and `insert` returns early on an id it finds, so a second `insert_chunk` would never set
+        // the vector. Both rows start empty, so both inserts here take the INSERT branch of the
+        // index and the store ends level; the kill below then takes `torn`'s entry back out.
+        {
+            let mut s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+            assert!(s.reads_from_index, "the marker is the read switch");
+            assert!(set_vector(&mut s, "kept", &[1.0, 0.0], TEST_MODEL).unwrap());
+            assert!(set_vector(&mut s, "torn", &[0.0, 1.0], TEST_MODEL).unwrap());
+            unindex_vec0(&d, "torn");
+        }
+        // The kill: `torn`'s vector committed, its `vec0` entry did not.
+        unindex_vec0(&d, "torn");
+        let before = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => (db.len().unwrap(), db.dense_len().unwrap()),
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        assert_eq!(before, (2, 1), "one vector durable, one unrankable");
+
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(s.reads_from_index);
+        // The repair runs off the open, so the assertion waits on it rather than on the clock: a
+        // catch-up that never finished must fail here, not pass by luck.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let db = s.db.clone().unwrap();
+        while db.dense_len().unwrap() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            db.dense_len().unwrap(),
+            indexed_vectors(&s),
+            "the torn entry was caught up on its own"
+        );
+        assert_eq!(db.len().unwrap(), 2, "by insertion, not a second row");
+        assert_eq!(
+            db.knn(&[0.0, 1.0], Some(TEST_MODEL), 5).unwrap().len(),
+            2,
+            "and the row ranks again"
+        );
+        // And the repair left its record: `vitals` is a different process and can only know the lag
+        // was answered from here, so a finished catch-up must not be faintly visible as anything
+        // else — a `done` record reads as unrecorded, i.e. "the counts decide". Waited for on its
+        // own deadline because the record is written AFTER the last INSERT commits, so a read taken
+        // the instant `dense_len` is level can still be looking at `running`.
+        let mut done = String::new();
+        while std::time::Instant::now() < deadline {
+            done = std::fs::read_to_string(catch_up_path(&d)).unwrap_or_default();
+            if done.contains(r#""state":"done""#) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.contains(r#""state":"done""#), "{done}");
+        assert!(done.contains(r#""restored":1"#), "{done}");
+        assert_eq!(catch_up_verdict(&d), CatchUpVerdict::Unrecorded);
+    }
+
+    /// The record is what turns a short index from a FAIL into a WARN, so each state has to read
+    /// back as the arm `vitals` acts on — and a `running` record left by a process that died must
+    /// not go on claiming the repair forever.
+    #[test]
+    fn a_catch_up_record_reads_as_running_failed_or_stale() {
+        let d = tmpdir("catch-up-verdict");
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(
+            catch_up_verdict(&d),
+            CatchUpVerdict::Unrecorded,
+            "no record means nothing has reached the lag"
+        );
+
+        record_catch_up(&d, "running", 4, 1, None);
+        assert_eq!(
+            catch_up_verdict(&d),
+            CatchUpVerdict::CatchingUp {
+                behind: 4,
+                restored: 1
+            },
+            "an attempt in hand is what the WARN reports, with its progress"
+        );
+
+        record_catch_up(&d, "failed", 4, 0, Some("disk full"));
+        assert_eq!(
+            catch_up_verdict(&d),
+            CatchUpVerdict::Failed {
+                reason: "disk full".to_string()
+            },
+            "a failure keeps its reason, so the FAIL can say why"
+        );
+
+        // A `running` record written long enough ago belongs to a process that is gone: the repair it
+        // describes is not coming, and calling that "catching up" would WARN indefinitely.
+        record_catch_up(&d, "running", 4, 0, None);
+        let stale = catch_up_path(&d);
+        std::fs::write(
+            &stale,
+            format!(
+                r#"{{"state":"running","behind":4,"restored":0,"at":{}}}"#,
+                catch_up_now().saturating_sub(CATCH_UP_STALE_SECS + 1)
+            ),
+        )
+        .unwrap();
+        assert!(
+            matches!(catch_up_verdict(&d), CatchUpVerdict::Failed { .. }),
+            "a stale running record is a failure, not a repair in progress"
+        );
+
+        // A torn or garbled record is the same as none: the counts still decide, and it never panics.
+        std::fs::write(&stale, "not json").unwrap();
+        assert_eq!(catch_up_verdict(&d), CatchUpVerdict::Unrecorded);
     }
 
     // ---------------------------------------------------------------- #252: the silent migration
