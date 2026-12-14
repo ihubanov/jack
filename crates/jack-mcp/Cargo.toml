@@ -30,6 +30,9 @@ remote-transport = [
 
 [dependencies]
 jack-tools.workspace = true
+# #282: `jack_core::redact_secrets` scrubs a dead server's stderr before it reaches the transcript.
+# jack-core depends on neither jack-mcp nor jack-tools, so the edge stays acyclic.
+jack-core.workspace = true
 # #853: the shared-view co-drive seam is hosted by jack-herdr (beside the pane bridge); this
 # crate calls it once per bridged tool call, so it is a plain, non-optional edge.
 jack-herdr = { path = "../jack-herdr" }
@@ -38,7 +41,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # The stdio transport spawns a real child process and speaks async JSON-RPC over its pipes.
-tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros", "time"] }
 # The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep). Optional so
 # the default (stdio-only) build stays off reqwest's rustc-≥1.88 tree — see `remote-transport`.
 reqwest = { workspace = true, optional = true }

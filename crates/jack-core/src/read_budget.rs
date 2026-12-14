@@ -290,6 +290,18 @@ pub(crate) fn has_write_tool(tools: &[ToolDefinition]) -> bool {
     tools.iter().any(|tool| is_write_call(&tool.name))
 }
 
+/// The **name** of a write tool the child actually holds, for the refusal to name as the allowed
+/// alternative. [`is_write_call`]'s list is ordered by preference (`Write` before `Edit`), so a
+/// child offered both is told to `Write`; one holding only `Edit` is told `Edit` rather than the
+/// literal "Edit/Write", half of which would not exist. `None` when it holds none — the caller
+/// then names both.
+pub(crate) fn write_tool_named(tools: &[ToolDefinition]) -> Option<&str> {
+    WRITE_TOOLS
+        .iter()
+        .copied()
+        .find(|wanted| tools.iter().any(|tool| tool.name == *wanted))
+}
+
 /// Whether this tool call is an edit — the reset that starts a new budget window.
 pub(crate) fn is_write_call(name: &str) -> bool {
     WRITE_TOOLS.contains(&name)
@@ -388,13 +400,24 @@ pub(crate) fn edit_streak(messages: &[Message]) -> usize {
 
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
 /// spent budget and the call that did not run; the rest is the operator's two ways out.
-pub(crate) fn refusal_text(reads: usize, tool: &str) -> String {
+/// `writer` is the **allowed alternative**, named concretely: the write tool this child actually
+/// holds. It is a parameter rather than the literal "Edit/Write" because a child may hold one and
+/// not the other (`Write` without `Edit`, or `Edit` without `Write`) — naming the absent one costs
+/// a whole model round, which is the exact waste this refusal exists to avoid. `None` means the
+/// tool set could not be read, and both are named.
+pub(crate) fn refusal_text(reads: usize, tool: &str, writer: Option<&str>) -> String {
+    let alternative = match writer {
+        Some(writer) => format!("make the change now with `{writer}`"),
+        None => "make the change now with `Edit` or `Write`".to_string(),
+    };
     format!(
         "<read-budget>\n\
          Read budget spent: {reads} read-only tool calls since your last edit, and no edit yet. \
-         This `{tool}` call was NOT run. Do not read further. Write the change now with \
-         Edit/Write, or reply with a short report of what you found and why you cannot make the \
-         change.\n\
+         This `{tool}` call was NOT run — do not re-issue it, and do not read anything else.\n\
+         The allowed alternative: {alternative}. What you already have in hand is enough to edit; \
+         read again only if the edit itself needs a check, and then one call, not five.\n\
+         If there is genuinely nothing to write: reply in plain text, one short paragraph — what \
+         you found and why no edit is possible.\n\
          </read-budget>"
     )
 }
@@ -878,6 +901,65 @@ mod tests {
             tool_uses(&full) >= VERIFICATION_BUDGET,
             "checks alone must reach the verification budget"
         );
+    }
+
+    /// #Cost4: the refusal is a *redirect*, not a wall. A model that only reads "no" has to guess
+    /// what would have worked and pays a whole round for the guess — the exact cost the refusal
+    /// exists to avoid. So the text must (a) name the alternative concretely, (b) say the rejected
+    /// call is not to be re-issued, and (c) still leave the report as the way out when there is
+    /// genuinely nothing to write.
+    #[test]
+    fn the_refusal_names_the_allowed_alternative() {
+        let text = refusal_text(READ_ONLY_BUDGET, "Read", Some("Edit"));
+        assert!(text.contains("was NOT run"), "{text}");
+        assert!(
+            text.contains("The allowed alternative:") && text.contains("with `Edit`"),
+            "the refusal must name the alternative by tool, concretely: {text}"
+        );
+        assert!(
+            text.contains("do not re-issue it"),
+            "the rejected call must be named as not to be repeated: {text}"
+        );
+        assert!(
+            text.contains("reply in plain text"),
+            "the report must survive as the way out when there is nothing to write: {text}"
+        );
+    }
+
+    /// The alternative is the tool the child **holds**. A child offered `Write` but not `Edit` told
+    /// to use `Edit` is told to make a call it cannot make, which is the failure this replaces.
+    #[test]
+    fn the_alternative_is_the_tool_this_child_actually_holds() {
+        let def = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        assert_eq!(
+            write_tool_named(&[def("Read"), def("Edit")]),
+            Some("Edit"),
+            "a child holding only `Edit` must be told `Edit`"
+        );
+        assert_eq!(
+            write_tool_named(&[def("Read"), def("Write")]),
+            Some("Write"),
+            "a child holding only `Write` must be told `Write`"
+        );
+        assert_eq!(
+            write_tool_named(&[def("Read"), def("Write"), def("Edit")]),
+            Some("Write"),
+            "`WRITE_TOOLS` order decides when a child holds several"
+        );
+        // #591: `NotebookEdit` is a write, so it is a legal alternative too.
+        assert_eq!(
+            write_tool_named(&[def("Read"), def("NotebookEdit")]),
+            Some("NotebookEdit"),
+            "a `NotebookEdit`-only child must be told `NotebookEdit`"
+        );
+        assert_eq!(write_tool_named(&[def("Read"), def("Grep")]), None);
+        // An unknown tool set is not a reason to name nothing: both are named instead.
+        let both = refusal_text(READ_ONLY_BUDGET, "Read", None);
+        assert!(both.contains("`Edit` or `Write`"), "{both}");
     }
 
     /// #390: the budget-spent report must say the call did not run and nothing unchecked is a
