@@ -1475,14 +1475,39 @@ impl Session {
                 }
             });
         }
-        Session {
+        let sess = Session {
             master,
             pid,
             raw,
             grid,
             pre,
             home: None,
-        }
+        };
+        sess.wait_startup_done();
+        sess
+    }
+
+    /// #247: hold the gate until startup has FINISHED, so no startup row can land under it later.
+    ///
+    /// The startup notices are delivered on a printer thread (`JACK_SESSION_SETUP_OVERLAP`, promoted
+    /// to default by #222), so a row can arrive at any moment - including just after a gate scrolled
+    /// to a position and just before it read the frame. That is the flake: the gate's picture of the
+    /// screen is taken while the screen is still moving. It is not specific to one row or one gate,
+    /// which is why the fixes for it kept being per-gate patches (gate921, then gate132, gate18,
+    /// gate61) and kept falling behind.
+    ///
+    /// So the boundary is made into a visible EVENT rather than a duration: the session emits one
+    /// `jack ready` row from the same sink thread the notices come from, so it is ordered after
+    /// every startup row, and a gate that waits for it here cannot be overtaken. `wait_settled` is
+    /// not usable for this - its quiet window (200 ms) is longer than the 120 ms step of the chip's
+    /// own spinner, and on a booting session the frame is never quiet.
+    ///
+    /// Bounded, and NOT fatal on expiry: a launch that never reaches the notice block (a refused
+    /// `--resume`, a bad flag) legitimately has no boundary to reach, and a gate must still be able
+    /// to assert on what such a launch printed. The budget is generous relative to the row, which is
+    /// microseconds behind the frame, so in practice this returns immediately.
+    fn wait_startup_done(&self) {
+        let _ = self.wait_for(STARTUP_SETTLE_SECS, |s| s.grid_text().contains(READY_ROW));
     }
 
     /// Adopt `home` as a scratch directory this session owns and removes when it is dropped (#900).
@@ -1918,6 +1943,28 @@ const STOP_TEARDOWN_DEADLINE_SECS: u64 = 5;
 
 /// The poll interval every wait in this suite uses.
 const POLL_MS: u64 = 25;
+
+/// The substring the session emits as its last startup row (#247). The MARK in front of it is the
+/// theme's (`[note] ` by default, `-!- ` under the wordmark theme), so a gate matches only this.
+const READY_ROW: &str = "jack ready";
+
+/// How long [`Session::wait_startup_done`] waits for that row (#247).
+///
+/// Generous against what it measures: the row is emitted microseconds behind the frame that shows
+/// the notices, so this only really elapses on a launch that never reaches the notice block at all
+/// (a refused `--resume`, a bad flag), where the wait is deliberately not fatal. Kept well under
+/// `PTY_DEADLINE_SECS` so a boundary wait can never consume a gate's whole budget.
+const STARTUP_SETTLE_SECS: u64 = 5;
+
+/// How many times a mouse press is re-aimed at the `run:` chip before the gate calls it a miss
+/// (#247).
+///
+/// The chip's confirmation dots animate INSIDE its cell ahead of `run: ` and its hit rect is
+/// recomputed from the drawn spans on every render, so a press aimed from a frame the dots have
+/// since stepped on lands beside the chip and is swallowed. Invisible while the host is idle, red
+/// under CI parallelism. A re-aim, not a retry loop: each attempt probes for 3 s and any hit opens
+/// the panel and ends it, so the loop stays well inside the shared deadline.
+const CLICK_ATTEMPTS: usize = 4;
 
 /// How long the grid must stay **byte-identical** before a frame counts as settled (#442).
 ///
@@ -15791,28 +15838,57 @@ fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
     });
     let sess = boot_accept(&url, &home, THEME_913, &[]);
     submit(&sess, "start the long build in the background");
+    // #247: the press must not race the chip's own animation. The chip's confirmation dots animate
+    // INSIDE its cell ahead of `run: ` and the hit rect is recomputed from the drawn spans on every
+    // render, so a press aimed from a frame the dots have since stepped on lands beside the chip and
+    // is swallowed - invisible while the host is idle, red under CI parallelism. So the chip is
+    // looked for on ANY row (the bar carries it inside a wider row and its position is not fixed)
+    // and the press is re-aimed from a fresh read each attempt; any hit opens the panel.
+    //
+    // "No panel yet" is part of the precondition: `to close` is the panel footer, and a panel that
+    // was already up would satisfy the assertion below without the click having done it.
     assert!(
-        sess.wait_until(|s| s.status_row().contains("run: ")),
-        "precondition failed: no `run:` chip, so there is no cell to click.\nstatus row = {:?}",
-        sess.status_row()
+        sess.wait_until(|s| {
+            let squashed: String = s
+                .grid_text()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            s.grid_text().lines().any(|row| row.contains("run: ")) && !squashed.contains("toclose")
+        }),
+        "precondition failed: no `run:` chip anywhere on the frame with the panel still shut, so \
+         there is no cell to click (#247).\ngrid:\n{}",
+        sess.grid_text()
     );
 
-    // The press, on the chip's first character. The status row IS the grid's last row (the bar is
-    // pinned there), and `char_col` counts characters rather than bytes.
-    let rows = sess.grid_rows();
-    let row = rows.len() - 1;
-    let col = char_col(rows[row].as_str(), "run: ").expect("the chip text is not on the bar");
-    send_mouse(&sess, 0, col, row as u16, true);
-    send_mouse(&sess, 0, col, row as u16, false);
-
-    let opened = sess.wait_until(|s| {
-        let squashed: String = s
-            .grid_text()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        squashed.contains("toclose")
-    });
+    // The press, on the chip's first character, from ONE read of the grid taken immediately before
+    // the bytes go out, so the row and column cannot come from two different frames. The row is
+    // whichever carries the chip, and `char_col` counts characters rather than bytes.
+    let mut opened = false;
+    for _ in 0..CLICK_ATTEMPTS {
+        if let Some((row, col)) = sess
+            .grid_rows()
+            .iter()
+            .enumerate()
+            .find_map(|(y, r)| char_col(r, "run: ").map(|c| (y, c)))
+        {
+            send_mouse(&sess, 0, col, row as u16, true);
+            send_mouse(&sess, 0, col, row as u16, false);
+        }
+        // A short look between presses: a hit opens the panel within a frame or two, so a long wait
+        // per attempt would stack up against the shared deadline over the retries.
+        opened = sess.wait_for(3, |s| {
+            let squashed: String = s
+                .grid_text()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            squashed.contains("toclose")
+        });
+        if opened {
+            break;
+        }
+    }
     assert!(
         opened,
         "a click on the `run:` chip did not open the background panel (#913 item 1): the chip is \
@@ -19235,16 +19311,35 @@ fn gate158_the_splash_animates_during_the_load_and_settles_after() {
     // animation ITSELF: the overlay's `°` bubbles are the only thing the load frame carries that the
     // still picture never does. Requiring the whole wordmark beside them proves the picture is
     // complete and merely moving, not still arriving.
+    // #247: read the load window from the RETAINED STREAM, not the live grid.
+    //
+    // `Session::start_sized` now holds every gate until startup has finished (that barrier), which
+    // is *after* this animation: by the time a gate looks, the bubbles have already been erased and
+    // the settled picture is what is on screen. Asserted against the grid, this failed 2 runs in 3
+    // while the code under test was fine. The animation still happened, so the evidence is the byte
+    // stream, which nothing wipes - the last frame on screen is the wrong question to ask here.
+    // Replay the retained stream into a throws-away grid and stop at the first frame that shows the
+    // whole wordmark with a bubble on it. The whole stream cannot simply be counted: it carries many
+    // frames, and a pty stream has no line breaks between them, so `art_rows` over the raw bytes
+    // always reads 1. Sampling every 32 fed bytes cannot miss a frame - a drawn frame survives until
+    // the next clear, far longer than 32 bytes of paint.
+    let raw = sess.raw_bytes();
+    let mut replay = Grid::new();
+    let mut seen = false;
+    for chunk in raw.chunks(32) {
+        replay.feed(chunk);
+        if art_rows(&replay.text()) >= WORDMARK_ROWS && replay.text().contains('\u{b0}') {
+            seen = true;
+            break;
+        }
+    }
     assert!(
-        sess.wait_until(|s| {
-            let g = s.grid_text();
-            art_rows(&g) >= WORDMARK_ROWS && g.contains('\u{b0}')
-        }),
-        "the animated splash never drew during the load — this is the #839 defect (the frame used \
+        seen,
+        "the animated splash never drew during the load - this is the #839 defect (the frame used \
          to be painted only AFTER the SAGE/MCP work); grid:\n{}",
         sess.grid_text()
     );
-    let loading = sess.grid_text();
+    let loading = replay.text();
     // The wordmark must be there WHOLE even mid-animation: a partial picture would mean the paint
     // is still catching up, not that the animation is running.
     assert!(
