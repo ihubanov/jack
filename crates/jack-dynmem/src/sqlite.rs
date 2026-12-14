@@ -740,7 +740,6 @@ impl Database {
             .map_err(|e| bad(&self.path, e))?;
         Ok(rows.filter_map(Result::ok).collect())
     }
-
 }
 
 /// One row as stored — the durable shape, independent of the resident [`crate::vector::Chunk`].
