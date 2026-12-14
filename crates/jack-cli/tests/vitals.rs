@@ -52,6 +52,10 @@ const DIM: usize = 1536;
 /// `JACK_EMBED_MODEL` before the embedder checks run at all.
 const EMBED_MODEL: &str = "gte-Qwen2-1.5B-instruct-test";
 
+/// The wording a standalone run uses when neither its own env nor a session record has any
+/// embedder config (#293) — the SKIP that replaced the false FAIL on a bare caller's shell.
+const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder config";
+
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
 const CHECK_IDS: [&str; 23] = [
@@ -388,6 +392,32 @@ impl Scratch {
 
     fn cfg(&self) -> PathBuf {
         self.root.join("cfg")
+    }
+
+    /// Write a live session record at `<JACK_CONFIG_DIR>/sessions/<pid>.json` (#293).
+    ///
+    /// The pid must be RUNNING for the record to count (the registry's own liveness rule), so the
+    /// caller passes one — [`std::process::id`] of the test process is alive for the whole run.
+    /// `embed` is the `(url, model)` the session supposedly resolved; `None` records a session
+    /// with no embedder at all.
+    fn session_record(&self, pid: u32, dense: bool, embed: Option<(&str, &str)>) {
+        let mut record = json!({
+            "pid": pid,
+            "sessionId": format!("session-{pid}"),
+            "cwd": "/work",
+            "startedAt": 1,
+            "kind": "interactive",
+            "entrypoint": "cli",
+            "messagingSocketPath": format!("/tmp/jack-1000/{pid}.sock"),
+            "dense": dense,
+        });
+        if let Some((url, model)) = embed {
+            record["embed"] = json!({ "url": url, "model": model });
+        }
+        let dir = self.cfg().join("sessions");
+        std::fs::create_dir_all(&dir).expect("create sessions dir");
+        std::fs::write(dir.join(format!("{pid}.json")), record.to_string())
+            .expect("write session record");
     }
 
     /// Write the 32-byte Ed25519 seed the SAGE transport requires, and return its path.
@@ -801,10 +831,16 @@ fn an_unconfigured_install_reports_skip_not_pass() {
         "{}",
         evidence(&report, "node-reachable")
     );
+    // #293: with no session record either, the SHELL is the reason — the row says so and points
+    // at `/vitals` instead of claiming the install has no embedder.
     assert!(
-        evidence(&report, "embedder-dim")
-            .contains("no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)"),
+        evidence(&report, "embedder-dim").contains(NO_SESSION_EVIDENCE),
         "{}",
+        evidence(&report, "embedder-dim")
+    );
+    assert!(
+        evidence(&report, "embedder-dim").contains("JACK_EMBED_URL/JACK_EMBED_MODEL are unset"),
+        "and it may still name the knobs: {}",
         evidence(&report, "embedder-dim")
     );
     // Seventeen SKIPs of nineteen: the other two, `binary-not-replaced` and `memory-mode`, PASS —
@@ -840,8 +876,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     let (code, text) = scratch.vitals_text(&envs);
     assert_eq!(code, Some(0), "text mode: {text}");
     assert!(
-        text.contains("SKIP  embedder-dim  not checked: no embedder configured"),
-        "a SKIP must say what was not checked: {text}"
+        text.contains(&format!(
+            "SKIP  embedder-dim  not checked: {NO_SESSION_EVIDENCE}"
+        )),
+        "a SKIP must say what was not checked, and name the shell (#293): {text}"
     );
     assert!(
         !text.contains("PASS  embedder-dim"),
@@ -2197,4 +2235,101 @@ fn an_armed_run_restarts_an_unreachable_managed_judge_and_the_check_passes() {
     );
     // The exit code follows the repaired report: the fault that gated the run is gone.
     assert_eq!(code, Some(0), "a healed run must not gate; text:\n{text}");
+}
+
+// ---- 8. a standalone run judges the SESSION's config, not the caller's (#293) ------------------
+
+/// The reported false FAIL: a bare shell (docker exec, none of the launcher's env) next to a live
+/// session that has an embedder must never FAIL `dense-tier-engaged`.
+///
+/// The launcher exports `JACK_EMBED_*` into the session process only, so a standalone run saw no
+/// embedder and reported "no tier can be built at all" on a perfectly healthy lane. The session's
+/// record now carries the resolved config, and the standalone run reads it.
+///
+/// The row must SKIP, not PASS: the counters are per-process, so this run has measured nothing
+/// (#217). The point under test is the FAIL becoming a skip *because* the record was read — the
+/// embedder it names is a live stub, so a `check_embedder` probe over the same record also answers,
+/// which is what makes this "the session's config" rather than a lucky default.
+#[test]
+fn an_empty_env_beside_a_session_record_never_fails_the_dense_row() {
+    let scratch = Scratch::new("session-config");
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    // The session this shell is standing next to. Its pid is this test process: alive all run.
+    scratch.session_record(std::process::id(), true, Some((&embed_url, EMBED_MODEL)));
+
+    // A caller env with no `JACK_EMBED_*` and no `JACK_TRANSCRIPT_DENSE`. `JACK_RERANK` is the one
+    // knob set: declining the tier keeps the HOST's own libgomp package state (#859) from being the
+    // thing that decides this test's exit code.
+    let envs: [(&str, &str); 1] = [("JACK_RERANK", "skip")];
+    let (code, report) = scratch.vitals_json(&envs);
+
+    assert_eq!(
+        level(&report, "dense-tier-engaged"),
+        "SKIP",
+        "a bare shell beside a configured session must not FAIL the dense row (#293): {report}"
+    );
+    let dense_evidence = evidence(&report, "dense-tier-engaged");
+    assert!(
+        dense_evidence.contains("no session in this process"),
+        "the skip must be the unmeasured one, not the no-embedder one: {dense_evidence}"
+    );
+    // The record's embedder was really used: the probe over it answered rather than skipping as
+    // "no embedder configured".
+    assert_ne!(
+        level(&report, "embedder-dim"),
+        "SKIP",
+        "the recorded embedder must be probed, not skipped: {report}"
+    );
+    assert_ne!(
+        level(&report, "embedder-dim"),
+        "FAIL",
+        "and it must answer at the recorded address: {report}"
+    );
+    // Nothing FAILs at all on this healthy pairing.
+    assert_eq!(
+        report["failed"],
+        json!(0),
+        "a bare shell must not gate: {report}"
+    );
+    assert_eq!(code, Some(0), "no FAIL must mean no exit 1: {report}");
+}
+
+/// The mirror case: a bare caller with NO session record to read must SKIP and name the shell —
+/// never FAIL on the caller's own environment.
+///
+/// With `JACK_TRANSCRIPT_DENSE` unset the tier is armed by default (#76) and there is no embedder
+/// in sight, which is exactly the state that used to FAIL.
+#[test]
+fn an_empty_env_with_no_session_record_skips_and_names_the_shell() {
+    let scratch = Scratch::new("no-session-config");
+    // Same guard as the sibling: only the reranker is declined, so every env-dependent row is
+    // judged from a bare caller's shell exactly as the issue's report was produced.
+    let envs: [(&str, &str); 1] = [("JACK_RERANK", "skip")];
+
+    let (code, report) = scratch.vitals_json(&envs);
+
+    assert_eq!(
+        level(&report, "dense-tier-engaged"),
+        "SKIP",
+        "with no session config the row must skip, not fail: {report}"
+    );
+    assert!(
+        evidence(&report, "dense-tier-engaged").contains(NO_SESSION_EVIDENCE),
+        "the skip must name the bare shell: {}",
+        evidence(&report, "dense-tier-engaged")
+    );
+    assert_eq!(code, Some(0), "a bare shell must not gate: {report}");
+
+    // The same words reach the operator in text mode, with the pointer to `/vitals`.
+    let (code, text) = scratch.vitals_text(&[]);
+    assert_eq!(code, Some(0), "text mode: {text}");
+    assert!(
+        text.contains("this shell lacks the session's embedder config"),
+        "the reason must be in the rendered line: {text}"
+    );
+    assert!(
+        text.contains("run /vitals inside a session"),
+        "and must point at the in-session route: {text}"
+    );
 }
