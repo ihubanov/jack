@@ -622,7 +622,7 @@ pub fn run_all() -> Vec<Check> {
         check_libgomp(),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
-        check_dense_tier_engaged(),
+        check_dense_tier_engaged(config_home.as_deref()),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
         check_empty_stream(),
@@ -1288,11 +1288,24 @@ pub(crate) fn check_node_reachable(config_home: Option<&Path>) -> Check {
 /// the store has no vectors yet there is nothing to disagree with, so the observed width is
 /// reported as evidence and the check passes.
 fn check_embedder(config_home: Option<&Path>) -> Check {
+    let env = env_config(config_home);
+    check_embedder_with(config_home, &env)
+}
+
+/// [`check_embedder`] with the resolved config supplied. See [`env_config`].
+fn check_embedder_with(config_home: Option<&Path>, env: &EnvConfig) -> Check {
     let expectation = Expectation::EmbedderAnswers;
-    let Some(cfg) = jack_dynmem::embed_config() else {
+    let Some(cfg) = &env.embed else {
         return Check::skip(
             expectation,
-            "no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)",
+            match env.source {
+                ConfigSource::NoSession => {
+                    format!("{NO_SESSION_CONFIG} (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)")
+                }
+                _ => {
+                    "no embedder configured (JACK_EMBED_URL/JACK_EMBED_MODEL are unset)".to_string()
+                }
+            },
         );
     };
     let body = json!({ "model": cfg.model, "input": [CANARY_QUERY] });
@@ -1365,12 +1378,18 @@ fn check_embedder(config_home: Option<&Path>) -> Check {
 /// `keyword_only` after the node was OOM-killed. `semantic_degraded` is derived by the transport
 /// from whether an embedder is genuinely wired, so it cannot be faked on this side.
 fn check_recall_path(config_home: Option<&Path>) -> Check {
+    let env = env_config(config_home);
     let expectation = Expectation::RecallNotDegraded;
-    let embedder_configured = jack_dynmem::embed_config().is_some();
-    if !embedder_configured {
+    if env.embed.is_none() {
         return Check::skip(
             expectation,
-            "no embedder configured, so keyword-only recall is the honest report",
+            match env.source {
+                ConfigSource::NoSession => {
+                    format!("{NO_SESSION_CONFIG}, so keyword-only recall cannot be judged here")
+                }
+                _ => "no embedder configured, so keyword-only recall is the honest report"
+                    .to_string(),
+            },
         );
     }
     let target = node_target(config_home);
@@ -1418,12 +1437,28 @@ fn check_recall_path(config_home: Option<&Path>) -> Check {
 ///
 /// The Oct 18 regression was transcript recall running BM25-only: chunks on disk, no vectors in
 /// them, nothing reporting it. A store full of vector-less chunks is exactly that state.
+///
+/// The embedder and the dense switch come from [`env_config`] (#293): in-session from this
+/// process, standalone from the live session's record — never from a bare caller's shell.
 pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
+    let env = env_config(config_home);
+    check_transcript_vectors_with(config_home, &env)
+}
+
+/// [`check_transcript_vectors`] with the resolved config supplied. See [`env_config`].
+fn check_transcript_vectors_with(config_home: Option<&Path>, env: &EnvConfig) -> Check {
     let expectation = Expectation::TranscriptVectors;
-    if jack_dynmem::embed_config().is_none() {
+    if env.embed.is_none() {
         return Check::skip(
             expectation,
-            "no embedder configured, so vector-less chunks are expected",
+            match env.source {
+                // The caller's shell has no config AND no session records one: say so, instead of
+                // claiming the install has no embedder.
+                ConfigSource::NoSession => {
+                    format!("{NO_SESSION_CONFIG}, so vector-less chunks cannot be judged here")
+                }
+                _ => "no embedder configured, so vector-less chunks are expected".to_string(),
+            },
         );
     }
     let Some(home) = config_home else {
@@ -1472,7 +1507,7 @@ pub(crate) fn check_transcript_vectors(config_home: Option<&Path>) -> Check {
                 cursor_line(store.parent())
             ),
         );
-        return if jack_core::transcript_dense::dense_enabled() {
+        return if env.dense {
             // #801 follow-up: the tier being on is exactly the state in which the backlog is
             // drainable in bulk, so name the command that does it. "Re-run a turn and let the
             // worker path it" is still true, but at ~16 rows per 3 turns it is weeks of work on a
@@ -3278,11 +3313,22 @@ fn ceilings_clear_route(settings: &jack_core::reasoning::ReasoningSettings) -> C
 ///   non-zero the embedder is demonstrably answering, so a read-side stall must not be advised as
 ///   "check the embedder". Observed state picks the line, exactly as the #708 `transcript-vectors`
 ///   branch above does.
-fn check_dense_tier_engaged() -> Check {
+///
+/// # Standalone runs (#293)
+///
+/// A `jack vitals` from a plain shell used to read all three inputs from the CALLER, so the
+/// launcher's `JACK_EMBED_*` — which only ever existed inside the session — were missing and the
+/// row FAILed on a perfectly healthy lane. The inputs now come from [`env_config`]: the process
+/// itself in-session, else the live session's record. When neither is reachable the arm SKIPs
+/// instead of FAILing, because the caller's empty shell is not evidence about the session.
+fn check_dense_tier_engaged(config_home: Option<&Path>) -> Check {
+    let env = env_config(config_home);
     dense_tier_engaged(
-        jack_core::transcript_dense::dense_enabled(),
-        jack_dynmem::embed_config().is_some(),
+        env.dense,
+        env.embed.is_some(),
+        // The counters are per-process: only the in-session arm can have any.
         jack_core::transcript_dense::live_stats(),
+        env.source,
     )
 }
 
@@ -3293,6 +3339,7 @@ fn dense_tier_engaged(
     armed: bool,
     embed_configured: bool,
     stats: Option<jack_core::transcript_dense::DenseSnapshot>,
+    source: ConfigSource,
 ) -> Check {
     let expectation = Expectation::DenseTierEngaged;
     if !armed {
@@ -3306,8 +3353,12 @@ fn dense_tier_engaged(
         // misconfiguration this row exists to name: with the switch on and no embedder knobs
         // `TranscriptDense::from_env` returns `None`, so no turn will ever arm the tier however
         // long the session runs. Reported as a FAIL, not the "not yet" SKIP, because it will not
-        // resolve on its own.
+        // resolve on its own — unless the caller's shell simply lacks the session's config, in
+        // which case there is nothing to conclude and the row SKIPs (#293).
         if !embed_configured {
+            if source == ConfigSource::NoSession {
+                return Check::skip(expectation, NO_SESSION_CONFIG);
+            }
             return Check::fail(
                 expectation,
                 "JACK_TRANSCRIPT_DENSE is on, but no embedder is configured, so no tier can be \
@@ -3630,6 +3681,121 @@ pub(crate) fn config_home() -> Option<PathBuf> {
         config_dir.as_deref(),
         Path::new(&home),
     ))
+}
+
+/// How the env-dependent checks got their inputs (#293).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    /// This process IS the session (an in-session `/vitals`, or a caller that carries the config).
+    Process,
+    /// A standalone run judged against a live session's own recorded config.
+    Session,
+    /// A standalone run with no session config reachable at all.
+    NoSession,
+}
+
+/// The dense/embed config the env-dependent checks judge against (#293).
+///
+/// `embed` is the session's resolved endpoint, when it has one; a recorded session carries no API
+/// key (the record is not a credential store), so `api_key` is `None` and a keyed endpoint is
+/// probed without its `Authorization` header.
+struct EnvConfig {
+    dense: bool,
+    embed: Option<jack_dynmem::EmbedConfig>,
+    source: ConfigSource,
+}
+
+/// The wording a standalone run uses when it cannot see the session's config (#293).
+const NO_SESSION_CONFIG: &str =
+    "this shell lacks the session's embedder config; run /vitals inside a session";
+
+/// Resolve what the env-dependent checks should judge against (#293).
+///
+/// Standalone `jack vitals` (docker exec, a bare shell) has none of the launcher's `JACK_EMBED_*`,
+/// so judging the caller's environment reported a FAIL on a perfectly healthy session. The order:
+///
+/// 1. **In-session first.** A live tier registers its counters into this process only
+///    ([`jack_core::transcript_dense::live_stats`]), so a `Some` there proves the run *is* the
+///    session and its own environment is authoritative — the in-session behaviour is unchanged.
+/// 2. **A live session's record** ([`session_config`]), which is what the sessions actually run.
+/// 3. **The caller's own env**, when it carries config (a `docker exec` with the launcher's env
+///    exported is a process with a config, and judging it is strictly better than SKIPping).
+/// 4. Otherwise [`ConfigSource::NoSession`] — the caller's bare shell, which must never FAIL.
+fn env_config(config_home: Option<&Path>) -> EnvConfig {
+    if jack_core::transcript_dense::live_stats().is_some() {
+        return EnvConfig {
+            dense: jack_core::transcript_dense::dense_enabled(),
+            embed: jack_dynmem::embed_config(),
+            source: ConfigSource::Process,
+        };
+    }
+    if let Some((dense, embed)) = session_config(config_home) {
+        return EnvConfig {
+            dense,
+            embed,
+            source: ConfigSource::Session,
+        };
+    }
+    let dense = jack_core::transcript_dense::dense_enabled();
+    let embed = jack_dynmem::embed_config();
+    // The EMBEDDER is what decides this, not the switch: `JACK_TRANSCRIPT_DENSE=0` in a bare
+    // shell is one knob out of the session's config, and the rows still cannot judge a lane whose
+    // embedder they never saw. The caller's switch value is honoured either way — it is `dense`
+    // above — so an explicit `0` still skips `dense-tier-engaged` on the switch-off arm.
+    let source = if embed.is_some() {
+        ConfigSource::Process
+    } else {
+        ConfigSource::NoSession
+    };
+    EnvConfig {
+        dense,
+        embed,
+        source,
+    }
+}
+
+/// The config of a **live** session, from its `sessions/<pid>.json` record (#293).
+///
+/// Only running pids count (the registry's own liveness rule, #86) and the newest `startedAt`
+/// wins, so a stale entry from a session that has since exited cannot speak for the machine. An
+/// entry carrying neither #293 field is an older or foreign record and is skipped rather than read
+/// as "no config". Errors are silence: a broken record is another session's file.
+fn session_config(config_home: Option<&Path>) -> Option<(bool, Option<jack_dynmem::EmbedConfig>)> {
+    let home = config_home?;
+    let entries = std::fs::read_dir(jack_peer::registry::sessions_dir(home)).ok()?;
+    let mut newest: Option<jack_peer::RegistryEntry> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(record) = jack_peer::registry::read_entry(&path) else {
+            continue;
+        };
+        if !jack_peer::registry::pid_is_running(record.pid) {
+            continue;
+        }
+        if record.embed.is_none() && record.dense.is_none() {
+            continue;
+        }
+        if newest
+            .as_ref()
+            .is_none_or(|current| record.started_at > current.started_at)
+        {
+            newest = Some(record);
+        }
+    }
+    let record = newest?;
+    let embed = record.embed.map(|embed| jack_dynmem::EmbedConfig {
+        url: embed.url,
+        model: embed.model,
+        // The record never holds the key (#293), so the probe goes out unkeyed.
+        api_key: None,
+        max_tokens: None,
+    });
+    // A record that carries only one of the two fields still names the other by its default: the
+    // dense switch is on unless the session recorded otherwise (#76).
+    Some((record.dense.unwrap_or(true), embed))
 }
 
 /// The vector width already present in the transcript store, if any chunk carries a vector.
@@ -4813,7 +4979,7 @@ mod tests {
     /// Switch off ⇒ SKIP, and the reason names the switch rather than implying a fault.
     #[test]
     fn the_dense_row_skips_with_the_switch_off_even_if_a_tier_is_live() {
-        let check = dense_tier_engaged(false, true, Some(inert_stats(0)));
+        let check = dense_tier_engaged(false, true, Some(inert_stats(0)), ConfigSource::Process);
         assert_eq!(check.level, Level::Skip);
         assert!(
             check.evidence.contains("JACK_TRANSCRIPT_DENSE"),
@@ -4829,14 +4995,35 @@ mod tests {
         );
     }
 
-    /// Switch on, embedder unset ⇒ FAIL: no tier can EVER be built, so the switch alone is a
-    /// half-configured state that will not resolve however long the session runs.
+    /// Switch on, embedder unset, in-session ⇒ FAIL: no tier can EVER be built, so the switch alone
+    /// is a half-configured state that will not resolve however long the session runs. The
+    /// in-session ladder is unchanged by #293.
     #[test]
     fn armed_with_no_embedder_fails_because_no_tier_can_be_built() {
-        let check = dense_tier_engaged(true, false, None);
+        let check = dense_tier_engaged(true, false, None, ConfigSource::Process);
         assert_eq!(check.level, Level::Fail);
         assert!(
             check.evidence.contains("no embedder is configured"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// #293: the same armed-with-no-embedder state from a BARE caller's shell — no session record
+    /// to read — is a SKIP naming the shell, never a FAIL on the caller's own environment.
+    #[test]
+    fn armed_with_no_embedder_and_no_session_skips_naming_the_shell() {
+        let check = dense_tier_engaged(true, false, None, ConfigSource::NoSession);
+        assert_eq!(check.level, Level::Skip);
+        assert!(
+            check
+                .evidence
+                .contains("this shell lacks the session's embedder config"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("run /vitals inside a session"),
             "{}",
             check.evidence
         );
@@ -4846,7 +5033,7 @@ mod tests {
     /// counters are per-session, so a fresh process has measured nothing (#217).
     #[test]
     fn armed_and_buildable_but_unmeasured_skips_rather_than_passing() {
-        let check = dense_tier_engaged(true, true, None);
+        let check = dense_tier_engaged(true, true, None, ConfigSource::Process);
         assert_eq!(check.level, Level::Skip);
         assert!(check.evidence.contains("no session"), "{}", check.evidence);
     }
@@ -4856,7 +5043,7 @@ mod tests {
     fn a_fused_ranking_passes_and_names_the_counters() {
         let mut stats = inert_stats(0);
         stats.hybrid_recalls = 3;
-        let check = dense_tier_engaged(true, true, Some(stats));
+        let check = dense_tier_engaged(true, true, Some(stats), ConfigSource::Process);
         assert_eq!(check.level, Level::Pass);
         assert!(
             check.evidence.contains("3 fused ranking"),
@@ -4869,7 +5056,7 @@ mod tests {
     #[test]
     fn an_armed_tier_with_no_work_yet_skips() {
         let stats = jack_core::transcript_dense::DenseSnapshot::default();
-        let check = dense_tier_engaged(true, true, Some(stats));
+        let check = dense_tier_engaged(true, true, Some(stats), ConfigSource::Process);
         assert_eq!(check.level, Level::Skip);
         assert!(
             check.evidence.contains("not yet exercised"),
@@ -4884,7 +5071,7 @@ mod tests {
     fn refresh_failures_without_backfills_fail_and_blame_the_embedder() {
         let mut stats = inert_stats(0);
         stats.failures = 4;
-        let check = dense_tier_engaged(true, true, Some(stats));
+        let check = dense_tier_engaged(true, true, Some(stats), ConfigSource::Process);
         assert_eq!(check.level, Level::Fail);
         let fix = check.fix_line().expect("a FAIL carries a fix");
         assert!(fix.contains("JACK_EMBED_URL"), "{fix}");
@@ -4896,7 +5083,7 @@ mod tests {
     fn refresh_failures_with_backfills_point_at_the_read_half_not_the_embedder() {
         let mut stats = inert_stats(12);
         stats.failures = 2;
-        let check = dense_tier_engaged(true, true, Some(stats));
+        let check = dense_tier_engaged(true, true, Some(stats), ConfigSource::Process);
         assert_eq!(check.level, Level::Fail);
         let fix = check.fix_line().expect("a FAIL carries a fix");
         assert!(fix.contains("read half is the suspect"), "{fix}");
@@ -4906,7 +5093,7 @@ mod tests {
     /// Active with nothing fused and no failure ⇒ WARN with the counters, the narrowest signal.
     #[test]
     fn looking_without_fusing_warns_and_shows_the_counters() {
-        let check = dense_tier_engaged(true, true, Some(inert_stats(0)));
+        let check = dense_tier_engaged(true, true, Some(inert_stats(0)), ConfigSource::Process);
         assert_eq!(check.level, Level::Warn);
         assert!(
             check.evidence.contains("jack-transcript-dense:"),
@@ -4933,7 +5120,7 @@ mod tests {
         for armed in [false, true] {
             for embed in [false, true] {
                 for stats in [None, Some(inert_stats(0))] {
-                    let check = dense_tier_engaged(armed, embed, stats);
+                    let check = dense_tier_engaged(armed, embed, stats, ConfigSource::Process);
                     assert_eq!(check.expectation, Expectation::DenseTierEngaged);
                 }
             }
