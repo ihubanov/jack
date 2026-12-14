@@ -22,6 +22,16 @@ record-level `toolUseResult`.
 
 **Observation:** fixture `tools/bash-tool.json` (`input_schema`).
 
+**Jack divergence (#9):** the reference's captured `timeout` ceiling is 600000 ms (ten minutes) and
+Jack ships **3600000 ms (one hour)** instead, with the 120000 ms default unmoved. This is a
+deliberate, strictly permissive widening, not a corrected observation — nothing that fit the
+captured bound behaves differently — so the capture above stays as captured. Above the wire, an
+over-max ask is clamped **visibly**: the result carries a note naming the figure asked for and the
+ceiling, because a silent clamp is indistinguishable from a hung command. Graded by
+`bash::tests::the_timeout_property_states_the_default_the_ceiling_and_what_expiry_does`,
+`bash::tests::the_description_states_the_same_ceiling_as_the_schema`, and
+`bash::tests::an_over_max_timeout_is_clamped_and_the_result_says_so`.
+
 ---
 
 ## 2. Where and how it runs

@@ -6249,6 +6249,10 @@ impl Agent {
         // endings inside one run, while the refusal count itself lives on the task ledger because a
         // monitor WAKE starts a new run over the same work.
         let mut refusal_regrants: u32 = 0;
+        // #278: how many times a SPENT budget was handed back because the only thing the run was
+        // ever refused on is a missing judge. Capped at ONE — the judge is just as absent on a
+        // fresh allowance, so holding forever would spin; holding once is what stops a transient
+        // outage from ending the job on the last grant.
         // Did the stop gate ever refuse on the execution-evidence finding (rung 2) this run? The
         // ending keys on it rather than on the LAST block's rung, because the two are not the same
         // fact: rung 2 has its own cap, so a run refused three times on the evidence finding has
@@ -6256,6 +6260,10 @@ impl Agent {
         // a run looked like a pure rung-4 run and ended naming the missing authority while saying
         // nothing about the budget it had spent — which is #821's defect 3 exactly.
         let mut refused_on_work = false;
+        // #278: has the judge-unreachable hold already been spent? Distinct from `refusal_regrants`,
+        // which bounds the WORK refusals by the run's clock: this bound is a single hold, so a
+        // judge that never answers cannot keep the loop alive past it.
+        let mut judge_holds: u32 = 0;
         // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
         // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
         // model that answers it by not writing the file would be re-entered forever. Once is
@@ -10068,9 +10076,59 @@ impl Agent {
                 // footer that says only "the judge was unreachable" leaves the operator unable to
                 // tell what ended the run, which is the complaint this issue was filed about.
                 let outcome = if decision.judge_unreachable && !refused_on_work {
-                    // A pure rung-4 run: the only thing the run was ever refused on is the
-                    // missing authority, so no allowance was spent on the work and the budget is
-                    // not the story.
+                    // #278 — **the hold.** The one thing this run was ever refused on is a judge
+                    // that never answered: not the work, so the allowance was never about anything
+                    // the model could fix, and ending here is Jack stopping a job because its own
+                    // infrastructure did. The standing operator rule is the opposite. So the spent
+                    // allowance is handed back ONCE with the same held continuation the work-refusal
+                    // regrant above sends — the model keeps working, and the gap is noted once here
+                    // rather than once per round (the arm at `rung_four` already says it every
+                    // turn it fires).
+                    //
+                    // Bounded to one hold: the judge is equally absent on a fresh allowance, so
+                    // holding again would buy the identical refusal and only double the turns.
+                    // After it the ending still names the missing authority, so a genuinely dead
+                    // judge still settles the run instead of spinning.
+                    if judge_holds == 0 {
+                        judge_holds += 1;
+                        let spent = refusals;
+                        refusals = 0;
+                        self.verify_ledger.lock_ok().reset_refusals();
+                        jack_provider::debug::log(&format!(
+                            "stop-gate-behaviour: axis={} refusals_spent={spent} of={} \
+                             budget=judge-hold hold={judge_holds} reason={}",
+                            decision.axis,
+                            self.config.verify.max_refusals.max(1),
+                            decision.reason
+                        ));
+                        if let Some(obs) = observer {
+                            obs.notice(
+                                "the judge could not be reached and the allowance is spent, but a \
+                                 missing judge is not a defect in the work — the run continues \
+                                 once more; this gap is noted, not an ending",
+                            );
+                        }
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: format!(
+                                    "{}\n\nThe turn continues: no judge could answer and the \
+                                     verification allowance is spent, but a missing judge does not \
+                                     end the job. Keep working and finish, and state plainly what \
+                                     could not be verified.",
+                                    decision.reason
+                                ),
+                            }],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        });
+                        // Same reason as every other refusal arm: a streamed retry can drop the very
+                        // tool call the continuation is asking the model to make.
+                        force_non_stream = true;
+                        continue;
+                    }
+                    // The hold is spent too, so this is the end: it names the missing authority
+                    // rather than a budget, since none of the refusals were about the work.
                     TurnOutcome::JudgeUnreachable
                 } else {
                     if let Some(summary) = &unproven {
@@ -13147,7 +13205,14 @@ impl Agent {
             }
         }
         Some(ToolOutput {
-            content: crate::read_budget::refusal_text(reads, name),
+            // #Cost4: name the tool this child actually holds, so the refusal is an
+            // alternative the model can take in the SAME round rather than a wall it has to
+            // discover the way past by trial.
+            content: crate::read_budget::refusal_text(
+                reads,
+                name,
+                crate::read_budget::write_tool_named(&self.tools()),
+            ),
             blocks: None,
             transcript: None,
             is_error: true,

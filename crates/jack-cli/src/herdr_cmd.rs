@@ -21,6 +21,7 @@
 //! A kill leaves the advertisement to expire, which is the spec's own teardown.
 
 use clap::{Args, Subcommand};
+use jack_herdr::live_pane;
 use jack_herdr::registration::{
     Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS, DEFAULT_TTL_MS,
 };
@@ -301,16 +302,20 @@ fn chat(args: &ChatArgs) -> ExitCode {
     }
 }
 
+/// `$HERDR_PANE_ID`, when it is set and non-empty — the first guess, never the truth.
+fn env_pane() -> Option<String> {
+    std::env::var("HERDR_PANE_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 fn register(args: &RegisterArgs) -> ExitCode {
-    let pane = args.pane.clone().or_else(|| {
-        std::env::var("HERDR_PANE_ID")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
-    let Some(pane) = pane else {
-        eprintln!("jack: `herdr register` needs a pane id: set HERDR_PANE_ID or pass --pane");
-        return ExitCode::from(1);
-    };
+    // `--pane` is an explicit instruction and is obeyed as given. The env is only a FIRST GUESS:
+    // `herdr pane move` relocates a pane without restarting the process inside it, so
+    // `$HERDR_PANE_ID` goes stale and registering into it puts the session on a pane nobody is
+    // looking at — status, cards and notifications included (#295).
+    let explicit = args.pane.clone();
+    let guess = explicit.clone().or_else(env_pane);
 
     if args.interval_secs == 0 || args.interval_secs.saturating_mul(1000) >= args.ttl_ms {
         eprintln!(
@@ -321,6 +326,38 @@ fn register(args: &RegisterArgs) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+
+    let bin = args.bin.clone().or_else(|| {
+        std::env::var("HERDR_BIN_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    // An explicit `--pane` is obeyed as given. Otherwise ask herdr which pane holds this process,
+    // and treat the env as nothing more than a first guess (#295). `--dry-run` stays offline: it
+    // renders the envelope without touching herdr, so the guess is all it can use.
+    let pane = match explicit {
+        Some(pane) => Some(pane),
+        None if args.dry_run => guess.clone(),
+        None => match bin
+            .as_deref()
+            .map(|bin| live_pane::resolve(bin, guess.as_deref()))
+        {
+            // A binary that cannot be run at all is reported rather than silently degrading to a
+            // stale guess — the resolve arms below only cover a herdr that RAN.
+            Some(Err(e)) => {
+                eprintln!("jack: {e}");
+                return ExitCode::from(1);
+            }
+            Some(Ok(live)) => live,
+            None => guess.clone(),
+        },
+    };
+    let Some(pane) = pane else {
+        eprintln!("jack: `herdr register` needs a pane id: set HERDR_PANE_ID or pass --pane");
+        return ExitCode::from(1);
+    };
 
     let mut registration = PaneRegistration::new(pane, args.source.clone());
     registration.session = args.session.clone();
@@ -336,13 +373,6 @@ fn register(args: &RegisterArgs) -> ExitCode {
             session: args.stream_session.clone(),
         });
     }
-
-    let bin = args.bin.clone().or_else(|| {
-        std::env::var("HERDR_BIN_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
 
     if args.dry_run {
         // The envelope exactly as it would be sent, without touching herdr. `argv` also runs the
@@ -380,8 +410,8 @@ fn register(args: &RegisterArgs) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let registrar = Registrar::new(bin, registration);
-    let pane = registrar.registration().pane_id.clone();
+    let mut registrar = Registrar::new(bin.clone(), registration.clone());
+    let mut pane = registrar.registration().pane_id.clone();
     let interval = std::time::Duration::from_secs(args.interval_secs);
     let mut reported_once = false;
 
@@ -399,12 +429,34 @@ fn register(args: &RegisterArgs) -> ExitCode {
                 }
             }
             Ok(Outcome::PaneGone) => {
-                if reported_once {
-                    eprintln!("jack: pane {pane} is gone; registration stopped");
-                    return ExitCode::SUCCESS;
-                }
-                eprintln!("jack: herdr did not find pane {pane}; nothing was registered");
-                return ExitCode::from(1);
+                // `pane move` makes the old id unknown without ending the session, so a gone
+                // pane is the FIRST thing a move looks like. Re-resolve before giving up: only a
+                // pane that holds no process of ours is genuinely gone (#295).
+                let relocated = match live_pane::resolve(&bin, Some(&pane)) {
+                    Ok(Some(live)) if live != pane => Some(live),
+                    Ok(_) => None,
+                    // A herdr that cannot be run is not a gone pane; it is this refresh's error.
+                    Err(e) => {
+                        eprintln!("jack: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let Some(live) = relocated else {
+                    if reported_once {
+                        eprintln!("jack: pane {pane} is gone; registration stopped");
+                        return ExitCode::SUCCESS;
+                    }
+                    eprintln!("jack: herdr did not find pane {pane}; nothing was registered");
+                    return ExitCode::from(1);
+                };
+                eprintln!("jack: pane moved {pane} -> {live}; re-registering there");
+                let mut moved = registrar.registration().clone();
+                moved.pane_id = live.clone();
+                registrar = Registrar::new(bin.clone(), moved);
+                pane = live;
+                // `reported_once` stays set: the session is already registered, just elsewhere,
+                // so the first success on the new pane is not re-announced as a fresh one.
+                continue;
             }
             Err(e) => {
                 eprintln!("jack: {e}");

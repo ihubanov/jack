@@ -65,6 +65,8 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// #299: the update trust chain — the compiled-in public key that verifies a downloaded build.
+mod update;
 // Jack's built-in self-check (#708, layer 1): the check registry behind `jack vitals` and the
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
@@ -1578,15 +1580,40 @@ fn main() -> ExitCode {
             Err(err) => report(err),
         }
     });
+    // #298: the exit finaliser for background watches, on the LAST path every exit shape shares —
+    // a `-p` turn, the held session, a `SIGTERM`-driven teardown, a refused subcommand. Both
+    // drivers already finalise on their own way out (that is where a driver still has its hooks) and
+    // a second pass finds nothing to stamp, so this is the floor: no live watch may outlive the
+    // process without its line saying the session took it, whatever path got here. Fail-open — a
+    // bookkeeping write must never abort an exit, and the kill below is what actually ends them.
+    let interrupted = jack_tools::watches_record::interrupt_all();
     // #396: no shell command a background agent started outlives the session. The kill is a
     // process GROUP signal, so a `cmd &` descendant goes with its shell; the count is printed only
     // when something was actually stopped, so a clean exit stays silent.
     #[cfg(unix)]
     {
         let stopped = jack_tools::kill_live_children();
-        if stopped > 0 {
-            eprintln!("jack: stopped {stopped} background shell process group(s) on exit");
+        if stopped > 0 || interrupted > 0 {
+            let mut line = String::new();
+            if stopped > 0 {
+                line.push_str(&format!(
+                    "stopped {stopped} background shell process group(s)"
+                ));
+            }
+            if interrupted > 0 {
+                if !line.is_empty() {
+                    line.push_str(", ");
+                }
+                line.push_str(&format!(
+                    "marked {interrupted} live watch(es) interrupted_by_exit"
+                ));
+            }
+            eprintln!("jack: {line} on exit");
         }
+    }
+    #[cfg(not(unix))]
+    if interrupted > 0 {
+        eprintln!("jack: marked {interrupted} live watch(es) interrupted_by_exit on exit");
     }
     // #396: BOUNDED teardown. A worker can still be inside a tool call (the bash drain is bounded
     // separately); joining it here would put the hang back, so the runtime gets a short grace and
