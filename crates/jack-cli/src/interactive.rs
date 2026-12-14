@@ -2465,25 +2465,6 @@ pub async fn run_interactive(
                     menu_ui.slash_dismiss();
                     Some(menu_ui.composer_text())
                 }
-                // #253: the open menu owns the jump keys, so PgUp/PgDn move the HIGHLIGHT down
-                // the list instead of scrolling the transcript behind it, and Home/End reach the
-                // ends of the list rather than the ends of the composer.
-                MenuKey::PageUp => {
-                    menu_ui.slash_select_page(-1, menu_ui.slash_menu_page());
-                    Some(menu_ui.composer_text())
-                }
-                MenuKey::PageDown => {
-                    menu_ui.slash_select_page(1, menu_ui.slash_menu_page());
-                    Some(menu_ui.composer_text())
-                }
-                MenuKey::First => {
-                    menu_ui.slash_select_to(0);
-                    Some(menu_ui.composer_text())
-                }
-                MenuKey::Last => {
-                    menu_ui.slash_select_to(usize::MAX);
-                    Some(menu_ui.composer_text())
-                }
             }
         },
         move |code, mods| -> ModalRoute {
@@ -4573,20 +4554,7 @@ pub async fn run_interactive(
                             // — "no other slash command is built yet" — was a lie the user could
                             // disprove in one keystroke. Name the implemented set AND the refusal
                             // the user will see (#171 adds the skills half of the resolver).
-                            // #253: `/help <command>` answers with THAT command's usage and
-                            // description; a bare `/help` keeps the whole list. A name the registry
-                            // does not carry falls back to the list rather than answering nothing.
-                            "help" => {
-                                let named = cmd
-                                    .trim_start()
-                                    .split_once(char::is_whitespace)
-                                    .map(|(_, rest)| rest.trim())
-                                    .unwrap_or("");
-                                match crate::slash::help_usage(named) {
-                                    Some(line) => Some(line),
-                                    None => Some(crate::slash::help_text(&plugin_command_names)),
-                                }
-                            }
+                            "help" => Some(crate::slash::help_text(&plugin_command_names)),
                             "effort" => Some(format!("effort: {effort}")),
                             // #708: the same registry `jack vitals` runs. One line per check, and a
                             // FAIL is folded into the reply so the operator sees the cause and its
@@ -8967,11 +8935,7 @@ fn spawn_key_reader<
                         // `Home`/`End` move the caret while editing, but still scroll to top/tail
                         // when the composer is empty — the same split as Up/Down.
                         Some(ComposerKey::HomeOrScrollTop) => {
-                            // #253: an OPEN menu owns Home/End, so they reach the ends of the
-                            // LIST rather than the ends of the composer — the same rule the
-                            // arrows already follow.
-                            if on_menu(MenuKey::First).is_some() {
-                            } else if composer.is_empty() {
+                            if composer.is_empty() {
                                 on_scroll(ScrollCmd::Home);
                             } else {
                                 composer.home();
@@ -8989,9 +8953,7 @@ fn spawn_key_reader<
                             echo(&composer);
                         }
                         Some(ComposerKey::EndOrScrollTail) => {
-                            // #253: as with Home, an open menu takes End for its LAST row.
-                            if on_menu(MenuKey::Last).is_some() {
-                            } else if composer.is_empty() {
+                            if composer.is_empty() {
                                 on_scroll(ScrollCmd::End);
                             } else {
                                 composer.end();
@@ -9020,16 +8982,8 @@ fn spawn_key_reader<
                         // #343: ctrl+End jumps to the live tail from anywhere — the pill names it,
                         // and unlike a bare End it keeps working while the composer holds text.
                         Some(ComposerKey::ScrollTail) => on_scroll(ScrollCmd::End),
-                        Some(ComposerKey::ScrollPageUp) => {
-                            if on_menu(MenuKey::PageUp).is_none() {
-                                on_scroll(ScrollCmd::PageUp);
-                            }
-                        }
-                        Some(ComposerKey::ScrollPageDown) => {
-                            if on_menu(MenuKey::PageDown).is_none() {
-                                on_scroll(ScrollCmd::PageDown);
-                            }
-                        }
+                        Some(ComposerKey::ScrollPageUp) => on_scroll(ScrollCmd::PageUp),
+                        Some(ComposerKey::ScrollPageDown) => on_scroll(ScrollCmd::PageDown),
                         // A named key the live table does not bind (the dialog's Ctrl-E, the
                         // onboarding Ctrl-T, or any action the user unbound with `null`) does
                         // nothing in the composer — it must not leak into the text buffer.

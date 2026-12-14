@@ -2079,100 +2079,6 @@ fn empty_escape_base_ms() -> u64 {
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(EMPTY_ESCAPE_BASE_MS)
 }
-
-/// #169 §3.4: the deployment's out-of-band channel — a shell command that delivers a push.
-///
-/// The page states the requirement as *surface the stall*, not *pick ntfy*, and core cannot know
-/// which push an install has. So the channel is a command: it is run with `sh -c`, the stall text
-/// arrives on **stdin** and the title in [`STALL_NOTIFY_TITLE`]. `/ntfy-notify` or any webhook is a
-/// one-line value an operator sets once, and the loop stays unaware of the transport.
-///
-/// Unset (or blank) means the deployment has no channel, and §3.4 says the pane row is then the
-/// floor — the ending must not claim it escalated.
-pub const STALL_NOTIFY_SWITCH: &str = "JACK_STALL_NOTIFY_CMD";
-
-/// The one-line title handed to the operator's channel beside the body on stdin, so a push reads
-/// as a lane stall rather than an anonymous message.
-const STALL_NOTIFY_TITLE: &str = "jack: an unattended run stopped on an empty reply";
-
-/// How long the ending waits for the channel before letting the turn end anyway.
-///
-/// The send happens once, at the very end of the turn, so it may block — but a hung webhook must
-/// not hold the process open. Short enough to be invisible beside the escape ladder's own ~56 s.
-const STALL_NOTIFY_DEADLINE_MS: u64 = 3_000;
-
-/// The configured channel, or `None` when there is none. Read at use.
-fn stall_notify_command() -> Option<String> {
-    std::env::var(STALL_NOTIFY_SWITCH)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-/// #169 §3.4: send the stall out of band. `true` only when it was actually delivered, so the pane
-/// row can say which of the two happened instead of leaving an absent operator to guess.
-///
-/// **Fail-open at every step** — a hook-grade notification, never turn progress — so a missing
-/// shell, a non-zero exit and a hung command all simply report `false`; the pane row is written
-/// either way.
-fn notify_stall_out_of_band(notice: &str) -> bool {
-    use std::io::Write as _;
-
-    let Some(command) = stall_notify_command() else {
-        return false;
-    };
-    let mut child = match std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(&command)
-        .env("JACK_STALL_NOTIFY_TITLE", STALL_NOTIFY_TITLE)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            jack_provider::debug::log(&format!("stall-notify: spawn failed: {err}"));
-            return false;
-        }
-    };
-    // Dropping the handle closes stdin, so the command sees EOF and can finish.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(notice.as_bytes());
-    }
-    let deadline = Instant::now() + Duration::from_millis(STALL_NOTIFY_DEADLINE_MS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return true,
-            Ok(Some(status)) => {
-                jack_provider::debug::log(&format!("stall-notify: exited {status}"));
-                return false;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                jack_provider::debug::log("stall-notify: timed out");
-                return false;
-            }
-            Err(err) => {
-                jack_provider::debug::log(&format!("stall-notify: wait failed: {err}"));
-                return false;
-            }
-        }
-    }
-}
-
-/// #169 §3.4: the clause the pane row carries about the out-of-band half, so the row never leaves
-/// an absent operator guessing which of the two happened.
-fn stall_escalation_suffix(pushed: bool) -> &'static str {
-    if pushed {
-        " — also sent out of band"
-    } else {
-        " — no out-of-band channel is configured, so this row is the floor"
-    }
-}
 /// How many consecutive EMPTY replies under an armed gate the turn tolerates before it ends.
 ///
 /// **#94 / gl#892**: WITHOUT this the run could not end at all. The confirmed loop is: the gate
@@ -7290,39 +7196,12 @@ impl Agent {
                         last_turn.empty_cause(),
                     ));
                     // #892: the operator has to SEE why the turn stopped, not just the trace.
-                    // #169 §3.4: and when the run is unattended, seeing it in the pane is not
-                    // enough — this is the same stalled ending as the arm below, reached through
-                    // the gate, so it escalates the same way and says which half happened.
-                    {
-                        let notice = format!(
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
                             "the model returned nothing {empty_refusals} time(s) in a row after \
                              the check was refused {} time(s); stopping",
                             refusals
-                        );
-                        let escalated = if self.config.unattended || self.config.dispatch.headless {
-                            notify_stall_out_of_band(&format!(
-                                "{notice}\n\nunattended run stalled at the verify gate: model={} \
-                                 stop_reason={} refusals={refusals} empty_replies={empty_refusals}",
-                                last_turn
-                                    .model
-                                    .as_deref()
-                                    .filter(|m| !m.trim().is_empty())
-                                    .unwrap_or("(not reported)"),
-                                last_turn.stop_word(),
-                            ))
-                        } else {
-                            false
-                        };
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "{notice}{}",
-                                if self.config.unattended || self.config.dispatch.headless {
-                                    stall_escalation_suffix(escalated)
-                                } else {
-                                    ""
-                                }
-                            ));
-                        }
+                        ));
                     }
                     let spent = {
                         let ledger = self.verify_ledger.lock_ok();
@@ -7485,48 +7364,15 @@ impl Agent {
                     // #169: a halted unattended run that looks identical to a working one is the
                     // worst case the issue describes, so the spent ladder is SAID and not only
                     // counted — the gated sibling above already notices for its own ending.
-                    //
-                    // §3.4: the pane is not a surface for a run nobody is reading, so the ending
-                    // is also SENT when the deployment has a channel. Core cannot know which push
-                    // that is, so the channel is a command (`JACK_STALL_NOTIFY_CMD`) and the row
-                    // says which of the two actually happened rather than leaving the operator to
-                    // infer it — §3.4's floor is that the run must not pretend it escalated.
-                    {
+                    if let Some(obs) = observer {
                         let escapes = if self.config.unattended || self.config.dispatch.headless {
                             format!(" after {empty_escapes} backed-off retr(ies)")
                         } else {
                             String::new()
                         };
-                        let escape_word = if empty_escapes > 0 {
-                            format!(" attempts={empty_escapes}")
-                        } else {
-                            String::new()
-                        };
-                        let notice =
-                            format!("{cause} — the reply stayed empty{escapes}; stopping the turn");
-                        let escalated = if self.config.unattended || self.config.dispatch.headless {
-                            notify_stall_out_of_band(&format!(
-                                "{notice}\n\nunattended run stalled: model={} stop_reason={}{escape_word}",
-                                last_turn
-                                    .model
-                                    .as_deref()
-                                    .filter(|m| !m.trim().is_empty())
-                                    .unwrap_or("(not reported)"),
-                                last_turn.stop_word(),
-                            ))
-                        } else {
-                            false
-                        };
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "{notice}{}",
-                                if self.config.unattended || self.config.dispatch.headless {
-                                    stall_escalation_suffix(escalated)
-                                } else {
-                                    ""
-                                }
-                            ));
-                        }
+                        obs.notice(&format!(
+                            "{cause} — the reply stayed empty{escapes}; stopping the turn"
+                        ));
                     }
                 }
                 // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as

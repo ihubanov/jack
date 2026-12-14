@@ -202,14 +202,6 @@ pub enum MenuKey {
     Complete,
     /// Dismiss the dropdown without changing the composer.
     Dismiss,
-    /// Jump the selection a page up (#253).
-    PageUp,
-    /// Jump the selection a page down (#253).
-    PageDown,
-    /// Jump the selection to the first row (#253).
-    First,
-    /// Jump the selection to the last row (#253).
-    Last,
 }
 
 /// The composer's trailing whitespace-delimited token — the span a completion replaces (#213,
@@ -1477,12 +1469,6 @@ pub struct TuiUi<B: Backend> {
     slash_matches: Mutex<Vec<String>>,
     /// Selected row in the completion dropdown.
     slash_sel: Mutex<usize>,
-    /// First row the completion dropdown draws (#253) — the viewport offset, so a selection past
-    /// the last visible row scrolls the list instead of walking off screen.
-    slash_off: Mutex<usize>,
-    /// How many rows the dropdown painted last frame (#253), so a page jump moves exactly one
-    /// screenful of the list rather than a fixed guess at it.
-    slash_menu_page: Mutex<usize>,
     /// Session-supplied slash commands (#535): the `--plugin-dir` roots' `commands/*.md`, in
     /// dispatch order, set once by the runner ([`TuiUi::set_plugin_commands`]). Merged with the
     /// static registry by [`crate::slash_menu::matches_with`], so the menu offers exactly what the
@@ -1841,8 +1827,6 @@ impl<B: Backend> TuiUi<B> {
             markdown_cache: Mutex::new(MarkdownCache::default()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
-            slash_off: Mutex::new(0),
-            slash_menu_page: Mutex::new(0),
             slash_plugin_commands: Mutex::new(Vec::new()),
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
@@ -1962,10 +1946,7 @@ impl<B: Backend> TuiUi<B> {
             cmds
         };
         *self.slash_matches.lock().unwrap() = ms;
-        // #253: a filter re-ranks the list, so an offset from the old ranking would hide the first
-        // match — the scroll resets with the selection.
         *self.slash_sel.lock().unwrap() = 0;
-        *self.slash_off.lock().unwrap() = 0;
     }
 
     /// Register the session's `--plugin-dir` slash commands (#535), as typed (`/jack-dev:claim`).
@@ -1994,47 +1975,6 @@ impl<B: Backend> TuiUi<B> {
         *sel = (*sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
         drop(sel);
         self.draw();
-    }
-
-    /// Jump the completion selection to an absolute row, clamped (#253). No-op when closed.
-    ///
-    /// The jump keys drive this: `First` is row 0, `Last` is the end, and the page keys step by a
-    /// screenful. The window follows on the next frame, so a jump always lands on a visible row.
-    pub fn slash_select_to(&self, row: usize) {
-        let n = self.slash_matches.lock().unwrap().len();
-        if n == 0 {
-            return;
-        }
-        *self.slash_sel.lock().unwrap() = row.min(n - 1);
-        self.draw();
-    }
-
-    /// Move the selection one screenful, in the dropdown's own row units (#253).
-    ///
-    /// The page size is the visible band, so PgDn moves exactly what the operator can see — the
-    /// clamp still applies at both ends, where `slash_select` handles it.
-    pub fn slash_select_page(&self, dir: i32, page: usize) {
-        let n = self.slash_matches.lock().unwrap().len();
-        if n == 0 {
-            return;
-        }
-        let sel = *self.slash_sel.lock().unwrap();
-        let step = (page.max(1) as i32) * dir;
-        *self.slash_sel.lock().unwrap() = (sel as i32 + step).clamp(0, n as i32 - 1) as usize;
-        self.draw();
-    }
-
-    /// The dropdown's page size in rows (#253) — what PgUp/PgDn move by.
-    ///
-    /// Read back from the last painted menu height so a page is exactly what the operator can see.
-    /// Before the first frame there is no measurement, so the conventional 10 is used.
-    pub fn slash_menu_page(&self) -> usize {
-        let h = *self.slash_menu_page.lock().unwrap();
-        if h == 0 {
-            10
-        } else {
-            h
-        }
     }
 
     /// Accept the selected completion (#213, T-52/53/54): replaces the composer's **trailing token**
@@ -8001,108 +7941,31 @@ impl<B: Backend> TuiUi<B> {
             // transcript pane — directly above the composer. A list, not a box: no side borders.
             let matches = self.slash_matches.lock().unwrap().clone();
             if !matches.is_empty() {
-                let sel = (*self.slash_sel.lock().unwrap()).min(matches.len() - 1);
-                // #253: the row band the dropdown may use, one row short of the pane so it never
-                // covers the composer. The highlighted row EXPANDS into its full details, so the
-                // window has to be measured in real rows, not one per match.
-                let band = chunks[2].height.saturating_sub(1).max(1) as usize;
-                let width = chunks[2].width as usize;
-                let desc_col = width.saturating_sub(4);
-                // Built first: the expansion's height is an input to the window, so the text must
-                // exist before the slice is chosen.
-                let detail = |m: &str| -> Vec<String> {
-                    let row = crate::slash_menu::entry(m);
-                    let mut out = Vec::new();
-                    let (full, usage) = match row {
-                        Some(c) => (c.description, c.usage),
-                        None => ("a command this session loads", None),
-                    };
-                    if let Some(usage) = usage {
-                        out.push(format!("    {usage}"));
-                    }
-                    for chunk in wrap_words(full, width.saturating_sub(4)) {
-                        out.push(format!("    {chunk}"));
-                    }
-                    out
-                };
-                let mut sel_rows = 1;
-                if let Some(m) = matches.get(sel) {
-                    // Capped to a third of the band, so on a tiny terminal the expansion never
-                    // eats the list — the caller clips the remainder with `…` below.
-                    sel_rows += detail(m).len().min((band / 3).max(1));
-                }
-                let mut off = self.slash_off.lock().unwrap();
-                let (start, end, above, below, fitted) =
-                    crate::viewport::window_expanded(matches.len(), sel, band, *off, sel_rows);
-                *off = start;
-                // PgUp/PgDn move by this, so it is measured from what was really painted rather
-                // than guessed at (#253).
-                *self.slash_menu_page.lock().unwrap() = band;
-                let rows = end - start;
-                // The area is measured in VISUAL LINES, not in matches: the selected row also
-                // emits its `fitted` expansion lines, and a rect sized to the match count clipped
-                // them off the bottom — the usage line the expansion exists to show.
-                let lines_used = rows
-                    + if sel >= start && sel < end { fitted } else { 0 }
-                    + usize::from(above)
-                    + usize::from(below);
+                let sel = *self.slash_sel.lock().unwrap();
+                let h = (matches.len() as u16)
+                    .min(chunks[2].height.saturating_sub(1))
+                    .max(1);
                 let area = Rect {
                     x: chunks[2].x,
-                    y: chunks[2].y + chunks[2].height.saturating_sub(lines_used as u16),
+                    y: chunks[2].y + chunks[2].height.saturating_sub(h),
                     width: chunks[2].width,
-                    height: lines_used as u16,
+                    height: h,
                 };
-                let mut lines: Vec<Line> = Vec::new();
-                if above {
-                    lines.push(Line::from(Span::styled(
-                        format!("  \u{2191} {} more", start),
-                        Style::default().fg(theme.resolve(Token::StatusText)),
-                    )));
-                }
-                for (i, m) in matches.iter().enumerate().take(end).skip(start) {
-                    let is_sel = i == sel;
-                    let style = if is_sel {
-                        Style::default()
-                            .fg(theme.resolve(Token::SpeakerJack))
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.resolve(Token::SpeakerUser))
-                    };
-                    // The name, then its description dimmed beside it — truncated to the column
-                    // so a long description cannot push the row off the edge (#253).
-                    let row = crate::slash_menu::entry(m);
-                    let about = match row {
-                        Some(c) if c.alias_of.is_some() => format!("\u{2192} {}", c.description),
-                        Some(c) => c.description.to_string(),
-                        None => "a command this session loads".to_string(),
-                    };
-                    let name_w = m.chars().count() + 2;
-                    let room = desc_col.saturating_sub(name_w);
-                    let mut spans = vec![Span::styled(format!("  {m}"), style)];
-                    if room > 1 {
-                        let shown = clip(&about, room);
-                        spans.push(Span::styled(
-                            format!("  {shown}"),
-                            Style::default().fg(theme.resolve(Token::StatusText)),
-                        ));
-                    }
-                    lines.push(Line::from(spans));
-                    // The highlighted row expands in place; the rows under it shift down.
-                    if is_sel && fitted > 0 {
-                        for line in detail(m).into_iter().take(fitted) {
-                            lines.push(Line::from(Span::styled(
-                                line,
-                                Style::default().fg(theme.resolve(Token::StatusText)),
-                            )));
-                        }
-                    }
-                }
-                if below {
-                    lines.push(Line::from(Span::styled(
-                        format!("  \u{2193} {} more", matches.len() - end),
-                        Style::default().fg(theme.resolve(Token::StatusText)),
-                    )));
-                }
+                let lines: Vec<Line> = matches
+                    .iter()
+                    .take(h as usize)
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let style = if i == sel {
+                            Style::default()
+                                .fg(theme.resolve(Token::SpeakerJack))
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.resolve(Token::SpeakerUser))
+                        };
+                        Line::from(Span::styled(format!("  {m}"), style))
+                    })
+                    .collect();
                 f.render_widget(Clear, area);
                 f.render_widget(Paragraph::new(lines), area);
             }
@@ -8294,59 +8157,6 @@ fn paint_transcript_pane(buf: &mut Buffer, area: Rect, rows: Vec<Line<'static>>,
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0))
         .render(area, buf);
-}
-
-/// Clip `text` to `width` columns, ending in `…` when anything was cut (#253).
-///
-/// Grapheme-naive by design: the dropdown only ever clips a description, and a byte-per-char
-/// mistake there costs a stray column rather than a panic.
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{}\u{2026}", head.trim_end())
-}
-
-/// Break `text` into lines of at most `width` columns on word boundaries (#253).
-///
-/// A word longer than the width is hard-split, so a single long token can never produce a line
-/// wider than the box.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if !line.is_empty() && line.chars().count() + 1 + word_len > width {
-            out.push(std::mem::take(&mut line));
-        }
-        if word_len > width {
-            if !line.is_empty() {
-                out.push(std::mem::take(&mut line));
-            }
-            let mut rest: Vec<char> = word.chars().collect();
-            while rest.len() > width {
-                out.push(rest[..width].iter().collect());
-                rest = rest[width..].to_vec();
-            }
-            line = rest.into_iter().collect();
-            continue;
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        out.push(line);
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
 }
 
 /// Draw `lines` as a centered, bordered overlay titled `title`, bounded by the frame (spec §5

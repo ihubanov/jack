@@ -67,8 +67,6 @@ pub mod tui;
 // the commit count since it. `build.rs` includes this SAME file, so the value the build bakes
 // in and the value `cargo test` exercises come from one implementation, not two that drift.
 pub mod version_from_tag;
-// #253: the one scrolling viewport every list that can outgrow its box shares.
-pub mod viewport;
 
 pub use composer::Composer;
 pub use headless::{HeadlessUi, OutputFormat};

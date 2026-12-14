@@ -36,11 +36,11 @@ polarity in the house wording and names its issue, add a row to
 
 ## FAILING
 
-- 3 switch(es) have NO curated row: JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE
+- 1 switch(es) have NO curated row: JACK_RESUME_PLAN
 
 ## The switches
 
-227 switches.
+225 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -226,8 +226,6 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_SQUIRE_VERSION` | #315 | latest | The operator's escape hatch: JACK_SQUIRE_VERSION=1.31.2 pins that exact release. | none | run-ending or operator-only (never default) |
 | `JACK_SSH_ALLOW_HOSTS` | #426 | unset | The operator/brief override: a comma- or whitespace-separated list of additional allowed hosts. | none | run-ending or operator-only (never default) |
 | `JACK_STAGNATION` | #611 | on | #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check, and the stagnation detector. | none | proven (propose default-on) |
-| `JACK_STALL_NOTIFY_CMD` | #169 | ? | #169 §3.4: the deployment's out-of-band channel — a shell command that delivers a push. | none |  |
-| `JACK_STALL_NOTIFY_TITLE` | none | ? | The agent loop: prompt → provider stream → tool calls → results → repeat. | none |  |
 | `JACK_STALL_SECS` | #306 | 300 | The task registry — the harness's own record that a child was dispatched (§11.5). | none | run-ending or operator-only (never default) |
 | `JACK_STALL_TERMINATE` | #680 | unset | The operator's switch for the terminating stall arm. | none | run-ending or operator-only (never default) |
 | `JACK_SYSTEM_PLACEMENT` | #826 | system | The env name for the system-prompt placement (#826): JACK_SYSTEM_PLACEMENT, one of system (the default) or user. | none | experimental |

@@ -65,7 +65,3 @@ judge-capture.jsonl
 #                               code reads; the tsv is the curated source.
 docs/provenance/*.md
 docs/feature-switches.md
-
-# Scratch PR bodies that `gh pr create --body-file` writes. Never part of the tree: they are read
-# from the working directory rather than from git, and three of them had been committed by accident.
-.tmp-prbody*.md
