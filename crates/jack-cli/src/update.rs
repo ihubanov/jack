@@ -59,10 +59,28 @@ pub const PUBLIC_KEY: &str = "RWSk4Hv0LoRjcksFi4Gmqn1G+zUffBK1nh0DCtVr4pIyk8U4hf
 /// instead of claiming the signature is wrong. Kept for the `has_real_key` distinction.
 pub const PLACEHOLDER_KEY: &str = "PLACEHOLDER_JACK_UPDATE_PUBLIC_KEY";
 
-/// Whether this build carries a real key yet.
+/// Override the compiled-in key, as the base64 payload alone.
+///
+/// The trust argument for a compiled-in key is that it cannot be swapped by whoever serves the
+/// bytes — so an override deliberately gives that up and is for two callers only: the test suite,
+/// which signs with a committed fixture key rather than a release secret, and an operator
+/// rotating a key they cannot wait for a rebuild to ship.
+pub const PUBLIC_KEY_ENV: &str = "JACK_UPDATE_PUBLIC_KEY";
+
+/// The key a verification actually runs against: the environment override, else the constant.
+#[must_use]
+pub fn active_public_key() -> String {
+    std::env::var(PUBLIC_KEY_ENV)
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| PUBLIC_KEY.to_owned())
+}
+
+/// Whether this build carries a real key yet (compiled in, or overridden).
 #[must_use]
 pub fn has_real_key() -> bool {
-    PUBLIC_KEY != PLACEHOLDER_KEY
+    active_public_key() != PLACEHOLDER_KEY
 }
 
 /// The platform slug this binary matches in the manifest.
@@ -350,7 +368,7 @@ fn verify_signature(bytes: &[u8], signature: &str) -> Result<()> {
     if !has_real_key() {
         return Err(UpdateError::NoKey);
     }
-    let key = minisign_verify::PublicKey::from_base64(PUBLIC_KEY)
+    let key = minisign_verify::PublicKey::from_base64(&active_public_key())
         .map_err(|e| UpdateError::BadManifestSignature(e.to_string()))?;
     let sig = minisign_verify::Signature::decode(signature)
         .map_err(|e| UpdateError::BadAssetSignature(e.to_string()))?;

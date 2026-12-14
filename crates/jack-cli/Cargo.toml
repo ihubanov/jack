@@ -133,3 +133,15 @@ libc = "0.2"
 # #299: the updater's layout tests build a throwaway prefix instead of touching `~/.local`. The
 # crate's own `TempDir` cleans up on drop, so a failing assertion cannot strand a directory.
 tempdir = "0.3"
+# #299: the end-to-end updater tests SIGN with a committed fixture key rather than making CI hold
+# (or shell out to) a release secret, so a good signature can be told from a bad one for real. These
+# reimplement minisign's own signing format over the fixture key: `ed25519-dalek` for the signature,
+# `blake2` for the pre-hash the verifier checks. Whole point is that they are DEV-only — `cargo build`
+# never resolves a dev-dep, so no shipped artifact gains a signer. `ed25519-dalek` 3 and `blake2`
+# 0.10 stay at the 1.85 line, under the 1.86 msrv-floor gate.
+ed25519-dalek = "3"
+blake2 = "0.10.6"
+# Base64 for the fixture key/signature lines above. Test-only for the same reason: nothing in the
+# shipped updater encodes base64 (it only decodes, inside `minisign-verify`). Pinned to 0.22, the
+# version `reqwest` already resolves, so no second copy is added to the lock.
+base64 = "0.22"
