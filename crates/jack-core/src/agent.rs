@@ -30553,7 +30553,7 @@ mod tests {
         assert_eq!(channel.drain().len(), 1, "the first deposit is queued");
 
         // Stand-in for the fold's delivery committing it.
-        channel.mark_consumed(&[notification.clone()]);
+        channel.mark_consumed(std::slice::from_ref(&notification));
         channel.notify(notification.clone());
         assert!(
             channel.drain().is_empty(),
