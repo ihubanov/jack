@@ -307,8 +307,9 @@ fn top_level_segments(command: &str) -> Vec<String> {
     let mut word = String::new();
 
     // A keyword only counts as one on a word boundary, so `format` is not `for` and `differ` is
-    // not `if`.
-    let mut flush_word =
+    // not `if`. Every input is a parameter, so the closure captures nothing and the binding needs
+    // no `mut`.
+    let flush_word =
         |word: &mut String, depth: &mut usize, segments: &mut Vec<String>, current: &mut String| {
             if word.is_empty() {
                 return;
