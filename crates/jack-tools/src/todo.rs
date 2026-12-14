@@ -195,9 +195,9 @@ impl TodoWrite {
         // the in-memory list never had, because a wholesale replace simply forgot it.
         //
         // Known imprecision, deliberately not hidden: `done` also means "completed", so a dropped
-        // subtask renders as completed rather than as withdrawn. A distinct `retired` state is
-        // what would say it exactly; that changes the journalled wire vocabulary the design note
-        // §6 pins, so it needs a ruling rather than a unilateral edit.
+        // subtask still RENDERS as completed rather than as withdrawn — the pinned `TodoWrite`
+        // vocabulary has no third word for it. #276 gave the journal a distinct `Dropped` state, so
+        // the record now says exactly what happened even though the rendered word cannot.
         for node in graph.nodes() {
             // Only subtasks THIS tool wrote. A journal can be shared with another writer (the
             // Stage 3 pool writes `Subtask` nodes too), and a full-list call says nothing about
@@ -209,10 +209,13 @@ impl TodoWrite {
             {
                 continue;
             }
-            if graph.state(&node.id).unwrap_or(NodeState::Open) != NodeState::Done {
+            if !matches!(
+                graph.state(&node.id),
+                Some(NodeState::Done) | Some(NodeState::Dropped)
+            ) {
                 journal.append(&GraphEvent::State {
                     id: node.id.clone(),
-                    state: NodeState::Done,
+                    state: NodeState::Dropped,
                     ts,
                 })?;
             }
@@ -510,10 +513,12 @@ fn state_for(status: &str) -> NodeState {
 /// The pinned `TodoWrite` status word for a graph state — the inverse of [`state_for`].
 ///
 /// A list read back from the graph must speak the schema the model reads, not the graph's own
-/// vocabulary, so every state outside the two near-matches reports as `pending`.
+/// vocabulary, so every state outside the two near-matches reports as `pending`. `Dropped` is the
+/// one deliberate stretch: the schema has no "withdrawn", and the nearest true thing it can say
+/// about a retired row is that it is not pending work (#276).
 fn status_for(state: NodeState) -> &'static str {
     match state {
-        NodeState::Done => "completed",
+        NodeState::Done | NodeState::Dropped => "completed",
         NodeState::Running => "in_progress",
         _ => "pending",
     }
@@ -851,6 +856,9 @@ mod tests {
     /// A dropped subtask must not be resurrected by a resume. The journal cannot delete a record,
     /// so the retirement is a terminal state; without it the item stays `open` and a kill + resume
     /// brings back work the model had removed.
+    ///
+    /// #276: and it is `Dropped`, not `Done`, so "the model took this out" and "this finished" are
+    /// distinguishable in the record, and an arrival's stale sweep does not offer it back.
     #[tokio::test]
     async fn a_dropped_item_is_retired_so_a_resume_does_not_resurrect_it() {
         let journal = Journal::new(scratch("drop").join("g.jsonl"));
@@ -879,11 +887,13 @@ mod tests {
             .expect("the dropped subtask stays in the append-only journal");
         assert_eq!(
             graph.state(&dropped.id),
-            Some(jack_graph::NodeState::Done),
-            "a dropped subtask must be terminal, or a resume revives it"
+            Some(jack_graph::NodeState::Dropped),
+            "a dropped subtask is retired, not delivered — and `Dropped` is out of the frontier"
         );
         // The property that matters: it is no longer pending work. It still renders — the journal
-        // cannot remove a record — but never as something to do.
+        // cannot remove a record — but never as something to do. The pinned `TodoWrite` vocabulary
+        // has no word for "withdrawn", so the rendering is `completed`; the record above is the
+        // exact answer.
         let rows = tool.snapshot();
         let drop_row = rows
             .iter()

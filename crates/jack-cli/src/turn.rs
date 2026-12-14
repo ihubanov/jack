@@ -3072,6 +3072,14 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
+    // #285: stamp the session start BEFORE anything below re-opens a row, so both land at the same
+    // millisecond. The agent's arrival quarantine measures staleness against this stamp, so the
+    // rows re-opened here are current and an EXPLICIT resume survives it, while rows from an older
+    // plan stay older than the session and are paused. Stamping at the arrival instead would be one
+    // instant too late — these re-opens are already journalled by then.
+    //
+    // Best-effort like the rest of this function: a resume must not fail on an unwritable journal.
+    let _ = journal.stamp_arrival(now_ms);
     // The sweep drops the claim files of dead holders. Ignore its returned list: the derivation
     // below is a superset, and it must also catch the row that has NO claim file at all.
     let _ = claims.sweep(now_ms);
