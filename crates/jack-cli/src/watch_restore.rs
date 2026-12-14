@@ -44,9 +44,7 @@ use jack_provider::{ContentBlock, Message, Role};
 use jack_tools::watches_record::{
     WatchLog, WatchRecord, EXITED, INTERRUPTED_BY_EXIT, KIND_BACKGROUND_SHELL, KIND_MONITOR,
 };
-use jack_tools::{
-    BackgroundShells, MonitorSink, MonitorTool, Tool as _, ToolContext,
-};
+use jack_tools::{BackgroundShells, MonitorSink, MonitorTool, Tool as _, ToolContext};
 
 /// How much of a watch's log is carried into the block. Enough to see what the script was saying
 /// when the session died, short enough that a chatty `curl --verbose` cannot flood the turn.
@@ -70,7 +68,9 @@ pub fn vitals_path(config_home: &Path) -> PathBuf {
 /// no file at all, and one malformed line must not cost the rest of the set.
 #[must_use]
 pub fn carried(config_home: &Path, cwd: &Path, session_id: &str) -> Vec<WatchRecord> {
-    let path = WatchLog::for_session(config_home, cwd, session_id).path().to_path_buf();
+    let path = WatchLog::for_session(config_home, cwd, session_id)
+        .path()
+        .to_path_buf();
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -118,7 +118,11 @@ fn arm_input(record: &WatchRecord) -> Option<serde_json::Value> {
 /// The two tools put their output under different directories (`monitor/` and `jobs/`), both keyed
 /// by the session id, so the tail is found from the id alone.
 fn output_path(config_home: &Path, session_id: &str, record: &WatchRecord) -> PathBuf {
-    let dir = if is_monitor(record) { "monitor" } else { "jobs" };
+    let dir = if is_monitor(record) {
+        "monitor"
+    } else {
+        "jobs"
+    };
     config_home
         .join(dir)
         .join(session_id)
@@ -150,7 +154,12 @@ fn output_tail(config_home: &Path, session_id: &str, record: &WatchRecord) -> Op
 /// One context block for the whole set: the model judges the set as a set ("the deploy this watch
 /// was waiting for already happened") rather than one row at a time with no sight of the others.
 #[must_use]
-pub fn block(config_home: &Path, session_id: &str, watches: &[WatchRecord], restored: usize) -> String {
+pub fn block(
+    config_home: &Path,
+    session_id: &str,
+    watches: &[WatchRecord],
+    restored: usize,
+) -> String {
     let mut out = String::from(
         "This session was resumed. The watches below were armed by the run before it and were \
          interrupted when that run died. Judge each one: is it still relevant, and does it need to \
@@ -168,7 +177,10 @@ pub fn block(config_home: &Path, session_id: &str, watches: &[WatchRecord], rest
          dropped and why.\n",
     );
     for record in watches {
-        out.push_str(&format!("\n--- watch {} ({}) ---\n", record.id, record.kind));
+        out.push_str(&format!(
+            "\n--- watch {} ({}) ---\n",
+            record.id, record.kind
+        ));
         out.push_str(&format!("command: {}\n", record.command));
         out.push_str(&format!("description: {}\n", record.description));
         out.push_str(&format!("cwd: {}\n", record.cwd));
@@ -216,7 +228,10 @@ impl Outcome {
     /// The one notice line, exactly the wording the issue asks for.
     #[must_use]
     pub fn notice(&self) -> String {
-        format!("restored {} watches, dropped {}", self.restored, self.dropped)
+        format!(
+            "restored {} watches, dropped {}",
+            self.restored, self.dropped
+        )
     }
 }
 
@@ -283,18 +298,18 @@ pub async fn restore(ctx: &Restore<'_>) -> (Outcome, Option<String>) {
 /// session's own sink and seam, which is what makes that true — a tool constructed with anything
 /// else would arm the script but never let the session hear it again.
 async fn rearm(ctx: &Restore<'_>, record: &WatchRecord, input: serde_json::Value) -> bool {
-    let (tool, background): (Arc<dyn Tool>, Option<Arc<dyn BackgroundShells>>) = if is_monitor(record)
-    {
-        match &ctx.monitors {
-            Some(sink) => (Arc::new(MonitorTool::new(Arc::clone(sink))), None),
-            None => return false,
-        }
-    } else {
-        match &ctx.jobs {
-            Some(jobs) => (Arc::new(jack_tools::Bash::new()), Some(Arc::clone(jobs))),
-            None => return false,
-        }
-    };
+    let (tool, background): (Arc<dyn Tool>, Option<Arc<dyn BackgroundShells>>) =
+        if is_monitor(record) {
+            match &ctx.monitors {
+                Some(sink) => (Arc::new(MonitorTool::new(Arc::clone(sink))), None),
+                None => return false,
+            }
+        } else {
+            match &ctx.jobs {
+                Some(jobs) => (Arc::new(jack_tools::Bash::new()), Some(Arc::clone(jobs))),
+                None => return false,
+            }
+        };
     // Restore in the watch's OWN directory when the record named one: the script was armed there
     // and a relative path in it only resolves there. The boundary is the same cwd, so a re-armed
     // command can reach exactly what its first run could.
@@ -497,7 +512,9 @@ mod tests {
 
     /// Write a fixture holding `rows`, at the path the reader computes for `session`.
     fn fixture(home: &Path, session: &str, rows: &[serde_json::Value]) {
-        let path = WatchLog::for_session(home, Path::new(CWD), session).path().to_path_buf();
+        let path = WatchLog::for_session(home, Path::new(CWD), session)
+            .path()
+            .to_path_buf();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
         std::fs::write(path, text).unwrap();
@@ -632,8 +649,20 @@ mod tests {
             &home,
             "sid-5",
             &[
-                line("w5", KIND_MONITOR, true, INTERRUPTED_BY_EXIT, "gh pr checks 9 --watch"),
-                line("w6", KIND_BACKGROUND_SHELL, false, INTERRUPTED_BY_EXIT, "git push"),
+                line(
+                    "w5",
+                    KIND_MONITOR,
+                    true,
+                    INTERRUPTED_BY_EXIT,
+                    "gh pr checks 9 --watch",
+                ),
+                line(
+                    "w6",
+                    KIND_BACKGROUND_SHELL,
+                    false,
+                    INTERRUPTED_BY_EXIT,
+                    "git push",
+                ),
             ],
         );
         let armed = Arc::new(Armed::default());
@@ -642,7 +671,9 @@ mod tests {
         assert_eq!(outcome.restored, 1);
         assert_eq!(outcome.dropped, 1);
         assert_eq!(armed.0.lock().unwrap().len(), 1);
-        assert!(block.expect("block survives a dead board").contains("git push"));
+        assert!(block
+            .expect("block survives a dead board")
+            .contains("git push"));
     }
 
     /// The vitals file round-trips what the restore counted, so the row cannot report a number the
@@ -655,7 +686,13 @@ mod tests {
         fixture(
             &home,
             "sid-6",
-            &[line("w7", KIND_BACKGROUND_SHELL, false, INTERRUPTED_BY_EXIT, "cargo test")],
+            &[line(
+                "w7",
+                KIND_BACKGROUND_SHELL,
+                false,
+                INTERRUPTED_BY_EXIT,
+                "cargo test",
+            )],
         );
         let armed = Arc::new(Armed::default());
         let _ = restore(&seams(&home, "sid-6", &armed)).await;

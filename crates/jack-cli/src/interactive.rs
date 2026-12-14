@@ -4980,12 +4980,13 @@ pub async fn run_interactive(
                                             // this loop's own sink (so a re-armed monitor reports
                                             // into the pane it was resumed into) and a shell seam
                                             // over the same registry and inbox.
-                                            let restore_jobs: Arc<dyn jack_tools::BackgroundShells> =
-                                                Arc::new(crate::shell_jobs::ShellJobs::new(
-                                                    tasks.clone(),
-                                                    reports_inbox.clone(),
-                                                    config_home.join("jobs").join(&id),
-                                                ));
+                                            let restore_jobs: Arc<
+                                                dyn jack_tools::BackgroundShells,
+                                            > = Arc::new(crate::shell_jobs::ShellJobs::new(
+                                                tasks.clone(),
+                                                reports_inbox.clone(),
+                                                config_home.join("jobs").join(&id),
+                                            ));
                                             let switched = resume_into(
                                                 &*ui,
                                                 &store,
