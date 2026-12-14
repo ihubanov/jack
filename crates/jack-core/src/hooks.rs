@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use jack_hooks::{
-    HookOutcome, HooksConfig, POST_TOOL_USE, PRE_TOOL_USE, SESSION_END, SESSION_START, STOP,
-    SUBAGENT_START, SUBAGENT_STOP, USER_PROMPT_SUBMIT,
+    HookOutcome, HooksConfig, POST_TOOL_USE, POST_TOOL_USE_FAILURE, PRE_TOOL_USE, SESSION_END,
+    SESSION_START, STOP, SUBAGENT_START, SUBAGENT_STOP, USER_PROMPT_SUBMIT,
 };
 use serde_json::Value;
 
@@ -688,6 +688,11 @@ pub struct SubagentHookSeam {
     /// reported once per session instead of once per call. Keyed by the reason string, which names
     /// the command and the missing path, so two different broken hooks still each warn.
     warned_unrunnable: Arc<Mutex<HashSet<String>>>,
+    /// #310: the subagent this seam belongs to, as `(agent_id, agent_type)` — `None` on the lead's
+    /// own seam. Carried here rather than passed per call because it is fixed for the seam's whole
+    /// life: the child's id is minted once at spawn and its `SubagentStart` already used it, so the
+    /// tool payloads name the same child.
+    agent: Option<Arc<(String, String)>>,
 }
 
 impl SubagentHookSeam {
@@ -707,6 +712,50 @@ impl SubagentHookSeam {
             cwd: cwd.into(),
             pending_context: Arc::new(Mutex::new(Vec::new())),
             warned_unrunnable: Arc::new(Mutex::new(HashSet::new())),
+            agent: None,
+        }
+    }
+
+    /// #310: name the subagent this seam fires for, so every tool-call payload it builds carries
+    /// `agent_id`/`agent_type`.
+    ///
+    /// A builder rather than a `new` parameter because the identity is known only at the spawn that
+    /// also mints it — the `SubagentStart`/`SubagentStop` pair already take it per call, and a lead
+    /// seam is the same object without this call.
+    #[must_use]
+    pub fn with_agent(
+        mut self,
+        agent_id: impl Into<String>,
+        agent_type: impl Into<String>,
+    ) -> Self {
+        self.agent = Some(Arc::new((agent_id.into(), agent_type.into())));
+        self
+    }
+
+    /// The identity a tool payload should carry, or `None` on the lead.
+    fn agent_fields(&self) -> Option<jack_hooks::AgentIdentity<'_>> {
+        self.agent.as_ref().map(|a| jack_hooks::AgentIdentity {
+            id: a.0.as_str(),
+            agent_type: a.1.as_str(),
+        })
+    }
+
+    /// The shared spine of a tool-call payload (#310).
+    fn tool_call<'s>(
+        &'s self,
+        permission_mode: Option<&'s str>,
+        tool_name: &'s str,
+        tool_input: &'s Value,
+        tool_use_id: &'s str,
+    ) -> jack_hooks::ToolCall<'s> {
+        jack_hooks::ToolCall {
+            session_id: &self.session_id,
+            transcript_path: &self.transcript_path,
+            cwd: &self.cwd,
+            permission_mode,
+            tool_name,
+            tool_input,
+            tool_use_id,
         }
     }
 
@@ -843,13 +892,8 @@ impl SubagentHookSeam {
         tool_use_id: &str,
     ) {
         let payload = jack_hooks::pre_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
-            tool_use_id,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
+            self.agent_fields(),
         );
         // #878 review: `emit` is fire-and-forget and returns nothing, so a `PreToolUse`
         // `additionalContext` had no way out on this spelling either. The event is collected on
@@ -883,13 +927,8 @@ impl SubagentHookSeam {
         tool_use_id: &str,
     ) -> PreToolGate {
         let payload = jack_hooks::pre_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
-            tool_use_id,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
+            self.agent_fields(),
         );
         let mut gate = PreToolGate::default();
         let outcomes = self.emitter.decide(PRE_TOOL_USE, &payload);
@@ -933,6 +972,11 @@ impl SubagentHookSeam {
     /// `content` is the result content the loop hands back to the model; `outcome` is the tool's own
     /// structured result object when it supplied one (#283) — `jack-hooks` chooses which of the two
     /// becomes the emitted `tool_response`. `tool_use_id` is the same id `PreToolUse` carried.
+    ///
+    /// #310: when the call ran inside a subagent the payload names it. `is_error` picks the arm —
+    /// a failed call fires `PostToolUseFailure`, which **replaces** the success arm (spec §3.3) so
+    /// a hook sees every call exactly once.
+    #[allow(clippy::too_many_arguments)]
     pub fn post_tool_use(
         &self,
         permission_mode: Option<&str>,
@@ -941,17 +985,33 @@ impl SubagentHookSeam {
         content: &Value,
         outcome: Option<&Value>,
         tool_use_id: &str,
+        is_error: bool,
     ) {
+        if is_error {
+            // The observed failure payload carries an error string in place of `tool_response`.
+            // The loop's content is the honest source for it: a tool without a structured outcome
+            // already puts its error text there.
+            let error = content.as_str().unwrap_or("tool call failed");
+            let payload = jack_hooks::post_tool_use_failure_payload(
+                self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
+                error,
+                // A cancelled call reports it in its own outcome; read it rather than claiming
+                // every failure was a self-caused one.
+                outcome
+                    .and_then(|o| o.get("interrupted"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                self.agent_fields(),
+            );
+            let outcomes = self.emitter.collect(POST_TOOL_USE_FAILURE, &payload);
+            self.collect_context(&outcomes);
+            return;
+        }
         let payload = jack_hooks::post_tool_use_payload(
-            &self.session_id,
-            &self.transcript_path,
-            &self.cwd,
-            permission_mode,
-            tool_name,
-            tool_input,
+            self.tool_call(permission_mode, tool_name, tool_input, tool_use_id),
             content,
             outcome,
-            tool_use_id,
+            self.agent_fields(),
         );
         // #878: §8.2's measured arm. The text must NOT be appended to the tool result (the
         // reference left `tool_result` byte-identical), so it is queued for a separate
@@ -1258,13 +1318,7 @@ impl TurnObserver for HookTurnObserver {
         gate
     }
 
-    fn tool_result(
-        &self,
-        call_id: &str,
-        content: &Value,
-        outcome: Option<&Value>,
-        _is_error: bool,
-    ) {
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
         let Some((name, input)) = self.calls.lock_ok().remove(call_id) else {
             // `tool_result` for a call this observer never saw as `tool_call` — do not invent a
             // name/input pair for a payload whose observed shape requires them.
@@ -1282,6 +1336,7 @@ impl TurnObserver for HookTurnObserver {
             content,
             outcome,
             call_id,
+            is_error,
         );
     }
 
@@ -1962,6 +2017,132 @@ mod tests {
             seam.take_context().is_empty(),
             "a bare top-level additionalContext is not the §8.2 form and must deliver nothing"
         );
+    }
+
+    /// #310: a tool call that runs **inside a subagent** names the child on its payload, so a
+    /// project guard can tell it from the lead's call — the id and type `SubagentStart` already
+    /// fired with. A lead's own call carries neither key.
+    #[tokio::test]
+    async fn a_child_call_payload_carries_the_agent_identity_and_the_leads_does_not() {
+        const CHILD_ID: &str = "agent-4f21-kid";
+        let cwd = temp_dir("agent-fields");
+        let log = cwd.join("hooks.log");
+        let command = append_payload_command(&log);
+
+        // Child: a seam named for a subagent.
+        let child = seam_with(hooks_config(&command, &[PRE_TOOL_USE, POST_TOOL_USE]), &cwd)
+            .with_agent(CHILD_ID, "Explore");
+        let _ = child.pre_tool_use_gate(None, "Read", &json!({}), "call-kid-pre");
+        child.post_tool_use(
+            None,
+            "Read",
+            &json!({}),
+            &json!("ok"),
+            None,
+            "call-kid-post",
+            false,
+        );
+
+        // Lead: the same seam without `with_agent`.
+        let lead = seam_with(hooks_config(&command, &[PRE_TOOL_USE]), &cwd);
+        let _ = lead.pre_tool_use_gate(None, "Read", &json!({}), "call-lead-pre");
+
+        let text = std::fs::read_to_string(&log).expect("the hook logged every payload");
+        let records: Vec<Value> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("each hook line is one JSON payload"))
+            .collect();
+        assert_eq!(
+            records.len(),
+            3,
+            "two child events and one lead event: {text:?}"
+        );
+
+        for record in &records[..2] {
+            assert_eq!(
+                record["agent_id"], CHILD_ID,
+                "a child's call names the child: {record}"
+            );
+            assert_eq!(record["agent_type"], "Explore", "{record}");
+        }
+        assert_eq!(records[0]["hook_event_name"], "PreToolUse");
+        assert_eq!(records[1]["hook_event_name"], "PostToolUse");
+
+        let lead_record = &records[2];
+        assert_eq!(lead_record["hook_event_name"], "PreToolUse");
+        assert!(
+            lead_record.get("agent_id").is_none(),
+            "the lead's own call must carry no agent_id at all, not a `main` value: {lead_record}"
+        );
+        assert!(
+            lead_record.get("agent_type").is_none(),
+            "nor an agent_type: {lead_record}"
+        );
+    }
+
+    /// Spec §3.3: a call that ran and came back an error fires `PostToolUseFailure`, and NOT
+    /// `PostToolUse` — the failure arm replaces the success arm, so a hook sees every call exactly
+    /// once instead of twice or not at all. The payload carries the error, not a `tool_response`.
+    #[tokio::test]
+    async fn a_failed_call_fires_the_failure_arm_and_not_the_success_arm() {
+        let cwd = temp_dir("failure-arm");
+        let log = cwd.join("hooks.log");
+        let seam = seam_with(
+            hooks_config(
+                &append_payload_command(&log),
+                &[POST_TOOL_USE, POST_TOOL_USE_FAILURE],
+            ),
+            &cwd,
+        );
+
+        seam.post_tool_use(
+            None,
+            "Bash",
+            &json!({}),
+            &json!("Exit code 2"),
+            None,
+            "call-err",
+            true,
+        );
+        // A success on the same seam, as the control: it must still take the other arm.
+        seam.post_tool_use(
+            None,
+            "Read",
+            &json!({}),
+            &json!("fine"),
+            None,
+            "call-ok",
+            false,
+        );
+
+        let text = std::fs::read_to_string(&log).expect("the hook logged both calls");
+        let records: Vec<Value> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("each hook line is one JSON payload"))
+            .collect();
+        assert_eq!(
+            records.len(),
+            2,
+            "one event per call, not both arms: {text:?}"
+        );
+
+        let failed = &records[0];
+        assert_eq!(
+            failed["hook_event_name"], "PostToolUseFailure",
+            "the failed call swaps arms rather than joining them: {failed}"
+        );
+        assert_eq!(failed["tool_name"], "Bash");
+        assert_eq!(failed["tool_use_id"], "call-err");
+        assert_eq!(failed["error"], "Exit code 2");
+        assert_eq!(failed["is_interrupt"], false);
+        assert!(
+            failed.get("tool_response").is_none(),
+            "the failure payload carries `error` in tool_response's place: {failed}"
+        );
+
+        assert_eq!(records[1]["hook_event_name"], "PostToolUse");
     }
 
     /// The **shipped** `jack-dev` plugin root. This fleet's local-agent home has a private NAME
