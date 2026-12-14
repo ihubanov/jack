@@ -117,6 +117,18 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "sha512sum",
     "jq",
     "git",
+    // Liveness / environment probes (#9): every ssh payload in a 24 h corpus was one of these,
+    // and none of them touches a file. `date` reads the clock (`-s` sets it, not counted here).
+    "hostname",
+    "uptime",
+    "ps",
+    "pgrep",
+    "fuser",
+    "nproc",
+    "free",
+    "getconf",
+    "locale",
+    "date",
 ];
 
 /// `find` predicates that write or run a command — refused even though `find` is read-only.
@@ -233,6 +245,16 @@ pub fn is_read_only_command(command: &str) -> bool {
         .all(|segment| segment_is_read_only(segment))
 }
 
+/// Whether `command` sends output to a **file**, as opposed to a duplicated descriptor.
+///
+/// Exported so a caller that does its own accounting (the read budget, #907) shares this
+/// definition instead of testing `contains('>')`. `2>&1`, `>&2` and `2>/dev/null` create no file
+/// and write nothing, so they are not writes; `echo x > f` is.
+#[must_use]
+pub fn writes_via_redirection(command: &str) -> bool {
+    scan(command).unsafe_token
+}
+
 /// The result of a quote-aware walk over a command line.
 struct Scan {
     /// The pipeline / sequence segments, with separators removed.
@@ -299,10 +321,81 @@ fn scan(command: &str) -> Scan {
                     current.push(c);
                 }
                 '>' => {
-                    unsafe_token = true;
-                    current.push(c);
+                    // A redirection. Two things must not leak out of it: the descriptor
+                    // number already buffered (`2>` leaves a bare `2`), and the target —
+                    // `2>&1` splits at the `&` arm below, so an unconsumed `1` becomes its
+                    // own segment whose program nothing allowlists (#907).
+                    let digits = current.len()
+                        - current.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+                    let whole_word = digits == current.len()
+                        || current[..current.len() - digits].ends_with(char::is_whitespace);
+                    if digits > 0 && whole_word {
+                        current.truncate(current.len() - digits);
+                    }
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `>>`, an append
+                    }
+                    // `>&N` / `N>&M` / `N>&-`: a descriptor is duplicated or closed, so no file is
+                    // created and nothing is written. That holds ONLY when a descriptor follows
+                    // the `&` — bash spells the stdout+stderr redirects `>&` and `&>` too, and
+                    // `echo x >& f`, `echo x &> f`, `echo x &>> f` all open a real file. So fall
+                    // through to the file-target read below unless a descriptor or `-` is there.
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        if chars
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                        {
+                            while chars
+                                .peek()
+                                .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                            {
+                                chars.next();
+                            }
+                            continue;
+                        }
+                    }
+                    // A real file — except `/dev/null`, which keeps nothing.
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
                 }
-                '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
+                // `&>` and `&>>` are the stdout+stderr spellings of `>`, so unlike a bare `&`
+                // they open a FILE — `&>2` writes a file literally named `2`, where `>&2`
+                // duplicates a descriptor. Read the target here, because the `&` separator would
+                // otherwise tear them in half and leave `> f` as its own segment.
+                '&' => {
+                    if chars.peek() != Some(&'>') {
+                        segments.push(std::mem::take(&mut current));
+                        continue;
+                    }
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `&>>`, an append
+                    }
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
+                }
+                '|' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
                 _ => current.push(c),
             },
         }
@@ -501,14 +594,206 @@ fn segment_is_read_only(segment: &str) -> bool {
         return false;
     }
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    // #907: `cd <dir>` only changes which tree the NEXT segment reads; it cannot write. Without
+    // this, `cd /repo && grep …` — the canonical survey, and the opening segment of most fleet
+    // shell calls — was refused as a whole although every other segment is a read. It sits AFTER
+    // the assignment and path rules, so `PATH=x cd` stays refused, and a substitution inside it
+    // (`cd "$(rm -rf x)"`) is already flagged by `scan`.
+    if word == "cd" {
+        return true;
+    }
     if has_write_option(word, &args) {
         return false;
     }
     match word.as_str() {
         "git" => git_is_read_only(&args),
+        "ssh" => ssh_is_read_only(segment),
         "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
         _ => READ_ONLY_COMMANDS.contains(&word.as_str()),
     }
+}
+
+/// `-o Key=Value` keys that cannot run a local program. `ProxyCommand`, `LocalCommand` and
+/// `KnownHostsCommand` name programs, so they are refused by omission — this is an allowlist.
+const HARMLESS_SSH_OPTION_KEYS: &[&str] = &[
+    "batchmode",
+    "connecttimeout",
+    "identitiesonly",
+    "loglevel",
+    "port",
+    "proxyjump",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "stricthostkeychecking",
+    "userknownhostsfile",
+];
+
+/// `ssh` options that are refused outright, because something beyond a read happens.
+///
+/// Each one either loads code that runs on THIS machine or leaves a lasting side effect:
+///
+/// - `-I <lib>` loads a PKCS#11 shared library — arbitrary native code, inside this process.
+/// - `-L`/`-R`/`-D`/`-w`/`-W` forward ports, so a tunnel survives the command; `-W` hands stdio to
+///   one.
+/// - `-f`/`-N` background the process, which is the tunnel's usual spelling — the call returns
+///   while something is still running.
+/// - `-M`/`-S`/`-O` are connection-master control: `-O exit`/`stop`/`forward`/`cancel` act on an
+///   existing master rather than on a new connection.
+/// - `-E` appends a client log and `-F` swaps the whole config, which may carry a `ProxyCommand`.
+const REFUSED_SSH_LETTERS: &[char] = &[
+    'D', 'E', 'F', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'W', 'f', 'w',
+];
+
+/// Single-letter `ssh` options that consume the next word as their value.
+const SSH_LETTER_OPTS_WITH_ARG: &[char] = &[
+    'b', 'c', 'D', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S', 'W', 'w',
+];
+
+/// Whether an `ssh` invocation reads (#9).
+///
+/// `ssh` was not allowlisted at all, so every remote probe was refused — 158 in one 24 h corpus,
+/// all of them `hostname`/`true`/`uptime`-shaped. Two things make an ssh call safe to call a read:
+/// nothing it can run **locally** executes (that is what the option walk polices), and the payload
+/// it hands the remote shell is itself read-only — judged by this same function, so `ssh h
+/// 'rm -rf x'` is refused by the identical rules a local `rm -rf x` would be.
+///
+/// A bare `ssh host` with no payload is refused: ssh then starts an interactive session, whose
+/// contents this cannot see. `ssh -V`/`-G`/`-Q` connect to nothing and are allowed.
+pub fn ssh_is_read_only(segment: &str) -> bool {
+    let tokens = shell_words(segment);
+    let args: Vec<&str> = tokens.iter().map(|(raw, _, _)| *raw).collect();
+    let mut i = 1; // tokens[0] is the `ssh` word itself
+    let mut connects = true;
+    let mut seen_destination = false;
+    let mut payload_at: Option<usize> = None;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            i += 1;
+            if seen_destination {
+                payload_at = tokens.get(i).map(|token| token.1);
+                break;
+            }
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if matches!(long, "version" | "help") {
+                connects = false;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let letters: Vec<char> = arg[1..].chars().collect();
+            // Anything that executes locally or outlives the call. `-I` loads a library, the
+            // forwarding and master-control letters act beyond a read, and `-f`/`-N` background the
+            // process. `-E` writes a log and `-F` swaps the config out from under every other rule
+            // here — see REFUSED_SSH_LETTERS.
+            if letters.iter().any(|c| REFUSED_SSH_LETTERS.contains(c)) {
+                return false;
+            }
+            for (j, c) in letters.iter().enumerate() {
+                if matches!(c, 'V' | 'h' | 'G' | 'Q') {
+                    connects = false;
+                }
+                if *c == 'o' {
+                    // Attached (`-oKey=value`) or the following word — and `i` is advanced only
+                    // by the valued-option branch below, never here, or the destination is skipped.
+                    let value: String = if j + 1 < letters.len() {
+                        letters[j + 1..].iter().collect()
+                    } else {
+                        match args.get(i + 1) {
+                            Some(value) => (*value).to_string(),
+                            None => return false,
+                        }
+                    };
+                    let (key, setting) = match value.split_once('=') {
+                        Some((key, setting)) => (key, setting),
+                        None => (value.as_str(), ""),
+                    };
+                    let key = key.to_ascii_lowercase();
+                    if !HARMLESS_SSH_OPTION_KEYS.contains(&key.as_str()) {
+                        return false;
+                    }
+                    // Two allowlisted keys are only inert at one particular value. Both decide
+                    // whether a HOST KEY IS WRITTEN DOWN: a non-`/dev/null` known_hosts is opened
+                    // for writing, and any StrictHostKeyChecking other than `yes` (`ask`,
+                    // `accept-new`, `no`) either prompts or writes the key. So the pair is allowed
+                    // only in the spelling that provably writes nothing.
+                    match key.as_str() {
+                        "userknownhostsfile" if setting != "/dev/null" => return false,
+                        "stricthostkeychecking" if setting != "yes" => return false,
+                        _ => {}
+                    }
+                }
+                if SSH_LETTER_OPTS_WITH_ARG.contains(c) {
+                    if j + 1 == letters.len() {
+                        i += 1; // the value is the following word
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if seen_destination {
+            payload_at = Some(tokens[i].1); // start of the payload token
+            break;
+        }
+        seen_destination = true; // the destination; options may still follow it before the payload
+        i += 1;
+    }
+    let Some(at) = payload_at else {
+        return !connects;
+    };
+    if i >= args.len() {
+        return !connects;
+    }
+    // The rest is the remote payload, taken from the RAW segment so its own quoting survives — a
+    // token re-join loses it and `grep -n "^fn \|^#\[test\]"` then splits on its own `|`. One
+    // layer of surrounding quotes is stripped because that quoting was ssh's, not the shell's.
+    let payload = segment[at..].trim();
+    let payload = payload
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .or_else(|| {
+            payload
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .unwrap_or(payload);
+    is_read_only_command(payload)
+}
+
+/// Split `segment` into `(raw token, start, end)` on whitespace, keeping a quoted run whole.
+/// The offsets are byte positions into `segment`, so a caller can slice the original text.
+fn shell_words(segment: &str) -> Vec<(&str, usize, usize)> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        out.push((&segment[start..i], start, i));
+    }
+    out
 }
 
 /// Whether an otherwise-read-only `command` is invoked with one of its write-capable options
@@ -517,7 +802,10 @@ fn segment_is_read_only(segment: &str) -> bool {
 /// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
 /// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
 /// stem (`--output-indicator-new`) is left alone.
-pub(crate) fn has_write_option(command: &str, args: &[&str]) -> bool {
+///
+/// Exported alongside [`writes_via_redirection`] so the read budget (#907) judges the same write
+/// channels the fence does instead of treating `git log --output=f` as a read.
+pub fn has_write_option(command: &str, args: &[&str]) -> bool {
     for &(cmd, options) in WRITE_OPTIONS {
         if cmd != command {
             continue;
@@ -544,21 +832,99 @@ pub(crate) fn is_assignment(token: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `-c <key>=<value>` settings that cannot execute anything. Deliberately an ALLOWLIST of display
+/// keys: a key git adds later is refused until it is named here, so a new exec hook cannot arrive
+/// silently allowed. `alias.*` is a refusal (#907).
+const HARMLESS_GIT_CONFIG_PREFIXES: &[&str] = &["color.", "log."];
+const HARMLESS_GIT_CONFIG_KEYS: &[&str] = &["core.quotepath", "core.pager"];
+/// `core.pager` runs whatever it names, so it is harmless only for the stock pagers.
+const HARMLESS_GIT_PAGERS: &[&str] = &["cat", "less"];
+
+/// Whether one `-c` setting is inert.
+fn git_config_is_harmless(setting: &str) -> bool {
+    let Some((key, value)) = setting.split_once('=') else {
+        return false;
+    };
+    // A `.cmd` / `.command` suffix names an external program, whatever the prefix.
+    if key.ends_with(".cmd") || key.ends_with(".command") {
+        return false;
+    }
+    if key == "core.pager" {
+        return HARMLESS_GIT_PAGERS.contains(&value.trim());
+    }
+    HARMLESS_GIT_CONFIG_KEYS.contains(&key)
+        || HARMLESS_GIT_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
 /// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
-pub(crate) fn git_is_read_only(args: &[&str]) -> bool {
+///
+/// Three of git's global options can run arbitrary code and are what this walks so carefully
+/// (#907): `--exec-path` points git at another binary's directory, and `-c` sets any config key —
+/// `core.pager`, `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `alias.*` and friends are
+/// all commands in disguise. So `-c` is admitted only for [`git_config_is_harmless`] keys and
+/// `--exec-path` is refused outright, in both its `=` form and its bare form.
+/// Public because the read-budget counter in `jack-core` asks the same question and must not
+/// keep a weaker second copy of it.
+pub fn git_is_read_only(args: &[&str]) -> bool {
+    match walk_git_globals(args) {
+        GitGlobal::Subcommand(sub) => READ_ONLY_GIT_SUBCOMMANDS.contains(&sub),
+        // `git --version` is no subcommand, but it neither reads nor writes; the verification
+        // engine has always allowed it, and both share the fixture, so they must agree here too.
+        GitGlobal::Nothing => git_is_version_query(args),
+        GitGlobal::Executes => false,
+    }
+}
+
+/// Where a `git` argument list lands once its global options have been walked.
+pub(crate) enum GitGlobal<'a> {
+    /// The first positional token — the subcommand, and nothing after it matters here.
+    Subcommand(&'a str),
+    /// Only global options, no positional token at all.
+    Nothing,
+    /// A global option can execute code, so nothing after it is guaranteed inert.
+    Executes,
+}
+
+/// Walk `git`'s global options up to the subcommand, policing the three that execute.
+fn walk_git_globals<'a>(args: &[&'a str]) -> GitGlobal<'a> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
+        // `--exec-path=<dir>` and `--exec-path <dir>`: both point git at another binary.
+        if arg.starts_with("--exec-path") {
+            return GitGlobal::Executes;
+        }
         match arg {
-            // Global options that take a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            // Any other option (including `--opt=value`) is a flag with no positional value.
+            // `-c k=v`: a setting, harmless only if the key cannot execute.
+            "-c" => {
+                let Some(setting) = args.get(i + 1) else {
+                    return GitGlobal::Executes;
+                };
+                if !git_config_is_harmless(setting) {
+                    return GitGlobal::Executes;
+                }
+                i += 2;
+            }
+            // `-C <dir>` and the options that only relocate the repository.
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            // `--no-pager` and any other option (`--git-dir=x` included) is a bare flag.
             _ if arg.starts_with('-') => i += 1,
             // The first positional token is the subcommand.
-            _ => return READ_ONLY_GIT_SUBCOMMANDS.contains(&arg),
+            _ => return GitGlobal::Subcommand(arg),
         }
     }
-    false
+    GitGlobal::Nothing
+}
+
+/// Whether a `git` argument list is a bare version query — `git --version`, and through
+/// exec-safe global options like `git -C dir --version`. It reads nothing and writes nothing, so
+/// it is neither a read-only-git subcommand nor a version-control write: allowed in its own
+/// right. It walks the same options as [`git_is_read_only`], so `git -c alias.x='!rm -rf y'
+/// --version` (where git runs the alias, not the version) is refused there too.
+pub(crate) fn git_is_version_query(args: &[&str]) -> bool {
+    args.last() == Some(&"--version") && matches!(walk_git_globals(args), GitGlobal::Nothing)
 }
 
 #[cfg(test)]
@@ -649,6 +1015,74 @@ mod tests {
                 "should be refused: {command}"
             );
         }
+    }
+
+    #[test]
+    fn the_shared_redirect_fixture_holds() {
+        // #907: driven by the same fixture the read-budget classifier reads, so the safety
+        // posture and the accounting rule cannot drift apart again.
+        for line in include_str!("../tests/fixtures/readonly-redirect.tsv").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (expect, command) = line.split_once('\t').expect("`<expect>\\t<command>`");
+            let allowed = is_read_only_command(command);
+            assert_eq!(
+                allowed,
+                expect == "allow",
+                "{}: {command}",
+                if expect == "allow" {
+                    "should be allowed"
+                } else {
+                    "should be refused"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_harmless_descriptor_redirect_is_not_a_write() {
+        // #907: the shape that cost 132 refusals in a day of fleet logs — duplicating stderr into
+        // stdout, or discarding it, creates no file. Asserted on the predicate directly as well as
+        // through the classifier, because the read budget calls this one on its own.
+        for harmless in [
+            "cat a 2>&1",
+            "cat a >&2",
+            "cat a 2>/dev/null",
+            "cat a >/dev/null",
+            "cat a >/dev/null 2>&1",
+            "ls 2>&1 | head -5",
+        ] {
+            assert!(
+                !writes_via_redirection(harmless),
+                "should not be a write: {harmless}"
+            );
+            assert!(is_read_only_command(harmless), "should read: {harmless}");
+        }
+        // A real target still denies, with or without a harmless redirect beside it.
+        for writing in [
+            "echo x > f",
+            "echo x >> f",
+            "cat a 2>&1 > f",
+            "ls >/dev/null 2>f",
+        ] {
+            assert!(
+                writes_via_redirection(writing),
+                "should be a write: {writing}"
+            );
+        }
+    }
+
+    #[test]
+    fn cd_is_not_a_write_but_an_assignment_before_it_still_refuses() {
+        // #907: `cd` cannot write; it was refused only because it is not in the program list, and
+        // that refused the canonical `cd /repo && grep …` survey whole.
+        assert!(is_read_only_command("cd /repo && grep -r x src"));
+        assert!(is_read_only_command("cd /repo && git log --oneline -3"));
+        // The assignment rule still applies in front of it, and a substitution inside still denies.
+        assert!(!is_read_only_command("PATH=/tmp/evil cd /repo"));
+        assert!(!is_read_only_command("cd $(rm -rf x) && ls"));
     }
 
     #[test]

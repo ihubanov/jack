@@ -18,6 +18,7 @@
 //! removed when the returned [`Advertisement`] drops (process exit); a killed process leaves the
 //! advertisement to expire by its TTL, which is the spec's own teardown.
 
+use jack_herdr::live_pane;
 use jack_herdr::registration::{
     Error as HerdrError, Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS,
     DEFAULT_TTL_MS,
@@ -681,8 +682,19 @@ impl std::fmt::Display for Failure {
 /// present the failure is named on stderr, because that launch was supposed to advertise.
 #[must_use]
 pub fn attach(session: &str, serve_stream: bool) -> Option<Advertisement> {
-    let pane = env_nonempty("HERDR_PANE_ID");
+    let guess = env_nonempty("HERDR_PANE_ID");
     let bin = env_nonempty("HERDR_BIN_PATH");
+    // The env is a first guess only: `herdr pane move` leaves it naming the old pane, and an
+    // advertisement written there is served to a pane this session has left (#295). Resolve the
+    // live pane before deciding. A bin that cannot be run keeps the guess — the arms below
+    // already have a failure for that, and a broken install must not become a silent plain launch.
+    let pane = match bin.as_deref() {
+        Some(bin) => match live_pane::resolve(std::path::Path::new(bin), guess.as_deref()) {
+            Ok(live) => live.or(guess),
+            Err(_) => guess,
+        },
+        None => guess,
+    };
     match attach_with(pane, bin, session, socket_path(), serve_stream) {
         Ok(ad) => ad,
         Err(failure) => {

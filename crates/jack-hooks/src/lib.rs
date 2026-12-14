@@ -470,20 +470,30 @@ pub fn subagent_stop_payload(
 /// the **common** four fields plus `source`. The capture recorded a fresh session, so `source` is
 /// `"startup"`; the resume/fork variants are **unobserved** and are declared non-coverage rather
 /// than invented (umbrella #256).
+///
+/// `watches` (#298) is the session's own addition, not part of the capture: the background watches
+/// this session has already armed, so a hook can see on the way in what the previous one left
+/// behind instead of asking Jack's internals. It is omitted entirely when the caller has no list
+/// to give, so a run with no watch store at all keeps the captured shape byte for byte.
 #[must_use]
 pub fn session_start_payload(
     session_id: &str,
     transcript_path: &str,
     cwd: &str,
     source: &str,
+    watches: Option<&[Value]>,
 ) -> Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "session_id": session_id,
         "transcript_path": transcript_path,
         "cwd": cwd,
         "hook_event_name": SESSION_START,
         "source": source,
-    })
+    });
+    if let (Some(list), Some(map)) = (watches, payload.as_object_mut()) {
+        map.insert("watches".to_owned(), Value::Array(list.to_vec()));
+    }
+    payload
 }
 
 /// The **`UserPromptSubmit`** payload (§3) — built when a user turn is submitted.
@@ -645,20 +655,31 @@ pub fn stop_payload(
 /// Observed from the same capture: the common four fields plus `reason`. The capture recorded
 /// `"other"` for a completed `-p` turn; the other reasons are **unobserved** and declared
 /// non-coverage.
+///
+/// `watches` (#298) is the session's own addition: the background watches this session was holding
+/// when it ended, each carrying its `end_reason`. A watch the session took down with it reads
+/// `"interrupted_by_exit"`, so a hook cleaning up after the session can tell that from one that had
+/// already finished on its own. Omitted entirely when the caller has no list, so a run with no watch
+/// store keeps the captured shape.
 #[must_use]
 pub fn session_end_payload(
     session_id: &str,
     transcript_path: &str,
     cwd: &str,
     reason: &str,
+    watches: Option<&[Value]>,
 ) -> Value {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "session_id": session_id,
         "transcript_path": transcript_path,
         "cwd": cwd,
         "hook_event_name": SESSION_END,
         "reason": reason,
-    })
+    });
+    if let (Some(list), Some(map)) = (watches, payload.as_object_mut()) {
+        map.insert("watches".to_owned(), Value::Array(list.to_vec()));
+    }
+    payload
 }
 
 /// The result of running one hook entry.

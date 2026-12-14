@@ -36,6 +36,7 @@
 
 pub mod envelope;
 pub mod hub;
+pub mod live_pane;
 pub mod registration;
 pub mod server;
 pub mod shared_view;

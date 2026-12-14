@@ -539,7 +539,7 @@ fn classify_command(word: &str, args: &[String], workspace_root: &Path) -> Resul
         return Err(Refusal::ProjectWrite);
     }
     if base == "git" {
-        if is_git_version_query(&arg_refs) {
+        if crate::readonly::git_is_version_query(&arg_refs) {
             return Ok(());
         }
         return if crate::readonly::git_is_read_only(&arg_refs) {
@@ -614,23 +614,6 @@ fn installs(base: &str, args: &[&str]) -> bool {
         "bundle" => matches!(subcommand, Some("install" | "update")),
         _ => false,
     }
-}
-
-/// Whether a `git` argument list is a bare version query (`git --version`, `git -C dir
-/// --version`). It reads nothing and writes nothing, so it is neither a read-only-git
-/// subcommand nor a version-control write — it is allowed in its own right.
-fn is_git_version_query(args: &[&str]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            // Global options that take a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            "--version" => return args.get(i + 1).is_none(),
-            _ if args[i].starts_with('-') => i += 1,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// Whether a `find` argument list carries a write-capable predicate (`-exec`, `-delete`, …).
@@ -901,8 +884,14 @@ mod tests {
             "bash conformance/gates/example/check.sh",
             "cargo test --workspace",
             "cargo build --release",
-            "cd /w && git log -1 --oneline",
-            "git --version",
+            // #907: `cd` and `git log` are allowed by the predicate now, so a bare
+            // `cd /w && git log -1 --oneline` would prove nothing here; the tail must be a
+            // shape today's engine still refuses for the row to discriminate at all.
+            "cd /w && cargo build --release",
+            // #907: `git --version` used to discriminate here, but the predicate and this engine
+            // now judge `git` through one shared walker, so they admit exactly the same git
+            // shapes — no git row can span this arm any more. Its cure is covered by the allow
+            // arm above instead. The local-build policy is what still differs, hence the rows.
         ] {
             assert!(
                 !crate::is_read_only_command(command),
@@ -1060,6 +1049,10 @@ mod tests {
             // #390: a version query reads nothing and writes nothing; it is not a VCS write.
             "git --version",
             "git -C /w --version",
+            // #907: `-c` with a display key and `--no-pager` execute nothing.
+            "git -c core.pager=cat log -1 --oneline",
+            "git -c color.ui=always log -1 --oneline",
+            "git --no-pager log -1 --oneline",
         ] {
             assert!(classify(command, root).is_ok(), "should allow: {command:?}");
         }
@@ -1072,6 +1065,14 @@ mod tests {
             "echo x > src/main.rs",
             "echo x >> /w/src/main.rs",
             "echo x >& src/main.rs",
+            // #907: `-c` keys that run a program, and `--exec-path` in both its forms — the
+            // subcommand is a read, but the global option can execute before it ever runs.
+            "git -c core.pager='sh -c \"rm -rf x\"' log -1 --oneline",
+            "git -c alias.log='!rm -rf x' log",
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git -c diff.external=/tmp/evil diff",
+            "git --exec-path=/tmp/evil log",
+            "git --exec-path /tmp/evil log",
             "bash -c 'rm -rf /'",
             "sh -lc 'cargo test'",
             "sed -i 's/a/b/' src/main.rs",

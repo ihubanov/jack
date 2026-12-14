@@ -424,7 +424,9 @@ Four rungs, in order, every one of them **code**:
    (`crates/jack-core/src/verify.rs:1941`), capped at `EXECUTION_EVIDENCE_MAX_REJECTIONS = 3`
    (`:1739`);
 3. the judge's three axes, when a judge answers (`agent.rs:7373` onward);
-4. `judge_unreachable` — a refusal naming the missing rung, **never** a pass.
+4. `judge_unreachable` — a refusal naming the missing rung, **never** a pass. Since #278 the spent
+   allowance is **held once** before this ending is reached (§A.9), so rung 4 is the end of a run
+   that kept working past the outage, not one the outage stopped.
 
 Rung 1 runs whether or not the deriver answered (the `#608` inversion already at `agent.rs:7265`), so
 an unreachable judge degrades the verdict's *resolution*, not its *existence*. On the harness side
@@ -596,3 +598,44 @@ stream never reaches a verdict at all, so the judge is not what ends this run.
 Two floors keep the case honest: the stub must have served **at least 2** calls (a one-shot run
 never walked a ladder) and at most `max_calls` (a ladder that fails to terminate is a red, not a
 timeout).
+
+## A.8 A missing judge holds the spent allowance once (#278)
+
+A.2 keeps rung 4 a refusal, and it still is one. What #278 adds is that the refusal may no longer be
+the END of the job while the only thing the run was ever refused on is the missing judge.
+
+The condition is structural and already existed: `refused_on_work` (`agent.rs`) is set by every
+refusal whose axis is not the unavailable one, so a run never refused on the work itself reaches the
+spent-budget arm with it `false`, and `decision.judge_unreachable` says the block came from the code
+chain with no judge to settle it. Exactly that pair now **holds** instead of ending:
+
+- the spent allowance is handed back and `refusals` reset;
+- the model gets the same held continuation the work-refusal regrant sends ("The turn continues: no
+  judge could answer … a missing judge does not end the job"), with `force_non_stream = true` for the
+  reason every other refusal arm sets it;
+- **one** notice is raised for the hold. The per-round wording at `rung_four` already fires on every
+  blocked claim, so noting the hold once — here — is what keeps it from being per-round spam;
+- the hold is **bounded to one** (`judge_holds`). The judge is equally absent on a fresh allowance,
+  so holding again would buy the identical refusal and only double the turns.
+
+After the hold is spent the run settles `JudgeUnreachable` as before, so a genuinely dead judge still
+ends the run rather than spinning.
+
+**The ending is reclassified off `StopReason::Error`.** It shares `StopReason::BudgetExhausted` (wire
+`budget_exhausted`, `result` `subtype: "evidence_gap"`) with A.7, because the reason A.7 gives is the
+reason here: the run did work and what stopped it proving the rest is Jack's own allowance, not a
+defect in the work. A harness branching on either field must not retry it as one.
+
+The two endings stay tellable apart where a reader looks for the CAUSE — `outcome` still reads
+`JudgeUnreachable` and `failure_detail` still carries `judge_unreachable` — so sharing the token costs
+nothing. Both `stop_reason` mappings (`interactive.rs`, `turn.rs`) and `terminal_subtype` move
+together; a change to one without the others is the drift this section exists to prevent.
+
+**Test.** A judge transport that returns `None` on every call, over a run refused on nothing but the
+missing authority: the run must walk PAST the turns the old ending allowed, carry the held
+continuation in its transcript, still be `verified: false`, and only then settle `JudgeUnreachable` —
+`an_unreachable_judge_holds_the_spent_allowance_once_instead_of_ending`
+(`crates/jack-core/tests/stop_gate.rs`) for the loop, `the_missing_judge_ending_is_not_filed_as_an_error`
+(`crates/jack-cli/src/turn.rs`) for the mapping and the subtype. There is no `kind: budget`
+conformance case: that grader requires the `BudgetExhausted` outcome, which is the one thing this
+ending deliberately still is not.

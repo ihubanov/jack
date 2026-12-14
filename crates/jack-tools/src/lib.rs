@@ -672,6 +672,10 @@ mod todo;
 // failures it predicted and holds a tool call for the whole run. Public because a session owns the
 // registry, the judge and the wake, exactly as it owns `observe`'s observer and `monitor`'s sink.
 pub mod watch_output;
+// #298: the watches this session has armed, written down at ARM time so a crash that runs no exit
+// hook still leaves behind the record a resumed session reads. Public for the same reason as
+// `watch_output`: `jack-cli` installs the session's log and calls the exit finaliser.
+pub mod watches_record;
 mod webfetch;
 mod websearch;
 mod write;
