@@ -223,6 +223,11 @@ impl TurnObserver for Recorder {
 /// the failing executor is what drives it to `Exhausted` (see the module doc).
 fn exhausted_journal(dir: &std::path::Path) -> Journal {
     let journal = Journal::new(dir.join("782.graph.jsonl"));
+    // #285: production always has the session-start stamp (the resume path writes it, and
+    // `quarantine_superseded` writes one when there is none), so its rows are NEWER than the brief
+    // line. Without it here every fixture row reads as older than the arrival's "now" and is
+    // withheld as superseded — a graph with nothing left to run.
+    journal.stamp_arrival(1).expect("session start");
     journal
         .append(&GraphEvent::Node {
             id: "goal".to_string(),
