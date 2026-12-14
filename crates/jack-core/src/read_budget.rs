@@ -950,6 +950,12 @@ mod tests {
             Some("Write"),
             "`WRITE_TOOLS` order decides when a child holds several"
         );
+        // #591: `NotebookEdit` is a write, so it is a legal alternative too.
+        assert_eq!(
+            write_tool_named(&[def("Read"), def("NotebookEdit")]),
+            Some("NotebookEdit"),
+            "a `NotebookEdit`-only child must be told `NotebookEdit`"
+        );
         assert_eq!(write_tool_named(&[def("Read"), def("Grep")]), None);
         // An unknown tool set is not a reason to name nothing: both are named instead.
         let both = refusal_text(READ_ONLY_BUDGET, "Read", None);
@@ -981,65 +987,5 @@ mod tests {
         assert!(body.contains("what you did NOT check"), "{body}");
         assert!(body.contains("Do not claim a pass"), "{body}");
         assert!(body.contains("UNVERIFIED"), "{body}");
-    }
-
-    fn def(name: &str) -> ToolDefinition {
-        ToolDefinition {
-            name: name.into(),
-            description: String::new(),
-            input_schema: serde_json::json!({ "type": "object" }),
-        }
-    }
-
-    /// #Cost4: a refusal that only says "no" costs a model round, because the model has to guess
-    /// the way past it. The refused read-only call is answered with the **allowed alternative**
-    /// instead — named concretely, as the write tool the child actually holds, so the next call can
-    /// be issued without a discovery round.
-    #[test]
-    fn the_refusal_names_the_allowed_alternative() {
-        let text = refusal_text(READ_ONLY_BUDGET, "Read", Some("Edit"));
-        assert!(text.contains("was NOT run"), "{text}");
-        assert!(
-            text.contains("The allowed alternative: make the change now with `Edit`"),
-            "the alternative must be named, and it must be the tool held: {text}"
-        );
-        assert!(
-            text.contains("do not re-issue it, and do not read anything else"),
-            "the refusal must say what NOT to do, or the model retries the same read: {text}"
-        );
-        // Both ways out are still offered: an unactionable "write it now" is the other half of the
-        // round this refusal costs, for a child that genuinely has nothing to write.
-        assert!(
-            text.contains("If there is genuinely nothing to write"),
-            "{text}"
-        );
-    }
-
-    /// The named tool is the one the child HOLDS, not a literal pair. A child offered `Write`
-    /// without `Edit` told to use `Edit` would fail its next call, and pay the round anyway.
-    #[test]
-    fn the_named_alternative_is_a_tool_the_child_actually_holds() {
-        assert_eq!(write_tool_named(&[def("Read"), def("Edit")]), Some("Edit"));
-        assert_eq!(
-            write_tool_named(&[def("Read"), def("Write")]),
-            Some("Write")
-        );
-        // `Write` is preferred when both are offered (it is first in `WRITE_TOOLS`).
-        assert_eq!(
-            write_tool_named(&[def("Read"), def("Edit"), def("Write")]),
-            Some("Write")
-        );
-        // #591: `NotebookEdit` is a write, so it is a legal alternative too.
-        assert_eq!(
-            write_tool_named(&[def("Read"), def("NotebookEdit")]),
-            Some("NotebookEdit")
-        );
-        // A read-only child is never gated, but the `None` arm still has to say something usable.
-        assert_eq!(write_tool_named(&[def("Read"), def("Grep")]), None);
-        let text = refusal_text(READ_ONLY_BUDGET, "Grep", None);
-        assert!(
-            text.contains("with `Edit` or `Write`"),
-            "the fallback names both: {text}"
-        );
     }
 }
