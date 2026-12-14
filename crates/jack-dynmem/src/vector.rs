@@ -659,7 +659,16 @@ fn run_migration(dir: PathBuf) {
             return;
         }
     };
-    let imported = match crate::sqlite::migrate_from_jsonl(&db, &jsonl) {
+    // The figure is written DURING the run, not only after it (#271): a 20-minute import that only
+    // recorded `imported` at the end read as `0` throughout, so vitals could not tell a slow run
+    // from a stalled one. Only the counters a watcher needs are refreshed per tick, so the run's
+    // identity (`started_at`, `migrated_by`) survives the rewrites.
+    let mut progress = State::running(total);
+    let mut tick = |imported: usize| {
+        progress.imported = imported;
+        crate::migration::write(&dir, &progress).ok();
+    };
+    let imported = match crate::sqlite::migrate_from_jsonl_reporting(&db, &jsonl, &mut tick) {
         Ok((imported, _skipped)) => imported,
         Err(err) => {
             crate::migration::write(
@@ -2619,6 +2628,87 @@ mod tests {
             err.contains("1 extra"),
             "the direction must be named: {err}"
         );
+    }
+
+    /// The gate against a store that has REWRITTEN chunks — the live failure (#271): 29763 lines
+    /// over 13545 ids. The index holds one row per id, so a line-count id set always read as
+    /// "0 missing, 0 extra" only by luck and otherwise failed the migration every start. The
+    /// effective id set is last-wins, exactly the loader's rule, so this passes.
+    ///
+    /// Every row repeats the token `chunk` so the probe's recall half is comparable at all: the
+    /// index nominates through FTS and the flat side through a full scan, so a store whose texts
+    /// share nothing makes the index nominate only its exact match while the scan still returns
+    /// everything up to `k`.
+    #[test]
+    fn a_store_with_rewritten_ids_passes_parity() {
+        let d = tmpdir("parity-rewritten");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        // `a` is written twice (a supersede) and `b` once: two ids, three lines.
+        let mut text = String::new();
+        for line in [
+            row_json("a", "chunk first", &[1.0, 0.0]),
+            row_json("b", "chunk only", &[0.0, 1.0]),
+            row_json("a", "chunk rewritten", &[1.0, 0.0]),
+        ] {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        assert_eq!(lines(&d), 3);
+
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        assert_eq!(db.len().unwrap(), 2, "one row per id, not one per line");
+        assert_eq!(
+            verify_parity(&d, &db, &jsonl).unwrap(),
+            2,
+            "the rewritten store is the id set the index holds"
+        );
+    }
+
+    /// The whole run end to end over a store that has rewritten a chunk — the live shape (#271:
+    /// 29763 lines, 13545 ids). `total` must be the effective id count, the gate must pass, and the
+    /// marker must carry the import rather than fail the start forever.
+    #[test]
+    fn a_rewritten_store_migrates_and_verifies() {
+        let d = tmpdir("rewritten-e2e");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = String::new();
+        for line in [
+            row_json("a", "chunk first", &[1.0, 0.0]),
+            row_json("b", "chunk only", &[0.0, 1.0]),
+            row_json("a", "chunk rewritten", &[1.0, 0.0]),
+        ] {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, text).unwrap();
+
+        hold(&d);
+        let _s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+
+        let state = crate::migration::read(&d).expect("a terminal marker");
+        assert!(state.is_verified(), "{state:?}");
+        assert_eq!(state.total, 2, "the two ids, not the three lines");
+        assert_eq!(state.imported, 2, "and both landed");
+        assert_eq!(index_rows(&d), 2, "one row per id");
+        // Last-wins, exactly as the loader would serve it: the later line's text, not the first's.
+        match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => {
+                let row = db.rows().unwrap().into_iter().find(|(_, r)| r.id == "a");
+                assert_eq!(
+                    row.map(|(_, r)| r.text),
+                    Some("chunk rewritten".to_string())
+                );
+            }
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
     }
 
     /// Requirement 4, first half: the version that migrated never deletes — and the next one does,
