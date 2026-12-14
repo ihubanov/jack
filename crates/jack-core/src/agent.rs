@@ -11797,6 +11797,62 @@ impl Agent {
         Some(text)
     }
 
+    /// #276: a NEW brief arrived. Journal it, and take the rows it superseded out of the frontier.
+    ///
+    /// The whole fix for the issue: the arrival is recorded (so staleness survives a restart and is
+    /// measured against the operator's actual ask), the stale rows are paused (so the pool, which
+    /// has no notion of "which brief is this", cannot dispatch them beside the new work), and they
+    /// are NAMED to the operator together with the switch that brings them back. Nothing resumes
+    /// implicitly — that was the defect — and nothing is lost either, because a paused row is still
+    /// on the graph and `JACK_RESUME_PLAN=1` re-opens it.
+    ///
+    /// Best-effort by design: a journal that cannot be written or replayed must not abort the split,
+    /// which would cost the operator the re-plan as well. The failure is logged rather than
+    /// swallowed, because the silent version of this is exactly what #276 reported.
+    fn quarantine_superseded(&self, observer: Option<&dyn TurnObserver>) {
+        let Some(journal) = self.graph_journal.as_ref() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let stale = match journal.record_brief(now) {
+            Ok(stale) => stale,
+            Err(err) => {
+                jack_provider::debug::log(&format!("brief: arrival NOT recorded: {err}"));
+                return;
+            }
+        };
+        jack_provider::debug::log(&format!(
+            "brief: arrival recorded ts={now} superseded={}",
+            stale.len()
+        ));
+        if stale.is_empty() {
+            return;
+        }
+        // Names the command, not just the count: a count alone leaves the operator to work out what
+        // the rows were and how to get them back. Clipped at ten anyway, because the measured case
+        // was ten and a graph of forty rows would otherwise print all forty into the transcript.
+        let shown: Vec<&str> = stale.iter().take(10).map(String::as_str).collect();
+        let more = stale.len().saturating_sub(shown.len());
+        let tail = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "#276: {} subtask(s) from an earlier brief are PAUSED, not run: {}{tail}. \
+             They stay out of the way until you decide: restart with JACK_RESUME_PLAN=1 to run \
+             them, or re-plan without them.",
+            stale.len(),
+            shown.join(", "),
+        );
+        if let Some(observer) = observer {
+            observer.notice(&text);
+        }
+    }
+
     /// #611 Stage 2: spend a planner turn if the gate says so, folding its plan into the turn.
     ///
     /// The plan rides the same meta-`User` message channel the report-back nudge uses: harness
@@ -11860,6 +11916,16 @@ impl Agent {
         // it — the latch is consumed by whatever evaluation runs next.
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
+            // #276: the arrival also QUARANTINES the graph. A new brief does not adopt the rows a
+            // days-old plan left unfinished — measured, ten of them were dispatched behind a fresh
+            // brief — so the rows older than this instant are paused here, before the planner below
+            // can see them, and named in a notice with the switch that resumes them.
+            //
+            // Recorded here rather than at the pool because the pool runs once per turn and would
+            // meet the same stale rows on every turn after the arrival; the latch fires exactly
+            // once per new message, so exactly one brief is journalled per operator ask. A brief
+            // that arrives again is a NEW one and re-quarantines nothing already paused.
+            self.quarantine_superseded(observer);
         }
         // #774: and bounded AGAIN, per user task, and refused while the main thread is mid-step.
         // `PLANNER_TURNS_MAX` is the run's spend ceiling; this one is the operator's — how many

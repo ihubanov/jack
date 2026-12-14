@@ -78,6 +78,9 @@ const EVIDENCE_MAX_CHARS: usize = 8_192;
 ///
 /// `Paused` is excluded alongside the terminal states (#246): a row interrupted by a restart is
 /// work to do, but doing it unasked is exactly the defect — the user resumes it deliberately.
+///
+/// `Dropped` is terminal in the same sense (#276): the operator retired the row, so nothing will
+/// bring it back implicitly.
 #[must_use]
 pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
     let mut ready: Vec<String> = graph
@@ -86,13 +89,52 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
         .filter(|node| {
             !matches!(
                 graph.state(&node.id),
-                Some(NodeState::Done) | Some(NodeState::Exhausted) | Some(NodeState::Paused)
+                Some(NodeState::Done)
+                    | Some(NodeState::Exhausted)
+                    | Some(NodeState::Paused)
+                    | Some(NodeState::Dropped)
             )
         })
         .map(|node| node.id.clone())
         .collect();
     ready.sort();
     ready
+}
+
+/// The rows [`ready_subtasks`] offers that **predate `brief_ms`** — another brief's plan, still
+/// sitting in an unfinished state (#276).
+///
+/// This is the defect the issue is about, as a predicate: a new brief arrives into a session whose
+/// graph still holds rows from plans days old, and the pool — which has no notion of "which brief
+/// is this" — dispatches all of them beside the work the operator just asked for.
+///
+/// The rule itself lives on the graph ([`Graph::stale_subtasks_for`]), because it has to read the
+/// row's `state` records as well as its creation: a row the operator deliberately resumed after the
+/// brief is fresh again. Restating it here would be a second copy to drift.
+///
+/// `brief_ms == 0` (no brief recorded yet, or a caller that does not know) answers empty, so an
+/// unarmed caller keeps the exact frontier it had before this existed.
+#[must_use]
+pub fn stale_subtasks(graph: &Graph, brief_ms: u64) -> Vec<String> {
+    if brief_ms == 0 {
+        return Vec::new();
+    }
+    graph.stale_subtasks_for(brief_ms)
+}
+
+/// `ready` with the rows [`stale_subtasks`] names removed, against the brief the graph itself
+/// records (#276).
+///
+/// The pool's frontier is always this and never [`ready_subtasks`] alone: a stale row is unfinished
+/// and unheld, so the ready set would hand it straight to a worker as if the operator had just asked
+/// for it. A graph with no `brief` record (every journal written before this, and every session
+/// that has not been asked anything new) filters nothing and keeps the frontier it always had.
+fn stale_filtered(graph: &Graph, ready: Vec<String>) -> Vec<String> {
+    let stale = stale_subtasks(graph, graph.brief_ms());
+    if stale.is_empty() {
+        return ready;
+    }
+    ready.into_iter().filter(|id| !stale.contains(id)).collect()
 }
 
 /// Work every ready subtask in `journal`'s graph, one round at a time, with a pool sized per round
@@ -123,7 +165,12 @@ where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
     let graph = journal.replay()?;
-    let ready = ready_subtasks(&graph);
+    // #276: and this is the guarantee, not a second opinion. `record_brief` pauses the stale rows,
+    // but the pool is also reached on turns that never run the planner seam (a resumed session's
+    // first request returns before it, by design), and a graph written before this feature has a
+    // brief with no matching pauses. Both reduce to the same filter, so it is applied to every
+    // frontier rather than trusted to have been applied already.
+    let ready = stale_filtered(&graph, ready_subtasks(&graph));
     // Nothing ready is not a failure, and it is not worth standing up a pool to prove it: the
     // scope, the sweep and the worker threads all cost more than the answer.
     if ready.is_empty() {
@@ -151,7 +198,11 @@ where
     // in this call would offer that same row again — spinning until it happened to succeed. One
     // round per call makes that impossible by construction rather than by filtering.
     let graph = journal.replay()?;
-    let ready_now = ready_subtasks(&graph);
+    // #276: filtered here TOO, not only in the early-return above. Two replays is pre-existing
+    // (the round is built off a fresh one so a claim sweep in between cannot make it stale), and a
+    // filter applied to the first but not this one would be an empty guard: the rows the early
+    // return excluded would come straight back and the round would be built from them.
+    let ready_now = stale_filtered(&graph, ready_subtasks(&graph));
     let round = safe_round(&graph, &ready_now);
     let total = if round.is_empty() {
         // Every ready row is already held by another worker; the frontier waits, it is not lost.
@@ -167,9 +218,11 @@ where
     // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
     // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
     // is still open. This is the number a renderer puts in "waiting on N subtasks", and what tells a
-    // caller that this turn did not finish the work.
+    // caller that this turn did not finish the work. #276: filtered like the round, or a parked row
+    // from an old plan reads as work the parent is still waiting on.
+    let after = journal.replay()?;
     Ok(RunReport {
-        pending: ready_subtasks(&journal.replay()?).len(),
+        pending: stale_filtered(&after, ready_subtasks(&after)).len(),
         ..total
     })
 }
@@ -976,6 +1029,147 @@ mod tests {
     fn the_goal_is_never_offered_as_work() {
         let graph = graph_with("g", &["only"]);
         assert_eq!(ready_subtasks(&graph), vec!["only".to_string()]);
+    }
+
+    /// #276, the issue's own reproduction: a session graph still holding stalled rows from an older
+    /// plan, and then a new brief. The pool must dispatch ZERO of the old rows until one is
+    /// deliberately resumed, and only a row the new plan writes is work.
+    #[test]
+    fn an_arrival_dispatches_nothing_from_the_plan_that_predates_it() {
+        let dir = scratch("arrival");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "goal".into(),
+                kind: NodeKind::Goal,
+                ts: 1_000,
+                fields: json!({}),
+            })
+            .expect("append");
+        // The old plan: one open row and one the pool gave up on, both written before the brief.
+        for (i, id) in ["stale-open", "stale-exhausted"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 1_100 + i as u64,
+                    fields: json!({ "content": id }),
+                })
+                .expect("append");
+        }
+        journal
+            .append(&GraphEvent::State {
+                id: "stale-exhausted".into(),
+                state: NodeState::Exhausted,
+                ts: 1_200,
+            })
+            .expect("append");
+
+        // A day later the operator asks for something else.
+        let brief = 24 * 60 * 60 * 1_000;
+        let superseded = journal.record_brief(brief).expect("brief");
+        assert_eq!(
+            superseded,
+            vec!["stale-exhausted".to_string(), "stale-open".to_string()],
+            "both old rows are named, sorted — the exhausted one too, so the operator can drop it"
+        );
+
+        let ran: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_ready(&journal, dir.join("claims"), |id| {
+            ran.lock().expect("lock").push(id.to_string());
+            Ok(Spent::default())
+        })
+        .expect("no store fault");
+
+        assert_eq!(report.claimed, 0, "the old plan ran nothing at all");
+        assert!(ran.lock().expect("lock").is_empty());
+        assert_eq!(
+            report.pending, 0,
+            "and nothing old is reported as outstanding"
+        );
+
+        // The new plan lands AFTER the brief, and only now does anything run.
+        journal
+            .append(&GraphEvent::Node {
+                id: "new-row".into(),
+                kind: NodeKind::Subtask,
+                ts: brief + 1,
+                fields: json!({ "content": "the new ask" }),
+            })
+            .expect("append");
+        let report = run_ready(&journal, dir.join("claims"), |id| {
+            ran.lock().expect("lock").push(id.to_string());
+            Ok(Spent::default())
+        })
+        .expect("no store fault");
+        assert_eq!(report.claimed, 1, "the new plan's own row is dispatched");
+        assert_eq!(
+            *ran.lock().expect("lock"),
+            vec!["new-row".to_string()],
+            "and nothing else is"
+        );
+    }
+
+    /// The resume half: a row paused by the arrival is stale, and re-opening it after the brief
+    /// makes it work again — otherwise "resume" would be a no-op and the row parked for ever.
+    #[test]
+    fn a_row_resumed_after_the_brief_is_dispatched_again() {
+        let dir = scratch("arrival-resume");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "old".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("append");
+        let brief = 10_000;
+        assert_eq!(
+            journal.record_brief(brief).expect("brief"),
+            vec!["old".to_string()]
+        );
+        assert!(
+            ready_subtasks(&journal.replay().expect("replay")).is_empty(),
+            "quarantined at the arrival"
+        );
+
+        // `JACK_RESUME_PLAN=1` re-opens it, at the resume instant.
+        journal
+            .append(&GraphEvent::State {
+                id: "old".into(),
+                state: NodeState::Open,
+                ts: brief + 5,
+            })
+            .expect("resume");
+
+        let report = run_ready(&journal, dir.join("claims"), |_id| Ok(Spent::default()))
+            .expect("no store fault");
+        assert_eq!(
+            report.claimed, 1,
+            "a deliberate resume puts the row back in the frontier"
+        );
+    }
+
+    /// A journal written before this feature has no `brief` record, and every row in it must keep
+    /// running exactly as it did — the rule cannot quarantine a whole graph on the strength of a
+    /// timestamp nobody wrote.
+    #[test]
+    fn a_journal_with_no_brief_record_keeps_its_whole_frontier() {
+        let dir = scratch("no-brief");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "old".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("append");
+
+        let report = run_ready(&journal, dir.join("claims"), |_id| Ok(Spent::default()))
+            .expect("no store fault");
+        assert_eq!(report.claimed, 1);
     }
 
     #[test]

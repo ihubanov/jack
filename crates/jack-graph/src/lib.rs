@@ -58,6 +58,12 @@ pub const GOAL_ID: &str = "goal";
 /// never replays, and a replay is the whole reason the outcome is journalled at all.
 pub const CHOICE_OUTCOME_TAG: &str = "choice_outcome";
 
+/// The journal `t` tag of a [`GraphEvent::Brief`] line (#276).
+///
+/// Same reason as [`CHOICE_OUTCOME_TAG`]: written once, read once, so writer and reader cannot
+/// drift apart into a record that never replays.
+pub const BRIEF_TAG: &str = "brief";
+
 use serde_json::{json, Value};
 
 // §5: claiming a subtask — the CAS that sets `running`, the lease that keeps it alive, and the
@@ -179,6 +185,12 @@ pub enum NodeState {
     Exhausted,
     /// Finished.
     Done,
+    /// Retired by the operator (#276): the work is not coming back, and it did not finish either.
+    ///
+    /// Distinct from `Done`, which claims delivery, and from `Exhausted`, which claims a failure a
+    /// re-plan should read. Like `Paused` it is out of the pool, so a row left over from an earlier
+    /// brief can be retired instead of being dispatched behind a new one.
+    Dropped,
 }
 
 impl NodeState {
@@ -192,10 +204,11 @@ impl NodeState {
             Self::Blocked => "blocked",
             Self::Exhausted => "exhausted",
             Self::Done => "done",
+            Self::Dropped => "dropped",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the six states.
+    /// Parse a wire word; `None` for anything outside the seven states.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -205,6 +218,7 @@ impl NodeState {
             "blocked" => Some(Self::Blocked),
             "exhausted" => Some(Self::Exhausted),
             "done" => Some(Self::Done),
+            "dropped" => Some(Self::Dropped),
             _ => None,
         }
     }
@@ -250,6 +264,19 @@ pub enum GraphEvent {
         /// The new round.
         n: u64,
     },
+    /// A **brief arrived** (#276): the operator asked for something new at `ts`.
+    ///
+    /// The graph is the only durable record a resumed session replays, so it is the only place the
+    /// question "which brief does this row belong to" can be answered after a restart. A subtask
+    /// whose creating `node` record is older than the newest of these predates the brief in front
+    /// of the operator and must not be dispatched behind it.
+    ///
+    /// Appended once per arriving ask. Folding keeps only the newest: an older brief is history,
+    /// and its exact instant has no reader.
+    Brief {
+        /// Store-side timestamp (millis) of the arrival.
+        ts: u64,
+    },
     /// One reasoning-agent choice (#642, spec §10.1). A whole record rather than a borrowed
     /// reference, because the journal is the only thing that outlives the run that made it.
     ///
@@ -290,6 +317,7 @@ impl GraphEvent {
                 json!({"t": "state", "id": id, "state": state.as_str(), "ts": ts})
             }
             Self::Round { n } => json!({"t": "round", "n": n}),
+            Self::Brief { ts } => json!({"t": BRIEF_TAG, "ts": ts}),
             // The record renders itself: `ChoiceRecord::to_value` writes the `t` tag, because the
             // choice object IS the journal line and its own parser is the one that reads it back.
             Self::Choice(record) => record.to_value(),
@@ -380,6 +408,13 @@ impl GraphEvent {
                 Ok(Self::Round { n })
             }
             "choice" => Ok(Self::Choice(Box::new(ChoiceRecord::from_value(v)?))),
+            BRIEF_TAG => {
+                let ts = v
+                    .get("ts")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| malformed("brief: no `ts`"))?;
+                Ok(Self::Brief { ts })
+            }
             CHOICE_OUTCOME_TAG => {
                 let seq = v
                     .get("seq")
@@ -517,6 +552,12 @@ pub struct Node {
     pub id: String,
     /// What it is.
     pub kind: NodeKind,
+    /// When the CREATING record was written, in millis.
+    ///
+    /// Retained on the node because it is the only thing that says whether a row belongs to the
+    /// brief in front of the operator or to one from days ago (#276). The fold used to drop it, so
+    /// every reader saw an undated row and an arrival could not tell the two apart.
+    pub ts: u64,
     /// Kind-specific payload.
     pub fields: Value,
 }
@@ -539,6 +580,19 @@ pub struct Graph {
     edges: Vec<Edge>,
     states: HashMap<String, NodeState>,
     round: u64,
+    /// When the newest brief arrived, in millis (#276); `0` when none was ever recorded.
+    ///
+    /// Only the newest is kept: the dispatch rule is "a row older than the current brief is not
+    /// the current brief's work", so an older arrival answers nothing a newer one does not.
+    brief_ms: u64,
+    /// When each row's state last moved, in millis (#276).
+    ///
+    /// Staleness is "untouched since the brief arrived", not "created before it". The difference is
+    /// the resume path: a row resumed deliberately by the operator is stale no more even though its
+    /// `node` record is older than the brief — the resume itself is a fresh `state` record, and it
+    /// is that record's timestamp which moves the row back into the frontier. Without this, resuming
+    /// a stale row would leave it stale for ever and `stale_subtasks` could never shrink.
+    touched: HashMap<String, u64>,
     /// The reasoning agent's `choice` records, in applied order (#642). An ordinary journal record
     /// like the rest: appended, folded, and replayed, so a run can answer "which choice did I make
     /// and which lesson pushed it" from the journal alone (§10.1, §10.3).
@@ -559,7 +613,10 @@ impl Graph {
     pub fn apply(&mut self, event: &GraphEvent) -> Result<(), GraphError> {
         match event {
             GraphEvent::Node {
-                id, kind, fields, ..
+                id,
+                kind,
+                ts,
+                fields,
             } => {
                 if self.nodes.contains_key(id) {
                     return Err(GraphError::DuplicateNode(id.clone()));
@@ -569,6 +626,7 @@ impl Graph {
                     Node {
                         id: id.clone(),
                         kind: *kind,
+                        ts: *ts,
                         fields: fields.clone(),
                     },
                 );
@@ -581,13 +639,23 @@ impl Graph {
                     kind: *kind,
                 });
             }
-            GraphEvent::State { id, state, .. } => {
+            GraphEvent::State { id, state, ts } => {
                 if !self.nodes.contains_key(id) {
                     return Err(GraphError::UnknownNode(id.clone()));
                 }
                 self.states.insert(id.clone(), *state);
+                // #276: the newest touch wins, so an out-of-order record cannot make a row look
+                // stale again after it was resumed.
+                let slot = self.touched.entry(id.clone()).or_insert(*ts);
+                *slot = (*slot).max(*ts);
             }
             GraphEvent::Round { n } => self.round = *n,
+            // A brief is a fact about the session, never a node, an edge or a state: nothing can
+            // fail here. The NEWEST wins — `max` rather than assignment, so a journal whose
+            // arrivals were appended out of clock order still folds to the latest one. An earlier
+            // brief is overwritten rather than stacked, because the only reader is a comparison
+            // against it and keeping history here would be a `Vec` nothing ever scans.
+            GraphEvent::Brief { ts } => self.brief_ms = self.brief_ms.max(*ts),
             // Never mutates the task graph: a choice is the record of a decision, not a node, an
             // edge or a state. Nothing here can fail, which is why an absent pointer and a pick
             // by code need no special record shape.
@@ -739,6 +807,64 @@ impl Graph {
         self.round
     }
 
+    /// When the newest brief arrived, in millis (#276); `0` when the journal holds no `brief`
+    /// record.
+    ///
+    /// `0` is the "unknown" answer on purpose: every real timestamp is later than the epoch, so a
+    /// caller can compare against it directly and a graph recorded before this existed keeps the
+    /// frontier it always had.
+    #[must_use]
+    pub fn brief_ms(&self) -> u64 {
+        self.brief_ms
+    }
+
+    /// Every **unfinished subtask untouched since `ts`** — the rows an arriving brief of that
+    /// instant leaves behind (#276), sorted by id.
+    ///
+    /// "Untouched" is measured from the row's own timestamps: when it was created, or when it was
+    /// last moved if that is newer (see [`Self::touched`]). Creation alone is the wrong test because
+    /// the operator can deliberately resume an old row — a resume writes a fresh `state` record, and
+    /// the row must then count as live again rather than staying stale for ever.
+    ///
+    /// "Unfinished or stalled" is every row the arrival should surface: not `done`, and not one of
+    /// the two states already out of the pool by the operator's own hand (`paused`, `dropped`). An
+    /// `open` row is included — it is the most dispatchable thing there is, and the case that hurts
+    /// most — and so is an `exhausted` one, which is stalled rather than delivered and is exactly
+    /// what an operator wants named so they can resume or drop it.
+    ///
+    /// Sorted because the graph's node iterator is a hash map's: two identical journals must answer
+    /// the same list, or the notice built from it is unreproducible.
+    #[must_use]
+    pub fn stale_subtasks_for(&self, ts: u64) -> Vec<String> {
+        let mut stale: Vec<String> = self
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Subtask)
+            .filter(|node| self.touched_at(&node.id, node.ts) < ts)
+            .filter(|node| {
+                // NOT `Exhausted`: that row is stalled, not delivered. It stays out of the pool
+                // either way, but it must be NAMED, or the operator never learns a skipped plan
+                // still holds a row that burned its retries and needs a decision.
+                !matches!(
+                    self.state(&node.id),
+                    Some(NodeState::Done) | Some(NodeState::Paused) | Some(NodeState::Dropped)
+                )
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        stale.sort();
+        stale
+    }
+
+    /// When a row was last moved: its newest `state` record, or `created` when it never had one.
+    #[must_use]
+    fn touched_at(&self, id: &str, created: u64) -> u64 {
+        self.touched
+            .get(id)
+            .copied()
+            .unwrap_or(created)
+            .max(created)
+    }
+
     /// Every reasoning-agent choice, in the order the journal applied them (#642, §10.1).
     ///
     /// This is what makes the record **replayable rather than merely logged**: a replay folds the
@@ -841,6 +967,9 @@ impl Graph {
                 // the model has to be able to tell that apart from a row that burned its retries.
                 NodeState::Paused => "-",
                 NodeState::Blocked | NodeState::Exhausted => "!",
+                // `>` rather than `x`: a dropped row was abandoned, not delivered, and the model
+                // must not read it back as work it finished (#276).
+                NodeState::Dropped => ">",
                 NodeState::Open => " ",
             };
             let content = node.fields["content"].as_str().unwrap_or(&node.id);
@@ -937,6 +1066,38 @@ impl Journal {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Record that a **brief arrived** at `ts` (#276): quarantine what it superseded, and report it.
+    ///
+    /// The stale rows are PAUSED as part of this, not merely listed. That is what makes "never run
+    /// implicitly" true rather than advisory: [`Graph::stale_subtasks_for`] excludes `paused`, so
+    /// once this returns the pool's frontier no longer offers them, and only a deliberate resume
+    /// (`JACK_RESUME_PLAN=1`, which re-opens them) puts them back.
+    ///
+    /// The list is computed **before** the pauses are appended, because after them the rows no
+    /// longer answer as stale. Pausing also stamps each row's `touched`, so a row resumed later
+    /// stays fresh against this brief instead of dropping straight back into the stale set.
+    ///
+    /// Returned rather than re-queried: the arrival is the only moment both facts exist at once,
+    /// and it is the caller's list to report.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError`] from the append (an I/O fault on the journal). A failure part-way leaves the
+    /// `brief` record written behind whatever pauses landed, which under-quarantines but never
+    /// dispatches anything the arrival did not permit.
+    pub fn record_brief(&self, ts: u64) -> Result<Vec<String>, GraphError> {
+        self.append(&GraphEvent::Brief { ts })?;
+        let stale = self.replay()?.stale_subtasks_for(ts);
+        for id in &stale {
+            self.append(&GraphEvent::State {
+                id: id.clone(),
+                state: NodeState::Paused,
+                ts,
+            })?;
+        }
+        Ok(stale)
     }
 
     /// Establish the session's root `goal` node if the journal does not already hold one.
@@ -1072,6 +1233,135 @@ mod tests {
             std::env::temp_dir().join(format!("jack-graph-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
+    }
+
+    /// #276: an arrival quarantines the unfinished rows that predate it, and leaves finished ones
+    /// alone — they are not work to resume either way.
+    #[test]
+    fn a_brief_quarantines_only_the_unfinished_rows_it_superseded() {
+        let mut graph = Graph::default();
+        graph.apply(&node("g", NodeKind::Goal)).expect("goal");
+        for id in ["open", "running", "done", "dropped"] {
+            graph.apply(&node(id, NodeKind::Subtask)).expect("subtask");
+            graph.apply(&edge("g", id, EdgeKind::Spawns)).expect("edge");
+        }
+        for (id, state) in [
+            ("running", NodeState::Running),
+            ("done", NodeState::Done),
+            ("dropped", NodeState::Dropped),
+        ] {
+            graph
+                .apply(&GraphEvent::State {
+                    id: id.into(),
+                    state,
+                    ts: 2,
+                })
+                .expect("state");
+        }
+
+        assert_eq!(
+            graph.stale_subtasks_for(10),
+            vec!["open".to_string(), "running".to_string()],
+            "a finished or retired row is not work to resume; done is excluded"
+        );
+    }
+
+    /// The resume path: a row touched after the brief is current again, so a resume is not undone.
+    ///
+    /// The `Open` state is what makes the touch stamp load-bearing: `Open` is NOT one of the states
+    /// the stale set excludes, so without the stamp the resumed row would answer as stale on the
+    /// strength of its creation instant and be parked for ever.
+    #[test]
+    fn a_row_touched_after_the_brief_is_no_longer_stale() {
+        let mut graph = Graph::default();
+        graph.apply(&node("s", NodeKind::Subtask)).expect("subtask");
+        // A earlier arrival already parked it, so this one has nothing left to name: a paused row
+        // is out of the frontier by the operator's own hand.
+        graph
+            .apply(&GraphEvent::State {
+                id: "s".into(),
+                state: NodeState::Paused,
+                ts: 5,
+            })
+            .expect("pause");
+        assert!(!graph.stale_subtasks_for(10).contains(&"s".to_string()));
+
+        graph
+            .apply(&GraphEvent::State {
+                id: "s".into(),
+                state: NodeState::Open,
+                ts: 11,
+            })
+            .expect("resume");
+        assert!(
+            !graph.stale_subtasks_for(10).contains(&"s".to_string()),
+            "a resume at 11 is after the brief at 10, so the row belongs to the new brief"
+        );
+    }
+
+    /// A record that arrives out of clock order must not un-resume a row: the newest touch wins.
+    #[test]
+    fn an_out_of_order_state_record_cannot_make_a_resumed_row_stale() {
+        let mut graph = Graph::default();
+        graph.apply(&node("s", NodeKind::Subtask)).expect("subtask");
+        // Appended resume first, then the older pause it supersedes.
+        graph
+            .apply(&GraphEvent::State {
+                id: "s".into(),
+                state: NodeState::Open,
+                ts: 11,
+            })
+            .expect("resume");
+        graph
+            .apply(&GraphEvent::State {
+                id: "s".into(),
+                state: NodeState::Paused,
+                ts: 5,
+            })
+            .expect("pause");
+        assert!(!graph.stale_subtasks_for(10).contains(&"s".to_string()));
+    }
+
+    /// The `brief` line survives a round trip through the journal, and the fold keeps the newest:
+    /// the whole rule is worthless if a restart forgets when the brief arrived.
+    #[test]
+    fn a_brief_survives_a_replay_and_the_newest_wins() {
+        let dir = scratch("brief-replay");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal.record_brief(10).expect("first");
+        journal.record_brief(30).expect("second");
+        assert_eq!(
+            journal.replay().expect("replay").brief_ms(),
+            30,
+            "an older arrival answers nothing a newer one does not"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `record_brief` reports what it quarantined and leaves the rows paused, so a second arrival
+    /// over the same graph finds nothing new to report.
+    #[test]
+    fn record_brief_reports_the_rows_it_paused_only_once() {
+        let dir = scratch("brief-once");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&node("s", NodeKind::Subtask))
+            .expect("subtask");
+
+        assert_eq!(
+            journal.record_brief(10).expect("first arrival"),
+            vec!["s".to_string()]
+        );
+        assert_eq!(
+            journal.replay().expect("replay").state("s"),
+            Some(NodeState::Paused),
+            "quarantined, not merely listed"
+        );
+        assert!(
+            journal.record_brief(20).expect("second arrival").is_empty(),
+            "the row is already parked; there is nothing left to take out of the frontier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The fold is a fold: the same records in the same order produce the same state.
