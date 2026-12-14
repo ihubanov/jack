@@ -155,7 +155,7 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
                     .next()
                     .map(|line| String::from_utf8_lossy(line).to_string())
                     .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
-                    .is_some_and(|path| common::is_judge_request(&path));
+                    .is_some_and(common::is_judge_request);
                 if is_judge {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());

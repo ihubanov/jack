@@ -85,7 +85,7 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
                 .lines()
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
-                .is_some_and(|path| common::is_judge_request(&path));
+                .is_some_and(common::is_judge_request);
             if is_judge {
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(response.as_bytes());

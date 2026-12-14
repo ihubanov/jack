@@ -349,7 +349,7 @@ fn stack_with_backlog(dim: usize, pending: u64, oldest_age_secs: f64) -> Stub {
             (200, ready_body.clone())
         } else if target.contains("/v1/memory/query") {
             (200, query_body.clone())
-        } else if common::is_judge_request(&format!("{target}\n{body}")) {
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
             (200, judge_body.clone())
         } else {
             (404, json!({ "error": "no stub route" }).to_string())
@@ -1018,7 +1018,7 @@ fn recall_path_derives_the_mode_from_the_env_not_the_wire() {
             (200, embed_body.clone())
         } else if target.contains("/v1/memory/query") {
             (200, query_body.clone())
-        } else if common::is_judge_request(&format!("{target}\n{body}")) {
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
             (
                 200,
                 json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
@@ -1124,7 +1124,7 @@ fn recall_path_fails_and_names_a_node_that_answers_with_an_error() {
                 500,
                 json!({ "title": "recall engine unavailable" }).to_string(),
             )
-        } else if common::is_judge_request(&format!("{target}\n{body}")) {
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
             (
                 200,
                 json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
@@ -1455,7 +1455,7 @@ fn jack_embed_url_is_read_as_a_full_endpoint_and_as_a_base() {
                           "filtered": { "confidence_floor": 0.7 } })
                 .to_string(),
             )
-        } else if common::is_judge_request(&format!("{target}\n{body}")) {
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
             (
                 200,
                 json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),

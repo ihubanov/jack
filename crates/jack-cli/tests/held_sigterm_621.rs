@@ -60,7 +60,7 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
             // too. It must not consume the one-shot `first`: it would take `TOOL_TURN` and leave the
             // real model request to be parked forever, so the session writes no frame and the signal
             // finds a run that never acted. Answer it as JSON and leave `first` alone.
-            if common::is_judge_request(&String::from_utf8_lossy(&request)) {
+            if common::is_judge_request(String::from_utf8_lossy(&request)) {
                 let _ = sock.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                 );

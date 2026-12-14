@@ -76,7 +76,7 @@ fn serve_silent_gateway() -> (String, Arc<AtomicBool>) {
                 // waits on before sending the signal, so a judge request must not set it: doing
                 // so would fire the signal while the session was still in judge, not in the model
                 // request the test exists to interrupt. Answer it and do not touch `arrived`.
-                if n > 0 && common::is_judge_request(&String::from_utf8_lossy(&buf[..n])) {
+                if n > 0 && common::is_judge_request(String::from_utf8_lossy(&buf[..n])) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

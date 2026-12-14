@@ -89,7 +89,7 @@ fn serve(seen: Arc<Seen>, asks: Vec<Turn>, judge: Judge, floor: bool) -> String 
             let asks = asks.clone();
             std::thread::spawn(move || {
                 let (path, body) = read_request(&mut sock);
-                let reply = if common::is_judge_request(&format!("{path}\n{body}")) {
+                let reply = if common::is_judge_request(format!("{path}\n{body}")) {
                     seen.judges.fetch_add(1, Ordering::Relaxed);
                     if body.contains("\"covers\"") {
                         seen.covers.fetch_add(1, Ordering::Relaxed);

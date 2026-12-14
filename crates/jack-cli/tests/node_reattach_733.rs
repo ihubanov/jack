@@ -479,7 +479,7 @@ impl Gateway {
                     // arrives here too. It must not take a ROUND: it is not a model request, and
                     // every later arm reads `requests[n]` by position. Worse, taking a round made
                     // it wait on the gate for a `release` the test never issues for it.
-                    if common::is_judge_request(&String::from_utf8_lossy(&body)) {
+                    if common::is_judge_request(String::from_utf8_lossy(&body)) {
                         respond(&mut sock, JUDGE_JSON);
                         return;
                     }

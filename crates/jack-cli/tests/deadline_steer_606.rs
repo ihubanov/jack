@@ -177,7 +177,7 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                 // #838: the judge borrows this arm's own base URL. Answered here and NOT counted,
                 // for the same reason a `GET` is: the script is indexed by model-call number, and a
                 // judge call that took an index would fire every arm's fire point one turn early.
-                if common::is_judge_request(&path) {
+                if common::is_judge_request(format!("{path}\n{}", String::from_utf8_lossy(&body))) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
