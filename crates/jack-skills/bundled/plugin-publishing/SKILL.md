@@ -9,10 +9,9 @@ The public export is gated. Two things bite a plugin author, and both are checka
 
 ## The voice gate scrubs vendor wording
 
-`ops/publish-voice-gate.sh` refuses the export when publishable source names a vendor or presents a
-rewrite. The denylist is case-insensitive: the `claude` vendor name — including the hyphenated
-spelling a local install uses — `anthropic`, `beast`, `sharpshooter`, the bare noun plus the
-article-less reveal, `reimplement*`, "parity with", "rewrite plan", `nirholas`.
+`ops/publish-voice-gate.sh` refuses the export when publishable source names an internal name, a
+vendor reference or a rewrite. The rule is case-insensitive, so a name inside a path or an
+environment variable counts the same as one in prose — check the export, never your intent.
 
 ```sh
 ops/publish-voice-gate.sh [tree]      # scan a tree; non-zero when a hit stands
