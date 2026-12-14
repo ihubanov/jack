@@ -209,33 +209,6 @@ const MUTATING_FIND_PREDICATES: &[&str] = &[
     "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
-/// The `git` subcommands that only read. Everything else (`add`, `commit`, `checkout`, …) is not
-/// a read by omission — the same default-deny shape `jack-perm` uses.
-const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
-    "log",
-    "diff",
-    "status",
-    "show",
-    "rev-parse",
-    "rev-list",
-    "ls-files",
-    "ls-tree",
-    "blame",
-    "describe",
-    "grep",
-    "cat-file",
-    "shortlog",
-    "reflog",
-    "whatchanged",
-    "show-ref",
-    "for-each-ref",
-    "diff-tree",
-    "diff-files",
-    "merge-base",
-    "name-rev",
-    "symbolic-ref",
-];
-
 /// Read-only calls made since the child's last edit, derived from the transcript on every call so
 /// it cannot go stale. Pure.
 pub(crate) fn reads_since_edit(messages: &[Message]) -> usize {
@@ -523,42 +496,13 @@ fn segment_is_read_only(segment: &str) -> bool {
         "find" => !args
             .iter()
             .any(|arg| MUTATING_FIND_PREDICATES.contains(&arg.as_str())),
-        // #907: the subcommand is the first POSITIONAL token, not `args[0]` — `git -C <dir> log`
-        // and `git -c k=v status` are plain reads, and taking the raw first token refused them on
-        // the option itself. `jack-perm` already walks it this way; the two agree again.
-        "git" => {
-            git_subcommand(&arg_refs).is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub))
-        }
+        // #907: not `args[0]` — `git -C <dir> log` is a plain read, and taking the raw first token
+        // refused it on the option itself. The subcommand is the first POSITIONAL token, and the
+        // global options in front of it need care because three of them execute: this calls the
+        // fence's own walker rather than keeping a second, weaker copy that could drift.
+        "git" => jack_perm::git_is_read_only(&arg_refs),
         other => READ_ONLY_COMMANDS.contains(&other),
     }
-}
-
-/// The `git` global options that take a separate value, so the token after them is not the
-/// subcommand (the `--opt=value` form is a single token and needs no entry).
-const GIT_VALUED_GLOBAL_OPTIONS: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--exec-path",
-];
-
-/// The subcommand of a `git` invocation: the first token that is neither a global option nor an
-/// option's value. `None` when the command names no subcommand at all.
-fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if GIT_VALUED_GLOBAL_OPTIONS.contains(arg) {
-            rest.next();
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return Some(arg);
-    }
-    None
 }
 
 /// Shell quote/escape removal, so a quoted `cat` still compares as `cat`.

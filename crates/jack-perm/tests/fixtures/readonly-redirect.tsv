@@ -43,6 +43,14 @@ allow	cat afile 1>&-
 allow	cat afile &>/dev/null
 allow	cat afile &>>/dev/null
 allow	cat afile 2>&1 &>/dev/null
+allow	git -c core.pager=cat log -1 --oneline
+allow	git -c core.pager=less log -1 --oneline
+allow	git -c color.ui=always log -1 --oneline
+allow	git -c log.date=iso log -1 --oneline
+allow	git -c core.quotepath=true status --short
+allow	git --no-pager log -1 --oneline
+allow	git --no-pager -C /repo log -1 --oneline
+allow	git --version
 deny	echo x > afile
 deny	ls > out.txt
 deny	echo x >> afile
@@ -71,3 +79,14 @@ deny	echo x &>2
 deny	cat afile 2>&1 >& afile.log
 deny	git -C /repo log >& afile.log
 deny	cat afile &> afile.log 2>&1
+deny	git -c core.pager='sh -c "rm -rf x"' log
+deny	git -c alias.log='!rm -rf x' log
+deny	git -c core.fsmonitor=/tmp/evil status
+deny	git -c core.sshCommand=/tmp/evil status
+deny	git -c core.hooksPath=/tmp/evil status
+deny	git -c diff.external=/tmp/evil diff
+deny	git -c core.pager=/tmp/evil log
+deny	git -c push.default=current log
+deny	git --exec-path=/tmp/evil log
+deny	git --exec-path /tmp/evil log
+deny	git -c alias.log='!rm -rf x' --version

@@ -636,21 +636,99 @@ pub(crate) fn is_assignment(token: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `-c <key>=<value>` settings that cannot execute anything. Deliberately an ALLOWLIST of display
+/// keys: a key git adds later is refused until it is named here, so a new exec hook cannot arrive
+/// silently allowed. `alias.*` is a refusal (#907).
+const HARMLESS_GIT_CONFIG_PREFIXES: &[&str] = &["color.", "log."];
+const HARMLESS_GIT_CONFIG_KEYS: &[&str] = &["core.quotepath", "core.pager"];
+/// `core.pager` runs whatever it names, so it is harmless only for the stock pagers.
+const HARMLESS_GIT_PAGERS: &[&str] = &["cat", "less"];
+
+/// Whether one `-c` setting is inert.
+fn git_config_is_harmless(setting: &str) -> bool {
+    let Some((key, value)) = setting.split_once('=') else {
+        return false;
+    };
+    // A `.cmd` / `.command` suffix names an external program, whatever the prefix.
+    if key.ends_with(".cmd") || key.ends_with(".command") {
+        return false;
+    }
+    if key == "core.pager" {
+        return HARMLESS_GIT_PAGERS.contains(&value.trim());
+    }
+    HARMLESS_GIT_CONFIG_KEYS.contains(&key)
+        || HARMLESS_GIT_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
 /// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
-pub(crate) fn git_is_read_only(args: &[&str]) -> bool {
+///
+/// Three of git's global options can run arbitrary code and are what this walks so carefully
+/// (#907): `--exec-path` points git at another binary's directory, and `-c` sets any config key —
+/// `core.pager`, `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `alias.*` and friends are
+/// all commands in disguise. So `-c` is admitted only for [`git_config_is_harmless`] keys and
+/// `--exec-path` is refused outright, in both its `=` form and its bare form.
+/// Public because the read-budget counter in `jack-core` asks the same question and must not
+/// keep a weaker second copy of it.
+pub fn git_is_read_only(args: &[&str]) -> bool {
+    match walk_git_globals(args) {
+        GitGlobal::Subcommand(sub) => READ_ONLY_GIT_SUBCOMMANDS.contains(&sub),
+        // `git --version` is no subcommand, but it neither reads nor writes; the verification
+        // engine has always allowed it, and both share the fixture, so they must agree here too.
+        GitGlobal::Nothing => git_is_version_query(args),
+        GitGlobal::Executes => false,
+    }
+}
+
+/// Where a `git` argument list lands once its global options have been walked.
+pub(crate) enum GitGlobal<'a> {
+    /// The first positional token — the subcommand, and nothing after it matters here.
+    Subcommand(&'a str),
+    /// Only global options, no positional token at all.
+    Nothing,
+    /// A global option can execute code, so nothing after it is guaranteed inert.
+    Executes,
+}
+
+/// Walk `git`'s global options up to the subcommand, policing the three that execute.
+fn walk_git_globals<'a>(args: &[&'a str]) -> GitGlobal<'a> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
+        // `--exec-path=<dir>` and `--exec-path <dir>`: both point git at another binary.
+        if arg.starts_with("--exec-path") {
+            return GitGlobal::Executes;
+        }
         match arg {
-            // Global options that take a value.
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            // Any other option (including `--opt=value`) is a flag with no positional value.
+            // `-c k=v`: a setting, harmless only if the key cannot execute.
+            "-c" => {
+                let Some(setting) = args.get(i + 1) else {
+                    return GitGlobal::Executes;
+                };
+                if !git_config_is_harmless(setting) {
+                    return GitGlobal::Executes;
+                }
+                i += 2;
+            }
+            // `-C <dir>` and the options that only relocate the repository.
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            // `--no-pager` and any other option (`--git-dir=x` included) is a bare flag.
             _ if arg.starts_with('-') => i += 1,
             // The first positional token is the subcommand.
-            _ => return READ_ONLY_GIT_SUBCOMMANDS.contains(&arg),
+            _ => return GitGlobal::Subcommand(arg),
         }
     }
-    false
+    GitGlobal::Nothing
+}
+
+/// Whether a `git` argument list is a bare version query — `git --version`, and through
+/// exec-safe global options like `git -C dir --version`. It reads nothing and writes nothing, so
+/// it is neither a read-only-git subcommand nor a version-control write: allowed in its own
+/// right. It walks the same options as [`git_is_read_only`], so `git -c alias.x='!rm -rf y'
+/// --version` (where git runs the alias, not the version) is refused there too.
+pub(crate) fn git_is_version_query(args: &[&str]) -> bool {
+    args.last() == Some(&"--version") && matches!(walk_git_globals(args), GitGlobal::Nothing)
 }
 
 #[cfg(test)]
