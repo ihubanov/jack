@@ -216,6 +216,11 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 
 /// The notice `/plugin-builder` prints as it hands the turn to the agent (#301) — it says what is
 /// happening, because the line the user typed is replaced by the one the builder receives.
+///
+/// Feature-gated like `help_usage` below: the only caller is `interactive`, which is `#[cfg(feature
+/// = "tui")]`, so building without the feature made this dead code that clippy (-D warnings, all
+/// targets) rejected.
+#[cfg(feature = "tui")]
 pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-builder agent";
 
 /// The prompt `/plugin-builder [ask]` submits (#301).
@@ -224,6 +229,9 @@ pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-build
 /// the line below is what the turn runs. It names the agent type explicitly and carries the ask
 /// verbatim, so the same sentence a user would have typed to the builder survives the rewrite. Left
 /// bare it still works — the builder's own first step is its interview, and that is the prompt.
+///
+/// Feature-gated with the notice above, for the same reason: its only caller is `interactive`.
+#[cfg(feature = "tui")]
 #[must_use]
 pub(crate) fn plugin_builder_prompt(ask: &str) -> String {
     let ask = ask.trim();
