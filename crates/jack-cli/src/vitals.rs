@@ -3973,24 +3973,27 @@ mod tests {
 
     /// A reason recorded by the migration reaches the operator; a missing one is said, not left as
     /// a dangling `: ;`.
+    ///
+    /// Both go through the store's own writer for the same reason as the test above: a hand-written
+    /// literal without `State`'s required fields deserializes to nothing and reads as no marker.
     #[test]
     fn a_failed_migration_carries_its_reason() {
-        let home = temp_home("252-failed-reason");
-        let dir = home.join("dynmem");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("chunks.jsonl"), "{\"id\":\"c1\"}\n").unwrap();
-        std::fs::write(
-            dir.join("migration.json"),
-            "{\"state\":\"failed\",\"verified\":false,\"imported\":0,\"total\":1}",
-        )
-        .unwrap();
-        let check = index_fresh(true, Some(&home));
-        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
-        assert!(
-            check.evidence.contains("no reason was recorded"),
-            "{}",
-            check.evidence
-        );
+        for (recorded, needle) in [
+            (Some("the index held 899 of 900 ids"), "the index held 899 of 900 ids"),
+            (None, "no reason was recorded"),
+        ] {
+            let home = temp_home(&format!("252-failed-reason-{}", recorded.is_some()));
+            let dir = home.join("dynmem");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("chunks.jsonl"), "{\"id\":\"c1\"}\n").unwrap();
+            let mut marker = jack_dynmem::migration::State::running(1);
+            marker.state = "failed".to_string();
+            marker.reason = recorded.map(str::to_string);
+            jack_dynmem::migration::write(&dir, &marker).unwrap();
+            let check = index_fresh(true, Some(&home));
+            assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+            assert!(check.evidence.contains(needle), "{}", check.evidence);
+        }
     }
 
     fn temp_home(tag: &str) -> std::path::PathBuf {
