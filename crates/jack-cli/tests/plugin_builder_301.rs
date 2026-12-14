@@ -66,10 +66,7 @@ fn jack_in_checkout(home: &Path, args: &[String]) -> Output {
 
 /// One `--dump-agents --json` row by type, or `None`.
 fn dumped_agent(home: &Path, name: &str) -> Option<serde_json::Value> {
-    let out = jack(
-        home,
-        &["--dump-agents".to_string(), "--json".to_string()],
-    );
+    let out = jack(home, &["--dump-agents".to_string(), "--json".to_string()]);
     assert!(
         out.status.success(),
         "the dump must succeed: {}",
@@ -138,8 +135,7 @@ fn the_plugin_builder_is_offered_as_a_slash_command() {
         "the dump must succeed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let map: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("the self-map is JSON");
+    let map: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the self-map is JSON");
     let builtins = map["static"]["commands"]["interactive_builtins"]
         .as_array()
         .expect("the map carries the builtin table");
@@ -219,7 +215,10 @@ mod end_to_end {
     }
 
     /// Record workspace trust, then run one scripted turn that asks for the builder.
-    fn trust_then_drive(home: &Path, bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    fn trust_then_drive(
+        home: &Path,
+        bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> String {
         let status = Command::new(env!("CARGO_BIN_EXE_jack"))
             .arg("--trust-workspace")
             .env("JACK_CONFIG_DIR", home)

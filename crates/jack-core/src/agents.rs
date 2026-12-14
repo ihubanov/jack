@@ -7270,7 +7270,12 @@ mod tests {
             );
         }
         // ...while the other three must be able to write, or the row is useless to its caller.
-        for name in ["test-writer", "runbook-deploy", "magic-docs", "plugin-builder"] {
+        for name in [
+            "test-writer",
+            "runbook-deploy",
+            "magic-docs",
+            "plugin-builder",
+        ] {
             assert!(
                 !is_read_only_subagent(Some(name)),
                 "{name} must be able to write"
