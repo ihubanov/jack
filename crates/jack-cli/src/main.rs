@@ -65,6 +65,8 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// #299: the update trust chain — the compiled-in public key that verifies a downloaded build.
+mod update;
 // Jack's built-in self-check (#708, layer 1): the check registry behind `jack vitals` and the
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
