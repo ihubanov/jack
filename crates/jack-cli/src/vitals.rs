@@ -2027,11 +2027,17 @@ fn migration_state_row(
         // `failed` is terminal for THIS run only: the marker is not cleared, so the next start
         // retries. A parity failure is the common one and it is the safe direction — the index was
         // built but not trusted, so guidance is a rebuild, not a manual edit of the marker.
+        //
+        // #314: the retry is the ANSWER, not a footnote, so the row leads with it. A Jack-side cause
+        // (a stale `vec0` width, a dimension mismatch) is fixed by the build that retries, and the
+        // operator should not be sent to `dynmem reindex` for it — that command is only the way out
+        // if a retry on the same build leaves the marker failed again.
         MigrationState::Failed => Check::warn(
             expectation,
             format!(
-                "migration failed: {}; recall stays on the flat store, the next start retries, and \
-                 `jack dynmem reindex` clears the marker and rebuilds",
+                "migration failed: {}; recall stays on the flat store and the next start retries \
+                 automatically once the cause is fixed — run `jack dynmem reindex` only if a retry \
+                 on the same build fails the same way",
                 reason_or(&migration)
             ),
         ),
