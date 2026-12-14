@@ -11819,7 +11819,7 @@ impl Agent {
         // session starts (`reclaim_dead_leases`), which is BEFORE this code runs. Measuring
         // staleness against a fresh `now` would put every one of those re-opened rows on the wrong
         // side of the line and pause exactly the work the resume just handed back — the fix would
-        // undo itself on the next start. So the journal's own arrival stamp is the reference:
+        // undo itself on the next start. So the journal's own arrival stamp is the anchor:
         // written at session start, it leaves a row re-opened at that same millisecond current
         // (`touched_at` == ts is not `<` ts) while everything from an older plan stays stale.
         //
