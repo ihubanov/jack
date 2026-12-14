@@ -369,7 +369,10 @@ pub fn install(log: Arc<WatchLog>) {
 /// The installed log, when a session installed one.
 #[must_use]
 pub fn installed() -> Option<Arc<WatchLog>> {
-    with(Option::cloned)
+    // Spelled as a closure rather than passing `Option::cloned` straight through: the slot holds
+    // `Option<Arc<_>>` behind a `&`, and `Option::cloned` alone is ambiguous between its `&T` and
+    // `&mut T` impls (E0034) — the closure form is what resolves it.
+    with(|slot| slot.cloned())
 }
 
 /// Append a record for a watch that has just been armed. No session, no write.
