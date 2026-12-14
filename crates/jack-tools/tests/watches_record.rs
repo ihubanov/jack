@@ -142,14 +142,15 @@ async fn arming_a_monitor_writes_one_line_with_every_key_before_any_exit() {
     assert_eq!(record["timeout"], 600);
     assert_eq!(record["cwd"], dir.path().to_string_lossy().as_ref());
     assert_eq!(
-        record["read_only"],
-        false,
+        record["read_only"], false,
         "`touch` is not in the read-only fence's allowlist"
     );
     assert_eq!(record["ended_at"], serde_json::Value::Null);
     assert_eq!(record["end_reason"], serde_json::Value::Null);
     assert!(
-        record["started_at"].as_str().is_some_and(|s| s.ends_with('Z')),
+        record["started_at"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
         "started_at must be a stamped RFC3339 instant: {}",
         record["started_at"]
     );
@@ -171,7 +172,10 @@ async fn arming_a_monitor_writes_one_line_with_every_key_before_any_exit() {
         serde_json::Value::Null,
         "an absent purpose is null, never invented"
     );
-    assert_eq!(both[1]["timeout"], 1200, "the default is recorded, not None");
+    assert_eq!(
+        both[1]["timeout"], 1200,
+        "the default is recorded, not None"
+    );
     drop(writing);
     drop(reading);
 }
@@ -194,12 +198,18 @@ async fn a_watch_that_ends_by_itself_is_stamped_exited() {
     assert!(matches!(out, Outcome::Ok { .. }), "arm failed: {out:?}");
 
     wait_for(
-        || lines(&log).first().is_some_and(|r| end_reason(r) == Some(EXITED)),
+        || {
+            lines(&log)
+                .first()
+                .is_some_and(|r| end_reason(r) == Some(EXITED))
+        },
         "the script to be stamped exited",
     );
     let record = &lines(&log)[0];
     assert!(
-        record["ended_at"].as_str().is_some_and(|s| s.ends_with('Z')),
+        record["ended_at"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
         "an ended watch carries its instant: {}",
         record["ended_at"]
     );
@@ -223,7 +233,11 @@ async fn the_finaliser_stamps_only_the_still_live_watch() {
         .await;
     assert!(matches!(out, Outcome::Ok { .. }), "arm failed: {out:?}");
     wait_for(
-        || lines(&log).first().is_some_and(|r| end_reason(r) == Some(EXITED)),
+        || {
+            lines(&log)
+                .first()
+                .is_some_and(|r| end_reason(r) == Some(EXITED))
+        },
         "the one-shot to exit",
     );
     drop(done);
@@ -279,7 +293,10 @@ async fn the_session_end_payload_carries_the_watches() {
         jack_hooks::session_end_payload("sid", "/tmp/t.jsonl", "/work", "other", Some(&records));
     assert_eq!(payload["watches"][0]["id"], records[0]["id"]);
     assert_eq!(payload["watches"][0]["end_reason"], INTERRUPTED_BY_EXIT);
-    assert_eq!(payload["reason"], "other", "the captured keys are untouched");
+    assert_eq!(
+        payload["reason"], "other",
+        "the captured keys are untouched"
+    );
 
     // And the omitted case.
     let bare = jack_hooks::session_end_payload("sid", "/tmp/t.jsonl", "/work", "other", None);

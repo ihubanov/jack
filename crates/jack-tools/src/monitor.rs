@@ -597,7 +597,10 @@ impl Tool for MonitorTool {
             &description,
             &ctx.cwd,
             Some(timeout_secs),
-            input.get("purpose").and_then(Value::as_str).map(str::to_string),
+            input
+                .get("purpose")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         ));
         // #491: `armed=` — the first lifecycle line, emitted AFTER the spawn so it names a job that
         // really started and an id that really exists. Logging it before `spawn` could report a

@@ -334,7 +334,10 @@ impl WatchLog {
     /// The records still live at the moment of the read.
     #[must_use]
     pub fn live(&self) -> Vec<WatchRecord> {
-        self.all().into_iter().filter(WatchRecord::is_live).collect()
+        self.all()
+            .into_iter()
+            .filter(WatchRecord::is_live)
+            .collect()
     }
 }
 
@@ -348,14 +351,18 @@ impl WatchLog {
 static LOG: Mutex<Option<Arc<WatchLog>>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(Option<&Arc<WatchLog>>) -> R) -> R {
-    let slot = LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(slot.as_ref())
 }
 
 /// Point the process at a session's log. A second call replaces the first, so a rolled session
 /// records over its own file rather than the one it left behind.
 pub fn install(log: Arc<WatchLog>) {
-    let mut slot = LOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *slot = Some(log);
 }
 
@@ -486,9 +493,25 @@ mod tests {
     /// The read-only flag is the fence's answer, not a literal.
     #[test]
     fn read_only_comes_from_the_repeat_fence() {
-        let read = WatchRecord::new("a", KIND_MONITOR, "git log --oneline", "x", Path::new("/"), None, None);
+        let read = WatchRecord::new(
+            "a",
+            KIND_MONITOR,
+            "git log --oneline",
+            "x",
+            Path::new("/"),
+            None,
+            None,
+        );
         assert!(read.read_only);
-        let write = WatchRecord::new("b", KIND_BACKGROUND_SHELL, "git push", "x", Path::new("/"), None, None);
+        let write = WatchRecord::new(
+            "b",
+            KIND_BACKGROUND_SHELL,
+            "git push",
+            "x",
+            Path::new("/"),
+            None,
+            None,
+        );
         assert!(!write.read_only);
     }
 
@@ -497,8 +520,24 @@ mod tests {
     fn interrupting_stamps_live_lines_and_not_ended_ones() {
         let dir = scratch("interrupt");
         let log = WatchLog::new(dir.path().join("s.watches.ndjson"));
-        let live = WatchRecord::new("live", KIND_MONITOR, "sleep 9", "x", Path::new("/"), None, None);
-        let done = WatchRecord::new("done", KIND_MONITOR, "true", "y", Path::new("/"), None, None);
+        let live = WatchRecord::new(
+            "live",
+            KIND_MONITOR,
+            "sleep 9",
+            "x",
+            Path::new("/"),
+            None,
+            None,
+        );
+        let done = WatchRecord::new(
+            "done",
+            KIND_MONITOR,
+            "true",
+            "y",
+            Path::new("/"),
+            None,
+            None,
+        );
         log.record(&live);
         log.record(&done);
         assert!(log.ended("done", EXITED));
