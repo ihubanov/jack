@@ -54,6 +54,84 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------------------------
+  # #299 item 1 — PUBLISH ONLY WHAT THE GATE HAS PASSED.
+  #
+  # Before this, `release` and `pr-gate` started in parallel on the same push, so a build could be
+  # attached to a public Release while `pr-gate` was still red for that very sha (observed:
+  # 8297ed398 released on a red gate). The client now downloads a published tarball unattended, so
+  # "published but rejected by the gate" is no longer a cosmetic problem — it is what users run.
+  #
+  # A cross-workflow dependency cannot be a `needs:`, so this job WAITS for the `pr-gate` run that
+  # belongs to this sha and reads its conclusion. It polls rather than firing once because the gate
+  # is usually still running when this workflow starts.
+  #
+  # A tag push is judged on the COMMIT the tag points at (`github.sha` is that commit, not the tag),
+  # which is the tree that will actually ship.
+  # ---------------------------------------------------------------------------------------------
+
+  gate:
+    name: gate (pr-gate must be green for this sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: wait for a successful pr-gate run on this sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          # Generous: the gate is a full build + test + smoke run. The job timeout is the real cap;
+          # this loop only decides how often to ask.
+          deadline=$(( $(date +%s) + 110 * 60 ))
+          # "No run at all" is a different failure from "a run that is still going", and it usually
+          # means a TAG pushed at a commit that is not on `main` (pr-gate only triggers on `main`
+          # pushes and PRs, so such a commit is never gated). A short grace absorbs the dispatch lag
+          # of a normal `main` push; past that, waiting out the full deadline would report a
+          # broken trigger as a hang.
+          missing_since=""
+          while :; do
+            # `.workflow_id` filter would need a second lookup on the name; the name is stable and
+            # `--jq` keeps this to one field so a big run list is never printed.
+            verdict=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.name == "pr-gate")
+                     | {status, conclusion, id}] | sort_by(.id) | last
+                     | "\(.status // "missing") \(.conclusion // "-") \(.id // "-")"')
+            status=$(printf '%s' "$verdict" | cut -d' ' -f1)
+            conclusion=$(printf '%s' "$verdict" | cut -d' ' -f2)
+            run_id=$(printf '%s' "$verdict" | cut -d' ' -f3)
+            echo "gate: pr-gate for $SHA -> status=$status conclusion=$conclusion run=$run_id"
+            case "$status" in
+              completed)
+                if [ "$conclusion" = "success" ]; then
+                  echo "gate: green — publishing may continue"
+                  exit 0
+                fi
+                echo "gate: REFUSING to publish — pr-gate concluded '$conclusion' for $SHA"
+                exit 1
+                ;;
+              missing)
+                # The gate has no run yet. It is dispatched by the same push; a minute of grace
+                # covers the dispatch lag rather than red-ing on an event-ordering race.
+                missing_since="${missing_since:-$(date +%s)}"
+                if [ $(( $(date +%s) - missing_since )) -ge 120 ]; then
+                  echo "gate: no pr-gate run was ever dispatched for $SHA — refusing to publish an"
+                  echo "gate: ungated commit (pr-gate runs on main pushes and PRs; is this tag on main?)"
+                  exit 1
+                fi
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "gate: timed out waiting for a pr-gate verdict on $SHA (last: $status/$conclusion)"
+              exit 1
+            fi
+            sleep 30
+          done
+
+  # ---------------------------------------------------------------------------------------------
   # The shipped artifacts. `sage-node`, `hunch-zipapp` and `sage-node-darwin` are copied in shape
   # from `pr-gate.yml`; the comment there explains why each is a separate upstream build: the
   # release artifact is the WHOLE stack, `scripts/release.sh --require-sage-bundle` makes a
@@ -122,7 +200,7 @@ jobs:
     name: build (linux-x64 musl)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [sage-node, hunch-zipapp]
+    needs: [gate, sage-node, hunch-zipapp]
     steps:
       # FULL HISTORY AND TAGS. `scripts/release.sh` derives the version from
       # `git describe --tags --match 'v*.*.0' --long` (#700), and a shallow clone makes that fail
@@ -247,7 +325,7 @@ jobs:
     name: build-macos (arm64)
     runs-on: macos-15
     timeout-minutes: 60
-    needs: [sage-node-darwin]
+    needs: [gate, sage-node-darwin]
     steps:
       # Same reason as the linux job: the artifact NAME comes from `git describe`, so the checkout
       # that feeds it must see the tags.
@@ -324,7 +402,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     # The judge is architecture-independent, so it is reused rather than rebuilt.
-    needs: [sage-node-arm64, hunch-zipapp]
+    needs: [gate, sage-node-arm64, hunch-zipapp]
     steps:
       # Full history and tags, exactly as the x86 job: the artifact NAME comes from `git describe`.
       - uses: actions/checkout@v4
@@ -401,7 +479,7 @@ jobs:
     name: release (GitHub Release)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build, build-arm64, build-macos]
+    needs: [gate, build, build-arm64, build-macos]
     permissions:
       contents: write
     steps:
@@ -422,6 +500,111 @@ jobs:
             test -f "$art.sha256" || { echo "release: $art carries no .sha256 — refusing to publish"; exit 1; }
             echo "release: ${slug} -> $(basename "$art") (+ .sha256)"
           done
+
+      # ---------------------------------------------------------------------------------------
+      # #299 items 2 — SIGNATURE AND MANIFEST.
+      #
+      # The client downloads unattended, so a checksum alone only proves the download was not
+      # truncated — it says nothing about who made it, because the hash would arrive from the same
+      # server. Every tarball and the manifest are therefore signed with minisign, and the PUBLIC
+      # key is compiled into the shipped binary: an attacker who owns the release page still cannot
+      # hand a client a build it will accept.
+      #
+      # The secret key is an Actions secret the supervisor owns; a lane never sees it. It is
+      # written to a file because minisign only reads a key PATH, and removed with the runner.
+      #
+      # The manifest is written HERE, after the gate and the builds, from the artifacts that were
+      # actually produced — never from a hand-kept list — so a URL in it cannot drift from the
+      # asset beside it.
+      # ---------------------------------------------------------------------------------------
+
+      - name: install minisign
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minisign
+
+      - name: sign every tarball and write the signed update manifest
+        env:
+          # Base64 of the whole minisign secret-key FILE (it has two lines, so it cannot be a bare
+          # secret value without losing the second).
+          JACK_UPDATE_SIGNING_KEY: ${{ secrets.JACK_UPDATE_SIGNING_KEY }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ -z "${JACK_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "release: secrets.JACK_UPDATE_SIGNING_KEY is unset — refusing to publish an UNSIGNABLE release"
+            exit 1
+          fi
+          keyfile="$RUNNER_TEMP/jack-update.key"
+          # A minisign secret-key FILE starts with `untrusted comment:`. Accept EITHER form — the
+          # file's bytes, or their base64 — so the supervisor is not caught out by which one they
+          # happened to paste into the secret.
+          case "$JACK_UPDATE_SIGNING_KEY" in
+            "untrusted comment:"*) printf '%s\n' "$JACK_UPDATE_SIGNING_KEY" > "$keyfile" ;;
+            *)
+              # Not obviously a key file: try base64, but fall back to the literal bytes so neither
+              # form is a trap. `|| true` because `set -e` would otherwise abort on the decode.
+              printf '%s' "$JACK_UPDATE_SIGNING_KEY" | base64 -d > "$keyfile" 2>/dev/null || true
+              grep -q '^untrusted comment:' "$keyfile" 2>/dev/null \
+                || printf '%s\n' "$JACK_UPDATE_SIGNING_KEY" > "$keyfile"
+              ;;
+          esac
+          chmod 600 "$keyfile"
+          if ! grep -q '^untrusted comment:' "$keyfile"; then
+            echo "release: JACK_UPDATE_SIGNING_KEY is neither a minisign key file nor its base64"
+            exit 1
+          fi
+
+          # A tag push is a real version; the rolling `main` arm is a distinct, comparable one, so
+          # a client on the pre-release channel and one on a tag never see each other as upgrades.
+          if [ "$REF_TYPE" = "tag" ]; then version="$REF_NAME"; else version="main-${GITHUB_SHA:0:12}"; fi
+
+          # Sign in place: minisign writes `<asset>.minisig` beside it.
+          for tarball in dist/jack-*.tar.gz; do
+            minisign -Sm "$tarball" -s "$keyfile" -x "$tarball.minisig" \
+              -t "jack ${GITHUB_SHA} $(basename "$tarball")"
+            echo "release: signed $(basename "$tarball")"
+          done
+
+          # The asset URL is absolute and points at the SAME release this run attaches to, so the
+          # client never has to construct one.
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download"
+          tag="$([ "$REF_TYPE" = tag ] && printf '%s' "$REF_NAME" || printf 'main')"
+
+          json='{"version":"%s","sha":"%s","date":"%s","platforms":{'
+          printf "$json" "$version" "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > dist/jack-update.json
+          first=1
+          for slug in linux-x64 linux-arm64 macos-arm64; do
+            asset="$(find dist -maxdepth 1 -type f -name "jack-*-${slug}.tar.gz" | sort | head -1)"
+            [ -n "$asset" ] || { echo "release: no ${slug} tarball for the manifest"; exit 1; }
+            name="$(basename "$asset")"
+            sha="$(cut -d' ' -f1 "$asset.sha256")"
+            size="$(wc -c < "$asset" | tr -d ' ')"
+            [ "$first" = 1 ] || printf ',' >> dist/jack-update.json
+            first=0
+            # `signature` is the tarball's own .minisig, inlined: one fetch per platform, and the
+            # manifest's own signature covers the payload so the two cannot be swapped apart.
+            #
+            # The signature is TWO lines and JSON strings may not carry a raw newline, so every
+            # backslash is doubled and every line break becomes a literal `\n`. `awk` does both in
+            # one pass; the result is byte-exact after any JSON decode.
+            sig="$(awk '{ gsub(/\\/, "\\\\"); printf "%s\\n", $0 }' "$asset.minisig")"
+            { printf '"%s":{"url":"%s/%s/%s","sha256":"%s","size":%s,"signature":' \
+                "$slug" "$base" "$tag" "$name" "$sha" "$size"
+              printf '"%s"}' "$sig"
+            } >> dist/jack-update.json
+          done
+          printf '}}\n' >> dist/jack-update.json
+
+          # Sign the manifest as a TRUSTED comment so minisign emits `<manifest>.minisig`, and a
+          # client verifies the payload it parsed rather than a bare detached blob.
+          minisign -Sm dist/jack-update.json -s "$keyfile" -x dist/jack-update.json.minisig \
+            -t "jack update manifest ${GITHUB_SHA}"
+          rm -f "$keyfile"
+          echo "release: manifest —"
+          cat dist/jack-update.json
 
       - name: create the release if absent, then attach every tarball WITH its checksum
         env:
@@ -453,11 +636,22 @@ jobs:
           fi
           # Each tarball travels WITH its `.sha256`: the checksum is what the install instructions
           # tell an operator to verify against, so an asset without one is an incomplete release.
+          # Every tarball also travels with its `.minisig` and the manifest WITH ITS OWN signature:
+          # a signature left behind on the runner is worthless to the client.
           gh release upload "$tag" \
-            dist/jack-*-linux-x64.tar.gz dist/jack-*-linux-x64.tar.gz.sha256 \
-            dist/jack-*-linux-arm64.tar.gz dist/jack-*-linux-arm64.tar.gz.sha256 \
-            dist/jack-*-macos-arm64.tar.gz dist/jack-*-macos-arm64.tar.gz.sha256 \
+            dist/jack-*-linux-x64.tar.gz dist/jack-*-linux-x64.tar.gz.sha256 dist/jack-*-linux-x64.tar.gz.minisig \
+            dist/jack-*-linux-arm64.tar.gz dist/jack-*-linux-arm64.tar.gz.sha256 dist/jack-*-linux-arm64.tar.gz.minisig \
+            dist/jack-*-macos-arm64.tar.gz dist/jack-*-macos-arm64.tar.gz.sha256 dist/jack-*-macos-arm64.tar.gz.minisig \
+            dist/jack-update.json dist/jack-update.json.minisig \
             --clobber
           # Read the release BACK rather than trusting the upload's exit code: the asset list is
-          # the only evidence that what an operator can download is what this run built.
-          gh release view "$tag" --json tagName,isPrerelease,assets
+          # the only evidence that what an operator can download is what this run built. The
+          # signed manifest and its signature are ASSERTED too — a release a client can download
+          # but cannot verify is a release that strands every updater.
+          assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          for required in jack-update.json jack-update.json.minisig; do
+            printf '%s\n' "$assets" | grep -qx "$required" \
+              || { echo "release: the release carries no $required — the update path is broken"; exit 1; }
+          done
+          gh release view "$tag" --json tagName,isPrerelease,assets --jq \
+            '"release: \(.tagName) prerelease=\(.isPrerelease) assets=\(.assets | length)"'
