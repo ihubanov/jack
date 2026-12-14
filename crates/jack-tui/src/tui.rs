@@ -11583,7 +11583,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // is running. Set BEFORE the early-`None` lookup below, because the round list is
                 // keyed on the same id and must advance even if the tree row has already gone.
                 if self.pool_wait.is_armed() {
-                    let state = if ok {
+                    // `ok` alone is not the verdict: an Esc-cancelled child reports `ok` (the stop
+                    // is the operator's, the findings it already gathered are real) and carries
+                    // the marker in `detail`. Without this arm the row of a subtask the operator
+                    // just stopped reads `done` — the one exit path crit 4 has to show.
+                    let state = if detail.as_deref() == Some(crate::SUBTASK_CANCELLED_DETAIL) {
+                        crate::SubtaskState::Cancelled
+                    } else if ok {
                         crate::SubtaskState::Done
                     } else {
                         crate::SubtaskState::Exhausted
@@ -13858,6 +13864,66 @@ mod tests {
         assert!(
             gap <= 1,
             "the conversation must sit against the panel — {gap} blank rows above it: \n{text}"
+        );
+    }
+
+    /// #120 crit 4: Esc on a pool child reaches the footer as **cancelled**, not `done`.
+    ///
+    /// A cancelled child reports `ok = true` — the stop is the operator's, and the partial
+    /// findings it already gathered are real — so the verdict alone said the subtask answered.
+    /// The marker rides `detail`; the control case is the same `ok = true` with no marker, which
+    /// must still read `Done`.
+    #[tokio::test]
+    async fn an_esced_subtask_reads_cancelled_and_not_done() {
+        let ui = TuiUi::new(TestBackend::new(200, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // The pool arms the wait the way `run_graph_pool` does before it spawns.
+        ui.pool_wait.arm(2);
+        for id in ["spawn-1", "spawn-2"] {
+            let node = if id == "spawn-1" { "todo-1" } else { "todo-2" };
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "general-purpose".into(),
+                label: format!("{GRAPH_SUBTASK_LABEL}{node}"),
+            })
+            .await;
+        }
+
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-1".into(),
+            ok: true,
+            detail: Some(crate::SUBTASK_CANCELLED_DETAIL.into()),
+        })
+        .await;
+        // The control: an ordinary success carries no detail at all.
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-2".into(),
+            ok: true,
+            detail: None,
+        })
+        .await;
+
+        let rows = ui.pool_wait.rows();
+        let state = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .map(|row| row.state)
+                .expect("both rows were spawned into the armed round")
+        };
+        assert_eq!(
+            state("spawn-1"),
+            crate::SubtaskState::Cancelled,
+            "an Esc'd row is cancelled, not done"
+        );
+        assert_eq!(
+            state("spawn-2"),
+            crate::SubtaskState::Done,
+            "a row that answered is untouched"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("1 cancelled, 1 done") || text.contains("1 done, 1 cancelled"),
+            "the footer says one row was cancelled and one answered: \n{text}"
         );
     }
 

@@ -23,6 +23,8 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+mod common;
+
 /// A canonical session id, so the leaf this gate looks for is unambiguous.
 const SESSION: &str = "60460460-4604-4604-8604-604604604604";
 /// The dispatch turn's answer (the session ends on it).
@@ -120,11 +122,15 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                     .find("\r\n\r\n")
                     .map(|i| text[i + 4..].to_string())
                     .unwrap_or_default();
-                // #838: the sufficiency judge rides this stub's own base URL when no judge URL is
-                // named, so its POST arrives here too. Answer it as JSON and leave the script
+                // #838/#278: the sufficiency judge rides this stub's own base URL when no judge URL
+                // is named, so its request arrives here too. Answer it as JSON and leave the script
                 // cursor alone — a counted judge body becomes row 0 and the model is handed the
                 // text arm instead of the dispatch turn, so the tool never runs.
-                if text.contains("POST /v1/judge") {
+                //
+                // The judge is a WRAPPER over the main route since #278, so its path is
+                // `/v1/messages`; only the body's `answer_checks` marks it. This has to sit ABOVE
+                // the `rows.push` below, or the body is counted as a model turn.
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

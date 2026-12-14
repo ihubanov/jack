@@ -36,6 +36,7 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -104,7 +105,7 @@ fn scripted_provider(first: String, later: String) -> (String, Arc<AtomicUsize>)
             // judge request must not consume index 0: it would hand the one-shot `first` turn to
             // the judge and the real first model call would get `later`, so the case under test
             // would never be exercised. Answer it as JSON and take no index.
-            if String::from_utf8_lossy(&request[..got]).contains("/v1/judge") {
+            if common::is_judge_request(String::from_utf8_lossy(&request[..got])) {
                 let judge = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(judge.as_bytes());
                 let _ = sock.flush();

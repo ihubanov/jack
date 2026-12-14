@@ -159,10 +159,10 @@ fn serve_gateway(script: &'static str, description: &'static str) -> (String, Le
                 // model's first real request — which then carries no tool_use, arms no monitor, and
                 // the whole hold-open contract silently has nothing to hold.
                 //
-                // A judge body is JSON (its payload is `{"checks":…}`); a model turn is SSE, so the
-                // `messages` array is the discriminator. Read from the body, not the request line,
-                // because this suite also consults on the pin judge which posts bare and unprompted.
-                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                // A judge body is JSON (its payload is `{"checks":…}`); a model turn is SSE. That
+                // "JSON instead of messages" shape is NOT enough on its own — see the #278 note
+                // below — so the body's forced tool name is the discriminator.
+                if text.contains("answer_checks") || text.contains("/v1/judge") {
                     let verdict = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",

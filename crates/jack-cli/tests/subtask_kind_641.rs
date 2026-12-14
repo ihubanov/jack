@@ -20,6 +20,7 @@
 //! list the model sent, while the journal is what a resumed session and #640's validation read.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -143,7 +144,7 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 // arrives here too. `n == 0` selects the one-shot first turn, so a judge taking
                 // index 0 hands that arm to the judge and the real first call gets the fallback.
                 // Answer it as JSON and take no index.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

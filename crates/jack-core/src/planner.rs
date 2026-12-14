@@ -617,6 +617,26 @@ fn is_done(graph: &store::Graph, id: &str) -> bool {
     matches!(graph.state(id), Some(store::NodeState::Done))
 }
 
+/// Whether any subtask is still outstanding — `open` (queued, the state `Frontier` does *not*
+/// count) or `running` (in flight).
+///
+/// This is the arrival's "is there a plan already" test, and it is deliberately not
+/// [`Frontier::ready_total`]. `Frontier` counts `running` only, because that is the
+/// competitors-for-the-next-turn signal a *branch* decision needs. An arriving brief needs a
+/// different question answered: does this graph already hold work from an earlier plan? A subtask
+/// that is `open` is exactly that work — queued, claiming a step — yet it contributes nothing to
+/// the frontier, so measuring freshness on the frontier reads a plan in progress as "nothing to do"
+/// and re-plans over it (#774: the frontier was empty, `fresh` held, and an `arrival` inference was
+/// logged where only the branch belonged).
+///
+/// `blocked`/`exhausted` rows are included: they are unsettled work too, and re-decomposing beside
+/// them would mint a second set of subtasks rather than dispose of the stuck ones.
+fn has_outstanding_subtask(graph: &store::Graph) -> bool {
+    graph
+        .nodes()
+        .any(|node| node.kind == store::NodeKind::Subtask && !is_done(graph, &node.id))
+}
+
 /// The split decision (§3 step 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Split {
@@ -1364,7 +1384,12 @@ impl PlanGate {
         // message is a follow-up, so the ordinary triggers own it: decomposing again would mint a
         // second set of subtasks beside the ones being worked (#877 acceptance 3, and the
         // `a_linear_frontier_spends_no_planner_turn` contract).
-        let fresh = frontier.ready_total() == 0;
+        // Nothing outstanding is the other half, and it is deliberately NOT `ready_total() == 0`:
+        // the frontier counts only `running` rows, so a graph holding queued (`open`) subtasks from
+        // an earlier plan reads as empty there. Measured on #774's replay — two bare subtasks, no
+        // state — where the empty frontier let an `arrival` inference stand in for the branch one.
+        // An arriving message only decomposes when the graph holds no unfinished subtask at all.
+        let fresh = !has_outstanding_subtask(graph);
         let decision = match decision {
             Decision::Collapse if arrival && fresh => Decision::Planner,
             other => other,

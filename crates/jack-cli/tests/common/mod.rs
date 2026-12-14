@@ -866,3 +866,97 @@ fn a_group_child_stop_reaps_a_descendant_that_escaped_into_its_own_session_900()
         "the escaped grandchild {grandchild} outlived the stop"
     );
 }
+
+/// Whether a raw request is the stop-axis judge's, so a scripted stub can answer it **without
+/// giving it a turn index**.
+///
+/// The judge rides the session's own base URL, so from `#278` on it is an ordinary
+/// `POST /v1/messages` — the same path as a lead turn, carrying the verdict forced through an
+/// `answer_checks` tool. A stub that keyed the judge on `/v1/judge` alone therefore stopped
+/// recognising it: the judge request was answered as a model turn *and* consumed an index, so
+/// every later scripted answer was served one turn early, and a test that indexes its script
+/// (`rows[2]`, `turn == 0`) then asserts against the wrong body — which reads as a product bug in
+/// whatever that test measures. The body's forced tool name is the discriminator: a lead turn
+/// never carries `answer_checks`. The `/v1/judge` arm is kept because an explicitly configured
+/// judge URL still lands there.
+///
+/// `text` is the whole raw request; the check covers the request line and the body.
+///
+/// Generic over the argument because the stubs disagree: most hold the request as `&str`, but some
+/// own a `String` (`String::from_utf8_lossy(..).to_string()`), and taking `&str` makes every one of
+/// those a deref at the call site.
+pub fn is_judge_request(text: impl AsRef<str>) -> bool {
+    let text = text.as_ref();
+    let head = text.split("\r\n\r\n").next().unwrap_or_default();
+    head.lines().any(|l| l.contains("/v1/judge")) || text.contains("answer_checks")
+}
+
+/// The JSON reply the judge reads its verdict out of, or `None` when `text` is not a judge
+/// request.
+///
+/// The verdict is a `content[].type == "tool_use"` block whose `input` holds one in-range
+/// probability per check id. The ids are **echoed from the request's own forced tool schema**: an
+/// id the caller cannot match is discarded, exactly as an empty body is, so the judge then waits
+/// out its whole timeout and reports the reply unusable. A request that asks for zero checks
+/// yields `{}`, i.e. `Answered(empty)`, which the loop already treats as done.
+///
+/// Returns the complete HTTP response, ready to write, so a stub's judge arm is one call.
+pub fn judge_reply_for(text: &str) -> Option<String> {
+    if !is_judge_request(text) {
+        return None;
+    }
+    let ids: Vec<String> = text
+        .find("\r\n\r\n")
+        .map(|i| &text[i + 4..])
+        .unwrap_or_default()
+        .parse::<serde_json::Value>()
+        .ok()
+        .and_then(|v| {
+            v.get("tools")
+                .and_then(|t| t.get(0))
+                .and_then(|t| t.get("input_schema"))
+                .and_then(|s| s.get("required"))
+                .and_then(|r| r.as_array())
+                .cloned()
+        })
+        .map(|a| {
+            a.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut input = serde_json::Map::new();
+    for id in ids {
+        input.insert(id, serde_json::json!(0.9));
+    }
+    let verdict = serde_json::json!({
+        "type": "message",
+        "content": [{
+            "type": "tool_use",
+            "id": "judge",
+            "name": "answer_checks",
+            "input": input,
+        }],
+    })
+    .to_string();
+    Some(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        verdict.len(),
+        verdict
+    ))
+}
+
+/// The **fail-open** judge reply: `{}`, which reads as "no check answered".
+///
+/// This is what the scripted stubs returned before the judge moved onto the main route, and it is
+/// the right default for a stub that is not measuring verdicts itself: the checks stay unjudged
+/// and the test sees only the product behaviour it actually asserts on. Use
+/// [`judge_reply_for`] where a real verdict is the point.
+pub fn judge_empty_reply() -> String {
+    let body = "{}";
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
