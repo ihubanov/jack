@@ -90,36 +90,8 @@ SELF="$(self_path "$0")"
 HERE="$(cd "$(dirname "$SELF")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 ALLOW="$HERE/publish-voice-allow.txt"
-EXCLUDE="${VOICE_EXCLUDE:-$HERE/publish-exclude.txt}"   # VOICE_EXCLUDE: self-test override only
 
 refuse() { echo "publish-voice-gate: $1" >&2; exit 2; }
-
-# excluded <path> : success when the path is PRUNED from the export by ops/publish-exclude.txt.
-#
-# A path-name hit is excused by a RENAME or by an EXCLUSION — never by the file:line allowlist
-# (see the emission comments below). The gate has always said that and never checked it: a tree
-# that is the raw work tree (not the export) still holds the excluded files, so every excluded
-# path whose NAME carries a token added itself to the hit list. The `.claude-plugin` manifest of a
-# worked example is the shape: the directory name is fixed by the plugin format, so the example
-# CANNOT be renamed around it — it is `examples/plugins/` in the exclusion list, and that is the
-# whole reason that entry exists. Matched with the SAME glob semantics publish-export.sh prunes
-# with (a trailing `/` is a directory subtree), so the two can never disagree.
-excluded() {
-  local p="$1" pat
-  [ -f "$EXCLUDE" ] || return 1
-  while IFS= read -r pat || [ -n "$pat" ]; do
-    pat="${pat%$'\r'}"
-    case "$pat" in ''|\#*) continue ;; esac
-    case "$p" in
-      $pat|$pat/*) return 0 ;;
-    esac
-    # A pattern without a trailing slash is a single path; one WITH it is the whole subtree above.
-    case "$pat" in
-      */) case "$p" in ${pat}*) return 0 ;; esac ;;
-    esac
-  done < "$EXCLUDE"
-  return 1
-}
 
 # has_hits <hit-list> : success when the list carries a NON-whitespace byte.
 # A LINEAR test. The old inline `${survivors//[[:space:]]/}` rescanned the whole string for every
@@ -347,14 +319,8 @@ scan_tree() {  # $1 = tree ; $2 (optional) = file to receive the hits
 
   # path-name hits: never excusable by the file:line allowlist (you RENAME or EXCLUDE a path, you
   # do not allowlist it) — emitted as `<path>:0:<reason>` so `judge` reports them as survivors.
-  # EXCLUDE is the escape hatch and is checked HERE, not in `judge`: exclusion is a property of the
-  # PATH, and a path-name hit carries exactly one. A path the export prunes is not on the publish
-  # surface, so its name cannot leak; reporting it made a RAW-work-tree scan demand voice-cleanliness
-  # of files that never ship.
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    excluded "$p" || printf '%s:0:path-name matches the vendor denylist\n' "$p"
-  done < <(grep -iE -e "$DENY" "$list" 2>/dev/null) >> "$out"
+  grep -iE -e "$DENY" "$list" 2>/dev/null \
+    | sed 's|$|:0:path-name matches the vendor denylist|' >> "$out" || true
 
   rm -f "$list" "$sm" "$bg"
   LC_ALL=C sort -o "$out" "$out" 2>/dev/null || true
@@ -374,12 +340,9 @@ scan_history() {
     # (a) path-NAME hits in this commit's TREE (a filename that carries a token, contents clean).
     #     `<commit>:<path>:0:<reason>` — the path is carried so the report names the file, and the
     #     line field is 0 so it can never collide with an allowlisted path:line (rename or exclude).
-    #     An EXCLUDED path is skipped for the same reason as in scan_tree: a commit's tree is a raw
-    #     tree, so EVERY excluded file would otherwise hit in EVERY commit that ever held it.
-    while IFS= read -r p; do
-      [ -n "$p" ] || continue
-      excluded "$p" || printf '%s:%s:0:path-name matches the vendor denylist\n' "$c" "$p"
-    done < <(git -C "$repo" ls-tree -r --name-only "$c" 2>/dev/null | grep -iE -- "$DENY")
+    git -C "$repo" ls-tree -r --name-only "$c" 2>/dev/null \
+      | grep -iE -- "$DENY" \
+      | sed "s|^|$c:|; s|\$|:0:path-name matches the vendor denylist|" || true
     # (b) TREE CONTENT hits, already prefixed by `git grep` as `<commit>:<path>:<line>:<content>`.
     #     Do NOT prepend `$c:` again: that produced `sha:sha:path:line` and made judge key on
     #     `<sha>:<sha>`, so no allowlisted path:line could ever match and a green tree reported RED
@@ -828,33 +791,6 @@ do_self_test() {
   elif out_has 'jack-anthropic-turn.rs'; then ok "vendor token in a FILENAME -> RED"
   else bad "path-name: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/crates/jack-anthropic-turn.rs"
-
-  # 8b. a vendor token in the FILENAME of an EXCLUDED path -> GREEN, and the SAME filename once the
-  #     path is NOT excluded -> RED. This is the control for the exclusion arm, and both halves are
-  #     needed: a gate that simply stopped reporting path-name hits would pass the first half alone.
-  #     `examples/plugins/` is the real shape (the manifest directory name is fixed by the format,
-  #     so the example cannot be renamed around it) — that entry exists for exactly this.
-  local xl="$tmp/xexclude.txt"
-  printf 'examples/plugins/\n' > "$xl"
-  mkdir -p "$tmp/tree/examples/plugins/demo/.claude-plugin"
-  printf 'pub fn f() {}\n' > "$tmp/tree/examples/plugins/demo/.claude-plugin/plugin.json"
-  # EXPORT, not a bare assignment: `run` is a shell FUNCTION, and a `VAR=x run` prefix is not
-  # exported to the gate script it then spawns.
-  export VOICE_EXCLUDE="$xl"
-  # The verdict is asserted on THIS path, not on the exit code: the tree carries a deliberately
-  # unlisted `wire.rs` line from an earlier case, so it is RED either way.
-  out="$(run "$tmp/tree")" || true
-  if out_has 'examples/plugins/demo/.claude-plugin/plugin.json'; then
-    bad "excluded path-name: the path was still REPORTED (the exclusion did not fire): $out"
-  else ok "vendor token in the FILENAME of an EXCLUDED path -> absent (the export prunes it)"; fi
-  export VOICE_EXCLUDE="$tmp/nosuch.txt"
-  if out="$(run "$tmp/tree")"; then
-    bad "path-name control: with NO exclusion list the same filename must stay RED, got GREEN"
-  elif out_has 'examples/plugins/demo/.claude-plugin/plugin.json'; then
-    ok "path-name control: the same filename is still RED when its path is NOT excluded"
-  else bad "path-name control: RED for the WRONG reason: $out"; fi
-  unset VOICE_EXCLUDE
-  rm -rf "$tmp/tree/examples"
 
   # --- #245 additions. Each is a WATCHED NEGATIVE CONTROL: on the pre-#245 gate (content grep
   # -I; history scanned trees only) the positive cases below come back GREEN, i.e. they FAIL. ---
