@@ -1043,6 +1043,8 @@ impl Row {
                         let mut running = 0usize;
                         let mut done = 0usize;
                         let mut failed = 0usize;
+                        let mut settling = 0usize;
+                        let mut cancelled = 0usize;
                         let mut live: Option<&str> = None;
                         for row in &pool.rows {
                             match row.state {
@@ -1052,7 +1054,15 @@ impl Row {
                                 }
                                 crate::SubtaskState::Done => done += 1,
                                 crate::SubtaskState::Exhausted => failed += 1,
-                                crate::SubtaskState::Settled => {}
+                                // #120 crit 4: a settled row is still a row. Dropping it counted it
+                                // nowhere, so a round whose row had stopped and whose verdict was
+                                // still behind the capture read `(0 running)` with the row above it
+                                // — the tally silently disagreed with the round. Named with the
+                                // state's own word rather than a second spelling.
+                                crate::SubtaskState::Settled => settling += 1,
+                                // And a stopped row is not a finished one: the operator stopped it
+                                // and that is what the footer has to say (crit 4 is the Esc path).
+                                crate::SubtaskState::Cancelled => cancelled += 1,
                             }
                         }
                         let mut tally = format!(" ({running} running");
@@ -1061,6 +1071,18 @@ impl Row {
                         }
                         if failed > 0 {
                             tally.push_str(&format!(", {failed} failed"));
+                        }
+                        if settling > 0 {
+                            tally.push_str(&format!(
+                                ", {settling} {}",
+                                crate::SubtaskState::Settled.as_str()
+                            ));
+                        }
+                        if cancelled > 0 {
+                            tally.push_str(&format!(
+                                ", {cancelled} {}",
+                                crate::SubtaskState::Cancelled.as_str()
+                            ));
                         }
                         tally.push(')');
                         segs.push(Segment {
@@ -2024,8 +2046,9 @@ mod tests {
             "a finished row is counted, not named: {joined}"
         );
 
-        // A failure is drawn; the settled state is neither running nor finished, so it is silent in
-        // the tally while still never claiming the row runs.
+        // A failure is drawn, a settled row gets its own bucket rather than being dropped, and a
+        // row the operator stopped is NOT counted as done: a row whose loop has stopped is not
+        // running, and counting it nowhere made the tally disagree with the row above it.
         let failed: String = Row::working(1, TurnMetrics::default(), None)
             .with_pool_wait(
                 Some(pool(vec![
@@ -2039,6 +2062,11 @@ mod tests {
                         label: "todo-2".into(),
                         state: crate::SubtaskState::Settled,
                     },
+                    crate::PoolRow {
+                        id: "c".into(),
+                        label: "todo-3".into(),
+                        state: crate::SubtaskState::Cancelled,
+                    },
                 ])),
                 1,
             )
@@ -2047,8 +2075,9 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert!(
-            failed.contains("(0 running, 1 failed)"),
-            "a failed row is counted and no settled one reads as running: {failed}"
+            failed.contains("(0 running, 1 failed, 1 settling, 1 cancelled)"),
+            "a failed row is counted, a settled one under its own word, an Esc'd one as \
+             cancelled, and none of them reads as running: {failed}"
         );
         assert!(
             !failed.contains("\u{b7} todo-"),

@@ -31,6 +31,7 @@
 //! arm below would be vacuous rather than failing honestly.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -178,8 +179,7 @@ fn serve(
                 let is_judge = text
                     .lines()
                     .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .is_some_and(|path| path.contains("/v1/judge"));
+                    .is_some_and(|_| common::is_judge_request(&text));
                 if is_judge {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());

@@ -48,6 +48,7 @@
 //! whole file compiles out of the default build.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -199,7 +200,7 @@ fn serve_gateway() -> String {
                 // arrives here too and would burn `turn(n)` — every turn then ran one step ahead
                 // of the model, the companion never saw the failure it watches for, and all four
                 // counters read zero. Answer it as JSON and consume no turn.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();
