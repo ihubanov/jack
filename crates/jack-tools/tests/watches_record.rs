@@ -12,18 +12,22 @@
 //! sampler thread keeps running while a row blocks waiting for it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_tools::watches_record::{
     carried_records, interrupt_all, WatchLog, EXITED, INTERRUPTED_BY_EXIT,
 };
 use jack_tools::{MonitorEvent, MonitorSink, MonitorTool, Outcome, Tool, ToolContext};
+use tokio::sync::{Mutex, MutexGuard};
 
-static GATE: Mutex<()> = Mutex::new(());
+/// A TOKIO mutex, not a std one, and held with `.await`: the guarded section is an async body that
+/// keeps the guard across awaits (arming, then waiting for a sampler thread), where a std
+/// `MutexGuard` is `!Send`.
+static GATE: Mutex<()> = Mutex::const_new(());
 
-fn gate() -> MutexGuard<'static, ()> {
-    GATE.lock().unwrap_or_else(PoisonError::into_inner)
+async fn gate() -> MutexGuard<'static, ()> {
+    GATE.lock().await
 }
 
 /// A sink with no registry: the tool then has no live set to dedupe against, which is what this
@@ -99,7 +103,7 @@ fn end_reason(record: &serde_json::Value) -> Option<&str> {
 /// assertion. A record written only on the way out would leave this empty.
 #[tokio::test(flavor = "multi_thread")]
 async fn arming_a_monitor_writes_one_line_with_every_key_before_any_exit() {
-    let _held = gate();
+    let _held = gate().await;
     let dir = jack_tools::scratch::ScratchDir::scratch("jack-298-arm");
     let log = install(dir.path(), "s");
 
@@ -184,7 +188,7 @@ async fn arming_a_monitor_writes_one_line_with_every_key_before_any_exit() {
 /// exit took, which is the only distinction a re-arm decision acts on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_that_ends_by_itself_is_stamped_exited() {
-    let _held = gate();
+    let _held = gate().await;
     let dir = jack_tools::scratch::ScratchDir::scratch("jack-298-exited");
     let log = install(dir.path(), "s");
 
@@ -219,7 +223,7 @@ async fn a_watch_that_ends_by_itself_is_stamped_exited() {
 /// The exit finaliser leaves an ended line alone and stamps the live one `interrupted_by_exit`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_finaliser_stamps_only_the_still_live_watch() {
-    let _held = gate();
+    let _held = gate().await;
     let dir = jack_tools::scratch::ScratchDir::scratch("jack-298-interrupt");
     let log = install(dir.path(), "s");
 
@@ -269,7 +273,7 @@ async fn the_finaliser_stamps_only_the_still_live_watch() {
 /// them; a run with no store omits the key instead of inventing an empty array.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_session_end_payload_carries_the_watches() {
-    let _held = gate();
+    let _held = gate().await;
     let dir = jack_tools::scratch::ScratchDir::scratch("jack-298-payload");
     let log = install(dir.path(), "s");
 
