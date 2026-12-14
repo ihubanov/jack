@@ -1277,27 +1277,52 @@ mod tests {
     /// certain they had changed the one they named.
     #[test]
     fn a_scope_resolves_to_its_own_store_and_an_unknown_one_is_refused() {
+        // Both scopes are read from process-global state (`HOME`/`JACK_CONFIG_DIR` and the cwd), so
+        // pin them: run straight from an inherited `$HOME` the two paths coincide and the identity
+        // check below passes or fails on where the runner happened to start.
+        let _cwd = cwd_lock();
+        let home = crate::plugin_install::tests::Scratch::new("scope-resolve-home");
+        let project = crate::plugin_install::tests::Scratch::new("scope-resolve-proj");
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
         let user = scoped_store("user").expect("user scope");
-        let project = scoped_store("project").expect("project scope");
+        let project_store = scoped_store("project").expect("project scope");
+        let refused = scoped_store("usre").expect_err("a typo is refused");
+        // Resolve the expectations HERE, while the scratch env is still in place: `config_home()`
+        // re-reads `JACK_CONFIG_DIR`, so computing it after the restore below compares against the
+        // real `$HOME` instead.
+        let expected_user = crate::config_home().join("plugins");
+        let expected_project = project
+            .path()
+            .join(jack_config::PROJECT_SETTINGS_DIR)
+            .join("plugins");
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
         assert_eq!(
             user.path(),
-            crate::config_home().join("plugins"),
+            expected_user,
             "`user` is the config home's plugin store"
         );
         assert_eq!(
-            project.path(),
-            std::env::current_dir()
-                .expect("cwd")
-                .join(jack_config::PROJECT_SETTINGS_DIR)
-                .join("plugins"),
+            project_store.path(),
+            expected_project,
             "`project` is the current tree's own plugin store"
         );
         assert_ne!(
             user.path(),
-            project.path(),
+            project_store.path(),
             "the two scopes must never be the same store"
         );
-        let refused = scoped_store("usre").expect_err("a typo is refused");
         assert!(refused.contains("usre"), "{refused}");
         assert!(refused.contains("--scope user"), "{refused}");
     }

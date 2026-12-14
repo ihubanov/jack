@@ -41,7 +41,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # The stdio transport spawns a real child process and speaks async JSON-RPC over its pipes.
-tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros", "time"] }
 # The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep). Optional so
 # the default (stdio-only) build stays off reqwest's rustc-≥1.88 tree — see `remote-transport`.
 reqwest = { workspace = true, optional = true }

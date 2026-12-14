@@ -182,10 +182,12 @@ impl Store {
         }
     }
 
-    /// The config home this store reads and writes (#282).
+    /// The config home this store reads and writes — test scaffolding only (#282).
     ///
-    /// Exposed so a caller that resolved a scope can say which store it got — the `--scope` test
-    /// asserts the two scopes are different directories, which it cannot do through a private field.
+    /// Gated because nothing outside a test uses it: the scope test asserts each scope resolves to
+    /// its own directory, which it cannot do through a private field. Ungated it is dead code to a
+    /// non-test build, which is what clippy sees.
+    #[cfg(test)]
     #[must_use]
     pub fn path(&self) -> PathBuf {
         plugins_dir(&self.home)

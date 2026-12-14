@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
 use crate::sampling::{result_frame, SamplingError, SamplingHandler, SamplingRequest};
 use crate::{McpError, McpTransport};
@@ -94,6 +94,19 @@ struct Pending {
     /// it cannot find. Discarding that pipe left the operator with "transport error" and no cause.
     /// Kept here because the correlator is already the one lock the failing call path reads.
     stderr: String,
+    /// Fires once the stderr drain has ended (pipe EOF), so an error path can quote a COMPLETE
+    /// reason instead of whatever happened to have landed (#282).
+    ///
+    /// This is the race in one field. When the write path loses to a fast child it holds `EPIPE`
+    /// at a moment when the drain may not have been scheduled yet, and reading `stderr` right then
+    /// finds it empty — "Broken pipe" and nothing else, for exactly the case #282 exists to fix.
+    /// The error paths therefore [`wait`](Notify::notified) on this before building the message.
+    /// The drain is already running on the transport's own runtime and ends when the pipe closes,
+    /// so this is bounded by the child's exit and is not a sleep.
+    settled: Arc<Notify>,
+    /// Set when the stderr drain has ended. Paired with `settled`: the flag closes the
+    /// check-then-wait window, the `Notify` avoids polling it.
+    drained: bool,
 }
 
 /// How much child stderr is kept. A server that logs per request must not grow this without bound;
@@ -140,6 +153,44 @@ fn closed_error(stderr: &str) -> McpError {
     match reason_of(stderr) {
         Some(reason) => McpError::Transport(format!("server closed before responding: {reason}")),
         None => McpError::Transport("server closed before responding".into()),
+    }
+}
+
+/// How long an error path waits for the stderr drain to finish (#282).
+///
+/// The write can fail with EPIPE before the drain has read the child's dying words, so quoting the
+/// tail immediately raced the two and often attached nothing. The wait is bounded because the drain
+/// only ends on EOF: a child that holds stderr open but is already unreachable must not hang the
+/// error. A quarter second is far more than a pipe drain of a few KB needs.
+const DRAIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait until the stderr drain has ended, or [`DRAIN_SETTLE`] passes, then take what it collected.
+///
+/// Check the flag and register for the wake IN THE SAME LOCK HOLD: `notify_waiters` only wakes
+/// waiters already registered, so an unconditional check-then-await can sleep through a notify that
+/// lands between them and block for the full budget on a drain that already finished.
+async fn stderr_settled(pending: &Mutex<Pending>) -> String {
+    let settled = pending.lock().unwrap().settled.clone();
+    let waited = async {
+        loop {
+            // Register, check the flag, and only then release the lock: a notify that lands after
+            // the check cannot slip past the wait, and one that landed before it is already visible
+            // as `drained`. The guard is scoped to the block so it is never held across the await —
+            // a std guard is `!Send`, which would make every caller's future `!Send`.
+            let notified = {
+                let held = pending.lock().unwrap();
+                if held.drained {
+                    return held.stderr.clone();
+                }
+                settled.notified()
+            };
+            notified.await;
+        }
+    };
+    match tokio::time::timeout(DRAIN_SETTLE, waited).await {
+        Ok(said) => said,
+        // Out of budget: quote whatever has arrived rather than nothing.
+        Err(_) => pending.lock().unwrap().stderr.clone(),
     }
 }
 
@@ -430,6 +481,7 @@ fn serve(
         // server that will not start leaves its reason where a failing call can quote it. Reading
         // it is also what keeps a chatty child from filling the pipe and blocking on write.
         let said = pending.clone();
+        let drained = pending.lock().unwrap().settled.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -450,6 +502,11 @@ fn serve(
                 }
                 held.stderr.push_str(&line);
             }
+            // EOF, closed pipe or read error — the child has nothing further to say. Flag it FIRST
+            // under the same lock, so a waiter that re-checks after the notify cannot miss it, then
+            // wake whoever is waiting to quote it.
+            said.lock().unwrap().drained = true;
+            drained.notify_waiters();
         });
 
         tokio::spawn(async move {
@@ -609,14 +666,22 @@ impl McpTransport for StdioTransport {
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        {
+        // One lock scope, so the guard is released before any await below: it is a std mutex and
+        // holding it across `stderr_settled` would both deadlock and make this future `!Send`.
+        let closed = {
             let mut held = self.pending.lock().unwrap();
-            // The child is already gone, so this frame can be neither delivered nor answered.
-            // Returning now is the difference between a named failure and a full-timeout wait.
             if held.closed {
-                return Err(closed_error(&held.stderr));
+                true
+            } else {
+                held.waiting.insert(id, tx);
+                false
             }
-            held.waiting.insert(id, tx);
+        };
+        // The child is already gone, so this frame can be neither delivered nor answered.
+        // Returning now is the difference between a named failure and a full-timeout wait.
+        if closed {
+            let said = stderr_settled(&self.pending).await;
+            return Err(closed_error(&said));
         }
         // A failed write is the OTHER way a dead child surfaces, and it usually wins the race: the
         // pipe breaks before the read loop has drained stderr and closed the correlator. The child's
@@ -626,11 +691,18 @@ impl McpTransport for StdioTransport {
             .write_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await
         {
-            return Err(with_reason(err, &self.pending.lock().unwrap().stderr));
+            // Wait for the drain rather than reading the tail now: on a fast child the EPIPE beats
+            // the drain, and quoting the empty tail here is exactly the failure that remained.
+            let said = stderr_settled(&self.pending).await;
+            return Err(with_reason(err, &said));
         }
-        let frame = rx
-            .await
-            .map_err(|_| closed_error(&self.pending.lock().unwrap().stderr))?;
+        let frame = match rx.await {
+            Ok(frame) => frame,
+            Err(_) => {
+                let said = stderr_settled(&self.pending).await;
+                return Err(closed_error(&said));
+            }
+        };
         if let Some(error) = frame.get("error") {
             return Err(McpError::Protocol(format!("{method}: {error}")));
         }
