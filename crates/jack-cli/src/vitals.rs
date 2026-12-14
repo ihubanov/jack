@@ -4430,6 +4430,53 @@ mod tests {
         }
     }
 
+    // ---- #298: the last resume's watch counts -------------------------------------------------
+    //
+    // The counts come from the record a restore writes, so the row cannot report a number the
+    // restore did not produce. A lost watch is otherwise silent — the script dies with the process
+    // and only this line says it was ever there.
+
+    /// No record at all is not a quiet resume: a standalone `vitals` cannot tell, so the row SKIPs.
+    #[test]
+    fn no_watch_record_skips_rather_than_passing() {
+        let check = watches_restored_check(None);
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// A resume with nothing in flight is a real answer, and a clean one.
+    #[test]
+    fn a_resume_with_no_watches_in_flight_passes() {
+        let check = watches_restored_check(Some((0, 0)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+    }
+
+    /// Everything offered came back: PASS, and both halves are on the line so each is readable.
+    #[test]
+    fn a_fully_restored_resume_passes_and_shows_both_counts() {
+        let check = watches_restored_check(Some((2, 2)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("2 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
+    }
+
+    /// A watch offered and NOT brought back WARNs — that is the loss the row exists for — and still
+    /// names both counts rather than only the shortfall.
+    #[test]
+    fn a_partly_dropped_resume_warns_and_shows_both_counts() {
+        let check = watches_restored_check(Some((3, 2)));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("3 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
+    }
+
     // ---- #252/#257: the migration marker, arm by arm -----------------------------------------
     //
     // Every arm below is a FILE the migration may leave behind, and the contract is defensive: the

@@ -7614,6 +7614,10 @@ fn slash_arg<'a>(cmd: &'a str, word: &str) -> &'a str {
 /// (`/resume <id>` and the picker's resume row alike). The release happens only AFTER the incoming
 /// session has been opened: when B is held elsewhere the `WouldBlock` arms above return with the
 /// current session untouched, so the operator stays on A and A keeps its lock.
+// Eight parameters, one over the lint's limit: the two #298 seams are borrowed singletons the
+// switch already holds and must not be re-resolved from the session here, and bundling them into a
+// struct would only move the same two fields behind a name every caller already has in scope.
+#[allow(clippy::too_many_arguments)]
 async fn resume_into<U: Ui>(
     ui: &U,
     store: &SessionStore,

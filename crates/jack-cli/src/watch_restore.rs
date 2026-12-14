@@ -42,9 +42,11 @@ use std::sync::Arc;
 
 use jack_provider::{ContentBlock, Message, Role};
 use jack_tools::watches_record::{
-    WatchLog, WatchRecord, EXITED, INTERRUPTED_BY_EXIT, KIND_BACKGROUND_SHELL, KIND_MONITOR,
+    WatchLog, WatchRecord, EXITED, KIND_BACKGROUND_SHELL, KIND_MONITOR,
 };
-use jack_tools::{BackgroundShells, MonitorSink, MonitorTool, Tool as _, ToolContext};
+// `Tool` by name rather than `Tool as _`: the trait is the element type of the `Arc<dyn Tool>` both
+// re-arm arms below return, so an anonymous import could not spell it.
+use jack_tools::{BackgroundShells, MonitorSink, MonitorTool, Tool, ToolContext};
 
 /// How much of a watch's log is carried into the block. Enough to see what the script was saying
 /// when the session died, short enough that a chatty `curl --verbose` cannot flood the turn.
@@ -77,7 +79,11 @@ pub fn carried(config_home: &Path, cwd: &Path, session_id: &str) -> Vec<WatchRec
     text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|value| WatchRecord::from_value(&value))
-        .filter(|record| record.end_reason == Some(INTERRUPTED_BY_EXIT))
+        // Two filters, not one: a record with NO end reason is still live (its own process may even
+        // be gone by now, but the file never saw it end), and one that ended itself was already
+        // answered. Only the interrupted ones in between are this module's business.
+        .filter(|record| record.end_reason.is_some())
+        .filter(|record| !ended_by_itself(record))
         .collect()
 }
 
@@ -415,10 +421,16 @@ pub fn ended_by_itself(record: &WatchRecord) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, RwLock};
+    // The tests set `JACK_CONFIG_DIR` and then await the restore, so the guard is held across an
+    // await on purpose: dropping it early would let a parallel case repoint the env under a live
+    // call. An async mutex would not help — the shared state is the PROCESS env, not a value.
+    #![allow(clippy::await_holding_lock)]
 
-    use jack_tools::{MonitorEvent, MonitorJob, MonitorSink, MonitorTool};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use jack_tools::watches_record::INTERRUPTED_BY_EXIT;
+    use jack_tools::{MonitorEvent, MonitorJob, MonitorSink};
 
     use super::*;
 
@@ -430,12 +442,18 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A fresh config home under the test temp dir, unique per test name.
-    fn home(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("jack-watch-restore-{label}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("temp home");
-        path
+    /// A fresh config home under the test temp dir, unique per test name, with the work directory
+    /// the records are keyed and armed from.
+    ///
+    /// The work directory has to EXIST: a re-arm goes through the real `Monitor`/`Bash` tools, which
+    /// set it as the child's `current_dir`, and a spawn into a missing directory is an error the
+    /// tool reports as a refusal. A literal `/work/proj` would make every re-arm look refused here.
+    fn site(label: &str) -> (PathBuf, PathBuf) {
+        let home = std::env::temp_dir().join(format!("jack-watch-restore-{label}"));
+        let _ = std::fs::remove_dir_all(&home);
+        let cwd = home.join("proj");
+        std::fs::create_dir_all(&cwd).expect("temp work dir");
+        (home, cwd)
     }
 
     /// The sink a `Monitor` needs: it records what was armed, so a test can assert the command and
@@ -477,18 +495,19 @@ mod tests {
     /// The two seams a restore arms through, for `session` under `home`. The sink is what a
     /// `Monitor` re-arm lands in and doubles as the record a test asserts against; no tool set is
     /// involved, because removing that coupling is the point of the seam.
-    fn seams<'a>(home: &'a Path, session: &'a str, armed: &Recorded) -> Restore<'a> {
+    fn seams<'a>(home: &'a Path, cwd: &'a Path, session: &'a str, armed: &Recorded) -> Restore<'a> {
         Restore {
             config_home: home,
-            cwd: Path::new(CWD),
+            cwd,
             session_id: session,
             monitors: Some(Arc::clone(armed) as Arc<dyn MonitorSink>),
             jobs: Some(Arc::new(Shells::default()) as Arc<dyn BackgroundShells>),
         }
     }
 
-    /// One fixture line, exactly the pinned schema.
+    /// One fixture line, exactly the pinned schema, armed from `cwd`.
     fn line(
+        cwd: &Path,
         id: &str,
         kind: &str,
         read_only: bool,
@@ -500,7 +519,7 @@ mod tests {
             "kind": kind,
             "command": command,
             "description": format!("label for {id}"),
-            "cwd": CWD,
+            "cwd": cwd.to_string_lossy(),
             "started_at": "2026-12-01T10:00:00.000Z",
             "timeout": 600,
             "purpose": format!("waiting on {id}"),
@@ -511,8 +530,8 @@ mod tests {
     }
 
     /// Write a fixture holding `rows`, at the path the reader computes for `session`.
-    fn fixture(home: &Path, session: &str, rows: &[serde_json::Value]) {
-        let path = WatchLog::for_session(home, Path::new(CWD), session)
+    fn fixture(home: &Path, cwd: &Path, session: &str, rows: &[serde_json::Value]) {
+        let path = WatchLog::for_session(home, cwd, session)
             .path()
             .to_path_buf();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -520,19 +539,19 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    const CWD: &str = "/work/proj";
-
     /// The issue's own first case: an interrupted read-only monitor is listed, re-armed with the
     /// same command/cwd/timeout, and counted `restored 1, dropped 0`.
     #[tokio::test]
     async fn an_interrupted_read_only_monitor_is_listed_and_re_armed() {
         let _guard = env_guard();
-        let home = home("read-only-monitor");
+        let (home, cwd) = site("read-only-monitor");
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-1",
             &[line(
+                &cwd,
                 "w1",
                 KIND_MONITOR,
                 true,
@@ -541,7 +560,7 @@ mod tests {
             )],
         );
         let armed = Arc::new(Armed::default());
-        let (outcome, block) = restore(&seams(&home, "sid-1", &armed)).await;
+        let (outcome, block) = restore(&seams(&home, &cwd, "sid-1", &armed)).await;
         assert_eq!(outcome.restorable, 1);
         assert_eq!(outcome.restored, 1);
         assert_eq!(outcome.dropped, 0);
@@ -555,19 +574,21 @@ mod tests {
         let block = block.expect("a block for a pending set");
         assert!(block.contains("gh pr checks 42 --watch"));
         assert!(block.contains("purpose: waiting on w1"));
-        assert!(block.contains(CWD));
+        assert!(block.contains(&cwd.to_string_lossy().into_owned()));
     }
 
     /// A non-read-only shell is listed but never re-run.
     #[tokio::test]
     async fn an_interrupted_writable_shell_is_listed_but_not_rerun() {
         let _guard = env_guard();
-        let home = home("writable-shell");
+        let (home, cwd) = site("writable-shell");
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-2",
             &[line(
+                &cwd,
                 "w2",
                 KIND_BACKGROUND_SHELL,
                 false,
@@ -579,7 +600,7 @@ mod tests {
         let shells = Arc::new(Shells::default());
         let (outcome, block) = restore(&Restore {
             jobs: Some(Arc::clone(&shells) as Arc<dyn BackgroundShells>),
-            ..seams(&home, "sid-2", &armed)
+            ..seams(&home, &cwd, "sid-2", &armed)
         })
         .await;
         assert_eq!(outcome.restorable, 1);
@@ -595,15 +616,23 @@ mod tests {
     #[tokio::test]
     async fn a_watch_that_exited_is_not_offered() {
         let _guard = env_guard();
-        let home = home("exited");
+        let (home, cwd) = site("exited");
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-3",
-            &[line("w3", KIND_MONITOR, true, EXITED, "tail -f app.log")],
+            &[line(
+                &cwd,
+                "w3",
+                KIND_MONITOR,
+                true,
+                EXITED,
+                "tail -f app.log",
+            )],
         );
         let armed = Arc::new(Armed::default());
-        let (outcome, block) = restore(&seams(&home, "sid-3", &armed)).await;
+        let (outcome, block) = restore(&seams(&home, &cwd, "sid-3", &armed)).await;
         assert_eq!(outcome, Outcome::default());
         assert!(block.is_none());
         assert!(armed.0.lock().unwrap().is_empty());
@@ -614,12 +643,14 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_session_inherits_nothing() {
         let _guard = env_guard();
-        let home = home("fresh");
+        let (home, cwd) = site("fresh");
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-old",
             &[line(
+                &cwd,
                 "w4",
                 KIND_MONITOR,
                 true,
@@ -628,11 +659,11 @@ mod tests {
             )],
         );
         let armed = Arc::new(Armed::default());
-        let (fresh, block) = restore(&seams(&home, "sid-fresh", &armed)).await;
+        let (fresh, block) = restore(&seams(&home, &cwd, "sid-fresh", &armed)).await;
         assert_eq!(fresh, Outcome::default());
         assert!(block.is_none());
 
-        let (same, _) = restore(&seams(&home, "sid-old", &armed)).await;
+        let (same, _) = restore(&seams(&home, &cwd, "sid-old", &armed)).await;
         assert_eq!(same.restorable, 1);
     }
 
@@ -641,15 +672,17 @@ mod tests {
     #[tokio::test]
     async fn a_dead_board_does_not_stop_the_restore() {
         let _guard = env_guard();
-        let home = home("dead-board");
+        let (home, cwd) = site("dead-board");
         // `tasks/local-tasks.json` as a DIRECTORY: the store cannot read or write its own file.
         std::fs::create_dir_all(home.join("tasks").join("local-tasks.json")).unwrap();
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-5",
             &[
                 line(
+                    &cwd,
                     "w5",
                     KIND_MONITOR,
                     true,
@@ -657,6 +690,7 @@ mod tests {
                     "gh pr checks 9 --watch",
                 ),
                 line(
+                    &cwd,
                     "w6",
                     KIND_BACKGROUND_SHELL,
                     false,
@@ -666,7 +700,7 @@ mod tests {
             ],
         );
         let armed = Arc::new(Armed::default());
-        let (outcome, block) = restore(&seams(&home, "sid-5", &armed)).await;
+        let (outcome, block) = restore(&seams(&home, &cwd, "sid-5", &armed)).await;
         assert_eq!(outcome.restorable, 2);
         assert_eq!(outcome.restored, 1);
         assert_eq!(outcome.dropped, 1);
@@ -681,12 +715,14 @@ mod tests {
     #[tokio::test]
     async fn the_vitals_record_matches_the_restore() {
         let _guard = env_guard();
-        let home = home("vitals");
+        let (home, cwd) = site("vitals");
         std::env::set_var("JACK_CONFIG_DIR", &home);
         fixture(
             &home,
+            &cwd,
             "sid-6",
             &[line(
+                &cwd,
                 "w7",
                 KIND_BACKGROUND_SHELL,
                 false,
@@ -695,14 +731,14 @@ mod tests {
             )],
         );
         let armed = Arc::new(Armed::default());
-        let _ = restore(&seams(&home, "sid-6", &armed)).await;
+        let _ = restore(&seams(&home, &cwd, "sid-6", &armed)).await;
         assert_eq!(last_restore(&home), Some((1, 0)));
         assert!(!ended_by_itself(&WatchRecord::new(
             "x",
             KIND_MONITOR,
             "true",
             "d",
-            Path::new(CWD),
+            &cwd,
             None,
             None
         )));
