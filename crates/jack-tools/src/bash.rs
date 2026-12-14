@@ -895,7 +895,7 @@ impl Tool for Bash {
                  enabled ({SANDBOX_ENV}; the model cannot switch it off for a single call, or the \
                  setting would be vacuous).\n\
                  The allowed alternative: send this same `command` again with \
-                 \"dangerouslyDisableSandbox\": false, or with the field omitted — it then runs \
+                 `\"dangerouslyDisableSandbox\": false`, or with the field omitted — it then runs \
                  confined, and the result carries the sandbox layer report. Keep the command \
                  unchanged; do not repeat the rejected form.\n\
                  When this is not enough: dropping the flag does not widen the sandbox. A command \
