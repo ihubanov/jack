@@ -359,8 +359,10 @@ fn top_level_segments(command: &str) -> Vec<String> {
                 segments.push(std::mem::take(&mut current));
             }
             c if c.is_alphanumeric() || c == '_' => {
+                // Only into `word`: `flush_word` is what appends it to `current`, so pushing here
+                // too would double every word (`sleep` -> `sleepsleep`) and break the operand
+                // parse and the keyword match together.
                 word.push(c);
-                current.push(c);
             }
             c => {
                 flush_word(&mut word, &mut depth, &mut segments, &mut current);
@@ -973,23 +975,13 @@ mod tests {
             "armed the `done` fragment: {}",
             conversion.command
         );
-        // Whatever was extracted is a command a shell accepts on its own.
+        // And what WAS armed is a unit a shell accepts on its own — the nap is inside the body, so
+        // the whole command is the only safe unit and it is what must come back.
         assert_eq!(
-            parsed(
-                &conversion
-                    .command
-                    .split("; sleep 30")
-                    .next()
-                    .unwrap_or_default()
-            ),
-            Some(
-                conversion
-                    .command
-                    .split("; sleep 30")
-                    .next()
-                    .unwrap_or_default()
-                    .to_string()
-            )
+            parsed(&conversion.command),
+            Some(conversion.command.trim().to_string()),
+            "armed something a shell cannot parse: {}",
+            conversion.command
         );
     }
 
@@ -1012,16 +1004,16 @@ mod tests {
     #[test]
     fn for_while_if_and_subshell_waits_all_convert_to_runnable_commands() {
         let shapes = [
-            ("for", "for i in 1 2; do sleep 1; done; echo END_FOR"),
+            ("for", "for i in 1 2; do sleep 90; done; echo END_FOR"),
             (
                 "while",
-                "while [ -d /tmp ]; do sleep 1; done; echo END_WHILE",
+                "while [ -d /tmp ]; do sleep 90; done; echo END_WHILE",
             ),
             (
                 "if",
-                "if [ -f /etc/hostname ]; then sleep 1; fi; echo END_IF",
+                "if [ -f /etc/hostname ]; then sleep 90; fi; echo END_IF",
             ),
-            ("subshell", "( sleep 1; echo END_SUB )"),
+            ("subshell", "( sleep 90; echo END_SUB )"),
         ];
         for (name, command) in shapes {
             let conversion =
