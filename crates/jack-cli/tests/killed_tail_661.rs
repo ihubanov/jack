@@ -78,14 +78,14 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
             let read = sock.read(&mut request).unwrap_or(0);
             // #838: the judge borrows this arm's own base URL. It is answered and does NOT take the
             // `first` slot, or the model would be parked for 600s on its opening call and never
-            // reach the tool round this test kills the run inside of. Read from the request LINE:
-            // a prompt merely quoting `/v1/judge` must not be mistaken for the judge.
+            // reach the tool round this test kills the run inside of.
+            //
+            // #278: the judge rides the main route as an ordinary `POST /v1/messages` carrying its
+            // own body, so the request LINE alone no longer identifies it — the whole raw request is
+            // passed (`head` is the buffer, not just the line) or the `answer_checks` half of the
+            // helper is unreachable. A lead prompt does not carry the forced tool name.
             let head = String::from_utf8_lossy(&request[..read]).to_string();
-            let is_judge = head
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .is_some_and(common::is_judge_request);
+            let is_judge = common::is_judge_request(&head);
             if is_judge {
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(response.as_bytes());

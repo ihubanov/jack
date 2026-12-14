@@ -98,20 +98,31 @@ if text.contains("answer_checks") || text.contains("/v1/judge") {
 `text` here is the whole raw request, so both halves are reachable. A lead turn never carries
 `answer_checks`; the `/v1/judge` arm stays for an explicitly configured judge URL.
 
-**Four sites, found by grepping the shape rather than the path:**
+**Eight sites, in three shapes.** Found by grepping the shape, not the path:
+
+*the shape test on the body* (`grep -rn "starts_with('{')"` / `starts_with(b\"{\")`):
 
 - `crates/jack-cli/tests/monitor_in_print_467.rs:165`
 - `crates/jack-cli/tests/skip_verified_696.rs:225`
 - `crates/jack-cli/tests/reasoning_thinking_setting_640.rs:107`
 - `crates/jack-cli/tests/report_restart_383.rs:169`
+- `crates/jack-cli/tests/think_budget_661.rs:169`
+- `crates/jack-cli/tests/think_adaptive_language_680.rs:135`
 
-That grep is the sweep for this class: the answer-path grep and the capture-path grep above both miss
-a stub whose judge branch *exists* and reads the body, but tests it by the wrong property.
+*the helper called with the request LINE only* — the body half is then unreachable:
+
+- `crates/jack-cli/tests/prefix_cache_661.rs:254`
+- `crates/jack-cli/tests/killed_tail_661.rs:84`
+
+Each of the three classes is one rule seen from a different angle: **the judge is identified by
+`answer_checks` in the whole request, always.** The line-only calls are the quietest of the three — the
+judge branch is there and looks correct, so a review of the predicate passes; only the argument is
+narrowed.
 
 **The generalised lesson.** "Is it JSON" is a shape proxy for a fact that moved. Any stub guard written
 before #278 that still passes today is passing because its body happened to be SSE-only, not because
-the guard is right. The three classes are one rule seen from three angles — *the judge is identified by
-`answer_checks` in the whole request, always*.
+the guard is right. The `head`-only call sites pass for the same reason in reverse: the line test still
+matches an explicit `/v1/judge` URL, so they only break once a run relies on the main route.
 
 ## Also in this branch
 
