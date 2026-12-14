@@ -1250,6 +1250,61 @@ impl ReportLog {
         Self { path: path.into() }
     }
 
+    /// #273: the sidecar that records which reports have already been **delivered**. A sibling
+    /// rather than a rewrite of the ndjson: the record must stay byte-identical to what
+    /// [`Self::records`] decodes, and appending a consumption line keeps the deposit's
+    /// append-only, fsynced shape.
+    ///
+    /// It is a separate file because the id only becomes consumed *after* the report was folded,
+    /// and one line per delivery is what a resumed process reads back.
+    fn consumed_path(&self) -> std::path::PathBuf {
+        self.path.with_extension("consumed")
+    }
+
+    /// #273: whether the report for `id` has already been delivered, so a resumed process must not
+    /// deliver it again. Fail-open: an unreadable sidecar is "nothing consumed", which is exactly
+    /// the pre-#273 behaviour.
+    fn consumed(&self, id: &str) -> bool {
+        self.consumed_ids().iter().any(|held| held == id)
+    }
+
+    fn consumed_ids(&self) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(self.consumed_path()) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// #273: record `id` as delivered, once. Best-effort and fsynced: a delivery that cannot be
+    /// marked degrades to the pre-#273 re-delivery instead of failing the turn.
+    fn consume(&self, id: &str) {
+        if self.consumed(id) {
+            return;
+        }
+        let path = self.consumed_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        use std::io::Write as _;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| {
+                file.write_all(format!("{id}\n").as_bytes())?;
+                file.sync_data()
+            });
+        if let Err(err) = written {
+            jack_provider::debug::log(&format!(
+                "jack-reports: could not mark report for {id} consumed: {err}"
+            ));
+        }
+    }
+
     /// Append `notification` unless the log already holds a record for its spawn.
     ///
     /// Idempotent by spawn id: one completion can be offered to the channel twice — the
@@ -1382,12 +1437,36 @@ impl NotificationChannel {
     /// this deposit, and the registry's one waker wakes the driver once the report is queued.
     ///
     /// #383: with a log armed the deposit is persisted first, so the report outlives this process.
+    ///
+    /// #273: a spawn id whose report is already marked **consumed** is delivered once. Nothing
+    /// re-notifies in the reporting process (the folded report left the queue), so a repeat only
+    /// happens when a later process's relay pushes the same restored report onto its fold channel
+    /// a second time — which put a stale finished child's whole report in a fresh brief again.
     pub fn notify(&self, notification: CompletionNotification) {
         if let Some(log) = &self.log {
-            log.lock_ok().append_unique(&notification);
+            let log = log.lock_ok();
+            log.append_unique(&notification);
+            // #273: `terminal` and the spawn id alone — a monitor's non-terminal window has no
+            // consumption to speak of (it is not persisted either), so it keeps flowing.
+            if notification.terminal && log.consumed(&notification.handle.id) {
+                return;
+            }
         }
         self.queue.lock_ok().push(notification.clone());
         self.evidence.lock_ok().push(notification);
+    }
+
+    /// #273: mark the spawns whose reports this drain delivered as consumed, so no later process
+    /// (and no later relay of the same entry) offers them again. Only terminal reports are marked;
+    /// fail-open, the queue has still been drained either way.
+    pub fn mark_consumed(&self, notifications: &[CompletionNotification]) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let log = log.lock_ok();
+        for notification in notifications.iter().filter(|n| n.terminal) {
+            log.consume(&notification.handle.id);
+        }
     }
 
     /// #383: re-queue every report this session's log holds for a spawn the **restored history**
@@ -1398,12 +1477,41 @@ impl NotificationChannel {
     /// so is a log record for a spawn this transcript never made. The caller runs this on the
     /// process's first run only, over the same restored history [`fold_teams_ended`] reads, so the
     /// reports restored here and the teammates named there partition one spawn set.
+    /// #273: a spawn whose report was already **delivered** in an earlier process is skipped too,
+    /// by the consumed sidecar ([`ReportLog::consumed`]). That is the guard the transcript cannot
+    /// give: a report folded into a turn that was still running is not in the persisted history
+    /// (the interactive journal only appends whole *messages*, and a fold merges into the user
+    /// turn it arrived on), so the `Reported` record for it is lost with the process — the spawn
+    /// stayed "spawned, never reported" and the whole report landed again in the next brief.
+    ///
+    /// The returned ids are every spawn this call settled — the ones just queued **and** the ones
+    /// a previous process already delivered — because the caller treats all of them as done work
+    /// and must not declare them lost in the same turn.
     pub fn restore_owed(&self, messages: &[Message]) -> Vec<String> {
         let Some(log) = &self.log else {
             return Vec::new();
         };
-        let owed = owed_reports(&log.lock_ok(), messages);
-        let ids: Vec<String> = owed.iter().map(|n| n.handle.id.clone()).collect();
+        let (owed, delivered) = {
+            let log = log.lock_ok();
+            // Note: restoration does NOT consume. Consumption happens when the report is actually
+            // folded ([`Self::mark_consumed`] from the fold's drain), so a process that dies
+            // between the two still owes the report and hands it back — #383 survives.
+            let owed = owed_reports(&log, messages);
+            // Spawns this transcript recorded, whose report an earlier process already delivered.
+            let delivered: Vec<String> = spawn_report_state(messages)
+                .0
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| log.consumed(id))
+                .collect();
+            (owed, delivered)
+        };
+        let mut ids: Vec<String> = owed.iter().map(|n| n.handle.id.clone()).collect();
+        for id in delivered {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         for notification in owed {
             self.queue.lock_ok().push(notification.clone());
             self.evidence.lock_ok().push(notification);
@@ -15656,6 +15764,9 @@ impl Agent {
         if reports.is_empty() {
             return None;
         }
+        // #273: this drain IS the delivery, so these spawns are now consumed — a resumed process
+        // must not offer them again, whatever its restored history happens to carry.
+        channel.mark_consumed(&reports);
         // #501 A: the DELIVERY half — the one line that says a report actually reached the lead.
         // The dispatcher's `subagent-bg-end` fires at the JOIN, before `channel.notify`, so on its
         // own it proves the child finished and nothing more; the field report's complaint was that
@@ -16204,10 +16315,16 @@ fn monitor_window_path(unit: &str) -> Option<&str> {
 /// back its report, never both and never neither.
 fn owed_reports(log: &ReportLog, messages: &[Message]) -> Vec<CompletionNotification> {
     let (spawned, reported) = spawn_report_state(messages);
+    let consumed = log.consumed_ids();
     let mut owed: Vec<CompletionNotification> = Vec::new();
     for record in log.records() {
         let id = &record.handle.id;
-        if !spawned.iter().any(|(spawn, _)| spawn == id) || reported.contains(id) {
+        if !spawned.iter().any(|(spawn, _)| spawn == id)
+            || reported.contains(id)
+            // #273: already delivered in an earlier process — the delivery is the durable record
+            // of the fold, so the missing `Reported` event cannot re-open it.
+            || consumed.iter().any(|held| held == id)
+        {
             continue;
         }
         match owed.iter_mut().find(|held| &held.handle.id == id) {
@@ -30308,6 +30425,159 @@ mod tests {
             "the transcript's own copy only — the log record is not replayed"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_report_is_not_delivered_again_by_a_later_process() {
+        // #273: the report landed and was folded into a turn that was still RUNNING. The
+        // interactive journal only appends whole messages, and a fold merges into the user turn it
+        // arrived on, so the `Reported` event never reached disk: the restored history still names
+        // the spawn as never reported. Without a delivery record the next process replays the whole
+        // report and starts a turn on stale work.
+        let path = scratch_report_log("consumed");
+        let notification = CompletionNotification {
+            handle: SpawnHandle::new("spawn-7", "find the bug"),
+            report: "the bug is on line 7".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        };
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(notification.clone());
+
+        // Process 1: its own queue over the shared log. The restored history owes spawn-7, so this
+        // turn delivers it — the fold is what marks it consumed.
+        let provider1 = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent1 = Agent::new(
+            Box::new(provider1.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(NotificationChannel::new().with_log(&path));
+        agent1.run(typed_resumed_history(false)).await.unwrap();
+        assert_eq!(
+            mentions(&provider1.requests()[0].messages, "the bug is on line 7"),
+            1,
+            "the first process delivers the report once"
+        );
+
+        // Process 2: a NEW agent and channel over the same log, handed the SAME restored history —
+        // which, as after a real crash, has no `Reported` event for spawn-7.
+        let provider2 = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent2 = Agent::new(
+            Box::new(provider2.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(NotificationChannel::new().with_log(&path));
+        agent2.run(typed_resumed_history(false)).await.unwrap();
+
+        let second = &provider2.requests()[0];
+        assert_eq!(
+            mentions(&second.messages, "the bug is on line 7"),
+            0,
+            "the delivered report must not be re-delivered by the next process"
+        );
+        assert!(
+            !second.messages.iter().any(carries_teams_ended),
+            "and the spawn must not be declared lost either — it was delivered"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("consumed"));
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_report_is_still_restored() {
+        // #383 must survive #273: a spawn whose report was deposited but never folded has no
+        // consumption record, so a resume still hands it back.
+        let path = scratch_report_log("undelivered");
+        NotificationChannel::new()
+            .with_log(&path)
+            .notify(CompletionNotification {
+                handle: SpawnHandle::new("spawn-7", "find the bug"),
+                report: "the bug is on line 7".into(),
+                bound_note: None,
+                is_error: false,
+                terminal: true,
+                brief: None,
+            });
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(NotificationChannel::new().with_log(&path));
+        agent.run(typed_resumed_history(false)).await.unwrap();
+
+        assert_eq!(
+            mentions(&provider.requests()[0].messages, "the bug is on line 7"),
+            1,
+            "an unreported, unconsumed spawn is still owed its report"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("consumed"));
+    }
+
+    #[tokio::test]
+    async fn a_consumed_report_is_not_queued_again_by_a_live_notify() {
+        // Candidate 1 from #273: `notify` used to push to the queue unconditionally, so ANY
+        // re-notification (a relay replaying an inbox entry on a resuming process) delivered the
+        // report without ever passing `restore_owed`. The queue side must honour consumption too.
+        let path = scratch_report_log("relive");
+        let channel = NotificationChannel::new().with_log(&path);
+        let notification = CompletionNotification {
+            handle: SpawnHandle::new("spawn-9", "look"),
+            report: "looked".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        };
+        channel.notify(notification.clone());
+        assert_eq!(channel.drain().len(), 1, "the first deposit is queued");
+
+        // Stand-in for the fold's delivery committing it.
+        channel.mark_consumed(&[notification.clone()]);
+        channel.notify(notification.clone());
+        assert!(
+            channel.drain().is_empty(),
+            "a re-notify of an already-delivered spawn must not queue a second delivery"
+        );
+
+        // #463: a monitor window (non-terminal) is never consumed, so it keeps flowing.
+        let window = CompletionNotification {
+            handle: SpawnHandle::shell("mon-1", "watch"),
+            report: "tick".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: false,
+            brief: None,
+        };
+        channel.notify(window.clone());
+        channel.notify(window);
+        assert_eq!(
+            channel.drain().len(),
+            2,
+            "non-terminal monitor windows are not deduplicated by consumption"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("consumed"));
     }
 
     #[test]
