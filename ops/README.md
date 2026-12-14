@@ -28,6 +28,7 @@ demands CI naming or a manual-only declaration — which a multi-GB RSS sweep ca
 | `dynmem-resident-budget.sh` | #277 | the shipped binary's per-run tool-result payload release |
 | `child-bound-rss-soak.py` | #564 | a sub-agent's finalisation cost in RSS |
 | `dynmem-store-rss.sh` | #574 | dynmem store RSS vs on-disk size, with the largest mapping named |
+| `sage-node-cpu-sample.sh` | #72 | the live node's average cores over a window, read-only |
 
 `dynmem-store-rss.sh` opens the store through the real API (`open_vector_store`), runs real queries,
 then samples peak RSS (`VmHWM`) and settled RSS (`VmRSS`) plus the largest single mapping from
