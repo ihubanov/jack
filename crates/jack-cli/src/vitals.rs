@@ -4351,7 +4351,11 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(db.len().unwrap(), 1, "the row landed");
-                assert_eq!(db.dense_len().unwrap(), 0, "the vector never reached `vec0`");
+                assert_eq!(
+                    db.dense_len().unwrap(),
+                    0,
+                    "the vector never reached `vec0`"
+                );
             }
             jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
         }

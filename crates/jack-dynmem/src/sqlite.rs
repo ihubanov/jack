@@ -1632,7 +1632,10 @@ mod tests {
             )
             .unwrap();
         conn.execute(
-            &format!("DELETE FROM {} WHERE rowid = ?1", vec_table(dim.unwrap() as usize)),
+            &format!(
+                "DELETE FROM {} WHERE rowid = ?1",
+                vec_table(dim.unwrap() as usize)
+            ),
             params![rowid],
         )
         .unwrap();
@@ -1648,7 +1651,13 @@ mod tests {
         db.insert_chunk("level", "pear", &[0.0, 1.0], Some("m"), None, None)
             .unwrap();
         unindex(&db, "stale");
-        let level_rowid = db.rows().unwrap().into_iter().find(|(_, r)| r.id == "level").unwrap().0;
+        let level_rowid = db
+            .rows()
+            .unwrap()
+            .into_iter()
+            .find(|(_, r)| r.id == "level")
+            .unwrap()
+            .0;
         assert_eq!(db.dense_len().unwrap(), 1, "one entry is behind the store");
         assert_eq!(db.dense_ids().unwrap(), HashSet::from([level_rowid]));
 
@@ -1657,7 +1666,11 @@ mod tests {
         assert_eq!(db.dense_ids().unwrap().len(), 2);
         // The restored row is rankable again, and the one that was already there kept its entry.
         assert_eq!(db.knn(&[1.0, 0.0], Some("m"), 5).unwrap()[0].0, 1);
-        assert_eq!(db.ensure_indexed().unwrap(), 0, "a level index has nothing to add");
+        assert_eq!(
+            db.ensure_indexed().unwrap(),
+            0,
+            "a level index has nothing to add"
+        );
         assert_eq!(db.dense_len().unwrap(), 2);
     }
 

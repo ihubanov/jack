@@ -701,7 +701,9 @@ pub fn catch_up_verdict(dir: impl AsRef<Path>) -> CatchUpVerdict {
             ),
         },
         "failed" => CatchUpVerdict::Failed {
-            reason: rec.reason.unwrap_or_else(|| "no reason recorded".to_string()),
+            reason: rec
+                .reason
+                .unwrap_or_else(|| "no reason recorded".to_string()),
         },
         // `done` and anything a later build adds: the lag was answered or will be, and the caller's
         // own counts are the truth about whether it still stands.
@@ -2765,13 +2767,25 @@ mod tests {
             set_vector(&mut s, "backfilled", &[1.0, 0.0], TEST_MODEL).unwrap(),
             "the row is created rather than reported gone"
         );
-        assert_eq!(size(&s), 1, "and it is resident, so the same turn recalls it");
+        assert_eq!(
+            size(&s),
+            1,
+            "and it is resident, so the same turn recalls it"
+        );
         assert_eq!(s.chunks[0].id, "backfilled");
         assert_eq!(s.chunks[0].vec, vec![1.0, 0.0]);
         let db = s.db.clone().unwrap();
-        assert_eq!(db.len().unwrap(), 1, "the row is durable, not only resident");
+        assert_eq!(
+            db.len().unwrap(),
+            1,
+            "the row is durable, not only resident"
+        );
         // Placed in the dense index, which is the whole point of keeping the vector.
-        assert_eq!(db.dense_len().unwrap(), 1, "and it is rankable, not just stored");
+        assert_eq!(
+            db.dense_len().unwrap(),
+            1,
+            "and it is rankable, not just stored"
+        );
 
         // A second pass over the same id supersedes in place, exactly as on a present row.
         assert!(set_vector(&mut s, "backfilled", &[0.0, 1.0], TEST_MODEL).unwrap());
@@ -2804,7 +2818,11 @@ mod tests {
         // The text went with the hosting a deleted row, so the re-created one is blank — sparse
         // recall on it is lost, which is honest, and the dense half still ranks the row.
         let locator = s.chunks[0].rowid_of().unwrap();
-        assert_eq!(s.by_rowid.get(&locator), Some(&0), "the locator is the new row");
+        assert_eq!(
+            s.by_rowid.get(&locator),
+            Some(&0),
+            "the locator is the new row"
+        );
         assert_eq!(s.text(&s.chunks[0]).as_deref(), Some(""));
     }
 
@@ -2902,10 +2920,24 @@ mod tests {
         let d = verified_sparse("catch-up-start", &["kept", "torn"]);
         match crate::sqlite::open(&d) {
             crate::sqlite::Open::Ok(db) => {
-                db.insert_chunk("kept", "text of kept", &[1.0, 0.0], Some(TEST_MODEL), None, None)
-                    .unwrap();
-                db.insert_chunk("torn", "text of torn", &[0.0, 1.0], Some(TEST_MODEL), None, None)
-                    .unwrap();
+                db.insert_chunk(
+                    "kept",
+                    "text of kept",
+                    &[1.0, 0.0],
+                    Some(TEST_MODEL),
+                    None,
+                    None,
+                )
+                .unwrap();
+                db.insert_chunk(
+                    "torn",
+                    "text of torn",
+                    &[0.0, 1.0],
+                    Some(TEST_MODEL),
+                    None,
+                    None,
+                )
+                .unwrap();
             }
             crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
         }
