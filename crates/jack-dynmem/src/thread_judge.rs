@@ -829,12 +829,7 @@ impl JudgeTransport for LiveTransport {
         self.last_unusable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// **#278**: the branch the last call took, as the `reason=` token.
-    fn failure_reason(&self) -> &'static str {
-        NoAnswer::from_index(self.last_reason.load(std::sync::atomic::Ordering::SeqCst)).token()
-    }
-
-    /// **#278**: which early return the last call took, for the line's `reason=` token.
+    /// **#278**: which branch the last call took, as the `reason=` token.
     fn failure_reason(&self) -> &'static str {
         NoAnswer::from_index(self.last_reason.load(std::sync::atomic::Ordering::SeqCst)).token()
     }
@@ -871,6 +866,9 @@ impl JudgeTransport for LiveTransport {
         let context = context.clone();
         let checks_owned = checks.clone();
         let last_unusable = Arc::clone(&self.last_unusable);
+        // #278: the judgement thread runs on its own and records the class it took, so the
+        // `last_reason` atomic it writes has to be cloned into the closure like `last_unusable`.
+        let last_reason = Arc::clone(&self.last_reason);
         let spawned = std::thread::Builder::new()
             .name("jack-judge-call".to_string())
             .spawn(move || {

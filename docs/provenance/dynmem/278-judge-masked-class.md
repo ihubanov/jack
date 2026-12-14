@@ -41,3 +41,26 @@ change does not touch that path.
 it was up. It shows that the log could not have said either way, and that the fastest causes never
 send a request at all — so any reading that treats `outcome=unreachable` as a network fact about
 `:8791` was reading a masked field.
+
+## Where the same block was pasted twice
+
+The reason-token work landed as duplicated source in two places, and both were only visible on a
+compile. Recorded because each is the same shape — a block applied once more than it was written —
+and because a green test run hid the second one.
+
+| Symptom | Established by | Where |
+|---|---|---|
+| `E0428: REASON_ADMISSION_REFUSED is defined multiple times` (and the four after it). A second copy of the constants was pasted under the first, pinning `REASON_ANSWERED` back to `0` while the original still declared it. | The compiler, on the first push. | `crates/jack-dynmem/src/judge_child.rs` |
+| `E0201: duplicate definitions of failure_reason`. Two identical `fn failure_reason` bodies sat in one `impl JudgeTransport for LiveTransport`, and neither the grep count of the file nor the passing suite revealed a second one — the file has five other `failure_reason` impls, so the count looked normal. | The compiler, on the second push. Counting lines is what misses it; `sort \| uniq -c` on the impl lines is what shows it. | `crates/jack-dynmem/src/thread_judge.rs` |
+
+**Removing the duplicate exposed a real defect behind it**, which is why this is not only a
+red-build story. With one `failure_reason` left, `E0425: cannot find value last_reason` appeared at
+the two `last_reason.store(..)` sites inside the spawned judgement thread. The closure is `move`,
+and only `last_unusable` was `Arc::clone`d into it before the spawn — so the writers inside the
+thread referred to the outer field while the reader outside it did not. The duplicate function had
+been *masking* that: it also read the field, so the error surface moved but the missing capture
+stayed. The fix is `let last_reason = Arc::clone(&self.last_reason);` beside the existing clone.
+
+**Observed vs unobserved.** *Observed*: every error above, at the file and line named, from the
+compiler. *Unobserved until the build below*: that no further duplicate remains past the region
+grepped by hand — only `cargo clippy --all-targets` over both crates settles that.
