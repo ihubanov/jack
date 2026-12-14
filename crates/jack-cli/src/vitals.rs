@@ -4996,7 +4996,9 @@ mod tests {
         // retries, so the row leads with it. `dynmem reindex` is still named, but as the way out only
         // for a retry that fails the same way on the same build.
         assert!(
-            check.evidence.contains("the next start retries automatically"),
+            check
+                .evidence
+                .contains("the next start retries automatically"),
             "a failure must lead with the automatic retry: {}",
             check.evidence
         );
