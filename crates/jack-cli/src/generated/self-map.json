@@ -227,6 +227,10 @@
           "path": "crates/jack-core/src/dispatch.rs"
         },
         {
+          "name": "JACK_AUTO_UPDATE",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/src/turn.rs"
         },
@@ -285,6 +289,14 @@
         {
           "name": "JACK_BUILD_DIRTY",
           "path": "crates/jack-tui/src/build_stamp.rs"
+        },
+        {
+          "name": "JACK_BUILD_VERSION",
+          "path": "crates/jack-dynmem/build.rs"
+        },
+        {
+          "name": "JACK_BUILD_VERSION",
+          "path": "crates/jack-dynmem/src/migration.rs"
         },
         {
           "name": "JACK_BUILD_VERSION",
@@ -807,6 +819,10 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_RELEASE_REPO",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
           "name": "JACK_REPEAT_NUDGE",
           "path": "crates/jack-core/src/repeat_nudge.rs"
         },
@@ -1117,6 +1133,14 @@
         {
           "name": "JACK_TUI_TEST_PANIC_THREAD",
           "path": "crates/jack-cli/src/interactive.rs"
+        },
+        {
+          "name": "JACK_UPDATE_PUBLIC_KEY",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
+          "name": "JACK_UPDATE_URL",
+          "path": "crates/jack-cli/src/update.rs"
         },
         {
           "name": "JACK_VERIFY_CI_WAITING",
