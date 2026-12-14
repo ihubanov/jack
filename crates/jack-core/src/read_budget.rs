@@ -445,14 +445,24 @@ pub(crate) fn report_request(reads: usize) -> Message {
 /// segment must start with an allowlisted program (or a guarded `sed -n`), a leading `VAR=value`
 /// assignment or a path-qualified program is refused, and `find`/`git` are checked for their
 /// write forms.
+///
+/// #907: the redirection and substitution test is `jack-perm`'s `scan`, not `contains('>')`, so a
+/// duplicated descriptor (`2>&1`) or `/dev/null` no longer disqualifies an otherwise pure read —
+/// that shape was 132 of the fence's false refusals. Sharing it also keeps the two classifiers
+/// from drifting apart on what a write even is.
 fn read_only_command(command: &str) -> bool {
-    if command.contains('>') || command.contains('`') || command.contains("$(") {
+    if jack_perm::writes_via_redirection(command)
+        || command.contains('`')
+        || command.contains("$(")
+    {
         return false;
     }
     command
         .split(['|', '&', ';', '\n'])
         .map(str::trim)
-        .filter(|segment| !segment.is_empty())
+        // #907: `2>&1` splits at the `&` and leaves a bare `1` behind, which is no program. It
+        // redirects nothing by itself, so drop it rather than failing the whole command.
+        .filter(|segment| !segment.is_empty() && !segment.bytes().all(|b| b.is_ascii_digit()))
         .all(segment_is_read_only)
 }
 
@@ -478,6 +488,12 @@ fn segment_is_read_only(segment: &str) -> bool {
     if program.contains('/') || program.contains('=') {
         return false;
     }
+    // #907: an allowlisted program can still carry a write option (`git log --output=f`,
+    // `xxd -r f h`). Judged with the fence's own table so neither side invents its own.
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if jack_perm::has_write_option(program, &arg_refs) {
+        return false;
+    }
     match program.as_str() {
         // `sed` without `-n` prints and cannot be told from a write form at a glance; `-i`
         // rewrites in place.
@@ -490,11 +506,41 @@ fn segment_is_read_only(segment: &str) -> bool {
         "find" => !args
             .iter()
             .any(|arg| MUTATING_FIND_PREDICATES.contains(&arg.as_str())),
-        "git" => args
-            .first()
-            .is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub.as_str())),
+        // #907: the subcommand is the first POSITIONAL token, not `args[0]` — `git -C <dir> log`
+        // and `git -c k=v status` are plain reads, and taking the raw first token refused them on
+        // the option itself. `jack-perm` already walks it this way; the two agree again.
+        "git" => git_subcommand(&arg_refs)
+            .is_some_and(|sub| READ_ONLY_GIT_SUBCOMMANDS.contains(&sub)),
         other => READ_ONLY_COMMANDS.contains(&other),
     }
+}
+
+/// The `git` global options that take a separate value, so the token after them is not the
+/// subcommand (the `--opt=value` form is a single token and needs no entry).
+const GIT_VALUED_GLOBAL_OPTIONS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+];
+
+/// The subcommand of a `git` invocation: the first token that is neither a global option nor an
+/// option's value. `None` when the command names no subcommand at all.
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if GIT_VALUED_GLOBAL_OPTIONS.contains(arg) {
+            rest.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg);
+    }
+    None
 }
 
 /// Shell quote/escape removal, so a quoted `cat` still compares as `cat`.
@@ -652,6 +698,30 @@ mod tests {
             "cd /repo && git status -sb && git log --oneline -3",
         ] {
             assert!(read_only_command(command), "`{command}` is a read");
+        }
+    }
+
+    #[test]
+    fn the_shared_redirect_fixture_holds_here_too() {
+        // #907: the SAME fixture the fence asserts, so the accounting rule and the safety posture
+        // cannot drift. A shape the fence allows but the budget refuses silently costs a read
+        // budget slot; the reverse lets a write hide inside a "read".
+        for line in include_str!("../../jack-perm/tests/fixtures/readonly-redirect.tsv").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (expect, command) = line.split_once('\t').expect("`<expect>\\t<command>`");
+            assert_eq!(
+                read_only_command(command),
+                expect == "allow",
+                "{}: {command}",
+                if expect == "allow" {
+                    "should count as a read"
+                } else {
+                    "must not count as a read"
+                }
+            );
         }
     }
 

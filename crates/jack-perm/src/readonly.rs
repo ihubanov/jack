@@ -233,6 +233,16 @@ pub fn is_read_only_command(command: &str) -> bool {
         .all(|segment| segment_is_read_only(segment))
 }
 
+/// Whether `command` sends output to a **file**, as opposed to a duplicated descriptor.
+///
+/// Exported so a caller that does its own accounting (the read budget, #907) shares this
+/// definition instead of testing `contains('>')`. `2>&1`, `>&2` and `2>/dev/null` create no file
+/// and write nothing, so they are not writes; `echo x > f` is.
+#[must_use]
+pub fn writes_via_redirection(command: &str) -> bool {
+    scan(command).unsafe_token
+}
+
 /// The result of a quote-aware walk over a command line.
 struct Scan {
     /// The pipeline / sequence segments, with separators removed.
@@ -299,8 +309,45 @@ fn scan(command: &str) -> Scan {
                     current.push(c);
                 }
                 '>' => {
-                    unsafe_token = true;
-                    current.push(c);
+                    // A redirection. Two things must not leak out of it: the descriptor
+                    // number already buffered (`2>` leaves a bare `2`), and the target —
+                    // `2>&1` splits at the `&` arm below, so an unconsumed `1` becomes its
+                    // own segment whose program nothing allowlists (#907).
+                    let digits = current.len()
+                        - current.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+                    let whole_word = digits == current.len()
+                        || current[..current.len() - digits].ends_with(char::is_whitespace);
+                    if digits > 0 && whole_word {
+                        current.truncate(current.len() - digits);
+                    }
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `>>`, an append
+                    }
+                    // `>&2` / `2>&1`: a descriptor is duplicated or closed, so no file is
+                    // created and nothing is written.
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        while chars
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                        {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                    // A real file — except `/dev/null`, which keeps nothing.
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
                 }
                 '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
                 _ => current.push(c),
@@ -501,6 +548,14 @@ fn segment_is_read_only(segment: &str) -> bool {
         return false;
     }
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    // #907: `cd <dir>` only changes which tree the NEXT segment reads; it cannot write. Without
+    // this, `cd /repo && grep …` — the canonical survey, and the opening segment of most fleet
+    // shell calls — was refused as a whole although every other segment is a read. It sits AFTER
+    // the assignment and path rules, so `PATH=x cd` stays refused, and a substitution inside it
+    // (`cd "$(rm -rf x)"`) is already flagged by `scan`.
+    if word == "cd" {
+        return true;
+    }
     if has_write_option(word, &args) {
         return false;
     }
@@ -517,7 +572,10 @@ fn segment_is_read_only(segment: &str) -> bool {
 /// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
 /// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
 /// stem (`--output-indicator-new`) is left alone.
-pub(crate) fn has_write_option(command: &str, args: &[&str]) -> bool {
+///
+/// Exported alongside [`writes_via_redirection`] so the read budget (#907) judges the same write
+/// channels the fence does instead of treating `git log --output=f` as a read.
+pub fn has_write_option(command: &str, args: &[&str]) -> bool {
     for &(cmd, options) in WRITE_OPTIONS {
         if cmd != command {
             continue;
@@ -649,6 +707,66 @@ mod tests {
                 "should be refused: {command}"
             );
         }
+    }
+
+    #[test]
+    fn the_shared_redirect_fixture_holds() {
+        // #907: driven by the same fixture the read-budget classifier reads, so the safety
+        // posture and the accounting rule cannot drift apart again.
+        for line in include_str!("../tests/fixtures/readonly-redirect.tsv").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (expect, command) = line.split_once('\t').expect("`<expect>\\t<command>`");
+            let allowed = is_read_only_command(command);
+            assert_eq!(
+                allowed,
+                expect == "allow",
+                "{}: {command}",
+                if expect == "allow" {
+                    "should be allowed"
+                } else {
+                    "should be refused"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_harmless_descriptor_redirect_is_not_a_write() {
+        // #907: the shape that cost 132 refusals in a day of fleet logs — duplicating stderr into
+        // stdout, or discarding it, creates no file. Asserted on the predicate directly as well as
+        // through the classifier, because the read budget calls this one on its own.
+        for harmless in [
+            "cat a 2>&1",
+            "cat a >&2",
+            "cat a 2>/dev/null",
+            "cat a >/dev/null",
+            "cat a >/dev/null 2>&1",
+            "ls 2>&1 | head -5",
+        ] {
+            assert!(
+                !writes_via_redirection(harmless),
+                "should not be a write: {harmless}"
+            );
+            assert!(is_read_only_command(harmless), "should read: {harmless}");
+        }
+        // A real target still denies, with or without a harmless redirect beside it.
+        for writing in ["echo x > f", "echo x >> f", "cat a 2>&1 > f", "ls >/dev/null 2>f"] {
+            assert!(writes_via_redirection(writing), "should be a write: {writing}");
+        }
+    }
+
+    #[test]
+    fn cd_is_not_a_write_but_an_assignment_before_it_still_refuses() {
+        // #907: `cd` cannot write; it was refused only because it is not in the program list, and
+        // that refused the canonical `cd /repo && grep …` survey whole.
+        assert!(is_read_only_command("cd /repo && grep -r x src"));
+        assert!(is_read_only_command("cd /repo && git log --oneline -3"));
+        // The assignment rule still applies in front of it, and a substitution inside still denies.
+        assert!(!is_read_only_command("PATH=/tmp/evil cd /repo"));
+        assert!(!is_read_only_command("cd $(rm -rf x) && ls"));
     }
 
     #[test]
