@@ -87,11 +87,11 @@ pub enum PluginCommand {
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no manifest format to validate.
-    /// Validate a plugin manifest (not supported).
+    // #301: ACTS — the pre-flight a finished plugin root is checked against.
+    /// Validate a plugin root.
     Validate {
-        /// Accepted so the advertised grammar parses; the command refuses before using it.
-        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        /// The plugin root to check.
+        #[arg(value_name = "dir")]
         rest: Vec<String>,
     },
 }
@@ -216,9 +216,11 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
             requested(rest)
         ),
         PluginCommand::Validate { rest } => format!(
-            "jack: `plugin validate` is not supported: Jack has no plugin manifest format to \
-             validate — {WHAT_JACK_DOES}{}",
-            requested(rest)
+            "jack: `plugin validate` names no root: expected `jack plugin validate <dir>` where \
+             <dir> is a plugin root carrying `{dir}/{file}`{}",
+            requested(rest),
+            dir = crate::plugin_ident::MANIFEST_DIR,
+            file = crate::plugin_ident::PLUGIN_FILE,
         ),
     }
 }
@@ -296,8 +298,22 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
             MarketplaceCommand::Remove { rest } => marketplace_remove(rest, &store),
             MarketplaceCommand::Update { rest } => marketplace_update(rest, &store),
         },
-        // Still a refusal, and deliberately so.
-        PluginCommand::Validate { .. } => return refuse(refusal(Some(cmd))),
+        // #301: the one leaf that takes a PATH rather than a store verb — it reads a root that may
+        // not be installed anywhere yet, which is the whole point of checking it first. An empty
+        // argument list takes the crafted message in `refusal`, not `one_argument`'s generic one.
+        PluginCommand::Validate { rest } if rest.is_empty() => Err(refusal(Some(cmd))),
+        PluginCommand::Validate { rest } => one_argument(rest, "plugin root").and_then(|root| {
+            let report = crate::plugin_validate::validate(std::path::Path::new(&root));
+            if report.ok() {
+                Ok(format!("{root}: valid"))
+            } else {
+                Err(format!(
+                    "`{root}` did not validate:\n{}\n{} finding(s)",
+                    report.render(),
+                    report.findings.len()
+                ))
+            }
+        }),
     };
     match outcome {
         Ok(message) => {

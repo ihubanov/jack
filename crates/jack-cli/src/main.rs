@@ -190,6 +190,10 @@ mod plugin_interop;
 // reference an environment Jack does not set. UNCONDITIONAL and READ-ONLY — std + serde_json only,
 // it never writes, spawns, or enables anything.
 mod plugin_report;
+// The pre-flight behind `jack plugin validate <dir>` (#301). It reads a root and RUNS each hook
+// with a sample event, so a script that hangs or exits off-convention is caught before a session
+// meets it. UNCONDITIONAL — std + serde_json only.
+mod plugin_validate;
 // The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
 // UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
 // the default rustc-1.87 build stays green.
