@@ -109,12 +109,6 @@ reference.lock
 # Lane scratch notes: internal working state that names hosts and paths freely, never product prose.
 PARKED-897.md
 
-# The worked example plugin (#301). It is a real plugin ROOT, so it carries the on-disk
-# `MANIFEST_DIR` — a directory whose NAME matches the vendor denylist, and a path-name hit is never
-# allowlistable (you rename or you exclude; the name is the format contract, so it cannot be
-# renamed). Its contents are pinned by crates/jack-cli/tests/plugins_301.rs instead, which ships.
-examples/plugins/
-
 # The license-DECISION workspace (#101) — the drafted options and the internal rationale. The
 # APPLIED licence publishes instead: the root LICENSE + NOTICE (+ CONTRIBUTING.md).
 licensing/
