@@ -147,3 +147,9 @@ blake2 = "0.10.6"
 # shipped updater encodes base64 (it only decodes, inside `minisign-verify`). Pinned to 0.22, the
 # version `reqwest` already resolves, so no second copy is added to the lock.
 base64 = "0.22"
+
+[[test]]
+# Declared (not auto-discovered) so the reason it runs under a bare `cargo test` is on the record: it
+# spawns the real binary against a committed FIXTURE key via `JACK_UPDATE_PUBLIC_KEY`, which only a
+# NON-release build honours — and every build CI performs is non-release.
+name = "update_299"

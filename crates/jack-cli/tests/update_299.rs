@@ -802,3 +802,29 @@ fn an_already_current_version_is_a_no_op() {
     assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("updated to v0.2.999"), "{stdout}");
 }
+
+/// A manifest OLDER than what is installed is refused rather than installed, so a stale mirror
+/// cannot walk the install backwards. The refused tarball is a DIFFERENT build, so "nothing
+/// happened" is proven by the version rather than by the download being reused.
+#[test]
+fn an_older_manifest_is_refused_as_a_downgrade() {
+    let _s = serial();
+    let home = Home::new();
+    let newer = publish(&home, "v0.2.999", &good_tarball());
+    let (code, _, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &newer)]);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+
+    let older = publish(&home, "v0.2.998", &good_tarball());
+    let (code, _, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &older)]);
+    assert_eq!(code, Some(1), "an older manifest must fail: {stderr}");
+    assert!(stderr.contains("not newer"), "{stderr}");
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("0.2.999"),
+        "the installed version must not move"
+    );
+    assert!(
+        !home.version_dir("0.2.998").exists(),
+        "the older build must not be unpacked"
+    );
+}

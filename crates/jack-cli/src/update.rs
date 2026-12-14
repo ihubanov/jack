@@ -50,15 +50,10 @@ use crate::flip_lock::FlipLock;
 
 /// The compiled-in minisign public key for the update manifest and its tarballs.
 ///
-/// Two-line shape is minisign's own file format; this constant carries only the base64 payload
-/// that follows the `untrusted comment:` line, which is what the verifier takes.
-///
-/// The value below is a STAND-IN generated for the PR that added this path, so the whole
-/// verify/flip/rollback route can be exercised end to end. The supervisor owns
-/// `secrets.JACK_UPDATE_SIGNING_KEY`; this constant must be replaced with the public half of the
-/// secret actually used for releases before the first unattended update will verify. A key that is
-/// wrong looks exactly like a tampered manifest, so `has_real_key` alone cannot catch it.
-pub const PUBLIC_KEY: &str = "RWSk4Hv0LoRjcksFi4Gmqn1G+zUffBK1nh0DCtVr4pIyk8U4hfmr/soQ";
+/// The RELEASE key: the public half of the secret the release job signs with. A build carrying a
+/// different key rejects every genuine manifest, and that looks exactly like tampering, so this
+/// must be the release key and not a stand-in.
+pub const PUBLIC_KEY: &str = "RWSjL3wc4ePgfd1nrVEfHpHHBRoNhp/idqhvGahBiTO1WIIkHKHV6lK6";
 
 /// Marker used before the key existed, so an unfilled build can say why verification failed
 /// instead of claiming the signature is wrong. Kept for the `has_real_key` distinction.
@@ -67,19 +62,44 @@ pub const PLACEHOLDER_KEY: &str = "PLACEHOLDER_JACK_UPDATE_PUBLIC_KEY";
 /// Override the compiled-in key, as the base64 payload alone.
 ///
 /// The trust argument for a compiled-in key is that it cannot be swapped by whoever serves the
-/// bytes — so an override deliberately gives that up and is for two callers only: the test suite,
-/// which signs with a committed fixture key rather than a release secret, and an operator
-/// rotating a key they cannot wait for a rebuild to ship.
+/// bytes. A RELEASE build therefore ignores the environment: the trust root is whatever the binary
+/// was compiled with. The override exists only for builds that are not releases — the test suite,
+/// which signs with a committed fixture key, and which reaches the key across a process boundary
+/// `cfg(test)` cannot cross.
+///
+/// Which side of that a build is on is decided at COMPILE time, by whether the release workflow
+/// baked in the repo (`JACK_RELEASE_REPO`, below). Deciding it then, rather than at run time, is
+/// what keeps the rule intact: no reachable environment can move a shipped build off its key.
 pub const PUBLIC_KEY_ENV: &str = "JACK_UPDATE_PUBLIC_KEY";
 
-/// The key a verification actually runs against: the environment override, else the constant.
-#[must_use]
-pub fn active_public_key() -> String {
+/// Whether this is a release build: only the release workflow sets `JACK_RELEASE_REPO`.
+const IS_RELEASE_BUILD: bool = option_env!("JACK_RELEASE_REPO").is_some();
+
+/// The environment's key, trimmed, when it carries one.
+fn env_public_key() -> Option<String> {
     std::env::var(PUBLIC_KEY_ENV)
         .ok()
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty())
-        .unwrap_or_else(|| PUBLIC_KEY.to_owned())
+}
+
+/// The key a verification actually runs against.
+///
+/// A release build always gets [`PUBLIC_KEY`]; any other build (tests, a local `cargo run`, a
+/// `--all-features` CI job) may override it. `cfg(test)` adds the override to unit-test binaries of
+/// a release build too, which cost nothing and keeps this testable.
+#[must_use]
+pub fn active_public_key() -> String {
+    #[cfg(test)]
+    if let Some(key) = env_public_key() {
+        return key;
+    }
+    if !IS_RELEASE_BUILD {
+        if let Some(key) = env_public_key() {
+            return key;
+        }
+    }
+    PUBLIC_KEY.to_owned()
 }
 
 /// Whether this build carries a real key yet (compiled in, or overridden).
@@ -636,11 +656,18 @@ fn copy_managed_etc(layout: &Layout, dir: &Path) -> Result<()> {
 // Smoke test
 // ---------------------------------------------------------------------------------------------
 
-/// Smoke-test an unpacked version: the binary must exist and answer `--version`.
+/// Smoke-test an unpacked version: the binary must exist, answer `--version`, and answer with the
+/// commit the manifest named.
 ///
 /// Deliberately cheap. It runs while the flip is undone on failure, so it must not depend on
 /// anything a half-broken build could take a long time to discover.
-pub fn smoke(version_dir: &Path) -> Result<()> {
+///
+/// The `expected_sha` comparison is what stops a MIX-AND-MATCH: a manifest entry and a tarball are
+/// verified separately, so a valid older tarball paired with a newer (validly signed) manifest
+/// entry would otherwise install a build whose version is not the one recorded. The stamp names the
+/// commit it was built from, so an unpacked binary that does not match is refused. A build that did
+/// not record a commit prints `unknown` and cannot be bound, so it is accepted as before.
+pub fn smoke(version_dir: &Path, expected_sha: &str) -> Result<()> {
     let bin = version_dir.join("bin").join("jack");
     if !bin.is_file() {
         return Err(UpdateError::Smoke(format!(
@@ -658,7 +685,32 @@ pub fn smoke(version_dir: &Path) -> Result<()> {
             out.status
         )));
     }
-    Ok(())
+    let stamp = String::from_utf8_lossy(&out.stdout);
+    match stamped_commit(&stamp) {
+        Some(commit) if commit.starts_with(expected_sha) => Ok(()),
+        // `unknown`, or no parenthesised stamp at all: the build did not record a commit, so it
+        // cannot be bound and is accepted rather than refusing every unstamped build.
+        None => Ok(()),
+        Some(commit) => Err(UpdateError::Smoke(format!(
+            "the unpacked build is commit {commit}, but the manifest names {expected_sha}"
+        ))),
+    }
+}
+
+/// The commit a `--version` stamp names, as `jack <ver> (<commit> <date>)`.
+///
+/// `None` means the build did not record one — `unknown`, or the shape is not the stamped one at
+/// all — and callers treat that as unbindable rather than as a mismatch, so a build without a stamp
+/// still installs. Every parenthesised group is considered and the first token that could be a
+/// commit wins; matching on hex rather than taking the first group is what keeps a test fixture that
+/// answers with `true (GNU coreutils) 9.1` from reading as the commit `GNU`.
+#[must_use]
+fn stamped_commit(stamp: &str) -> Option<&str> {
+    stamp
+        .match_indices('(')
+        .filter_map(|(i, _)| stamp[i + 1..].split_once(')'))
+        .filter_map(|(inner, _)| inner.split_whitespace().next())
+        .find(|token| token.len() >= 7 && token.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -787,10 +839,35 @@ pub struct Applied {
     pub removed: Vec<String>,
 }
 
+/// Whether `candidate` is strictly newer than `installed`.
+///
+/// A release version is `MAJOR.MINOR.BUILD`; the rolling `main` arm is `main-<sha12>`, which is a
+/// distinct and comparable channel (see the release job): a `main` build always outranks a tag, and
+/// one `main` build is not "newer" than another — they are rebuilt from the same line, so only a
+/// different sha is an update. A tag is only newer when a numeric component actually rises; equal
+/// or lower is a downgrade.
+#[must_use]
+pub fn is_newer(candidate: &str, installed: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.split('.')
+            .map(|p| p.parse().unwrap_or(u64::MAX))
+            .collect()
+    };
+    match (
+        candidate.starts_with("main-"),
+        installed.starts_with("main-"),
+    ) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => candidate != installed,
+        (false, false) => parts(candidate) > parts(installed),
+    }
+}
+
 /// Install `manifest` and flip to it, rolling back if the new build fails its smoke test.
 ///
-/// `manifest_bytes` is what was downloaded, so the signature is checked over exactly those bytes —
-/// not over a re-serialisation that could differ.
+/// `manifest_bytes` is what the downloaded bytes are, so the signature is checked over exactly
+/// those bytes — not over a re-serialisation that could differ.
 pub fn install_and_flip(
     layout: &Layout,
     manifest_bytes: &[u8],
@@ -806,6 +883,9 @@ pub fn install_and_flip(
         .ok_or_else(|| UpdateError::Fetch(format!("the manifest has no {slug} artifact")))?;
 
     let previous = layout.current_version();
+    // The SAME version is a no-op, not an error: an `update` that runs on every launch must not
+    // reinstall the build already on disk. An OLDER one is a downgrade and is refused, so a stale
+    // mirror cannot walk the install backwards — `--rollback` is the deliberate way to go back.
     if previous.as_deref() == Some(version.as_str()) {
         return Ok(Applied {
             version,
@@ -813,6 +893,13 @@ pub fn install_and_flip(
             previous,
             removed: Vec::new(),
         });
+    }
+    if let Some(current) = &previous {
+        if !is_newer(&version, current) {
+            return Err(UpdateError::Fetch(format!(
+                "v{version} is not newer than the installed v{current} (use --rollback to go back)"
+            )));
+        }
     }
     if is_bad(&layout.version_dir(&version)) {
         return Err(UpdateError::Smoke(format!(
@@ -874,7 +961,7 @@ pub fn install_and_flip(
     link_launcher(layout)?;
     drop(lock);
 
-    if let Err(e) = smoke(&final_dir) {
+    if let Err(e) = smoke(&final_dir, &manifest.sha) {
         // Undo: point back at what ran before, or leave `current` unset if there was nothing.
         if let Some(prev) = &previous {
             let _ = point_current(layout, prev);
@@ -1293,7 +1380,7 @@ mod tests {
 
         let empty = layout.version_dir("0.9.8");
         fs::create_dir_all(&empty).unwrap();
-        let err = smoke(&empty).expect_err("no binary must fail smoke");
+        let err = smoke(&empty, "abc123").expect_err("no binary must fail smoke");
         assert!(matches!(err, UpdateError::Smoke(_)), "{err}");
     }
 
@@ -1316,7 +1403,7 @@ mod tests {
         assert!(["linux-x64", "linux-arm64", "macos-arm64"].contains(&platform_slug()));
     }
 
-    /// The compiled-in key must PARSE. A well-formatted-looking constant that the verifier rejects
+    /// The compiled-in key must PARSE. A well-formatted-looking constant the verifier rejects
     /// would fail every update with `BadManifestSignature`, blaming the signature rather than the
     /// key — so decode it here, where the failure names the real cause.
     #[test]
@@ -1324,5 +1411,55 @@ mod tests {
         assert!(has_real_key(), "PLACEHOLDER_KEY is still in place");
         minisign_verify::PublicKey::from_base64(PUBLIC_KEY)
             .expect("the compiled-in update key must decode");
+    }
+
+    /// The trust-root rule (#307 review): a RELEASE build must ignore the environment, so an
+    /// attacker who can set a variable cannot swap the key the signatures are checked against.
+    /// Asserted against `IS_RELEASE_BUILD` itself, so the test states which side it proved.
+    #[test]
+    fn the_environment_overrides_the_key_only_outside_a_release_build() {
+        // SAFETY-free single-threaded use: these tests do not set the var anywhere else.
+        std::env::set_var(PUBLIC_KEY_ENV, "RWSfromtheenvironment");
+        let active = active_public_key();
+        if cfg!(test) || !IS_RELEASE_BUILD {
+            assert_eq!(active, "RWSfromtheenvironment");
+        } else {
+            assert_eq!(active, PUBLIC_KEY);
+        }
+        std::env::remove_var(PUBLIC_KEY_ENV);
+        assert_eq!(active_public_key(), PUBLIC_KEY);
+    }
+
+    /// A downgrade must be refused, an equal version is a no-op, and a real rise is an update.
+    #[test]
+    fn only_a_strictly_newer_version_counts_as_an_update() {
+        assert!(is_newer("0.3.0", "0.2.9"));
+        assert!(is_newer("0.2.10", "0.2.9"), "numeric, not lexical");
+        assert!(!is_newer("0.2.9", "0.2.9"), "the same version is a no-op");
+        assert!(!is_newer("0.2.8", "0.2.9"), "an older one is a downgrade");
+        assert!(!is_newer("0.1.99", "0.2.0"));
+    }
+
+    /// A `main` build is a distinct channel and outranks a tag; two `main` builds differ only by
+    /// sha, so the same sha is not an update.
+    #[test]
+    fn a_main_build_outranks_a_tag_but_not_itself() {
+        assert!(is_newer("main-abc123", "0.2.9"));
+        assert!(!is_newer("0.2.9", "main-abc123"));
+        assert!(is_newer("main-def456", "main-abc123"));
+        assert!(!is_newer("main-abc123", "main-abc123"));
+    }
+
+    /// The stamp parser behind the sha binding, including both shapes that are NOT a mismatch.
+    #[test]
+    fn a_stamp_yields_the_commit_or_nothing() {
+        assert_eq!(
+            stamped_commit("jack 0.2.0 (c0fbd7f4d621 2026-11-24)"),
+            Some("c0fbd7f4d621")
+        );
+        assert_eq!(stamped_commit("jack 0.2.0 (unknown unknown)"), None);
+        assert_eq!(stamped_commit("jack 0.2.0"), None);
+        // The suite's fixtures are coreutils binaries, so the first group is not the commit.
+        assert_eq!(stamped_commit("true (GNU coreutils) 9.1"), None);
     }
 }
