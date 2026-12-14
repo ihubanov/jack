@@ -4401,7 +4401,9 @@ mod tests {
         // clears the marker is named so a parity failure does not send an operator editing JSON.
         assert!(
             check.evidence.contains("the next start retries")
-                && check.evidence.contains("dynmem reindex` clears the marker and rebuilds"),
+                && check
+                    .evidence
+                    .contains("dynmem reindex` clears the marker and rebuilds"),
             "a failure must name the automatic retry and the rebuild: {}",
             check.evidence
         );
