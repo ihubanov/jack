@@ -1469,6 +1469,20 @@ impl NotificationChannel {
         }
     }
 
+    /// #273/#383: consume spawn ids whose reports have actually been delivered. By id rather than
+    /// by notification because the caller holds only ids once the reports have left the queue, and
+    /// looking them back up in the evidence store would miss one that had already aged out (#564).
+    /// The caller passes terminal ids only; fail-open, as [`Self::mark_consumed`].
+    pub fn mark_consumed_ids(&self, ids: &[String]) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let log = log.lock_ok();
+        for id in ids {
+            log.consume(id);
+        }
+    }
+
     /// #383: re-queue every report this session's log holds for a spawn the **restored history**
     /// still owes, returning the restored spawn ids.
     ///
@@ -5946,6 +5960,10 @@ impl Agent {
         // It must survive intervening tool rounds — a report answered with a tool call and then a
         // silent final turn is exactly the swallow the gate exists to prevent.
         let mut pending_report: Option<String> = None;
+        // #273/#383: the spawn ids those pending reports carried. Held until the folded text is
+        // judged, because only a request that got its answer has actually delivered them — see the
+        // `pending_report.take()` below, which marks them consumed.
+        let mut pending_report_ids: Vec<String> = Vec::new();
         // #923: a report folded this run was stopped by the child progress bound, so the job is
         // unfinished. The operator rule is that a budget never stops the job: the lead owes the
         // rest of it and must not end the turn on the partial report. Latched for the RUN so the
@@ -6519,13 +6537,24 @@ impl Agent {
             // channel look empty by the time that check ran and the arm continued over a reply that
             // was already a status — the very report the #596 re-land wants delivered by the relay.
             let mut report_folded = false;
-            if let Some((text, bound_stopped)) = self.fold_background_reports(&mut messages) {
+            if let Some((text, bound_stopped, carried)) =
+                self.fold_background_reports(&mut messages)
+            {
                 report_folded = true;
                 // #923: a bound-stopped report leaves the job unfinished, so the turn must not end
                 // on it. Latched at RUN scope and never cleared: the continuation is owed once per
                 // run, and the child that stopped is not coming back on its own.
                 if bound_stopped {
                     bound_report_folded = true;
+                }
+                // #383: the fold is NOT yet a delivery — the request carrying this text has still to
+                // succeed below. Hold the ids until the folded report is judged (see
+                // `pending_report.take()`), so a request that fails consumes nothing and a resumed
+                // process hands the report back.
+                for id in carried {
+                    if !pending_report_ids.contains(&id) {
+                        pending_report_ids.push(id);
+                    }
                 }
                 pending_report = Some(match pending_report.take() {
                     Some(prev) => format!("{prev}\n\n{text}"),
@@ -9068,6 +9097,15 @@ impl Agent {
             // more turn — once per folded report, main thread only, fail-open. The pending report is
             // consumed HERE (once it has been judged, fired or not), so the gate cannot judge it twice.
             if let Some(folded) = pending_report.take() {
+                // #273/#383: we are here only because the request carrying this text came back with
+                // an answer — the turn is ending on a reply. THAT is the delivery, so the ids are
+                // consumed now. Consuming at the drain was the bug: it recorded a report whose
+                // request never completed (arm A's 400), so a resumed process treated a
+                // finished-but-undelivered report as delivered and dropped it.
+                if let Some(channel) = &self.reports {
+                    channel.mark_consumed_ids(&pending_report_ids);
+                }
+                pending_report_ids.clear();
                 if self.report_back_gate_fires(&folded, &messages) {
                     messages.push(Message {
                         role: Role::User,
@@ -15753,10 +15791,17 @@ impl Agent {
     /// turn. Merged into a trailing user message when one is present (so two user messages never
     /// sit back-to-back), else appended as a fresh one.
     ///
-    /// Returns the folded text and whether any report in the batch was **stopped by the progress
-    /// bound** (#923). The caller needs the second half because a bound-stopped report is not a
-    /// finished one: the lead owes the rest of the job and must not end its turn on it.
-    fn fold_background_reports(&self, messages: &mut Vec<Message>) -> Option<(String, bool)> {
+    /// Returns the folded text, whether any report in the batch was **stopped by the progress
+    /// bound** (#923), and the spawn ids the fold carried. The caller needs the second value
+    /// because a bound-stopped report is not a finished one: the lead owes the rest of the job and
+    /// must not end its turn on it. It needs the third because consumption is NOT the drain: the
+    /// fold runs **before** the request that would deliver the text, so a request that fails has
+    /// consumed nothing and a resumed process must still hand the reports back (#383). The caller
+    /// marks these consumed once the request they rode in actually succeeded.
+    fn fold_background_reports(
+        &self,
+        messages: &mut Vec<Message>,
+    ) -> Option<(String, bool, Vec<String>)> {
         let Some(channel) = &self.reports else {
             return None;
         };
@@ -15764,9 +15809,13 @@ impl Agent {
         if reports.is_empty() {
             return None;
         }
-        // #273: this drain IS the delivery, so these spawns are now consumed — a resumed process
-        // must not offer them again, whatever its restored history happens to carry.
-        channel.mark_consumed(&reports);
+        // #273: only a terminal report is ever consumed — a monitor's live window is not persisted,
+        // so it keeps flowing.
+        let carried: Vec<String> = reports
+            .iter()
+            .filter(|n| n.terminal)
+            .map(|n| n.handle.id.clone())
+            .collect();
         // #501 A: the DELIVERY half — the one line that says a report actually reached the lead.
         // The dispatcher's `subagent-bg-end` fires at the JOIN, before `channel.notify`, so on its
         // own it proves the child finished and nothing more; the field report's complaint was that
@@ -15813,7 +15862,7 @@ impl Agent {
         }
         // #223: the folded text is the *outcome* the report-back gate checks the model's final
         // message against — so a fold this turn arms the gate for it.
-        Some((text, bound_stopped))
+        Some((text, bound_stopped, carried))
     }
 
     /// #223: whether the report-back gate should force one more turn. `true` only when the gate is
