@@ -45,5 +45,12 @@ rusqlite.workspace = true
 # The `vec0` virtual tables (#861 operator decision: present from the first slice).
 sqlite-vec.workspace = true
 
+# #252: the migration's one-migrator lock is `flock(2)` and its free-space floor is `statvfs`, and
+# neither has a std wrapper at the declared floor. Already in the workspace graph via jack-core,
+# jack-tools and jack-peer, so this adds no new tree. Target-scoped for the same reason as jack-core's
+# team lock: the non-Unix build keeps a documented fallback and needs no libc.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

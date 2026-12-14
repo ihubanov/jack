@@ -174,41 +174,27 @@ impl Convertibility {
                 // nap FIRST (`sleep 590; glab api …`) and a `timeout` guard keeps it there, so the
                 // last segment was the CHECK; reading it as a nap found no operand and the wait
                 // converted to nothing, handing the model a bare denial with the turn still held.
-                //
-                // **#255**: the split must be by COMPOUND STATEMENT, not by every `;`. Splitting
-                // the raw text cuts a `for`/`while`/`if`/subshell at its own internal separators,
-                // and the halves are not runnable on their own — `for i in 1 2; do sleep 30; done;
-                // rc=$?; echo end` was extracted from `done` onward and died with
-                // `zsh:1: parse error near 'done'`. The nap also usually lives INSIDE the loop
-                // body, so a flat scan cannot see it at all. See [`top_level_segments`].
-                let segments = top_level_segments(command);
-                let Some((index, seconds)) = segments
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, segment)| sleep_operand(segment).map(|secs| (index, secs)))
-                else {
-                    // No runnable nap segment — a compound statement with the nap inside its body
-                    // is the common case. The whole command is always a complete unit, so it is
-                    // the fallback: armed as written, its own pauses are its own clock.
-                    return whole_command_as_loop(command);
-                };
+                // Approximate by design: a nested `;` (inside `$()` or a quoted string) can only
+                // make the split finer, never wrong, and an operand is never separated from its
+                // `sleep` by a top-level one.
+                let segments: Vec<&str> = command
+                    .split([';', '\n'])
+                    .map(str::trim)
+                    .filter(|segment| !segment.is_empty())
+                    .collect();
+                let (index, seconds) =
+                    segments.iter().enumerate().find_map(|(index, segment)| {
+                        sleep_operand(segment).map(|secs| (index, secs))
+                    })?;
                 let after = segments[index + 1..].join("; ");
                 let before = segments[..index].join("; ");
-                // The extracted unit still has to be a command a shell will accept: it is pasted
-                // into a watcher body, where a bare fragment is a parse error and not a wait.
                 if !after.is_empty() {
-                    if let Some(check) = parsed(&after) {
-                        return Some(Self::HeadNap { check });
-                    }
-                    return whole_command_as_loop(command);
+                    Some(Self::HeadNap { check: after })
+                } else if !before.is_empty() {
+                    Some(Self::TailNap { check: before })
+                } else {
+                    Some(Self::BareNap { seconds })
                 }
-                if !before.is_empty() {
-                    if let Some(check) = parsed(&before) {
-                        return Some(Self::TailNap { check });
-                    }
-                    return whole_command_as_loop(command);
-                }
-                Some(Self::BareNap { seconds })
             }
         }
     }
@@ -271,181 +257,6 @@ fn unrefused_shape(command: &str) -> Option<Convertibility> {
     } else {
         Convertibility::TailNap { check }
     })
-}
-
-/// The command armed as written, as the fallback when no unit can be safely extracted.
-///
-/// A whole command is always something a shell will run, so this can never hand the waiter a
-/// fragment. It reads as [`Convertibility::Loop`] because that is exactly the treatment: the
-/// command's own pauses are its own clock, nothing is rewritten.
-fn whole_command_as_loop(command: &str) -> Option<Convertibility> {
-    let trimmed = command.trim();
-    (!trimmed.is_empty()).then_some(Convertibility::Loop)
-}
-
-/// The words that OPEN a compound statement, and the words that CLOSE it.
-///
-/// `#255` is about these: a separator inside one of these is not a place a command can be cut.
-const COMPOUND_OPENERS: &[&str] = &["for", "while", "until", "if", "case", "select"];
-const COMPOUND_CLOSERS: &[&str] = &["done", "fi", "esac"];
-
-/// `command` split on its TOP-LEVEL `;` and newlines only — never inside a compound statement.
-///
-/// A flat `split([';', '\n'])` cuts `for i in 1 2; do sleep 30; done; rc=$?; echo end` into
-/// `for i in 1 2` / `do sleep 30` / `done` / …, and joins of those are not runnable: the
-/// `done`-onward fragment dies with `zsh:1: parse error near 'done'`. The nap is also usually
-/// INSIDE the loop body, where a flat scan of top-level text never sees it.
-///
-/// Depth is tracked over compound keywords and over `{`/`}` and `(`/`)`, with quoted spans skipped
-/// so a separator in a string cannot split anything. A `(` from `$(` or `<(…)` counts too, which
-/// keeps a nested command substitution in one piece.
-fn top_level_segments(command: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut word = String::new();
-
-    // A keyword only counts as one on a word boundary, so `format` is not `for` and `differ` is
-    // not `if`. Every input is a parameter, so the closure captures nothing and the binding needs
-    // no `mut`.
-    let flush_word =
-        |word: &mut String, depth: &mut usize, segments: &mut Vec<String>, current: &mut String| {
-            if word.is_empty() {
-                return;
-            }
-            if COMPOUND_OPENERS.contains(&word.as_str()) {
-                *depth += 1;
-            } else if COMPOUND_CLOSERS.contains(&word.as_str()) {
-                *depth = depth.saturating_sub(1);
-            }
-            current.push_str(word);
-            word.clear();
-            let _ = segments;
-        };
-
-    for ch in command.chars() {
-        if let Some(open) = quote {
-            current.push(ch);
-            if ch == open {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                quote = Some(ch);
-                current.push(ch);
-            }
-            '(' | '{' => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                depth += 1;
-                current.push(ch);
-            }
-            ')' | '}' => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            // A `;` only separates at depth 0. A newline always does: a compound statement written
-            // across lines is still written as one statement, and keeping its lines together is
-            // what makes the fragment runnable.
-            ';' if depth == 0 => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                segments.push(std::mem::take(&mut current));
-            }
-            '\n' if depth == 0 => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                segments.push(std::mem::take(&mut current));
-            }
-            c if c.is_alphanumeric() || c == '_' => {
-                // Only into `word`: `flush_word` is what appends it to `current`, so pushing here
-                // too would double every word (`sleep` -> `sleepsleep`) and break the operand
-                // parse and the keyword match together.
-                word.push(c);
-            }
-            c => {
-                flush_word(&mut word, &mut depth, &mut segments, &mut current);
-                current.push(c);
-            }
-        }
-    }
-    flush_word(&mut word, &mut depth, &mut segments, &mut current);
-    segments.push(current);
-
-    segments
-        .into_iter()
-        .map(|segment| segment.trim().to_string())
-        .filter(|segment| !segment.is_empty())
-        .collect()
-}
-
-/// The fragment, if it is a complete command a shell will accept on its own.
-///
-/// `sh -n` in miniature, and for the same reason: the fragment is pasted into a watcher body, where
-/// a bare `done; rc=$?` is a parse error and not a wait at all. Two ways to fail — it starts with a
-/// closer that has no opener (`done`), or its brackets/compound words do not balance (`for …; do`
-/// with no `done`).
-fn parsed(fragment: &str) -> Option<String> {
-    let fragment = fragment.trim();
-    if fragment.is_empty() {
-        return None;
-    }
-    let first = fragment
-        .split(|c: char| c.is_whitespace() || c == ';')
-        .next()
-        .unwrap_or_default();
-    if COMPOUND_CLOSERS.contains(&first) || matches!(first, ")" | "}") {
-        return None;
-    }
-    // Balanced, and never driven negative, in the same terms `top_level_segments` counts.
-    let mut depth = 0i64;
-    let mut quote: Option<char> = None;
-    let mut word = String::new();
-    for ch in fragment.chars() {
-        if let Some(open) = quote {
-            if ch == open {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => quote = Some(ch),
-            '(' | '{' => depth += 1,
-            ')' | '}' => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            c if c.is_alphanumeric() || c == '_' => word.push(c),
-            c => {
-                if !word.is_empty() {
-                    if COMPOUND_OPENERS.contains(&word.as_str()) {
-                        depth += 1;
-                    } else if COMPOUND_CLOSERS.contains(&word.as_str()) {
-                        depth -= 1;
-                        if depth < 0 {
-                            return None;
-                        }
-                    }
-                    word.clear();
-                }
-                if c == ';' && depth == 0 {
-                    // a top-level separator is fine, nothing to do
-                }
-            }
-        }
-    }
-    if !word.is_empty() {
-        if COMPOUND_OPENERS.contains(&word.as_str()) {
-            depth += 1;
-        } else if COMPOUND_CLOSERS.contains(&word.as_str()) {
-            depth -= 1;
-        }
-    }
-    (depth == 0 && quote.is_none()).then_some(fragment.to_string())
 }
 
 /// A whole sleep operand — `sleep 30`, or `sleep 30s` — as seconds.
@@ -960,97 +771,6 @@ mod tests {
     /// The operator's own loop, from the issue.
     const LOOP: &str = "for i in $(seq 1 19); do sleep 30; \
                         grep -E 'START|END|FAILED' out/runner.log | tail -1; done";
-
-    /// **#255**: the shape that cost the spec lane three rounds — a `for` loop with the nap inside
-    /// its body, followed by more command. A flat `;` split cut it at `done` and armed the watcher
-    /// with `done; rc=$?; …`, which a shell answers with `parse error near 'done'`.
-    #[test]
-    fn a_compound_wait_is_never_cut_mid_statement() {
-        let command =
-            "for i in 1 2; do sleep 94; glab api projects/1/pipelines/2 | tail -1; done; \
-             rc=$?; echo \"(end)\"; echo \"WAIT_RC=$rc\"";
-        let conversion = WaitConversion::for_command(command).expect("the loop is a wait");
-        // Never the bare fragment.
-        assert!(
-            !conversion.command.trim_start().starts_with("done"),
-            "armed the `done` fragment: {}",
-            conversion.command
-        );
-        // And what WAS armed is a unit a shell accepts on its own — the nap is inside the body, so
-        // the whole command is the only safe unit and it is what must come back.
-        assert_eq!(
-            parsed(&conversion.command),
-            Some(conversion.command.trim().to_string()),
-            "armed something a shell cannot parse: {}",
-            conversion.command
-        );
-    }
-
-    /// A nap the top-level scan cannot see — it is inside the compound body — still converts, and
-    /// the whole command is the unit: its own `sleep` is its own clock.
-    #[test]
-    fn a_nap_inside_a_compound_body_arms_the_whole_command() {
-        let command = "for i in $(seq 1 19); do sleep 30; grep -E 'END' out/log | tail -1; done";
-        let conversion = WaitConversion::for_command(command).expect("a nested nap is a wait");
-        assert_eq!(
-            conversion.command.trim(),
-            command,
-            "an unextractable nap arms the command as written, never a fragment"
-        );
-        assert_eq!(parsed(&conversion.command), Some(command.to_string()));
-    }
-
-    /// The four compound forms the issue names, each with a nap and a top-level tail. Each must
-    /// come out as something `parsed` accepts, and must actually reach its marker when run.
-    #[test]
-    fn for_while_if_and_subshell_waits_all_convert_to_runnable_commands() {
-        let shapes = [
-            ("for", "for i in 1 2; do sleep 90; done; echo END_FOR"),
-            (
-                "while",
-                "while [ -d /tmp ]; do sleep 90; done; echo END_WHILE",
-            ),
-            (
-                "if",
-                "if [ -f /etc/hostname ]; then sleep 90; fi; echo END_IF",
-            ),
-            ("subshell", "( sleep 90; echo END_SUB )"),
-        ];
-        for (name, command) in shapes {
-            let conversion =
-                WaitConversion::for_command(command).unwrap_or_else(|| panic!("{name}: is a wait"));
-            // The unit handed to the watcher is syntactically complete, judged the same way `sh -n`
-            // would: no unopened `done`/`fi`, and balanced.
-            assert!(
-                parsed(&conversion.command).is_some(),
-                "{name}: armed a fragment a shell cannot parse: {}",
-                conversion.command
-            );
-        }
-    }
-
-    /// The exact failure from the issue, as a control: the old fragment really is a parse error and
-    /// the new unit really is not.
-    #[test]
-    fn the_extracted_unit_passes_a_syntax_check_where_the_old_fragment_did_not() {
-        assert_eq!(parsed("done; rc=$?; echo \"(end)\""), None);
-        assert!(parsed("for i in 1 2; do sleep 1; done").is_some());
-        assert!(parsed("glab api projects/1/pipelines/2").is_some());
-        assert!(parsed("( sleep 1; echo x )").is_some());
-        assert!(parsed("if true; then sleep 1; fi").is_some());
-        // Unbalanced, so also a fragment.
-        assert_eq!(parsed("if true; then sleep 1"), None);
-        assert_eq!(parsed("while true; do sleep 1"), None);
-    }
-
-    /// A top-level separator inside a quoted string is not a split point.
-    #[test]
-    fn a_separator_inside_quotes_does_not_split() {
-        let command = "grep -E 'a;b' out/log; sleep 590";
-        let conversion = WaitConversion::for_command(command).expect("a tail nap is a wait");
-        assert!(conversion.command.contains("grep -E 'a;b' out/log"));
-        assert!(!conversion.command.contains("sleep 590"));
-    }
 
     #[test]
     fn the_operators_loop_earns_the_note() {

@@ -27,7 +27,7 @@ use jack_dynmem::sqlite::{self, Backend};
 /// The arguments of `dynmem reindex`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct DynmemReindexArgs {
-    /// Rebuild even though the backend is jsonl and the index is not in use.
+    /// Rebuild even though `JACK_DYNMEM_STORE=jsonl` opts out of sqlite and the index is unread.
     #[arg(long = "force")]
     pub force: bool,
 }
@@ -58,13 +58,15 @@ fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    // The backend is a warning, never a refusal: an index built ahead of the switch is useful, and
-    // an index built while jsonl is live costs only the work. `--force` is how an operator says so
-    // without the notice.
+    // The backend is a warning, never a refusal: sqlite is the default since #252, so being on
+    // jsonl is the operator's own `JACK_DYNMEM_STORE=jsonl` opt-out rather than an unset switch,
+    // and an index built ahead of taking the opt back off is useful. `--force` is how an operator
+    // says so without the notice.
     if crate::dynmem_backend() != Backend::Sqlite && !args.force {
         eprintln!(
-            "dynmem reindex: JACK_DYNMEM_STORE is not sqlite, so nothing reads this index yet; \
-             rebuilding anyway (pass --force to keep this quiet)"
+            "dynmem reindex: JACK_DYNMEM_STORE selects chunks.jsonl, the opt-out from sqlite, so \
+             nothing reads this index while the opt-out stands; rebuilding anyway (pass --force to \
+             keep this quiet)"
         );
     }
     match sqlite::reindex_from_jsonl(&dir, &jsonl) {
@@ -84,6 +86,12 @@ fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
                 sqlite::index_path(&dir).display(),
                 report.dropped_vec_tables
             );
+            // #252 requirement 5: a rebuild from the source is the recovery, so the marker it left
+            // (`failed`, or a stale `verified` describing the index that was just replaced) must not
+            // outlive its cause. Cleared after the rebuild commits: a crash in between leaves the
+            // old marker, which is the safe direction — the next start retries rather than trusting
+            // a half-written index.
+            jack_dynmem::migration::clear(&dir);
             ExitCode::SUCCESS
         }
         Err(err) => {
