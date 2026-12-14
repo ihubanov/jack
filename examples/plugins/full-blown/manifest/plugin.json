@@ -1,0 +1,6 @@
+{
+  "name": "full-blown",
+  "version": "1.0.0",
+  "description": "A worked example plugin: one of every component, wired and checked. Copy a piece rather than the whole root.",
+  "scope": "project"
+}
