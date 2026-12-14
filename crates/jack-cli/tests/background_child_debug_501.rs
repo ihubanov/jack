@@ -40,6 +40,7 @@
 //! distinctive token so the negative is a real grep, not a claim.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -169,7 +170,7 @@ fn serve_gateway(child_model: &'static str, child_delay: Duration) -> String {
                 // stays for the explicit-judge case. Answer as the JSON the judge reads its verdict
                 // out of (`tool_use.input`); anything else and it waits out its whole 20 s timeout
                 // and reports the reply unusable.
-                if text.contains("/v1/judge") || text.contains("answer_checks") {
+                if common::is_judge_request(&text) {
                     // One in-range probability per check id the request itself asked for, echoed
                     // from its forced tool schema — an id the caller cannot match reads as
                     // unusable exactly as an empty body does. Zero checks yields `{}`, i.e.

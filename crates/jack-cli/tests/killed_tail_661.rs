@@ -49,6 +49,7 @@
 //! the **tail of the run as it went** survives the kill.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -84,7 +85,7 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
                 .lines()
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
-                .is_some_and(|path| path.contains("/v1/judge"));
+                .is_some_and(|path| common::is_judge_request(&path));
             if is_judge {
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(response.as_bytes());

@@ -165,7 +165,7 @@ fn serve_gateway(script: Vec<Turn>) -> (String, Arc<Mutex<Vec<String>>>) {
                 // arrives here too. The script is indexed by model-call number, so an unrouted
                 // judge consumes a turn and the run never reaches the repeat that must carry the
                 // note. Answer it as JSON and take no index.
-                if path.contains("/v1/judge") {
+                if common::is_judge_request(&path) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

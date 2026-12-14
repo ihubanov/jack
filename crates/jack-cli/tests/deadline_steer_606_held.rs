@@ -40,6 +40,7 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -177,7 +178,7 @@ fn serve_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                 // #838: the judge borrows this arm's own base URL. Answered and NOT counted, for
                 // the same reason a `GET` is — a judge call that took an index would fire every
                 // arm one turn early and the graded turn indexes would all be off by one.
-                if path.contains("/v1/judge") {
+                if common::is_judge_request(&path) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

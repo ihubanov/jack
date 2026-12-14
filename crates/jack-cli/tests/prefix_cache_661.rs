@@ -63,6 +63,7 @@
 //! `--nocapture` matters: the table goes to stdout, and libtest swallows it otherwise.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -250,7 +251,7 @@ fn recording_provider() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
                 let (head, body) = read_request_body(&mut sock);
-                if head.contains("/v1/judge") {
+                if common::is_judge_request(&head) {
                     // Parses as JSON and carries no `results` ⇒ no verdict, so the caller fails
                     // open at once instead of reading an SSE turn as a verdict and waiting out its
                     // whole timeout. This test measures prompts, not judgement.

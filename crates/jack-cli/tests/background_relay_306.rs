@@ -26,6 +26,7 @@
 //! would be swept up by the dispatch turn itself and prove nothing about the wait.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -155,7 +156,7 @@ fn serve_gateway(
                 // here too. Same rule as `/v1/models` above — answer it as the JSON it expects and
                 // keep it off both the lead script and the `leads` log, which the tests INDEX
                 // (`rows[2]`), so a judge body in the log would displace the row under test.
-                if text.contains("/v1/judge") {
+                if common::is_judge_request(&text) {
                     let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(response.as_bytes());
                     let _ = sock.flush();

@@ -18,6 +18,7 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -189,7 +190,7 @@ fn recall_gateway() -> String {
                 // #838: the judge rides the session's own base URL, so its `POST /v1/judge`
                 // arrives here too. `n` is handed to `recall_sse`, so a judge taking round 0
                 // would shift every recall round's content by one. Answer it as JSON, no round.
-                if String::from_utf8_lossy(&raw).contains("/v1/judge") {
+                if common::is_judge_request(&String::from_utf8_lossy(&raw)) {
                     respond(&mut sock, "200 OK", "application/json", "{}");
                     return;
                 }

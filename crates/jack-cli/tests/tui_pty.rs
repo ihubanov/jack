@@ -188,7 +188,20 @@ fn is_judge_request(raw: &[u8]) -> bool {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
         None => target.trim_start_matches('/'),
     };
-    format!("/{path}").starts_with("/v1/judge")
+    // #278 moved the judge onto the MAIN route: with no judge URL named, it is the turn's own
+    // `POST /v1/messages` with the verdict forced through an `answer_checks` tool. The path alone
+    // therefore no longer identifies it, and a judge request answered as a model turn takes a
+    // script step — every later gate then runs one answer ahead and fails far from the cause. The
+    // forced tool name is the discriminator, and no lead prompt this suite writes carries it.
+    if format!("/{path}").starts_with("/v1/judge") {
+        return true;
+    }
+    let body = raw
+        .windows(2)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(&[][..], |i| &raw[i + 4..]);
+    body.windows(b"answer_checks".len())
+        .any(|window| window == b"answer_checks")
 }
 
 /// Answer a judge request with the empty verdict map and take no script index.
