@@ -160,13 +160,19 @@ impl EdgeKind {
 }
 
 /// Where a subtask stands. `running` is set by a claim (MR 2); `blocked` and `exhausted` are the
-/// two retry classes of §5.
+/// two retry classes of §5; `paused` is a restart casualty a human has to start again (#246).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeState {
     /// Ready and unclaimed.
     Open,
     /// Claimed by a worker holding a lease.
     Running,
+    /// Interrupted by a restart, and deliberately NOT dispatchable until it is resumed (#246).
+    ///
+    /// Distinct from `Open`: a row that was `Running` when its process died looks ready to the
+    /// frontier, so a resume silently restarts the dead plan in the background beside whatever the
+    /// user has just asked for. `Paused` keeps the row visible and out of the pool.
+    Paused,
     /// A transient failure (model/provider) — retryable.
     Blocked,
     /// A hard tool failure — not retried.
@@ -182,18 +188,20 @@ impl NodeState {
         match self {
             Self::Open => "open",
             Self::Running => "running",
+            Self::Paused => "paused",
             Self::Blocked => "blocked",
             Self::Exhausted => "exhausted",
             Self::Done => "done",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the five states.
+    /// Parse a wire word; `None` for anything outside the six states.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "open" => Some(Self::Open),
             "running" => Some(Self::Running),
+            "paused" => Some(Self::Paused),
             "blocked" => Some(Self::Blocked),
             "exhausted" => Some(Self::Exhausted),
             "done" => Some(Self::Done),
@@ -829,6 +837,9 @@ impl Graph {
             let marker = match self.state(&node.id).unwrap_or(NodeState::Open) {
                 NodeState::Done => "x",
                 NodeState::Running => "~",
+                // `-` rather than `!`: a paused row did not fail, it just is not started yet, and
+                // the model has to be able to tell that apart from a row that burned its retries.
+                NodeState::Paused => "-",
                 NodeState::Blocked | NodeState::Exhausted => "!",
                 NodeState::Open => " ",
             };
