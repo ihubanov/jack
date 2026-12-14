@@ -6,6 +6,13 @@
 # in one day of fleet logs). `>/dev/null` is the same command as `2>/dev/null` with fd 1.
 #
 # A real `>` anywhere still denies, including one sitting beside a harmless descriptor redirect.
+#
+# `>&` is the trap: with a DESCRIPTOR after it (`>&2`, `2>&1`, `3>&-`) it duplicates or closes one
+# and writes no file, but bash also spells the stdout+stderr file redirects `>&` and `&>`, so
+# `cat a >& log` and `cat a &> log` DO write. Same `&>>`. Only a descriptor (digits or `-`) makes
+# it harmless; any word after it is a path, and so is `&>` unconditionally — `&>2` writes a file
+# literally named `2`, where `>&2` duplicates fd 2.
+#
 # Read as `<expect>\t<command>`; `allow` means read-only.
 #
 # Only programs BOTH allowlists name appear in an `allow` row (`echo` is in `jack-perm` alone), so
@@ -28,6 +35,14 @@ allow	find . -name '*.rs' -print 2>/dev/null
 allow	grep 'a > b' afile
 allow	wc -l afile 2>/dev/null | tail -1
 allow	git log --oneline -3 >&2
+allow	cat afile 2>/dev/null
+allow	cat afile 3>&1 1>&2
+allow	cat afile 2>&1 1>&3
+allow	cat afile 2>&-
+allow	cat afile 1>&-
+allow	cat afile &>/dev/null
+allow	cat afile &>>/dev/null
+allow	cat afile 2>&1 &>/dev/null
 deny	echo x > afile
 deny	ls > out.txt
 deny	echo x >> afile
@@ -46,3 +61,13 @@ deny	PATH=/tmp/evil ls
 deny	./ls
 deny	echo $(cat a) > b
 deny	tee afile
+deny	echo x >& afile
+deny	cat afile >& afile.log
+deny	echo x &> afile
+deny	cat afile &> afile.log
+deny	echo x &>> afile
+deny	cat afile &>> afile.log
+deny	echo x &>2
+deny	cat afile 2>&1 >& afile.log
+deny	git -C /repo log >& afile.log
+deny	cat afile &> afile.log 2>&1

@@ -323,17 +323,25 @@ fn scan(command: &str) -> Scan {
                     if chars.peek() == Some(&'>') {
                         chars.next(); // `>>`, an append
                     }
-                    // `>&2` / `2>&1`: a descriptor is duplicated or closed, so no file is
-                    // created and nothing is written.
+                    // `>&N` / `N>&M` / `N>&-`: a descriptor is duplicated or closed, so no file is
+                    // created and nothing is written. That holds ONLY when a descriptor follows
+                    // the `&` — bash spells the stdout+stderr redirects `>&` and `&>` too, and
+                    // `echo x >& f`, `echo x &> f`, `echo x &>> f` all open a real file. So fall
+                    // through to the file-target read below unless a descriptor or `-` is there.
                     if chars.peek() == Some(&'&') {
                         chars.next();
-                        while chars
+                        if chars
                             .peek()
                             .is_some_and(|c| c.is_ascii_digit() || *c == '-')
                         {
-                            chars.next();
+                            while chars
+                                .peek()
+                                .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                            {
+                                chars.next();
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     // A real file — except `/dev/null`, which keeps nothing.
                     while chars.peek().is_some_and(|c| c.is_whitespace()) {
@@ -349,7 +357,33 @@ fn scan(command: &str) -> Scan {
                         unsafe_token = true;
                     }
                 }
-                '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
+                // `&>` and `&>>` are the stdout+stderr spellings of `>`, so unlike a bare `&`
+                // they open a FILE — `&>2` writes a file literally named `2`, where `>&2`
+                // duplicates a descriptor. Read the target here, because the `&` separator would
+                // otherwise tear them in half and leave `> f` as its own segment.
+                '&' => {
+                    if chars.peek() != Some(&'>') {
+                        segments.push(std::mem::take(&mut current));
+                        continue;
+                    }
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next(); // `&>>`, an append
+                    }
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    let mut target = String::new();
+                    while chars.peek().is_some_and(|c| {
+                        !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
+                    }) {
+                        target.push(chars.next().expect("peeked"));
+                    }
+                    if target != "/dev/null" {
+                        unsafe_token = true;
+                    }
+                }
+                '|' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
                 _ => current.push(c),
             },
         }

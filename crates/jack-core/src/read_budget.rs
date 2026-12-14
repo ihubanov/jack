@@ -458,9 +458,15 @@ fn read_only_command(command: &str) -> bool {
     command
         .split(['|', '&', ';', '\n'])
         .map(str::trim)
-        // #907: `2>&1` splits at the `&` and leaves a bare `1` behind, which is no program. It
-        // redirects nothing by itself, so drop it rather than failing the whole command.
-        .filter(|segment| !segment.is_empty() && !segment.bytes().all(|b| b.is_ascii_digit()))
+        // #907: this splitter knows nothing of redirections, so `2>&1` leaves a bare `1` and
+        // `&>/dev/null` leaves `>/dev/null` as segments of their own. Neither is a program. The
+        // helper above has already judged the redirect itself, so drop these rather than refuse a
+        // read over them.
+        .filter(|segment| {
+            !segment.is_empty()
+                && !segment.bytes().all(|b| b.is_ascii_digit())
+                && !segment.starts_with('>')
+        })
         .all(segment_is_read_only)
 }
 
@@ -468,8 +474,21 @@ fn segment_is_read_only(segment: &str) -> bool {
     let tokens: Vec<String> = segment
         .split_whitespace()
         .map(unquote)
-        .filter(|token| !token.is_empty())
+        // #907: this splitter cuts at the `&` of a descriptor redirect, so `cat a 3>&1 1>&2` leaves
+        // `1 1>` as a segment whose first token is the leaked descriptor `1`, never a program — and
+        // `1>` is a redirect tail besides, and a closed descriptor leaves the bare `-` of `2>&-`.
+        // The helper above already judged the redirect itself, so drop such residue; a segment that
+        // is nothing but residue has nothing left to check.
+        .filter(|token| {
+            !token.is_empty()
+                && token != "-"
+                && !token.contains('>')
+                && !token.bytes().all(|b| b.is_ascii_digit())
+        })
         .collect();
+    if tokens.is_empty() {
+        return true;
+    }
     let Some((program, args)) = tokens.split_first() else {
         return false;
     };

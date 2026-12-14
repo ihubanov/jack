@@ -901,7 +901,10 @@ mod tests {
             "bash conformance/gates/example/check.sh",
             "cargo test --workspace",
             "cargo build --release",
-            "cd /w && git log -1 --oneline",
+            // #907: `cd` and `git log` are allowed by the predicate now, so a bare
+            // `cd /w && git log -1 --oneline` would prove nothing here; the tail must be a
+            // shape today's engine still refuses for the row to discriminate at all.
+            "cd /w && cargo build --release",
             "git --version",
         ] {
             assert!(
