@@ -36,11 +36,11 @@ polarity in the house wording and names its issue, add a row to
 
 ## FAILING
 
-- 3 switch(es) have NO curated row: JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE
+- 7 switch(es) have NO curated row: JACK_AUTO_UPDATE, JACK_RELEASE_REPO, JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE, JACK_UPDATE_PUBLIC_KEY, JACK_UPDATE_URL
 
 ## The switches
 
-227 switches.
+231 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -50,6 +50,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_AUTODISPATCH` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
 | `JACK_AUTODISPATCH_GATE` | #303 | off | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | experimental |
 | `JACK_AUTODISPATCH_WORKERS` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
+| `JACK_AUTO_UPDATE` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_BACKGROUND_WAIT_SECS` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_OBSERVE` | #696 | on | The one switch that arms output observation for long Bash calls (#696). | #696 | proven (propose default-on) |
@@ -179,6 +180,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_REASONING_SITUATION_MATCH` | #640 | on | The fifth switch (#640 §5): the situation-match rule, which refuses a directive whose lesson names a different situation than this decision's. | none | proven (propose default-on) |
 | `JACK_REASONING_STEER` | #640 | unset | The sixth switch: how the recovery steer is worded when a consult produces a pick ([recovery_steer]). | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_TRAINING` | #788 | off | The switch that says this run is a genuine training run (#788), so exploration may steer it. | none | experimental |
+| `JACK_RELEASE_REPO` | #299 | ? | Whether this is a release build: only the release workflow sets JACK_RELEASE_REPO. | none |  |
 | `JACK_REPEAT_NUDGE` | #680 | on | The operator's switch: JACK_REPEAT_NUDGE. | none | proven (propose default-on) |
 | `JACK_REPEAT_SHRINK` | #817 | on | The env name for repeat shrink (#817): JACK_REPEAT_SHRINK. | none | proven (propose default-on) |
 | `JACK_RERANK` | #708 | unset | jack vitals — Jack's built-in self-check, layer 1 of #708. | none | run-ending or operator-only (never default) |
@@ -253,6 +255,8 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_TUI_EPOCH` | #758 | unset | #758: the INSTANT the live clock is read at, as an epoch second count. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_TEST_PANIC_INLINE` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
 | `JACK_TUI_TEST_PANIC_THREAD` | #128 | unset | The interactive (no--p) launch (#81): construct the ratatui TuiUi and drive the agent loop through it. | none | run-ending or operator-only (never default) |
+| `JACK_UPDATE_PUBLIC_KEY` | #299 | ? | Override the compiled-in key, as the base64 payload alone. | none |  |
+| `JACK_UPDATE_URL` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_VERIFY_CI_WAITING` | #833 | on | #833: a CI run's own output is admissible evidence, and a run still going is WAITING. | none | proven (propose default-on) |
 | `JACK_VERIFY_CONFIRM` | #646 | on | #646: the turn-end verification gate cannot be moved by a tool call, and the model is told so. | none | experimental |
 | `JACK_VERIFY_DECLARED_UNMET` | #303 | on | §10.2 turn-end verification gate (#303 S3) — Jack's own turn-end judgement that decides whether a tool-free turn is safe to conclude (spec docs/AGENT… | none | experimental |
