@@ -700,8 +700,13 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
             ))
             .with_script(text_turn("done — the parser bug is fixed"))
             // #821: the chain refuses every claim until the allowance is spent, and a
-            // judge-unreachable block does not regrant — three refusals, then the ending claim. A
-            // shorter script would end the run on the empty stream instead.
+            // judge-unreachable block does not regrant on the clock. #278: the spent allowance is
+            // then held once, so this is six refusals — the initial three, then three against the
+            // handed-back allowance — and the seventh claim is the ending. A shorter script would
+            // end the run on the empty stream instead.
+            .with_script(text_turn("done — definitely fixed"))
+            .with_script(text_turn("done — definitely fixed"))
+            .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed"))
             .with_script(text_turn("done — definitely fixed")),
@@ -1419,17 +1424,20 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
     // authority and not about the work. That combination is exactly what the frame could not
     // express before #659: the ending and the gate's final decision are two different facts, and
     // the decision count is not the evaluation count.
-    // #821: the shipped allowance is three, and a judge-unreachable block does NOT regrant, so the
-    // gate looks four times and hands back three refusals before the fourth finds the budget spent.
+    // #821: the shipped allowance is three, and a judge-unreachable block does NOT regrant on the
+    // clock, so three refusals are handed back before the fourth claim finds the budget spent.
+    // #278: that spent allowance is then HELD once for the missing judge — three more refusals
+    // against the handed-back allowance, and the eighth claim finds it spent a second time. That
+    // second one is the ending: the hold is spent, so the run settles naming the missing authority.
     assert_eq!(
         facts.evaluations(),
-        4,
-        "one evaluation per claim, through the whole allowance to the spent one"
+        8,
+        "one evaluation per claim, through BOTH spent allowances to the ending"
     );
     assert_eq!(
         facts.refusals(),
-        3,
-        "three refusals handed back, each naming the judge"
+        6,
+        "three refusals per allowance, each naming the judge"
     );
     let verdicts: Vec<(&str, &str)> = facts
         .verdicts()
@@ -1443,15 +1451,152 @@ async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
             ("U", "unavailable"),
             ("U", "unavailable"),
             ("U", "unavailable"),
+            ("U", "prevented"),
+            // #278: the hold, then the same wall twice more, then the ending.
+            ("U", "unavailable"),
+            ("U", "unavailable"),
+            ("U", "unavailable"),
+            ("U", "unavailable"),
             ("U", "prevented")
         ],
-        "each evaluation reports the missing authority, then the spent budget prevents the turn"
+        "each evaluation reports the missing authority; a spent allowance prevents the turn, and \
+         #278 holds it once before the second one ends the run"
     );
     assert!(
         !facts.verdicts().iter().any(|record| record.verdict == "ok"),
         "no evaluation of an unjudged turn may read as a pass"
     );
     witness("WITNESS #659 ending=judge-unreachable decided=true refusals=3 last=prevented");
+}
+
+/// #278: a judge transport that returns `None` on **every** call, and counts the calls, so the
+/// regression row can prove the transport really was consulted each time rather than the run
+/// short-cutting past it.
+#[derive(Default)]
+struct AlwaysSilentJudge {
+    calls: Mutex<usize>,
+}
+
+impl JudgeTransport for AlwaysSilentJudge {
+    fn judge(
+        &self,
+        _context: &Value,
+        _checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        *self.calls.lock().unwrap() += 1;
+        None
+    }
+}
+
+/// The reason the stop reason (`StopReason`) is asserted here at the outcome level rather than
+/// through the renderer: both mappings live in `jack-cli` (`interactive.rs::stop_reason`,
+/// `turn.rs::stop_reason_of`) and cannot be reached from this crate. What they key on is the
+/// `TurnOutcome`, so the row below pins that the run no longer ENDS on the first spent allowance
+/// and that the ending it does reach is the one #278 reclassified away from `Error`.
+#[tokio::test]
+async fn an_unreachable_judge_holds_the_spent_allowance_once_instead_of_ending() {
+    // #278 — THE ACCEPTANCE CRITERION. Before the fix, the first spent allowance in this shape
+    // ended the run `JudgeUnreachable` → `StopReason::Error`, and every consumer read a session
+    // stopped by Jack's own judge being down as a defect in the work. The standing operator rule is
+    // the opposite: Jack never stops a job because of its own checks.
+    //
+    // So the spent allowance is HELD once (the allowance is handed back and the model is told to
+    // keep working), and only the second spent allowance settles the run. The setup is the one the
+    // rung-4 row above uses — a tool round, a PROSE request so A.4 has no end-state to keep asking
+    // about, and headless dispatch — because reaching this arm at all requires it.
+    let claim = || text_turn("done — the parser bug is fixed");
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "c0",
+                "read_file",
+                serde_json::json!({"path": "src/parser.rs"}),
+            ))
+            .with_script(claim())
+            // #821 + #278: three refusals spend the first allowance, the hold hands it back, three
+            // more spend it, and the eighth claim is the ending. Two spare claims so a dry script
+            // cannot end the run on the empty stream instead.
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim())
+            .with_script(claim()),
+    );
+    let judge = Arc::new(AlwaysSilentJudge::default());
+    let recorder = Recorder::default();
+    // `config` stands auto-dispatch down so the tool call executes and the row measures the gate
+    // alone; only `headless` is added, because reaching this arm needs the #918 prose request.
+    let mut settings = config(VerificationSettings {
+        gate: true,
+        ci_waiting: false,
+        ..VerificationSettings::default()
+    });
+    settings.dispatch.headless = true;
+    let executor = Agent::new(Box::new(provider), settings)
+        .with_verify_judge(Some(Arc::clone(&judge) as Arc<dyn JudgeTransport>))
+        .with_tools(
+        vec![tool_definition("read_file")],
+        Box::new(StubToolRunner::returning("line 1")),
+    );
+    let result = executor
+        .run_with(vec![user("look into the flaky release gate")], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    // 1. THE JUDGE REALLY WAS ASKED, on every round, and really said nothing every time.
+    let judge_calls = *judge.calls.lock().unwrap();
+    assert!(
+        judge_calls >= 2,
+        "the transport must be consulted on more than the single round the old ending allowed, \
+         got {judge_calls}"
+    );
+
+    // 2. THE HOLD HAPPENED. The old ending cost exactly four turns (three refusals, then the
+    // spending claim); the hold adds a whole second allowance, so the run must walk past four.
+    assert!(
+        result.turns > 3,
+        "the run continues instead of ending on the first spent allowance, got {} turns",
+        result.turns
+    );
+
+    // 3. THE HOLD IS NOTED, ONCE, as a continuation — not as an ending.
+    let text = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("The turn continues: no judge could answer"),
+        "the hold hands the run back with a continuation, not an ending: {text}"
+    );
+    assert!(
+        text.contains("does not end the job"),
+        "and says the missing judge is not an ending: {text}"
+    );
+
+    // 4. IT IS STILL NEVER A PASS. The hold buys turns, not a verdict.
+    assert!(
+        !result.verified,
+        "no judge ever voted, so the run is never verified"
+    );
+
+    // 5. WHEN IT DOES END, it is the named missing-authority ending — the outcome #278 reclassified
+    // off `Error`, so this is the value both `stop_reason` mappings now send to
+    // `StopReason::BudgetExhausted`.
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "the hold is bounded: the second spent allowance still names the missing authority"
+    );
+    witness(
+        "WITNESS #278 outcome=judge-unreachable judge=never-answers held=true turns>3 verified=false",
+    );
 }
 
 /// #679: a judge that is **reached** but whose reply carries no usable verdict.
