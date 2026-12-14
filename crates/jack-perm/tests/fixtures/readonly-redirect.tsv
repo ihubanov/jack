@@ -1,0 +1,92 @@
+# #907 — one definition of "writes via redirection", driven by BOTH classifiers.
+#
+# `2>&1` / `>&2` / `2>/dev/null` duplicate or close a descriptor or discard into the kernel's
+# null device: no file is created and nothing is written. They used to disqualify the whole
+# command, which cost a refused round on an otherwise pure read (132 such refusals were measured
+# in one day of fleet logs). `>/dev/null` is the same command as `2>/dev/null` with fd 1.
+#
+# A real `>` anywhere still denies, including one sitting beside a harmless descriptor redirect.
+#
+# `>&` is the trap: with a DESCRIPTOR after it (`>&2`, `2>&1`, `3>&-`) it duplicates or closes one
+# and writes no file, but bash also spells the stdout+stderr file redirects `>&` and `&>`, so
+# `cat a >& log` and `cat a &> log` DO write. Same `&>>`. Only a descriptor (digits or `-`) makes
+# it harmless; any word after it is a path, and so is `&>` unconditionally — `&>2` writes a file
+# literally named `2`, where `>&2` duplicates fd 2.
+#
+# Read as `<expect>\t<command>`; `allow` means read-only.
+#
+# Only programs BOTH allowlists name appear in an `allow` row (`echo` is in `jack-perm` alone), so
+# the one file can be asserted by each crate.
+allow	ls -la
+allow	cat afile.log 2>&1 | head -20
+allow	cat ef.log 2>/dev/null; pwd; tail -5 ef.log
+allow	grep -rn STALL_NOTIFY -- docs/ ops/ 2>/dev/null | head -40
+allow	pwd 2>&1
+allow	git -C /repo log --oneline -5
+allow	git -C /repo status --short 2>&1 | head -30
+allow	git -C /repo rev-parse --short HEAD 2>&1
+allow	git -c core.pager=cat diff
+allow	cd /repo && grep -r STALL_NOTIFY src
+allow	pwd && git status --short && git status -sb
+allow	ls 2>&1
+allow	cat afile >/dev/null
+allow	cat afile >/dev/null 2>&1
+allow	find . -name '*.rs' -print 2>/dev/null
+allow	grep 'a > b' afile
+allow	wc -l afile 2>/dev/null | tail -1
+allow	git log --oneline -3 >&2
+allow	cat afile 2>/dev/null
+allow	cat afile 3>&1 1>&2
+allow	cat afile 2>&1 1>&3
+allow	cat afile 2>&-
+allow	cat afile 1>&-
+allow	cat afile &>/dev/null
+allow	cat afile &>>/dev/null
+allow	cat afile 2>&1 &>/dev/null
+allow	git -c core.pager=cat log -1 --oneline
+allow	git -c core.pager=less log -1 --oneline
+allow	git -c color.ui=always log -1 --oneline
+allow	git -c log.date=iso log -1 --oneline
+allow	git -c core.quotepath=true status --short
+allow	git --no-pager log -1 --oneline
+allow	git --no-pager -C /repo log -1 --oneline
+allow	git --version
+deny	echo x > afile
+deny	ls > out.txt
+deny	echo x >> afile
+deny	cat a > b 2>&1
+deny	ls 2>/dev/null > /tmp/f
+deny	cat afile 2>&1 > /tmp/f
+deny	cd /repo && echo x > afile
+deny	git -C /repo log --output=/tmp/f
+deny	git -C /repo checkout main
+deny	git checkout main
+deny	git add afile
+deny	sed -i 's/a/b/' afile
+deny	find . -delete
+deny	ls | xargs rm
+deny	PATH=/tmp/evil ls
+deny	./ls
+deny	echo $(cat a) > b
+deny	tee afile
+deny	echo x >& afile
+deny	cat afile >& afile.log
+deny	echo x &> afile
+deny	cat afile &> afile.log
+deny	echo x &>> afile
+deny	cat afile &>> afile.log
+deny	echo x &>2
+deny	cat afile 2>&1 >& afile.log
+deny	git -C /repo log >& afile.log
+deny	cat afile &> afile.log 2>&1
+deny	git -c core.pager='sh -c "rm -rf x"' log
+deny	git -c alias.log='!rm -rf x' log
+deny	git -c core.fsmonitor=/tmp/evil status
+deny	git -c core.sshCommand=/tmp/evil status
+deny	git -c core.hooksPath=/tmp/evil status
+deny	git -c diff.external=/tmp/evil diff
+deny	git -c core.pager=/tmp/evil log
+deny	git -c push.default=current log
+deny	git --exec-path=/tmp/evil log
+deny	git --exec-path /tmp/evil log
+deny	git -c alias.log='!rm -rf x' --version
