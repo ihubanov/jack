@@ -1009,7 +1009,10 @@ mod tests {
         );
         // Both ways out are still offered: an unactionable "write it now" is the other half of the
         // round this refusal costs, for a child that genuinely has nothing to write.
-        assert!(text.contains("If there is genuinely nothing to write"), "{text}");
+        assert!(
+            text.contains("If there is genuinely nothing to write"),
+            "{text}"
+        );
     }
 
     /// The named tool is the one the child HOLDS, not a literal pair. A child offered `Write`
