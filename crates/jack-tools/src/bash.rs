@@ -1700,6 +1700,18 @@ fn spawn_background(
         // #431: the group id is the shell's pid; a targeted `TaskStop` signals exactly this one.
         process_group: Some(group),
     });
+    // #298: written at arm time, like a monitor's — a `SIGKILL` or an OOM kill runs no exit hook,
+    // so a record written only on the way out is the one a crash never writes. Background shells
+    // get no wall-clock cap, so `timeout` is `None`; `purpose` is not part of this tool's input.
+    crate::watches_record::record(&crate::watches_record::WatchRecord::new(
+        id.clone(),
+        crate::watches_record::KIND_BACKGROUND_SHELL,
+        command,
+        description,
+        cwd,
+        None,
+        None,
+    ));
 
     let job_started = Instant::now();
     let job_id = id.clone();
@@ -1780,6 +1792,10 @@ fn spawn_background(
             .remove(&group);
         // The job is no longer waited on, however it ended.
         crate::active_waits::settled(&job_id);
+        // #298: it ended by itself, so its own record is stamped `exited` before the report. The
+        // exit finaliser only ever touches a still-live line, so a session that dies between these
+        // two moments finds this one already closed instead of claiming it interrupted.
+        crate::watches_record::ended(&job_id, crate::watches_record::EXITED);
         background.finished(crate::ShellCompletion {
             id: job_id,
             description: job_description,
@@ -2840,7 +2856,11 @@ fn strip_cd_prefix(command: &str) -> Option<(&str, &str)> {
 /// itself just wrote) — except for the two discard redirects, `2>/dev/null` and `2>&1`, which name
 /// no file at all. Those are stripped before the segments are judged: #817's own example carries
 /// `2>/dev/null`, so rejecting them would leave the feature failing on the case that motivated it.
-fn repeat_read_only(command: &str) -> bool {
+///
+/// `pub(crate)` since #298: the watch record needs the same answer for a monitor or a background
+/// shell it writes down, and a second copy of this fence would eventually disagree with this one
+/// about whether a `grep` is a read — which is precisely the flag a resumed session re-arms on.
+pub(crate) fn repeat_read_only(command: &str) -> bool {
     // Judged on the NORMALISED form, so a leading `cd sub &&` is stripped before the segments are
     // split — otherwise the `cd` itself becomes a segment and fails the allowlist, defeating the
     // very shape the normalisation exists for.

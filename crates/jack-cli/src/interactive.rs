@@ -1772,6 +1772,13 @@ pub async fn run_interactive(
         jack_tools::SessionHistory::open(history_home.join("file-history").join(&plan.id))
             .ok()
             .map(Arc::new);
+    // #298: point the process at this session's watch record before the tool set can arm anything,
+    // the same install the `-p` driver does. The record is written at ARM time (see
+    // `watches_record`'s header), so the line exists the moment the watch does and survives the
+    // `SIGKILL`/OOM deaths an exit hook never sees; this only says where the file lives.
+    jack_tools::watches_record::install(Arc::new(
+        jack_tools::watches_record::WatchLog::for_session(&history_home, &cwd, &plan.id),
+    ));
     // #431 + #383: these are resolved BEFORE the tool set because the `Monitor` sink deposits on
     // the same report channel the dispatcher uses, and a monitor's job log belongs beside this
     // session's other logs. Same store, same channels, same registry as before — only earlier.
@@ -6743,6 +6750,18 @@ pub async fn run_interactive(
             // Reported, never fatal, like every other lesson write.
             crate::notice_sink::emit(&format!("reasoning agent: {}", write.as_str()));
         }
+    }
+    // #298: the exit finaliser for the watches this session armed. `^D`, `/exit`, a mid-turn cancel
+    // and a fatal input event all reach here — it is the one exit choke point this driver has — and
+    // any watch still live is about to be killed by the process teardown below. Stamping them
+    // `interrupted_by_exit` is what lets the session opened next on this id tell "the script finished
+    // on its own" from "the session took it", which is the whole difference a resume acts on.
+    // Fail-open and silent: the exit path is already long and no bookkeeping write may make it fail.
+    let interrupted = jack_tools::watches_record::interrupt_all();
+    if interrupted > 0 {
+        jack_provider::debug::log(&format!(
+            "session-end: {interrupted} live watch(es) marked interrupted_by_exit"
+        ));
     }
     // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
     // fail-soft like every other write. The reason is a function of *why* the loop left: a fatal
