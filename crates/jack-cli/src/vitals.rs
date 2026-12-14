@@ -1584,10 +1584,15 @@ pub(crate) fn check_settings_profile() -> Check {
 /// race the process environment to reach either arm.
 fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     let expectation = Expectation::IndexFresh;
+    // #252 makes sqlite the default, so being off it is no longer merely "the switch was never
+    // set" — it is the explicit `JACK_DYNMEM_STORE=jsonl` opt-out, and the flat store is then what
+    // recall reads. An index may still exist (built ahead, or left by a finished migration), but
+    // nothing depends on it, so there is nothing here to be fresh.
     if !on_sqlite {
         return Check::skip(
             expectation,
-            "JACK_DYNMEM_STORE is not sqlite, so there is no index to be fresh",
+            "JACK_DYNMEM_STORE selects the flat chunks.jsonl store, so recall reads that and there \
+             is no index it needs to be fresh",
         );
     }
     let Some(home) = config_home else {
