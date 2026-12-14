@@ -102,9 +102,11 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 // would report the setting as absent no matter what the run actually sent.
                 //
                 // A judge body is JSON with a `checks` payload; a model turn carries `messages`.
-                // Read from the body, not the request line, because the cue-less pin judge posts
-                // bare and unprompted.
-                if body.trim_start().starts_with('{') && !body.contains("\"messages\"") {
+                // That shape test alone is not enough since #278: the judge rides the main route as
+                // an ordinary `POST /v1/messages` carrying its own `messages`, so it passed as a
+                // model turn and was recorded first. The forced `answer_checks` tool in the whole
+                // request is the discriminator; the `/v1/judge` arm keeps a configured judge URL.
+                if text.contains("answer_checks") || text.contains("/v1/judge") {
                     let verdict = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",

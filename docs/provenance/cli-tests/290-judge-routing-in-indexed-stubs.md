@@ -98,6 +98,16 @@ if text.contains("answer_checks") || text.contains("/v1/judge") {
 `text` here is the whole raw request, so both halves are reachable. A lead turn never carries
 `answer_checks`; the `/v1/judge` arm stays for an explicitly configured judge URL.
 
+**Four sites, found by grepping the shape rather than the path:**
+
+- `crates/jack-cli/tests/monitor_in_print_467.rs:165`
+- `crates/jack-cli/tests/skip_verified_696.rs:225`
+- `crates/jack-cli/tests/reasoning_thinking_setting_640.rs:107`
+- `crates/jack-cli/tests/report_restart_383.rs:169`
+
+That grep is the sweep for this class: the answer-path grep and the capture-path grep above both miss
+a stub whose judge branch *exists* and reads the body, but tests it by the wrong property.
+
 **The generalised lesson.** "Is it JSON" is a shape proxy for a fact that moved. Any stub guard written
 before #278 that still passes today is passing because its body happened to be SSE-only, not because
 the guard is right. The three classes are one rule seen from three angles — *the judge is identified by
