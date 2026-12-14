@@ -36,7 +36,7 @@ Commands:
   marketplace  Manage plugin marketplaces (not supported)
   uninstall    Uninstall a plugin (not supported)
   update       Update a plugin (not supported)
-  validate     Validate a plugin manifest (not supported)
+  validate     Validate a plugin root
   help         Print this message or the help of the given subcommand(s)
 
 $ jack plugin remove jack-dev
