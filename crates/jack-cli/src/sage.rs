@@ -2145,6 +2145,11 @@ impl SageSurface {
         // #436: take the sidecar-log snapshot BEFORE the call, so the witness can only see what
         // this recall made the node do.
         let watch = crate::sage_node::rerank_watch_start();
+        // #270: recall cost had no log field anywhere, so a latency comparison between the JSONL
+        // and SQLite stores could only be made by proxying the separate `refresh records` line.
+        // Timed across the whole call including a #733 re-attach retry, since that time is real
+        // user-visible recall cost.
+        let started = std::time::Instant::now();
         let mut recalled = self.sage.mid_turn_recall(query);
         // #733: a managed node that is restarted leaves this wire dialing the dead address, and
         // recall then degrades to the node's `keyword_only` lane — measured as 146 recalls over
@@ -2172,10 +2177,12 @@ impl SageSurface {
         // #436 S1b: `--debug` names the lane that actually served the recall. `hybrid` is the
         // only lane the node's reranker orders, so a `semantic_only` line is the visible
         // fall-open (the envelope's `filter_note` carries the reason).
-        jack_provider::debug::log(&format!(
-            "jack-sage-recall: {} via {}",
-            status_word(outcome.status()),
-            outcome.envelope().recall_mode
+        // #270: `in <N> ms` on the same line as the outcome, so recall latency is readable per
+        // call and comparable across builds without a proxy measurement.
+        jack_provider::debug::log(&sage_recall_line(
+            outcome.status(),
+            outcome.envelope().recall_mode.as_str(),
+            started.elapsed().as_millis(),
         ));
         // #603: that line is invisible without `--debug`, so a degraded recall — the managed node
         // died, the embedder is still alive, and the query degraded to an empty answer — reached
@@ -2588,6 +2595,15 @@ pub(crate) fn status_word(status: RecallStatus) -> &'static str {
         RecallStatus::Withheld => "withheld",
         RecallStatus::Empty => "empty",
     }
+}
+
+/// #270: the `--debug` line for one recall — outcome and lane (#436 S1b), and the elapsed
+/// milliseconds, so recall cost is readable per call instead of proxied from the record refresh.
+pub(crate) fn sage_recall_line(status: RecallStatus, lane: &str, ms: u128) -> String {
+    format!(
+        "jack-sage-recall: {} via {lane} in {ms} ms",
+        status_word(status)
+    )
 }
 
 /// #201: the cross-session **decisions tier** of the read side — a [`jack_dynmem::RecallDeps`]
@@ -6101,6 +6117,33 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #270: the recall line keeps the outcome and the lane (#436 S1b) and adds the elapsed
+    /// milliseconds on the SAME bounded line, so recall cost is readable per call instead of
+    /// proxied from the `refresh records via … in N ms` line, which times a different call.
+    #[test]
+    fn the_sage_recall_line_carries_the_lane_and_the_elapsed_ms() {
+        let line = sage_recall_line(RecallStatus::Records, "hybrid", 41);
+        assert_eq!(line, "jack-sage-recall: records via hybrid in 41 ms");
+        assert!(!line.contains('\n'), "exactly one line: {line}");
+    }
+
+    /// #270: every outcome keeps its word AND its timing — the degraded lanes are exactly the ones
+    /// whose cost matters, so a `semantic_only` or empty recall must not lose the field.
+    #[test]
+    fn every_recall_status_still_reports_its_ms() {
+        for (status, word) in [
+            (RecallStatus::Records, "records"),
+            (RecallStatus::Withheld, "withheld"),
+            (RecallStatus::Empty, "empty"),
+        ] {
+            let line = sage_recall_line(status, "semantic_only", 7);
+            assert_eq!(
+                line,
+                format!("jack-sage-recall: {word} via semantic_only in 7 ms")
+            );
+        }
+    }
 
     /// #909: the session warning is ONE line, `warning: ` prefixed, naming the refused domain and
     /// both remedies, and saying it is permanent for the session. Nothing else belongs in it: the
