@@ -1731,6 +1731,11 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     if dense < with_vectors {
         // The rows are all here and only their `vec0` entries are missing, which is exactly what
         // `ensure_indexed` inserts — so this lag the catch-up CAN close.
+        //
+        // #289: a dense lag is written by a PATH, not by the store growing on its own. The idle
+        // sweep, `jack transcript backfill` and a late embed all reach the index through
+        // `set_vector`, so naming them is what tells an operator whether the drift is a backfill
+        // mid-flight (expected, and the next pass closes it) or a writer that bypassed the API.
         return lag_check(
             expectation,
             &dir,
@@ -1738,8 +1743,10 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
             &jack_dynmem::vector::catch_up_verdict(&dir),
             format!(
                 "{dense} vector(s) indexed against {with_vectors} in the store — the dense index is \
-                 {} short, so those rows rank on text alone",
-                with_vectors - dense
+                 {} short, so those rows rank on text alone; {}; the writers that reach it are the \
+                 idle backfill sweep, `jack transcript backfill` and a late embed",
+                with_vectors - dense,
+                reindex_line(db.last_reindex().ok().flatten())
             ),
             last,
             Some(with_vectors - dense),
