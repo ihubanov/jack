@@ -28,10 +28,18 @@
 //! "Since" means **strictly after** the earlier call, so the earlier call's own effect does not
 //! count against itself: a repeated `Write` is still a repeat.
 //!
-//! ## At most once per identity
+//! ## One full note, then a reminder
 //!
-//! One note per identity per turn. A run that re-issues the same call five times gets told once;
-//! repeating the sentence is the same waste in a different place.
+//! The **first** repeat gets the full note. Every later repeat of the same identity gets a short
+//! reminder instead, and it *replaces* the note in the result rather than being added beside it — two
+//! sentences on one result is the wall of text this module exists to avoid.
+//!
+//! The first version annotated once per identity and then went silent for the third and later
+//! repeats, on the reasoning that repeating the sentence is the same waste moved elsewhere. A 24 h
+//! census (#9) showed that reasoning was wrong: `repeat-nudge` fired 739 times while 6,002 redundant
+//! tool calls still went out — **2,934 of them byte-identical argued calls, 43.6 M ms, 24.9 % of all
+//! tool time**. The note was not being over-read, it was being ignored. Silence on repeats 3..n is
+//! exactly where the multi-repeat runs (one `ssh`/cargo check repeated 73 times) live.
 //!
 //! ## Default ON
 //!
@@ -40,7 +48,7 @@
 //! explicit falsy value restores exactly the run before this module existed, which is what an A/B
 //! control arm sets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// The operator's switch: `JACK_REPEAT_NUDGE`.
 pub const REPEAT_NUDGE_SWITCH: &str = "JACK_REPEAT_NUDGE";
@@ -120,8 +128,10 @@ pub struct RepeatTracker {
     /// Identity -> its first occurrence this run. The identity is `name\0input`, the same key the
     /// stall ruler's progress check uses, so "the same call" means the same thing in both places.
     seen: HashMap<String, First>,
-    /// Identities already told about, so a third and fourth re-issue stay silent.
-    annotated: HashSet<String>,
+    /// Identity -> how many times it has repeated so far, so the first repeat can carry the full
+    /// note and the rest a reminder. Counted rather than remembered-as-told: `2` is the first
+    /// repeat, `3..` gets the reminder.
+    repeated: HashMap<String, u32>,
     /// The sequence number of the last call whose effect was a real change.
     changed_seq: u64,
     /// This run's call counter.
@@ -135,7 +145,7 @@ impl RepeatTracker {
         Self {
             armed: settings.nudge,
             seen: HashMap::new(),
-            annotated: HashSet::new(),
+            repeated: HashMap::new(),
             changed_seq: 0,
             seq: 0,
         }
@@ -186,11 +196,15 @@ impl RepeatTracker {
         if changed_between {
             return None;
         }
-        // At most once per identity: the second note is the same waste moved into the transcript.
-        if !self.annotated.insert(identity.to_string()) {
-            return None;
-        }
-        Some(note(first.ordinal, &first.first_line))
+        // The first repeat carries the full note; every one after it carries the reminder, because
+        // the census showed the third-and-later re-issues are where the multi-repeat runs are (#9).
+        let times = self.repeated.entry(identity.to_string()).or_insert(0);
+        *times = times.saturating_add(1);
+        Some(if *times > 1 {
+            reminder(first.ordinal)
+        } else {
+            note(first.ordinal, &first.first_line)
+        })
     }
 }
 
@@ -204,6 +218,16 @@ fn note(ordinal: u64, first_line: &str) -> String {
          Reuse it unless something external changed.",
         quote(first_line)
     )
+}
+
+/// The shorter line a third, fourth and later re-issue is told.
+///
+/// It keeps the marker phrase (`identical to call N`) so one grep finds every note, and keeps the
+/// cited ordinal so the model can still find the one run that answered. What it drops is the quoted
+/// result: the model has already been shown it on the first repeat, and re-quoting it on every
+/// later one is exactly the wall of text this module exists to avoid.
+fn reminder(ordinal: u64) -> String {
+    format!("still identical to call {ordinal}, still nothing changed since; reuse it.")
 }
 
 /// The quoted head of a result, made safe to sit inside a one-line note.
@@ -350,14 +374,30 @@ mod tests {
         assert_eq!(tracker.observe("Bash\0a", false, "old"), None);
     }
 
-    /// ... and a write AFTER a repeat re-arms nothing, but the repeat following that write is again
-    /// silent — the comparison is against the first occurrence's own sequence.
+    /// The FIRST repeat carries the full note; the third and later carry a reminder, because the
+    /// census found the multi-repeat runs (one call 73 times) sit past the second re-issue.
     #[test]
-    fn one_note_per_identity_per_run() {
+    fn the_first_repeat_gets_the_note_and_later_ones_a_reminder() {
         let mut tracker = armed();
         assert_eq!(tracker.observe("Read\0p", false, "body"), None);
+        let first = tracker.observe("Read\0p", false, "body").expect("a repeat");
+        assert!(
+            first.contains("its result was body"),
+            "the first repeat quotes it"
+        );
+        let later = tracker
+            .observe("Read\0p", false, "body")
+            .expect("a third re-issue must still be annotated");
+        assert!(
+            later.starts_with("still identical to call 1"),
+            "got: {later}"
+        );
+        assert!(
+            !later.contains("body"),
+            "the reminder drops the already-sent quote, got: {later}"
+        );
+        // ... and it keeps being said, one line each time, for as long as the run repeats.
         assert!(tracker.observe("Read\0p", false, "body").is_some());
-        assert_eq!(tracker.observe("Read\0p", false, "body"), None);
     }
 
     /// A repeated write is a repeat: its own change does not count against itself, because "since
