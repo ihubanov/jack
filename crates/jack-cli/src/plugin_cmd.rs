@@ -276,7 +276,7 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
         }),
         PluginCommand::List { .. } => crate::plugin_install::list(&store),
         // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
-        // session root. `validate` remains a refusal (no manifest-format validator exists).
+        // session root.
         //
         // #282: `--scope` picks WHICH store. User-wide is the default because that is where an
         // `install` with no flag writes and what the reported problem was about; `project` targets
