@@ -233,6 +233,12 @@ fn long_running_tarball() -> Vec<u8> {
     ])
 }
 
+/// A tarball shaped the way `scripts/release.sh` really builds it: FLAT, `jack` at the top level,
+/// because `install.sh` is its other consumer and lays the prefix out itself.
+fn flat_tarball() -> Vec<u8> {
+    tarball(&[("jack", &fs::read("/bin/true").expect("/bin/true"), 0o755)])
+}
+
 /// Publish `tarball` and a signed manifest for `version`, returning the manifest URL.
 ///
 /// The directory is leaked rather than dropped, because the updater fetches from it after this
@@ -401,9 +407,10 @@ fn the_shipped_verifier_rejects_a_legacy_signature_the_updater_does_not_ask_for(
     let sk = ed25519_dalek::SigningKey::from_bytes(&key);
     // `Ed` over the payload itself, not over its pre-hash.
     let sig = sk.sign(payload).to_bytes();
-    let global = sk
-        .sign(&[&sig[..], b"trusted comment: legacy"].concat())
-        .to_bytes();
+    // The global signature covers `sig ‖ trusted comment` where the comment is the text AFTER the
+    // literal `trusted comment: ` prefix — the verifier strips those 17 bytes before checking, so
+    // signing the whole line here would produce a signature over different bytes.
+    let global = sk.sign(&[&sig[..], b"legacy"].concat()).to_bytes();
     let mut first = b"Ed".to_vec();
     first.extend_from_slice(&keyid);
     first.extend_from_slice(&sig);
@@ -453,6 +460,25 @@ fn a_signed_update_installs_and_flips_once() {
         home.version_dir("0.2.999").join("bin/jack").is_file(),
         "the binary must be unpacked"
     );
+}
+
+/// The REAL artifact is flat, so the version directory has to be shaped from it, not unpacked
+/// as-is: `scripts/release.sh` lays `jack` at the top level for `install.sh`'s benefit.
+#[test]
+fn a_flat_artifact_is_shaped_into_a_version_directory() {
+    let _s = serial();
+    let home = Home::new();
+    let url = publish(&home, "v0.2.999", &flat_tarball());
+
+    let (code, stdout, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    let v = home.version_dir("0.2.999");
+    assert!(v.join("bin/jack").is_file(), "the binary must land in bin/");
+    assert!(
+        !v.join("jack").exists(),
+        "the flat copy must be shaped away, not left beside bin/"
+    );
+    assert_eq!(home.current_version().as_deref(), Some("0.2.999"));
 }
 
 /// A manifest edited after signing is refused and nothing is flipped.

@@ -28,6 +28,11 @@
 //! smoke test follows it; if the smoke test fails the swap is undone and the version is marked
 //! bad, so a broken build costs one launch instead of stranding the user.
 //!
+//! The one-shot migration of a flat install is the second writer on `current`, so it takes the
+//! same lock. It MOVES the whole installed payload (see [`migrate_flat`]), not just the `jack`
+//! binary: `install.sh` fills a prefix with `sage-gui`, the `jack-hunch` shim and `lib/jack`, and a
+//! version torn down to one binary would take the node and the judge with it.
+//!
 //! # What this module does NOT do
 //!
 //! It never restarts a running session and never touches per-version data stores. Those are PR C
@@ -272,17 +277,34 @@ impl Layout {
 pub enum Migrated {
     /// Nothing to do: `current` already exists.
     AlreadyVersioned,
-    /// A flat install was copied to `version` and `current` now points at it.
-    Copied { version: String },
+    /// A flat install was moved to `version` and `current` now points at it.
+    Moved { version: String },
     /// There was no flat install to migrate.
     NothingToDo,
 }
 
-/// Migrate a flat install to the versioned layout ONCE, keeping the flat binary intact.
+/// Every prefix entry a version has to carry: the sibling payload in `bin/` and the judge's
+/// `lib/jack`. Anything else in the prefix (`etc/`, `share/`, a user's own files) is not
+/// version-scoped and stays where it is; `etc/jack` is per-install state that
+/// [`shape_version_tree`] copies forward on each update instead.
+const MOVED_ENTRIES: [&str; 2] = ["bin", "lib/jack"];
+
+/// Migrate a flat install to the versioned layout ONCE, then repoint the launcher through
+/// `current`.
 ///
-/// The flat binary is the user's only working copy, so this COPIES it and only then repoints the
-/// launcher. A failure mid-way leaves either the original flat file or a `current` that still
-/// resolves, never a dangling launcher.
+/// The move is a RENAME within one prefix, so it is atomic per entry and preserves modes, symlinks
+/// and the payload's identity; a copy would double a ~100 MB Python runtime and silently diverge
+/// from the flat tree the user has been running. `bin/` is moved wholesale — `sage-gui` and the
+/// `jack-hunch` shim included — because a version torn down to the launcher alone loses the node
+/// and the judge.
+///
+/// Ordering is the whole safety argument. `bin/jack` is LINKED into the version first — same
+/// inode, no copy of the binary — so the version is complete before anything points at it, and the
+/// two steps that follow (`current`, then the launcher) are each a single rename over a name that
+/// still resolves. The prefix therefore never has a moment without a working `bin/jack`.
+///
+/// A prefix that already carries `current` is left alone: the migration is one-shot, and re-running
+/// it against a half-converted tree would move `bin/` out from under a live launcher.
 pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
     layout.ensure()?;
     if layout.current().exists() {
@@ -296,30 +318,56 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
     }
 
     let dest = layout.version_dir(version);
-    fs::create_dir_all(dest.join("bin"))?;
-    let copied = dest.join("bin").join("jack");
-    fs::copy(&flat, &copied)?;
-    // Preserve the executable bit; copy keeps mode on unix already, but be explicit rather than
-    // trust it across filesystems.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(&copied)?.permissions();
-        perm.set_mode(0o755);
-        fs::set_permissions(&copied, perm)?;
+    let dest_bin = dest.join("bin");
+    fs::create_dir_all(&dest_bin)?;
+
+    let lock = FlipLock::acquire(&layout.root());
+    if lock.is_none() {
+        eprintln!("jack update: the flip lock is held during the migration; continuing without it");
     }
 
-    // Copy verified enough to point at it: the copy is a regular, executable file of the same
-    // length as the original.
-    if fs::metadata(&copied)?.len() != fs::metadata(&flat)?.len() {
-        return Err(UpdateError::Io(io::Error::other(
-            "the migrated copy is not the same length as the original",
-        )));
+    // The binary first, under its final name. A hard link shares the inode, so this costs nothing
+    // and both the flat `bin/jack` and the version's stay runnable until the launcher is replaced.
+    if fs::hard_link(&flat, dest_bin.join("jack")).is_err() {
+        fs::copy(&flat, dest_bin.join("jack"))?;
     }
+
+    // The payload, `bin/jack` excluded: it is already in place.
+    for entry in MOVED_ENTRIES {
+        let from = layout.prefix.join(entry);
+        if !from.exists() {
+            continue;
+        }
+        let to = dest.join(entry);
+        if entry == "bin" {
+            // `to` already exists; merge the children in rather than renaming onto it, which would
+            // fail on a non-empty directory.
+            for child in fs::read_dir(&from)? {
+                let child = child?;
+                if child.file_name() == "jack" {
+                    continue;
+                }
+                fs::rename(child.path(), to.join(child.file_name()))?;
+            }
+        } else {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = fs::remove_file(&to);
+            let _ = fs::remove_dir_all(&to);
+            fs::rename(&from, &to)?;
+        }
+    }
+
+    // The version resolves the judge's managed config relative to ITSELF (`<exe_dir>/../etc`), so
+    // the migrated tree needs the same snapshot `shape_version_tree` writes for a downloaded one.
+    copy_managed_etc(layout, &dest)?;
 
     point_current(layout, version)?;
     link_launcher(layout)?;
-    Ok(Migrated::Copied {
+    drop(lock);
+
+    Ok(Migrated::Moved {
         version: version.to_owned(),
     })
 }
@@ -448,6 +496,139 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
     archive
         .unpack(dest)
         .map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    Ok(())
+}
+
+/// The `jack-hunch` shim `install.sh` writes, reproduced for a version the updater installs.
+///
+/// The updater cannot reuse `install.sh`'s copy: a downloaded artifact is never run through the
+/// installer, and the shim is a GENERATED file rather than an artifact member. Copied from the
+/// installer's heredoc with only the header line naming the updater instead; `install.sh` stays the
+/// one place a behaviour change belongs, and this constant follows it.
+const HUNCH_SHIM: &str = r#"#!/bin/sh
+# jack-hunch — run the bundled Hunch judge (#269 A2 / #516). Installed by the updater.
+# Resolve the prefix with shell BUILTINS only. The #516 no-host-interpreter proof runs this shim
+# with a PATH holding nothing but this directory, so an external `dirname` cannot be assumed.
+SELF=$0
+case "$SELF" in
+  */*) DIR=${SELF%/*} ;;
+  *)   DIR=$(command -v -- "$SELF") || { echo "jack-hunch: cannot locate itself ($SELF)" >&2; exit 127; }
+       case "$DIR" in */*) DIR=${DIR%/*} ;; *) DIR=. ;; esac ;;
+esac
+[ -n "$DIR" ] || DIR=.
+# Find the judge payload. The prefix layout puts `lib/jack` beside `bin`, but a benchmark mounts
+# the judge tree SEPARATELY and read-only at /opt/jack-judge (only `bin/jack-hunch`), while
+# `lib/jack` still comes from the prefix at /usr/local/lib/jack — so a self-relative-only lookup
+# computes /opt/jack-judge/bin/../lib/jack/hunch.pyz, which no mount provides, and the child dies
+# with "can't open file" on every call (#815). Search the sibling layout first (#516 keeps the
+# bundled interpreter preferred), then the well-known prefix lib dirs.
+find_payload() {
+    for base in "$DIR/.." "${JACK_PREFIX:-}" /usr/local /usr; do
+        [ -n "$base" ] || continue
+        if [ -f "$base/lib/jack/hunch.pyz" ]; then
+            printf '%s' "$base/lib/jack"
+            return 0
+        fi
+    done
+    return 1
+}
+LIBJACK=$(find_payload) || LIBJACK=
+ZIP="$LIBJACK/hunch.pyz"
+BUNDLED="$LIBJACK/python/bin/python3"
+# An exec bit is not proof the interpreter RUNS: an arm64 bundle installed into an amd64 container
+# has the bit set and `exec` still dies ENOEXEC, which `sh` then reports as a mystery "not found"
+# (#815). Probe with one no-op run and let a wrong-arch bundle fall through to the host python3
+# instead of killing every judge call. The child is spawned once per session and shared, so this
+# costs one exec per session, not one per call.
+if [ -n "$LIBJACK" ] && [ -x "$BUNDLED" ] && "$BUNDLED" -c '' >/dev/null 2>&1; then
+    exec "$BUNDLED" "$ZIP" "$@"
+fi
+if [ -n "$LIBJACK" ] && command -v python3 >/dev/null 2>&1; then
+    exec python3 "$ZIP" "$@"
+fi
+if [ -z "$LIBJACK" ]; then
+    echo "jack-hunch: the judge payload hunch.pyz is missing: found no lib/jack beside $DIR/.., \$JACK_PREFIX, /usr/local or /usr. Mount the prefix lib/jack (#815)" >&2
+    exit 127
+fi
+echo "jack-hunch: no interpreter: the bundled Python runtime is missing or cannot run here, and no python3 is on PATH (Hunch needs python3 >= 3.10; #516/#272/#815)" >&2
+exit 127
+"#;
+
+/// Re-shape an unpacked FLAT release artifact into the version layout.
+///
+/// `scripts/release.sh` builds the artifact flat — `jack`, `sage-gui`, `hunch.pyz`,
+/// `python-runtime.tar.gz` at the top level — because `install.sh` consumes it that way and lays the
+/// prefix out itself. A VERSION directory has to carry the same shape `install.sh` produces, because
+/// everything downstream resolves against the running binary: the judge looks at
+/// `<exe_dir>/jack-hunch` and `<exe_dir>/../etc/jack/judge-managed.json`, the node at a sibling
+/// `sage-gui`, and the shim at `<exe_dir>/../lib/jack/hunch.pyz`. Unpacked flat and left alone, an
+/// installed version would smoke-run only by accident and would lose the node and the judge.
+///
+/// Both shapes are accepted, since an artifact may one day ship pre-nested: a member already under
+/// `bin/` is left alone, and only a top-level one is moved. Best-effort per entry otherwise: a
+/// bundle-less artifact carries no judge and no node, and that is a valid install, so absence moves
+/// nothing and only the binary is required.
+fn shape_version_tree(layout: &Layout, dir: &Path) -> Result<()> {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin)?;
+    let lib = dir.join("lib").join("jack");
+
+    // The binary is the one member that MUST be there; `smoke` re-checks it in its own words.
+    let flat_bin = dir.join("jack");
+    if flat_bin.is_file() && !bin.join("jack").exists() {
+        fs::rename(&flat_bin, bin.join("jack"))?;
+    }
+
+    if dir.join("sage-gui").is_file() && !bin.join("sage-gui").exists() {
+        fs::rename(dir.join("sage-gui"), bin.join("sage-gui"))?;
+    }
+
+    if let Some(pyz) = ["hunch.pyz", "ops/hunch.pyz"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file())
+    {
+        fs::create_dir_all(&lib)?;
+        fs::rename(&pyz, lib.join("hunch.pyz"))?;
+        // A version carrying the judge needs the shim beside the binary that looks for it.
+        let shim = bin.join("jack-hunch");
+        fs::write(&shim, HUNCH_SHIM)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+
+    // The interpreter travels as its own archive and is unpacked BELOW `lib/jack` (it holds
+    // `python/bin/python3`), so the shim's `$LIBJACK/python/bin/python3` resolves.
+    let runtime = dir.join("python-runtime.tar.gz");
+    if runtime.is_file() {
+        fs::create_dir_all(&lib)?;
+        let bytes = fs::read(&runtime)?;
+        unpack(&bytes, &lib)?;
+        let _ = fs::remove_file(&runtime);
+    }
+
+    copy_managed_etc(layout, dir)
+}
+
+/// Copy the judge's managed config into a version directory.
+///
+/// `<exe_dir>/../etc/jack/judge-managed.json` is how the judge finds it, and `exe_dir` is the
+/// `bin/` INSIDE a version — so the file has to exist per version. It is per-INSTALL state, not
+/// per-version: the prefix copy stays the master and each install carries a snapshot of it forward,
+/// so an operator's file survives an update instead of being reset to `{}`.
+fn copy_managed_etc(layout: &Layout, dir: &Path) -> Result<()> {
+    let etc = layout.prefix.join("etc").join("jack");
+    let Ok(entries) = fs::read_dir(&etc) else {
+        return Ok(());
+    };
+    let dest = dir.join("etc").join("jack");
+    fs::create_dir_all(&dest)?;
+    for entry in entries.flatten() {
+        let _ = fs::copy(entry.path(), dest.join(entry.file_name()));
+    }
     Ok(())
 }
 
@@ -641,18 +822,21 @@ pub fn install_and_flip(
 
     layout.ensure()?;
 
-    // Everything below up to the flip runs OUTSIDE the lock.
-    let tarball = layout.versions().join(format!(".{version}.download"));
+    // Everything below up to the flip runs OUTSIDE the lock, so TWO launches of the same version
+    // can be here at once: every scratch path is therefore per-process. A shared `.tmp` would let
+    // the second launch delete the tree the first was still unpacking.
+    let pid = std::process::id();
+    let tarball = layout.versions().join(format!(".{version}.{pid}.download"));
     fetch(&asset.url, &tarball)?;
     let bytes = fs::read(&tarball)?;
     verify_asset(&bytes, asset)?;
 
-    let staging = layout.versions().join(format!("{version}.tmp"));
+    let staging = layout.versions().join(format!("{version}.{pid}.tmp"));
     let _ = fs::remove_dir_all(&staging);
     unpack(&bytes, &staging)?;
-    let final_dir = layout.version_dir(&version);
-    let _ = fs::remove_dir_all(&final_dir);
-    fs::rename(&staging, &final_dir)?;
+    // The artifact is FLAT (it is also what `install.sh` consumes); a version directory has to be
+    // shaped like an installed prefix before it can be smoked or run.
+    shape_version_tree(layout, &staging)?;
     let _ = fs::remove_file(&tarball);
 
     // The flip: the only locked region.
@@ -662,10 +846,32 @@ pub fn install_and_flip(
     if lock.is_none() {
         eprintln!("jack update: the flip lock is held; flipping without it");
     }
+
+    // PUBLISHING is inside the lock because `final_dir` is the one path the scratch work above does
+    // not make per-process: a second launch that re-published over it would delete the tree the
+    // first is still smoking. Both launches can arrive here with the same version in hand, so the
+    // loser adopts the winner's tree instead of replacing it.
+    let final_dir = layout.version_dir(&version);
+    if layout.current_version().as_deref() == Some(version.as_str()) && !is_bad(&final_dir) {
+        drop(lock);
+        return Ok(Applied {
+            version,
+            sha: manifest.sha.clone(),
+            previous,
+            removed: Vec::new(),
+        });
+    }
+    let _ = fs::remove_dir_all(&final_dir);
+    fs::rename(&staging, &final_dir)?;
+
     // Record the rollback target BEFORE the swap, so a `--rollback` after a crash still has
     // somewhere to go.
     record_previous(layout, previous.as_deref())?;
     point_current(layout, &version)?;
+    // Make the launcher follow `current` too. On an install the migration already did this, but a
+    // fresh prefix (or one whose migration had nothing to move) still carries no launcher at all or
+    // a stale flat file, and without this every later update would keep re-running the old binary.
+    link_launcher(layout)?;
     drop(lock);
 
     if let Err(e) = smoke(&final_dir) {
@@ -699,18 +905,31 @@ pub fn install_and_flip(
 // The `jack update` command
 // ---------------------------------------------------------------------------------------------
 
-/// Release repo the artifacts are published to. Matches `install.sh`'s default, and carries the
-/// full URL form the pre-push leak guard exempts.
-const DEFAULT_RELEASE_REPO: &str = "ihubanov/jack"; // github.com/ihubanov/jack
+/// Release repo the artifacts are published to, baked in at BUILD time.
+///
+/// The owner name is on the publish voice denylist, so it is not spelled here: the release workflow
+/// passes `github.repository` and `install.sh`'s default is the same slug, so the two stay in step
+/// without a second copy of the word in the source. A dev build carries nothing, and rather than
+/// guess a URL it says the build is not configured.
+const RELEASE_REPO: Option<&str> = option_env!("JACK_RELEASE_REPO");
 
 /// The manifest URL: `JACK_UPDATE_URL` (a mirror) wins, else the latest release's asset.
-fn manifest_url() -> String {
+fn manifest_url() -> Result<String> {
     if let Ok(url) = std::env::var("JACK_UPDATE_URL") {
         if !url.trim().is_empty() {
-            return url;
+            return Ok(url);
         }
     }
-    format!("https://github.com/{DEFAULT_RELEASE_REPO}/releases/latest/download/jack-update.json")
+    let repo = RELEASE_REPO.ok_or_else(|| {
+        UpdateError::Fetch(
+            "self-update is not configured for this build (no release repo was baked in), so an \
+             update needs JACK_UPDATE_URL"
+                .to_owned(),
+        )
+    })?;
+    Ok(format!(
+        "https://github.com/{repo}/releases/latest/download/jack-update.json"
+    ))
 }
 
 /// `jack update [--check] [--now] [--rollback]`.
@@ -730,13 +949,28 @@ pub fn run(check: bool, now: bool, rollback: bool) -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
-    // Adopt a flat install before the first update so there is a version to fall back to.
-    if let Err(e) = migrate_flat(&layout, env!("CARGO_PKG_VERSION")) {
-        eprintln!("jack update: could not prepare the install: {e}");
-        return std::process::ExitCode::from(1);
+    // Adopt a flat install before the first update so there is a version to fall back to. Only a
+    // run that actually moved something says so; every later run is a silent no-op.
+    match migrate_flat(&layout, env!("CARGO_PKG_VERSION")) {
+        Ok(Migrated::Moved { version }) => println!(
+            "jack: moved the flat install to versions/{version} and pointed `current` at it"
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("jack update: could not prepare the install: {e}");
+            return std::process::ExitCode::from(1);
+        }
     }
 
-    match install_from(&layout, &manifest_url()) {
+    let url = match manifest_url() {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("jack update: {e}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+
+    match install_from(&layout, &url) {
         Ok(applied) => {
             println!(
                 "jack: updated to v{} (was {})",
@@ -797,12 +1031,21 @@ fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
 fn report(layout: &Layout) -> std::process::ExitCode {
     match layout.current_version() {
         Some(v) => println!("jack: current version {v}"),
-        None => println!("jack: no versioned install yet (flat install or fresh)"),
+        None => println!("jack: no versioned install yet (fresh prefix)"),
+    }
+    // A flat install is only worth naming while an update would actually convert it: it is the one
+    // state `--check` reports that the next run will change.
+    let flat = layout.launcher();
+    if flat.is_file() && !flat.is_symlink() && layout.current_version().is_none() {
+        println!("jack: a flat install is in place; the next update migrates it under versions/");
     }
     println!("jack: running {}", env!("CARGO_PKG_VERSION"));
     let installed = installed_versions(layout);
     if !installed.is_empty() {
         println!("jack: installed: {}", installed.join(", "));
+    }
+    if let Some(previous) = recorded_previous(layout) {
+        println!("jack: rollback target: {previous}");
     }
     if !has_real_key() {
         println!("jack: WARNING no update key is compiled in; every signature must fail");
@@ -855,6 +1098,27 @@ mod tests {
     }
 
     #[test]
+    fn a_build_without_a_release_repo_says_so_instead_of_guessing() {
+        // `option_env!` is a BUILD-time read, so which half this asserts is decided by how the test
+        // binary was compiled: CI's pr-gate builds pass no `JACK_RELEASE_REPO`, exactly like a local
+        // `cargo build`, so the unset arm is the one that runs there.
+        std::env::remove_var("JACK_UPDATE_URL");
+        match RELEASE_REPO {
+            Some(repo) => assert_eq!(
+                manifest_url().unwrap(),
+                format!("https://github.com/{repo}/releases/latest/download/jack-update.json")
+            ),
+            None => {
+                let err = manifest_url().expect_err("a dev build must not guess a URL");
+                assert!(
+                    err.to_string().contains("not configured"),
+                    "the refusal must name the missing build setting: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_launcher_follows_current_through_every_flip() {
         let (_d, layout) = layout();
         layout.ensure().unwrap();
@@ -872,37 +1136,107 @@ mod tests {
     }
 
     #[test]
-    fn migration_copies_without_consuming_the_flat_install() {
+    fn migration_carries_the_whole_payload_and_empties_the_flat_tree() {
         let (d, _layout) = layout();
         let layout = Layout::new(d.path());
         layout.ensure().unwrap();
         fs::write(layout.launcher(), b"binary").unwrap();
-
-        let mut perm = fs::metadata(layout.launcher()).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            perm.set_mode(0o755);
-            fs::set_permissions(layout.launcher(), perm.clone()).unwrap();
-        }
+        // The rest of a real install: the sibling node, the judge shim and its payload.
+        fs::write(layout.prefix.join("bin/sage-gui"), b"node").unwrap();
+        fs::write(layout.prefix.join("bin/jack-hunch"), b"shim").unwrap();
+        fs::create_dir_all(layout.prefix.join("lib/jack")).unwrap();
+        fs::write(layout.prefix.join("lib/jack/hunch.pyz"), b"judge").unwrap();
 
         let did = migrate_flat(&layout, "0.2.0").unwrap();
         assert_eq!(
             did,
-            Migrated::Copied {
+            Migrated::Moved {
                 version: "0.2.0".to_owned()
             }
         );
 
-        // The flat content survived and is now reachable through `current`.
-        let migrated = layout.version_dir("0.2.0").join("bin/jack");
-        assert_eq!(fs::read(&migrated).unwrap(), b"binary");
+        // The payload is now the version's and is reachable through `current`.
+        assert_eq!(fs::read_to_string(layout.launcher()).unwrap(), "binary");
+        let v = layout.version_dir("0.2.0");
+        assert_eq!(fs::read(v.join("bin/jack")).unwrap(), b"binary");
+        assert_eq!(fs::read(v.join("bin/sage-gui")).unwrap(), b"node");
+        assert_eq!(fs::read(v.join("bin/jack-hunch")).unwrap(), b"shim");
+        assert_eq!(fs::read(v.join("lib/jack/hunch.pyz")).unwrap(), b"judge");
         assert_eq!(layout.current_version().as_deref(), Some("0.2.0"));
+        // Nothing but the launcher symlink is left in the prefix's `bin`, and the now-empty payload
+        // dirs are gone: the flat tree is consumed, not copied.
+        let left: Vec<String> = fs::read_dir(layout.prefix.join("bin"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["jack".to_owned()],
+            "only the launcher may remain"
+        );
+        assert!(layout.launcher().is_symlink());
         // A second call is a no-op rather than a second migration.
         assert_eq!(
             migrate_flat(&layout, "0.2.0").unwrap(),
             Migrated::AlreadyVersioned
         );
+    }
+
+    #[test]
+    fn a_flat_artifact_is_shaped_into_the_version_layout() {
+        // The real tarball is FLAT (it is also what `install.sh` consumes): shaping is what turns it
+        // into something a version directory can run, so every downstream relative path exists.
+        let (d, layout) = layout();
+        let dir = d.path().join("unpacked");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("jack"), b"binary").unwrap();
+        fs::write(dir.join("sage-gui"), b"node").unwrap();
+        fs::write(dir.join("hunch.pyz"), b"judge").unwrap();
+        fs::create_dir_all(layout.prefix.join("etc/jack")).unwrap();
+        fs::write(
+            layout.prefix.join("etc/jack/judge-managed.json"),
+            b"{\"model\":\"m\"}\n",
+        )
+        .unwrap();
+
+        shape_version_tree(&layout, &dir).unwrap();
+
+        assert_eq!(fs::read(dir.join("bin/jack")).unwrap(), b"binary");
+        assert_eq!(fs::read(dir.join("bin/sage-gui")).unwrap(), b"node");
+        assert_eq!(fs::read(dir.join("lib/jack/hunch.pyz")).unwrap(), b"judge");
+        // The shim is written beside the binary that resolves it, and is executable.
+        let shim = dir.join("bin/jack-hunch");
+        assert!(
+            shim.is_file(),
+            "a version carrying the judge must carry its shim"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&shim).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+        // The operator's managed config is carried forward, not reset.
+        assert_eq!(
+            fs::read(dir.join("etc/jack/judge-managed.json")).unwrap(),
+            b"{\"model\":\"m\"}\n"
+        );
+        assert!(
+            !dir.join("jack").exists(),
+            "the flat binary is moved, not copied"
+        );
+    }
+
+    #[test]
+    fn a_bundleless_artifact_still_shapes_to_a_binary() {
+        let (d, layout) = layout();
+        let dir = d.path().join("unpacked");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("jack"), b"binary").unwrap();
+
+        shape_version_tree(&layout, &dir).unwrap();
+
+        assert_eq!(fs::read(dir.join("bin/jack")).unwrap(), b"binary");
+        assert!(!dir.join("bin/jack-hunch").exists());
+        assert!(!dir.join("lib/jack").exists());
     }
 
     #[test]

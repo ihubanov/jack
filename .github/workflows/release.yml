@@ -269,6 +269,10 @@ jobs:
       # "0.2.0", so the fallback is honest and visible in the filename. Turning the flag on would
       # convert a legitimate rolling build into a red.
       - name: scripts/release.sh (musl, full bundle)
+        # Bakes the release repo into the binary (`option_env!` in `update.rs`), so an installed
+        # build knows where its own manifest lives without the owner name being spelled in source.
+        env:
+          JACK_RELEASE_REPO: ${{ github.repository }}
         run: |
           bash scripts/release.sh --out dist \
             --sage-gui sage-gui \
@@ -350,6 +354,9 @@ jobs:
           name: sage-gui-darwin
 
       - name: scripts/release.sh (aarch64-apple-darwin, node required, no judge)
+        # As the linux job: the manifest repo is baked in at build time, not spelled in source.
+        env:
+          JACK_RELEASE_REPO: ${{ github.repository }}
         run: |
           bash scripts/release.sh --out dist \
             --target aarch64-apple-darwin \
@@ -447,6 +454,9 @@ jobs:
           echo "build-arm64: python runtime $(wc -c <python-runtime.tar.gz) bytes, sha256 verified"
 
       - name: scripts/release.sh (aarch64 musl, full bundle)
+        # As the linux job: the manifest repo is baked in at build time, not spelled in source.
+        env:
+          JACK_RELEASE_REPO: ${{ github.repository }}
         run: |
           bash scripts/release.sh --out dist \
             --target aarch64-unknown-linux-musl \
