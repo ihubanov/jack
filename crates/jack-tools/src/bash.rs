@@ -1691,7 +1691,7 @@ fn spawn_background(
     // exists, so `vitals` names it and its age whether or not a TUI is drawing — the row's reader
     // is compiled in every build and this feed therefore lives at the registration, not in a
     // render loop.
-    crate::active_waits::armed("agent", &id, description.to_string());
+    crate::active_waits::armed("agent", &id, description.to_string(), Some(group));
     background.started(&crate::ShellJob {
         id: id.clone(),
         description: description.to_string(),
@@ -4815,6 +4815,108 @@ mod tests {
             done[0].output_tail
         );
         assert!(!done[0].is_error());
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #330: a `nohup … &` job leaves the count on its own, within seconds.
+    ///
+    /// The operator's 5-jobs-for-19-hours case: the launcher backgrounds a grandchild and exits at
+    /// once, so nothing ever posted a terminal transition for it and the session kept counting a
+    /// job that could not run again. The fix is the liveness sweep, so the assertion is on the
+    /// count itself — the job must leave `active_waits` once its group is gone, without a stop and
+    /// without the sweep being asked for by the caller.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_backgrounded_nohup_job_leaves_the_active_wait_count() {
+        let (sinks, ctx) = recording_shells("nohup-leak");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        // The launcher forks a grandchild in the background and returns immediately. `sleep 1` is
+        // long enough that the group is still alive when the call returns — so a count that is
+        // empty here did not simply race the fork — and short enough for the wait below.
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": "nohup sleep 1 > /dev/null 2>&1 & echo started",
+                    "description": "nohup-launcher",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let content = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        assert!(content.contains("started"));
+        // The store is process-global and the test binary runs tests in parallel, so the entry is
+        // identified by its unique description rather than by a bare count.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !crate::active_waits::snapshot().is_some_and(|shown| {
+            shown.iter().any(|(what, _)| what.contains("nohup-launcher"))
+        }) {
+            assert!(Instant::now() < deadline, "the job never entered the count");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Now it must LEAVE. The sweep is the backstop a caller gets for free; here it is run in the
+        // poll so the test cannot hang on a cadence the product does not actually use.
+        loop {
+            let _ = crate::active_waits::sweep();
+            let still = crate::active_waits::snapshot().is_some_and(|shown| {
+                shown.iter().any(|(what, _)| what.contains("nohup-launcher"))
+            });
+            if !still {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a finished background job is still counted"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(sinks.dir.clone());
+    }
+
+    /// #330: the shell's own reaper settles the wait, without any sweep.
+    ///
+    /// This is the PRIMARY path and it is deliberately separate from the sweep test above: a job
+    /// whose completion thread runs must clear its entry by itself, so the count is correct even on
+    /// a session that never paints a frame. `active_waits` is process-global, so the id is checked
+    /// through the snapshot rather than by a bare count.
+    #[tokio::test]
+    async fn a_finished_background_job_settles_its_own_wait() {
+        let (sinks, ctx) = recording_shells("settles");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let out = Bash::new()
+            .call(
+                json!({
+                    "command": "echo done",
+                    "description": "quick job",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        let id = match out {
+            Outcome::Ok { content, .. } => {
+                let started = sinks.started.lock().unwrap().clone();
+                assert_eq!(started.len(), 1, "one job started");
+                assert!(content.contains(&started[0].id));
+                started[0].id.clone()
+            }
+            other => panic!("expected the dispatch result, got {other:?}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sinks.finished.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the job never finished");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // The completion is delivered; the wait must be gone with it, with no sweep involved.
+        let shown = crate::active_waits::snapshot().expect("a session is registered");
+        assert!(
+            !shown.iter().any(|(what, _)| what.contains("quick job")),
+            "the ended job left its wait behind: {shown:?}"
+        );
+        let _ = id;
         let _ = std::fs::remove_dir_all(sinks.dir.clone());
     }
 

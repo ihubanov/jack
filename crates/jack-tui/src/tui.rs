@@ -4617,6 +4617,13 @@ impl<B: Backend> TuiUi<B> {
         if let Some(text) = crate::irc::lag_field(lag) {
             fields.push(field_group(&text, field_style));
         }
+        // #330: the waits store is swept before it is counted. A wait whose process group has ended
+        // but whose terminal transition never ran would otherwise be drawn for the session's life —
+        // the operator's "28 monitors" on a session with no monitor child at all. The pre-check is
+        // cheap (it only probes when some entry HAS a group), so an idle frame costs nothing.
+        if jack_tools::active_waits::any_dead() {
+            let _ = jack_tools::active_waits::sweep();
+        }
         // Act: everything running right now, broken down by kind (#772 §3) — the turn's own calls
         // in flight, live sub-agents, background shells and armed monitors. Each count is read from
         // the structure that already holds it, so the bar and the activity panel cannot disagree
@@ -4635,7 +4642,12 @@ impl<B: Backend> TuiUi<B> {
                 .iter()
                 .filter(|row| row.kind == crate::KIND_SHELL)
                 .count(),
-            self.monitor_rows.lock().unwrap().len(),
+            // #330: the LIVE monitor count, not `monitor_rows.len()`. The row list deliberately keeps
+            // finished watches so the panel can still name them until they are cleared, so counting
+            // it drew watches that had long ended — an operator read "28 mon" on a session holding
+            // none. `monitors` is the sink's own live figure, published on the same event, so the
+            // bar and the panel cannot disagree about what is running.
+            *self.monitors.lock().unwrap(),
             *self.schedules.lock().unwrap(),
         );
         // #913: the key that opens the panel is named on this cell while work runs. The row that

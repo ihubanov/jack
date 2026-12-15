@@ -24,13 +24,17 @@
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// One held wait: what kind, its id, its label, and when it began.
+/// One held wait: what kind, its id, its label, when it began, and (when it has one) the process
+/// group that keeps it alive.
 #[derive(Clone, Debug)]
 struct Wait {
     kind: &'static str,
     id: String,
     what: String,
     since: u64,
+    /// The wait's process group, or `None` for a wait with no process of its own. #330: this is what
+    /// lets a wait be reaped by liveness instead of only by its own terminal transition.
+    group: Option<u32>,
 }
 
 static ACTIVE: Mutex<Option<Vec<Wait>>> = Mutex::new(None);
@@ -60,8 +64,9 @@ pub fn session_registered() {
 }
 
 /// A wait has begun. `kind` is the row's prefix (`watch`, `monitor`, `agent`); `id` keys it so the
-/// matching [`settled`] removes exactly this one.
-pub fn armed(kind: &'static str, id: &str, what: String) {
+/// matching [`settled`] removes exactly this one. `group` is the wait's process group where it has
+/// one, so [`sweep`] can reap the entry by liveness as well as by its terminal transition.
+pub fn armed(kind: &'static str, id: &str, what: String, group: Option<u32>) {
     session_registered();
     with(|slot| {
         let Some(waits) = slot else { return };
@@ -73,6 +78,7 @@ pub fn armed(kind: &'static str, id: &str, what: String) {
             id: id.to_string(),
             what,
             since: epoch_secs(),
+            group,
         });
     });
 }
@@ -84,6 +90,85 @@ pub fn settled(id: &str) {
             waits.retain(|w| w.id != id);
         }
     });
+}
+
+/// #330: bind a process group to a wait that was armed before the group existed.
+///
+/// A watch is armed at the registry push but can only fork its command on its supervisor thread a
+/// moment later, so it has no group to arm with. Attaching one makes the entry reapable by
+/// [`sweep`]; without it a watch whose command died with no verdict would be counted forever.
+pub fn attached(id: &str, group: u32) {
+    with(|slot| {
+        let Some(waits) = slot else { return };
+        if let Some(wait) = waits.iter_mut().find(|w| w.id == id) {
+            wait.group = Some(group);
+        }
+    });
+}
+
+/// #330: whether `group` still has a running member. A zombie is gone: its exit path has already
+/// closed what it held, so the wait it stood for can no longer produce anything.
+///
+/// A wait with no group answers `true` — it is not reapable by liveness, so only its own terminal
+/// transition may remove it, and a sweep that dropped it would lose it while it still held.
+#[cfg(unix)]
+pub fn group_alive(group: u32) -> bool {
+    // SAFETY: signal 0 only probes the group; ESRCH (last_os_error) is the one definitive answer.
+    let rc = unsafe { libc::kill(-(group as libc::pid_t), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn group_alive(_group: u32) -> bool {
+    true
+}
+
+/// #330: drop every wait whose process group has finished, and say how many went.
+///
+/// This is the BACKSTOP, not the primary path. Every wait is settled by its own terminal transition
+/// — a shell's reaper, a monitor's exit event, a watch's verdict — and that is what normally clears
+/// it. The sweep exists for the transitions that never ran: a `nohup … &` launcher whose group dies
+/// while the session's own thread sleeps elsewhere, or a `SIGKILL`ed helper, both leave an entry
+/// that nothing will ever post. Without it the row counts waits that cannot produce anything, which
+/// is exactly the operator's "28 monitors" that were not running (#330).
+///
+/// Live entries are untouched, so a sweep is safe to run on any cadence.
+#[must_use]
+pub fn sweep() -> usize {
+    with(|slot| {
+        let Some(waits) = slot else { return 0 };
+        let before = waits.len();
+        waits.retain(|w| w.group.is_none_or(group_alive));
+        before - waits.len()
+    })
+}
+
+/// #330: whether ANY held wait has a finished process group, without mutating the store.
+///
+/// A renderer asks this cheap question every frame and only runs the real [`sweep`] when it says
+/// yes, so an idle session does not scan `/proc` (or signal 0) on every paint.
+#[must_use]
+pub fn any_dead() -> bool {
+    with(|slot| {
+        slot.as_ref().is_some_and(|waits| {
+            waits
+                .iter()
+                .any(|w| w.group.is_some_and(|group| !group_alive(group)))
+        })
+    })
+}
+
+/// #330: how many waits of `kind` are still held. The footer and `vitals` both read this, so the
+/// bar and the health row cannot disagree about what is running.
+#[must_use]
+pub fn live_count(kind: &str) -> usize {
+    with(|slot| {
+        slot.as_ref()
+            .map_or(0, |waits| waits.iter().filter(|w| w.kind == kind).count())
+    })
 }
 
 /// Everything currently held, as `(what it is waiting on, seconds held)` — or `None` when no session
@@ -142,8 +227,8 @@ mod tests {
 
     #[test]
     fn arming_twice_on_one_id_lists_it_once() {
-        armed("monitor", "test-dup", "the deploy log".to_string());
-        armed("monitor", "test-dup", "the deploy log".to_string());
+        armed("monitor", "test-dup", "the deploy log".to_string(), None);
+        armed("monitor", "test-dup", "the deploy log".to_string(), None);
         let shown = snapshot().expect("registered");
         assert_eq!(
             shown
@@ -154,5 +239,91 @@ mod tests {
             "{shown:?}"
         );
         settled("test-dup");
+    }
+
+    /// #330: a wait whose process group has ended is reaped by the sweep, and one still running is
+    /// kept. This is the backstop for the transitions that never run — the whole leak in the issue.
+    ///
+    /// The "dead" group is a real one this test starts and reaps, not a guessed id, so the probe is
+    /// exercised end to end. `bash -c :` in its own group is gone within a moment.
+    #[cfg(unix)]
+    #[test]
+    fn a_swept_wait_whose_group_ended_is_dropped_and_a_live_one_is_kept() {
+        use std::process::{Command, Stdio};
+        let mut dead = Command::new("bash")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the doomed group");
+        let dead_group = dead.id();
+        let mut live = Command::new("bash")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the live group");
+        let live_group = live.id();
+        armed("agent", "test-sweep-dead", "the doomed one".to_string(), Some(dead_group));
+        armed("agent", "test-sweep-live", "the live one".to_string(), Some(live_group));
+        // Reap the doomed one, then give the kernel the moment it needs to make the group answer
+        // ESRCH — the state the sweep judges.
+        let _ = dead.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while group_alive(dead_group) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!group_alive(dead_group), "the reaped group must read as gone");
+        let swept = sweep();
+        assert!(swept >= 1, "the dead wait is swept");
+        let shown = snapshot().expect("registered");
+        assert!(
+            !shown.iter().any(|(w, _)| w.contains("the doomed one")),
+            "a wait whose group ended is not counted: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|(w, _)| w.contains("the live one")),
+            "a wait whose group is running is kept: {shown:?}"
+        );
+        settled("test-sweep-dead");
+        settled("test-sweep-live");
+        let _ = live.kill();
+        let _ = live.wait();
+    }
+
+    /// #330: a wait with no group is never swept — only its own terminal transition may remove it,
+    /// so a sweep can run at any cadence without losing it.
+    #[test]
+    fn a_wait_with_no_group_survives_a_sweep() {
+        armed("watch", "test-sweep-groupless", "a file nobody writes".to_string(), None);
+        let _ = sweep();
+        let shown = snapshot().expect("registered");
+        assert!(
+            shown.iter().any(|(w, _)| w.contains("a file nobody writes")),
+            "a group-less wait is kept: {shown:?}"
+        );
+        settled("test-sweep-groupless");
+    }
+
+    /// #330: `any_dead` is the cheap pre-check the renderer runs — false when every group lives, so
+    /// an idle frame does not pay for a sweep it does not need.
+    #[cfg(unix)]
+    #[test]
+    fn any_dead_is_false_when_every_held_group_is_running() {
+        use std::process::{Command, Stdio};
+        let mut live = Command::new("bash")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the live group");
+        armed("agent", "test-anydead-live", "still going".to_string(), Some(live.id()));
+        assert!(!any_dead(), "nothing has ended");
+        settled("test-anydead-live");
+        let _ = live.kill();
+        let _ = live.wait();
     }
 }
