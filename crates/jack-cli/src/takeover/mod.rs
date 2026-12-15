@@ -1580,7 +1580,7 @@ fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
     };
     streams.err(&format!(
         "takeover: installing plugins into the {scope} scope ({})",
-        store.home.display()
+        store.home().display()
     ));
     let plan = match plugins::plan(&recorded, &store, &args.only, args.force) {
         Ok(plan) => plan,

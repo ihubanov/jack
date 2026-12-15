@@ -174,6 +174,14 @@ pub struct Store {
 }
 
 impl Store {
+    /// The config home this store is rooted at. `pub(crate)` so a caller in another module can
+    /// report WHERE a pin landed (#329: takeover says which scope it is installing into) without
+    /// re-deriving the directory and risking a different answer than the store's own.
+    #[must_use]
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Open the store for `home`. Nothing is created until a verb writes.
     #[must_use]
     pub fn at(home: &Path) -> Self {
