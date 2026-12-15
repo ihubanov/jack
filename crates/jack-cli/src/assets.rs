@@ -172,7 +172,16 @@ pub(crate) fn menu_rows_for(
                     // columns this listing has no data for stay empty rather than shifting the
                     // table out of alignment. Agents adds Tools/Model (unknown to a static
                     // listing); skills adds Shadowed by, which discovery DOES know.
-                    let mut cells = vec![row.source.clone(), row.description.clone()];
+                    let description = if row.disabled_in_project {
+                        if row.description.is_empty() {
+                            "disabled in this project".to_string()
+                        } else {
+                            format!("{} (disabled in this project)", row.description)
+                        }
+                    } else {
+                        row.description.clone()
+                    };
+                    let mut cells = vec![row.source.clone(), description];
                     match tab {
                         Tab::Agents => cells.extend([String::new(), String::new()]),
                         _ => cells.push(row.shadowed_by.clone().unwrap_or_default()),
@@ -239,15 +248,19 @@ fn mcp_rows(
     let Ok(servers) = crate::dump::discover_servers(&ctx, None, false, plugin_dirs) else {
         return Vec::new();
     };
+    let excluded = crate::plugin_exclude::excluded(cwd);
     servers
         .into_iter()
         .map(|server| {
-            let is_disabled = disabled.iter().any(|name| name == &server.name);
+            let plugin_excluded = mcp_server_is_excluded(&server.name, &excluded);
+            let is_disabled = plugin_excluded || disabled.iter().any(|name| name == &server.name);
             let transport = match &server.command {
                 Some(command) => format!("stdio: {command}"),
                 None => "remote".to_string(),
             };
-            let status = if is_disabled {
+            let status = if plugin_excluded {
+                "disabled in this project"
+            } else if is_disabled {
                 "disabled"
             } else {
                 "configured"
@@ -272,6 +285,19 @@ fn mcp_rows(
             })
         })
         .collect()
+}
+
+/// Whether an MCP server's qualified name (`plugin_<plugin>_<server>`, the spelling `turn.rs` and
+/// `dump::discover_servers` use) belongs to a plugin excluded in this project (#356).
+#[cfg(feature = "tui")]
+#[must_use]
+fn mcp_server_is_excluded(name: &str, excluded: &[String]) -> bool {
+    name.strip_prefix("plugin_").is_some_and(|rest| {
+        excluded.iter().any(|plugin| {
+            rest.strip_prefix(plugin.as_str())
+                .is_some_and(|tail| tail.starts_with('_'))
+        })
+    })
 }
 
 /// #847: the per-tab row counts the menu header summarises.
@@ -386,6 +412,9 @@ pub(crate) struct Row {
     /// The one-line description the asset's own frontmatter carries — the column that turns a bare
     /// name into a decision (#796). Empty when the source has none, which draws a bare name.
     pub description: String,
+    /// #356: the row's plugin is excluded in THIS project. The row stays in the listing — visibly
+    /// off rather than silently absent — and both the text render and `--json` say so.
+    pub disabled_in_project: bool,
 }
 
 impl Row {
@@ -446,20 +475,38 @@ fn mark_duplicates(rows: &mut [Row]) {
     }
 }
 
+/// Whether `source` is `plugin:<name>` for a plugin excluded in this project (#356).
+///
+/// The excluded record keys on the plugin manifest NAME, which is the `<name>` after `plugin:` on
+/// every plugin-owned row's source label. Any other label (`built-in`, `user`, `project`,
+/// `squire`, `squire-plugin:<version>`) preserves no `plugin:` prefix and never matches.
+#[must_use]
+fn source_is_excluded(source: &str, excluded: &[String]) -> bool {
+    source
+        .strip_prefix("plugin:")
+        .is_some_and(|name| excluded.iter().any(|n| n == name))
+}
+
 /// Every skill the session loads, with its layer, its path and — for a duplicated name — the layer
 /// that wins.
 #[must_use]
 pub(crate) fn skills_rows(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]) -> Vec<Row> {
     let set = crate::skills::discovered(config_home, cwd, plugin_dirs);
+    let excluded = crate::plugin_exclude::excluded(cwd);
     let mut rows: Vec<Row> = set
         .skills()
         .iter()
-        .map(|skill| Row {
-            name: skill.name.clone(),
-            source: skill_source_label(skill.source, &skill.name),
-            path: skill.path.clone(),
-            shadowed_by: None,
-            description: first_line(&skill.description),
+        .map(|skill| {
+            let source = skill_source_label(skill.source, &skill.name);
+            let disabled_in_project = source_is_excluded(&source, &excluded);
+            Row {
+                name: skill.name.clone(),
+                source,
+                path: skill.path.clone(),
+                shadowed_by: None,
+                description: first_line(&skill.description),
+                disabled_in_project,
+            }
         })
         .collect();
     mark_duplicates(&mut rows);
@@ -473,7 +520,8 @@ pub(crate) fn skills_rows(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf
 /// and a listing that claimed them would be the "it is on disk, so it must be active" confusion
 /// this issue exists to end.
 #[must_use]
-pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
+pub(crate) fn agents_rows(plugin_dirs: &[PathBuf], cwd: &Path) -> Vec<Row> {
+    let excluded = crate::plugin_exclude::excluded(cwd);
     let mut rows: Vec<Row> = jack_core::SUBAGENT_TYPES
         .iter()
         .map(|name| Row {
@@ -486,16 +534,20 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             // `when_to_use` is `&'static str`, so the borrow of it is needless even though the
             // definition itself is a temporary.
             description: first_line(jack_core::subagent_definition(Some(name)).when_to_use),
+            disabled_in_project: false,
         })
         .collect();
     for def in crate::plugin_cmd::plugin_agent_definitions_all(plugin_dirs) {
         let (plugin, bare) = split_plugin_name(&def.name);
+        let source = plugin_label(plugin.as_deref());
+        let disabled_in_project = source_is_excluded(&source, &excluded);
         rows.push(Row {
             name: def.name,
-            source: plugin_label(plugin.as_deref()),
+            source,
             path: plugin_path(plugin_dirs, plugin.as_deref(), "agents", &bare, ".md"),
             shadowed_by: None,
             description: first_line(&def.description),
+            disabled_in_project,
         });
     }
     // #797: the installed Squire's own agents, each with the file it was actually read from and
@@ -513,6 +565,7 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
                     .join(format!("{}.md", agent.name)),
                 shadowed_by: None,
                 description: first_line(&agent.summary),
+                disabled_in_project: false,
             });
         }
     }
@@ -523,7 +576,8 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
 /// Every slash command the session serves: the built-in registry (the ONE registry the menu,
 /// `/help` and the stream-json init all derive from) plus each plugin root's `commands/*.md`.
 #[must_use]
-pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
+pub(crate) fn commands_rows(plugin_dirs: &[PathBuf], cwd: &Path) -> Vec<Row> {
+    let excluded = crate::plugin_exclude::excluded(cwd);
     let mut rows: Vec<Row> = jack_tui::slash_menu::COMMANDS
         .iter()
         .map(|command| Row {
@@ -532,16 +586,20 @@ pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
             path: PathBuf::from("<built-in>").join(command.name.trim_start_matches('/')),
             shadowed_by: None,
             description: first_line(command.description),
+            disabled_in_project: false,
         })
         .collect();
     for def in crate::plugin_cmd::plugin_commands(plugin_dirs) {
         let (plugin, bare) = split_plugin_name(&def.name);
+        let source = plugin_label(plugin.as_deref());
+        let disabled_in_project = source_is_excluded(&source, &excluded);
         rows.push(Row {
             name: format!("/{}", def.name),
-            source: plugin_label(plugin.as_deref()),
+            source,
             path: plugin_path(plugin_dirs, plugin.as_deref(), "commands", &bare, ".md"),
             shadowed_by: None,
             description: first_line(&def.description),
+            disabled_in_project,
         });
     }
     mark_duplicates(&mut rows);
@@ -557,7 +615,9 @@ pub(crate) fn commands_rows(plugin_dirs: &[PathBuf]) -> Vec<Row> {
 pub(crate) fn hooks_rows(
     layers: &jack_config::SettingsLayers,
     plugin_dirs: &[PathBuf],
+    cwd: &Path,
 ) -> Vec<Row> {
+    let excluded = crate::plugin_exclude::excluded(cwd);
     let mut rows = Vec::new();
     for (label, path) in [
         ("managed", &layers.managed),
@@ -572,7 +632,7 @@ pub(crate) fn hooks_rows(
             continue; // a malformed layer is the settings loader's finding, not this listing's
         };
         if let Some(events) = root.get("hooks").and_then(Value::as_object) {
-            push_hook_events(&mut rows, events, label, path);
+            push_hook_events(&mut rows, events, label, path, &excluded);
         }
     }
     for (plugin, hooks) in crate::plugin_cmd::plugin_payloads(plugin_dirs).hooks {
@@ -583,7 +643,13 @@ pub(crate) fn hooks_rows(
             let path = plugin_root(plugin_dirs, Some(&plugin))
                 .map(|root| root.join("hooks").join("hooks.json"))
                 .unwrap_or_else(|| PathBuf::from("<plugin>").join("hooks").join("hooks.json"));
-            push_hook_events(&mut rows, events, &format!("plugin:{plugin}"), &path);
+            push_hook_events(
+                &mut rows,
+                events,
+                &format!("plugin:{plugin}"),
+                &path,
+                &excluded,
+            );
         }
     }
     rows
@@ -595,6 +661,7 @@ fn push_hook_events(
     events: &serde_json::Map<String, Value>,
     source: &str,
     path: &Path,
+    excluded: &[String],
 ) {
     for (event, containers) in events {
         let Some(containers) = containers.as_array() else {
@@ -620,6 +687,7 @@ fn push_hook_events(
                     // The row name already carries the event, matcher and command, which IS what
                     // an operator audits a hook by — there is no fourth thing to annotate.
                     description: String::new(),
+                    disabled_in_project: source_is_excluded(source, excluded),
                 });
             }
         }
@@ -686,12 +754,12 @@ pub(crate) fn rows_for(
     plugin_dirs: &[PathBuf],
 ) -> Vec<Row> {
     match kind {
-        Kind::Agents => agents_rows(plugin_dirs),
+        Kind::Agents => agents_rows(plugin_dirs, cwd),
         Kind::Skills => skills_rows(config_home, cwd, plugin_dirs),
-        Kind::Commands => commands_rows(plugin_dirs),
+        Kind::Commands => commands_rows(plugin_dirs, cwd),
         Kind::Hooks => {
             let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
-            hooks_rows(&layers, plugin_dirs)
+            hooks_rows(&layers, plugin_dirs, cwd)
         }
     }
 }
@@ -839,18 +907,25 @@ fn listing_row(row: &Row, name: String, name_col: usize, width: usize) -> String
         .as_deref()
         .map(|winner| format!(" (shadowed by {winner})"))
         .unwrap_or_default();
+    // #356: an excluded plugin stays listed, marked off rather than absent.
+    let disabled = if row.disabled_in_project {
+        " (disabled in this project)"
+    } else {
+        ""
+    };
 
     let mut line = truncate(&name, name_col);
     let pad = name_col.saturating_sub(line.chars().count());
     line.push_str(&" ".repeat(pad));
     line.push_str("  ");
 
-    let fixed = name_col + 2 + shadow.chars().count();
+    let fixed = name_col + 2 + shadow.chars().count() + disabled.chars().count();
     let desc_budget = budget.saturating_sub(fixed);
     if desc_budget > 0 && !row.description.is_empty() {
         line.push_str(&truncate(&row.description, desc_budget));
     }
     line.push_str(&shadow);
+    line.push_str(disabled);
     line
 }
 
@@ -908,6 +983,7 @@ pub(crate) fn json_document(kind: Kind, rows: &[Row]) -> Value {
                 "source": row.source,
                 "path": row.path.to_string_lossy(),
                 "shadowed_by": row.shadowed_by,
+                "disabled_in_project": row.disabled_in_project,
             })
         })
         .collect();
@@ -1118,6 +1194,7 @@ mod tests {
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: "d".to_string(),
+            disabled_in_project: false,
         };
         let rows = vec![mk("acme-zulu"), mk("acme-alpha"), mk("acme-mike")];
         let text = render(Kind::Agents, &rows, 80);
@@ -1145,6 +1222,7 @@ mod tests {
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: "d".to_string(),
+            disabled_in_project: false,
         };
         let rows = vec![
             mk("acme:reviewer", "plugin:acme"),
@@ -1174,6 +1252,7 @@ mod tests {
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: "d".to_string(),
+            disabled_in_project: false,
         };
         let rows = vec![
             mk("squire:reviewer", "plugin:squire"),
@@ -1209,6 +1288,7 @@ mod tests {
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: description.to_string(),
+            disabled_in_project: false,
         };
         let rows = vec![
             mk("kai-ops", "runs the deploys"),
@@ -1237,6 +1317,7 @@ mod tests {
                 path: PathBuf::from("/tmp/skills/deploy/SKILL.md"),
                 shadowed_by: None,
                 description: "ships a release".to_string(),
+                disabled_in_project: false,
             },
             Row {
                 name: "deploy".to_string(),
@@ -1244,6 +1325,7 @@ mod tests {
                 path: PathBuf::from("/tmp/proj/.jack/skills/deploy/SKILL.md"),
                 shadowed_by: Some("user".to_string()),
                 description: "ships a release".to_string(),
+                disabled_in_project: false,
             },
         ];
         let expected = [
@@ -1270,6 +1352,7 @@ mod tests {
             path: PathBuf::from("/tmp/skills/solo/SKILL.md"),
             shadowed_by: None,
             description: long,
+            disabled_in_project: false,
         }];
         let text = render(Kind::Skills, &rows, 60);
         let row = text
@@ -1425,6 +1508,117 @@ mod tests {
                 .any(|(tab, n)| *tab == jack_tui::asset_menu::Tab::Tools && *n > 0),
             "the tool roster is counted, not reported as zero: {counts:?}"
         );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// #356: a plugin excluded in this project is LISTED and marked off — never silently absent —
+    /// and the `--json` document carries the same boolean the text suffix shows.
+    #[test]
+    fn a_disabled_in_project_row_stays_listed_and_is_marked_in_text_and_json() {
+        let rows = vec![
+            Row {
+                name: "acme:reviewer".to_string(),
+                source: "plugin:acme".to_string(),
+                path: PathBuf::from("<plugin>").join("agents/acme-reviewer.md"),
+                shadowed_by: None,
+                description: "reviews a change".to_string(),
+                disabled_in_project: true,
+            },
+            Row {
+                name: "solo".to_string(),
+                source: "built-in".to_string(),
+                path: PathBuf::from("<built-in>/solo"),
+                shadowed_by: None,
+                description: "always on".to_string(),
+                disabled_in_project: false,
+            },
+        ];
+        let text = render(Kind::Agents, &rows, 100);
+        let row = text
+            .lines()
+            .find(|line| line.contains("reviewer"))
+            .unwrap_or_else(|| panic!("the excluded plugin's agent is still listed:\n{text}"));
+        assert!(
+            row.contains("(disabled in this project)"),
+            "the row carries the project-disable suffix: {row}"
+        );
+        assert!(
+            !text
+                .lines()
+                .find(|line| line.contains("solo"))
+                .unwrap_or_default()
+                .contains("disabled in this project"),
+            "a non-excluded row is not marked: {text}"
+        );
+
+        let doc = json_document(Kind::Agents, &rows);
+        let items = doc["items"].as_array().expect("items is an array");
+        let excluded = items
+            .iter()
+            .find(|item| item["name"] == "acme:reviewer")
+            .expect("the excluded plugin's agent is in the JSON");
+        assert_eq!(excluded["disabled_in_project"], true);
+        let kept = items
+            .iter()
+            .find(|item| item["name"] == "solo")
+            .expect("the non-excluded row is in the JSON");
+        assert_eq!(kept["disabled_in_project"], false);
+    }
+
+    /// #356: the exclusion record keys on the manifest NAME after `plugin:`; no other source label
+    /// (`user`, `project`, `squire`, `squire-plugin:<version>`) may match a plugin exclusion.
+    #[test]
+    fn an_excluded_name_matches_only_the_plugin_source_label_it_names() {
+        let excluded = vec!["acme".to_string()];
+        assert!(source_is_excluded("plugin:acme", &excluded));
+        assert!(!source_is_excluded("plugin:other", &excluded));
+        assert!(!source_is_excluded("user", &excluded));
+        assert!(!source_is_excluded("squire", &excluded));
+        assert!(!source_is_excluded("squire-plugin:0.9.18", &excluded));
+        assert!(!source_is_excluded("built-in", &excluded));
+    }
+
+    /// #356: end to end through `skills_rows` — a plugin skill whose manifest name is in
+    /// `.jack/exclude-plugins` gets the disabled-in-project flag; the row stays in the listing.
+    #[test]
+    fn a_project_exclusion_marks_a_plugin_skill_row_but_keeps_it_listed() {
+        let home = scratch("excl-skills-home");
+        let cwd = scratch("excl-skills-cwd");
+        let plugin_root = cwd.join("plugin-acme");
+        let manifest_dir = plugin_root.join(crate::plugin_ident::MANIFEST_DIR);
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join(crate::plugin_ident::PLUGIN_FILE),
+            r#"{"name":"acme","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        write_skill(&plugin_root.join("skills"), "deploy", "deploy");
+        std::fs::create_dir_all(cwd.join(jack_config::PROJECT_SETTINGS_DIR)).unwrap();
+        std::fs::write(
+            cwd.join(jack_config::PROJECT_SETTINGS_DIR)
+                .join("exclude-plugins"),
+            "acme\n",
+        )
+        .unwrap();
+
+        let rows = skills_rows(&home, &cwd, &[plugin_root]);
+        let deploy = rows
+            .iter()
+            .find(|row| row.source == "plugin:acme" && row.name.ends_with("deploy"))
+            .unwrap_or_else(|| panic!("the plugin skill is still listed: {rows:?}"));
+        assert!(
+            deploy.disabled_in_project,
+            "the excluded plugin's skill is marked off: {deploy:?}"
+        );
+        // A non-excluded layer is not marked.
+        assert!(
+            rows.iter()
+                .filter(|row| row.source != "plugin:acme")
+                .all(|row| !row.disabled_in_project),
+            "only the excluded plugin's rows are marked: {rows:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&cwd);
     }
