@@ -6334,7 +6334,7 @@ mod tests {
     /// WARN saying the store armed but nothing has settled — never a PASS, because a pass is records.
     #[test]
     fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
         let check = stop_evidence_row_at(dir.path(), true);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(check.evidence.contains("stop-evidence.jsonl"), "{}", check.evidence);
@@ -6357,7 +6357,7 @@ mod tests {
     /// Switch off ⇒ SKIP: an install not running the rule has not asked for the file.
     #[test]
     fn an_off_stop_switch_skips_the_evidence_row() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
         let check = stop_evidence_row_at(dir.path(), false);
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
