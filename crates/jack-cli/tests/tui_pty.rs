@@ -18537,7 +18537,16 @@ fn gate126_a_tool_command_that_runs_stty_sane_cannot_break_enter_submits() {
         "the Bash turn never completed after `stty sane < /dev/tty` (#745):\n{}",
         sess.grid_text()
     );
-    // (b) The line discipline is unchanged.
+    // (b) The line discipline is unchanged — measured once the turn has actually SETTLED.
+    //
+    // The report text is not that point: it is painted well before the driver leaves its turn
+    // sub-loop (#532), and the raw-mode restore lands at the turn's end, so a read taken on the
+    // text can beat the restore on a loaded runner. It reds only inside a full parallel suite —
+    // alone it passes 3/3 on this branch and 3/3 on main, and test time for the SAME test on main
+    // spread 1.2s to 20.6s, which is the load moving underneath it (#336). `wait_idle` waits for
+    // the idle row on a SETTLED frame, so the measurement is taken at the end rather than near it.
+    // No sleeps: a fixed delay measures the machine, not Jack.
+    sess.wait_idle();
     let (_, lflag) = sess
         .line_flags()
         .expect("the pty's termios is readable after the tool turn");
