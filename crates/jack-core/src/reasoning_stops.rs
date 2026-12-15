@@ -1,10 +1,10 @@
 //! #318 (fix E, phase 1): the retrospective evidence behind a reasoning refusal and a swap.
 //!
-//! The reference spike proved a stop rule by **shadow**: on a training job that gave up or ran out
+//! A measured design proves a stop rule by **shadow**: on a training job that gave up or ran out
 //! of budget, a copy of the job was played on with no budget limit, always taking the best-recorded
 //! action. Every situation the copy managed to clear became `fixable +1`; the situation it finally
 //! wedged in became `dead +1`. A give-up in a situation the shadows proved fixable was then swapped
-//! for the best action, and (spike-only) a real action in a situation the shadows proved dead was
+//! for the best action, and (training-only) a real action in a situation the shadows proved dead was
 //! forced to a stop. On three models that measured as a win (DeepSeek +30, Qwen3.6 +39, gateway
 //! Qwen4 +52).
 //!
@@ -27,7 +27,7 @@
 //!
 //! Anything else — mixed evidence, below either threshold, no evidence at all — is
 //! [`StopVerdict::Allow`]:
-//! the model's own pick stands. **Mix is the load-bearing case**: the spike's refusal only fires
+//! the model's own pick stands. **Mix is the load-bearing case**: the refusal only fires
 //! while `dead == 0`, because a signature that has also been a dead end is not proven fixable, and
 //! refusing a give-up on it would be exactly the wrong stop the rule exists to prevent.
 //!
@@ -36,7 +36,7 @@
 //!
 //! ## Exploration is the caller's filter
 //!
-//! The spike applied both rules to the model's **own** picks, never to an exploration pick, so a
+//! The measurement applied both rules to the model's **own** picks, never to an exploration pick, so a
 //! deliberate experiment is not immediately overruled. [`decide`] cannot see that distinction —
 //! the caller filters exploration picks and simply does not call it for one. [`StopEvidence`]
 //! additionally refuses to *nominate* a barely-proven action: [`best_action`] skips any action
@@ -360,7 +360,7 @@ impl StopEvidence {
 
     /// The action with the highest posterior mean `(clears + 1) / (tries + 2)`, or `None`.
     ///
-    /// The half-open smoothing term is the spike's: it ranks a 1-of-1 above a 5-of-8 without
+    /// The half-open smoothing term is the measurement's: it ranks a 1-of-1 above a 5-of-8 without
     /// letting a 1-of-1 outrank an action that simply has more to show. Actions below
     /// [`MIN_FIXABLE_PROOFS`] clears are **never** nominated — one lucky try is not proof, and
     /// nominating it is exactly what the threshold exists to stop.

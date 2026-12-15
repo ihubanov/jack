@@ -413,7 +413,7 @@ pub struct ReasoningSettings {
     /// actually cleared this signature ([`crate::reasoning_stops::ENV_REASONING_STOPS_SWAP`]).
     /// Off by default.
     ///
-    /// Its own switch rather than a part of [`Self::stops`], because the peer's arm-F result is
+    /// Its own switch rather than a part of [`Self::stops`], because the measured swap result is
     /// still pending: the refusal half can ship, be measured and be kept without the swap ever
     /// being armed, and an arm that changed both at once could not be attributed to either.
     pub stops_swap: bool,

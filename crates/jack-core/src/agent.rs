@@ -10375,6 +10375,16 @@ impl Agent {
             // judged is never recorded verified" applies. It keeps its own name on
             // `verified_reason`, because `outcome` alone cannot say it: this ending is `EndTurn`,
             // the same word a judged pass ends with.
+            // #318 (fix E): the run ended with a recovery pick still unsettled — the last steer on
+            // it raised no call that could judge it. That, and only that, is a dead end: nothing
+            // ever cleared the signature, which is what lets the refusal rest on `dead == 0` and
+            // makes a signature that keeps ending here stop being refused. Recorded here because
+            // this is the exit every path reaches with `stop_pending` still in scope.
+            if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
+                if let Some((sig, _action)) = stop_pending.as_ref() {
+                    window.record_stop_dead_if_stuck(sig, false);
+                }
+            }
             let verified = !crate::verify::is_handoff_turn(&used) && code_unjudged.is_none();
             return Ok(RunResult {
                 messages,
