@@ -11,6 +11,7 @@ JACK_AUTODISPATCH	never		unset	none		selects the dispatch mode
 JACK_AUTODISPATCH_GATE	experimental		off	none	count of dispatch calls per turn, arms split on the gate	
 JACK_AUTODISPATCH_WORKERS	never		unset	none		the worker cap
 JACK_BACKGROUND_WAIT_SECS	never		unset	none		a numeric wait
+JACK_BANG_REVIEW	experimental		on	none	review turn usefulness judged against the local-only notice, same corpus	the `!` command's result goes to the model for one review turn that explains it and offers next steps (#354)
 JACK_BASE_URL	never		unset	none		value knob: unset means no override
 JACK_BASH_OBSERVE	proven	1	on	#696		
 JACK_BASH_SCRIPT	never		unset	none		carries a command's own script text

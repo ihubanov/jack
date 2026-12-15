@@ -5906,7 +5906,17 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
     let _serial = pty_lock();
     let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
     let home = temp_home();
-    let sess = Session::start(&base, &home);
+    // #354: the review turn is ON by default; this gate's subject is the pre-#354 local-only
+    // behaviour, so switch the review turn off and keep the provider untouched.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_BANG_REVIEW", "0")],
+        true,
+        None,
+    );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -5956,7 +5966,17 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     // finishing while staying honest that we did not script a reply.
     let base = serve_hang();
     let home = temp_home();
-    let sess = Session::start(&base, &home);
+    // #354: the review turn is ON by default; an IDLE redraw after the command is this gate's
+    // subject, so switch the review turn off to keep the `!` path local-only.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[],
+        true,
+        &[("JACK_BANG_REVIEW", "0")],
+        true,
+        None,
+    );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -5979,6 +5999,102 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         !grid.contains("jay440MARK"),
         "a stray tty write survived an idle redraw (#440) — the diff never repainted the cells \
          it corrupted; grid:\n{grid}"
+    );
+    sess.quit();
+}
+
+/// GATE 354 (#354) — a `!` command starts ONE model review turn carrying the command, its exit
+/// status and its output, and the model's choice prompt appears beneath the command's output.
+///
+/// The command still runs locally and its output still renders as the session's own notice; the
+/// change is that ONE model turn follows, with `bash-input` / `bash-stdout` / `bash-stderr` /
+/// `exit-code` blocks so the model knows the USER ran it. The stub answers with the existing
+/// `AskUserQuestion` choice UI: the dialog must render after the output, and the operator's pick
+/// starts the continuation.
+#[test]
+fn gate354_a_bang_command_starts_one_review_turn_and_shows_the_choice_prompt() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "What next after the probe?",
+            "header": "Next step",
+            "options": [
+                {"label": "Rerun it", "description": "Run the command again"},
+                {"label": "Move on", "description": "Continue with the task"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_bang354", "AskUserQuestion", &ask),
+        text_turn_body("BANG354_PICK_DONE"),
+    ]);
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"!echo t354probe_output" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("t354probe_output") && t.contains("What next after the probe?")
+        }),
+        "the choice prompt did not appear after the `!` command's output (#354):\n{}",
+        sess.grid_text()
+    );
+
+    // Exactly ONE model request carried the command through the tagged blocks. The body is JSON,
+    // so newlines arrive escaped; match the escaped form.
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let review: Vec<&String> = bodies
+        .iter()
+        .filter(|b| b.contains("<bash-input>"))
+        .collect();
+    assert_eq!(
+        review.len(),
+        1,
+        "a `!` command must start exactly ONE review turn (#354); captured {} request(s)",
+        bodies.len()
+    );
+    let body = review[0];
+    assert!(
+        body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
+        "the review request must carry the command (bash-input): {body}"
+    );
+    assert!(
+        body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
+        "the review request must carry the command's stdout (bash-stdout): {body}"
+    );
+    assert!(
+        body.contains("<bash-stderr>\\n</bash-stderr>"),
+        "the review request must carry the command's (empty) stderr (bash-stderr): {body}"
+    );
+    assert!(
+        body.contains("<exit-code>\\n0\\n</exit-code>"),
+        "the review request must carry the exit status (exit-code): {body}"
+    );
+
+    // The operator picks with the choice UI; the pick starts the continuation.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("BANG354_PICK_DONE")),
+        "the operator's pick never started the next turn (#354):\n{}",
+        sess.grid_text()
     );
     sess.quit();
 }
