@@ -266,8 +266,18 @@ mod tests {
             .spawn()
             .expect("start the live group");
         let live_group = live.id();
-        armed("agent", "test-sweep-dead", "the doomed one".to_string(), Some(dead_group));
-        armed("agent", "test-sweep-live", "the live one".to_string(), Some(live_group));
+        armed(
+            "agent",
+            "test-sweep-dead",
+            "the doomed one".to_string(),
+            Some(dead_group),
+        );
+        armed(
+            "agent",
+            "test-sweep-live",
+            "the live one".to_string(),
+            Some(live_group),
+        );
         // Reap the doomed one, then give the kernel the moment it needs to make the group answer
         // ESRCH — the state the sweep judges.
         let _ = dead.wait();
@@ -275,7 +285,10 @@ mod tests {
         while group_alive(dead_group) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!group_alive(dead_group), "the reaped group must read as gone");
+        assert!(
+            !group_alive(dead_group),
+            "the reaped group must read as gone"
+        );
         let swept = sweep();
         assert!(swept >= 1, "the dead wait is swept");
         let shown = snapshot().expect("registered");
@@ -297,11 +310,18 @@ mod tests {
     /// so a sweep can run at any cadence without losing it.
     #[test]
     fn a_wait_with_no_group_survives_a_sweep() {
-        armed("watch", "test-sweep-groupless", "a file nobody writes".to_string(), None);
+        armed(
+            "watch",
+            "test-sweep-groupless",
+            "a file nobody writes".to_string(),
+            None,
+        );
         let _ = sweep();
         let shown = snapshot().expect("registered");
         assert!(
-            shown.iter().any(|(w, _)| w.contains("a file nobody writes")),
+            shown
+                .iter()
+                .any(|(w, _)| w.contains("a file nobody writes")),
             "a group-less wait is kept: {shown:?}"
         );
         settled("test-sweep-groupless");
@@ -320,7 +340,12 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("start the live group");
-        armed("agent", "test-anydead-live", "still going".to_string(), Some(live.id()));
+        armed(
+            "agent",
+            "test-anydead-live",
+            "still going".to_string(),
+            Some(live.id()),
+        );
         assert!(!any_dead(), "nothing has ended");
         settled("test-anydead-live");
         let _ = live.kill();

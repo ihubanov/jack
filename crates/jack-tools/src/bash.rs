@@ -4852,7 +4852,9 @@ mod tests {
         // identified by its unique description rather than by a bare count.
         let deadline = Instant::now() + Duration::from_secs(20);
         while !crate::active_waits::snapshot().is_some_and(|shown| {
-            shown.iter().any(|(what, _)| what.contains("nohup-launcher"))
+            shown
+                .iter()
+                .any(|(what, _)| what.contains("nohup-launcher"))
         }) {
             assert!(Instant::now() < deadline, "the job never entered the count");
             std::thread::sleep(Duration::from_millis(25));
@@ -4862,7 +4864,9 @@ mod tests {
         loop {
             let _ = crate::active_waits::sweep();
             let still = crate::active_waits::snapshot().is_some_and(|shown| {
-                shown.iter().any(|(what, _)| what.contains("nohup-launcher"))
+                shown
+                    .iter()
+                    .any(|(what, _)| what.contains("nohup-launcher"))
             });
             if !still {
                 break;
