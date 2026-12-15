@@ -5769,6 +5769,7 @@ mod tests {
             prompt: None,
             timeout: None,
             probe_paths: probe.into_iter().collect(),
+            plugin: None,
         };
         jack_hooks::HooksConfig(std::collections::BTreeMap::from([(
             jack_hooks::PRE_TOOL_USE.to_string(),

@@ -425,6 +425,7 @@ mod tests {
             prompt: prompt.map(str::to_owned),
             timeout,
             probe_paths: Vec::new(),
+            plugin: None,
         }
     }
 
