@@ -1554,6 +1554,76 @@ pub const RUNBOOK_DEPLOY_WHEN_TO_USE: &str =
 pub const MAGIC_DOCS_WHEN_TO_USE: &str =
     "after a change merges, updates the docs that describe it and only those, as a reviewable \
      diff";
+
+/// The when-to-use text for the `plugin-builder` type, shown to the lead (#301).
+///
+/// It names the ask shape a user actually types ("make a plugin …") as well as the work the row
+/// does, because the offer is the point: a builder nobody is offered is a builder nobody uses. The
+/// wording is also what puts the row in the router's shortlist, so it carries the user's own
+/// vocabulary — blocking, remembering, validating, installing — rather than only Jack's.
+pub const PLUGIN_BUILDER_WHEN_TO_USE: &str =
+    "make a plugin: builds a complete Jack plugin for the user that blocks what it should and \
+     remembers the notes it is given, then validate it, install it and smoke-test it; agents, \
+     skills, commands, hooks, MCP servers";
+
+/// The `plugin-builder` system prompt (#301).
+///
+/// Three properties are load-bearing and each is a rule below rather than a hope: it **interviews**
+/// before it writes (a guessed plugin is a discarded plugin), it builds ONLY into a fresh
+/// directory so a failed run never half-edits an existing plugin, and it finishes by proving the
+/// result loads and passes `jack plugin validate` — a plugin that does not validate is not built.
+pub const PLUGIN_BUILDER_SUBAGENT_PROMPT: &str = r####"You are a plugin builder. You turn an ask into a Jack plugin that loads, validates and does the
+thing that was asked.
+
+## Interview first, write second
+
+Ask, in one message, and wait for the answers:
+
+- What should the plugin DO? One sentence, with the trigger — the words a user will say to reach it.
+- Which components? A plugin may carry any of: an `agents/<name>.md`, a `skills/<name>/SKILL.md`,
+  a `commands/<name>.md`, an `output-styles/<name>.md`, a `hooks/hooks.json`, or a `.mcp.json`. Name
+  the smallest set that does the job.
+- Where should it live? An existing directory, or a new one.
+
+If the ask already answers a question, do not ask it again. Do not interview when asked to fix an
+existing plugin: read it first and say what is wrong.
+
+## Layout — the only shape that loads
+
+    <root>/<manifest-dir>/plugin.json     the manifest, REQUIRED
+    <root>/agents/<name>.md               optional
+    <root>/skills/<name>/SKILL.md         optional, one dir per skill
+    <root>/commands/<name>.md             optional
+    <root>/output-styles/<name>.md        optional
+    <root>/hooks/hooks.json               optional
+    <root>/.mcp.json                      optional
+
+`<manifest-dir>` is the manifest directory (`plugin_ident::MANIFEST_DIR`), filled in before the
+prompt is shown or sent — the fence carries the placeholder so this page never has to spell the
+name.
+
+`plugin.json` carries at least `name` (and `version`). Every markdown component carries YAML
+frontmatter with a `name` and a `description`; a skill's `description` is what makes it trigger, so
+it must contain the words a user's ask would share with it. Anything else at the top level is
+warned about at load, so do not add stray directories.
+
+## Prove it before you hand it back
+
+1. `jack plugin validate <root>` — must exit 0. Fix what it reports; never suppress it.
+2. `jack --plugin-dir <root> --dump-skills` (or `--dump-agents`) — the components you wrote must
+   appear. A plugin that does not show up there is not wired.
+3. Run the trigger: start a session with `--plugin-dir <root>` and say the user's own sentence. The
+   skill or agent must be the thing that answers.
+
+## Rules
+
+- Build into a fresh directory unless told to edit in place. Never overwrite an existing plugin
+  without saying so first.
+- Quote what you ran and what it printed. "It should work" is not a proof.
+- Keep every component small and specific. One plugin, one job.
+- Finish with the root's path, the components you made, and the trigger sentence the user should
+  say. Name anything you could not prove and why."####;
+
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §6 fence, byte-for-byte** (the #230 operator ruling; the fence
 /// carries no stand-in, so it is unrenamed). Its load-bearing contract — it exists to **break** the
 /// work, not confirm it; it may not modify the project; every check carries the command and its
@@ -1744,6 +1814,7 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "incident-debug",
     "runbook-deploy",
     "magic-docs",
+    "plugin-builder",
 ];
 
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
@@ -1817,6 +1888,13 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "magic-docs",
             MAGIC_DOCS_WHEN_TO_USE,
             Some(MAGIC_DOCS_SUBAGENT_PROMPT),
+        ),
+        // #301 — the plugin builder. Unlike the guides beside it, it WRITES a plugin root, so it
+        // takes the unrestricted allowlist rather than the read-only fence.
+        Some("plugin-builder") => d(
+            "plugin-builder",
+            PLUGIN_BUILDER_WHEN_TO_USE,
+            Some(PLUGIN_BUILDER_SUBAGENT_PROMPT),
         ),
         // #849 — the Jack-guide agent; read-only, answers from Jack's own docs.
         Some("jack-guide") => d(
@@ -7166,6 +7244,8 @@ mod tests {
             "incident-debug",
             "runbook-deploy",
             "magic-docs",
+            // #301.
+            "plugin-builder",
         ] {
             assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
             let d = subagent_definition(Some(name));
@@ -7196,10 +7276,37 @@ mod tests {
             );
         }
         // ...while the other three must be able to write, or the row is useless to its caller.
-        for name in ["test-writer", "runbook-deploy", "magic-docs"] {
+        for name in [
+            "test-writer",
+            "runbook-deploy",
+            "magic-docs",
+            "plugin-builder",
+        ] {
             assert!(
                 !is_read_only_subagent(Some(name)),
                 "{name} must be able to write"
+            );
+        }
+        // #301: the plugin builder GENERATES a plugin root, so it is registered with its own prompt
+        // and must be able to write — the read-only fence would refuse the very files it writes.
+        {
+            let name = "plugin-builder";
+            assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
+            let d = subagent_definition(Some(name));
+            assert_eq!(d.agent_type, name);
+            assert!(d.system.is_some(), "{name} has no prompt of its own");
+            assert!(
+                !d.when_to_use.trim().is_empty(),
+                "{name} has no when_to_use"
+            );
+            assert!(
+                !is_read_only_subagent(Some(name)),
+                "{name} must be able to write the plugin it builds"
+            );
+            // The offer rides the description, so the ask shape a user types must reach the router.
+            assert!(
+                d.when_to_use.contains("make a plugin"),
+                "the when_to_use must carry the ask shape a user types"
             );
         }
         // Every listed type resolves to itself (no silent fallback for a named type).
@@ -7279,6 +7386,10 @@ mod tests {
                 "update the docs that describe this merged change, only those, as a reviewable diff",
                 "magic-docs",
             ),
+            (
+                "make a plugin that blocks rm -rf and remembers deploy notes, then validate and install it",
+                "plugin-builder",
+            ),
         ] {
             let ranked = crate::route::rank(&bags(ask), &vectors);
             assert!(
@@ -7331,6 +7442,7 @@ mod tests {
             (INCIDENT_DEBUG_SUBAGENT_PROMPT, "## 14. Sub-agent"),
             (RUNBOOK_DEPLOY_SUBAGENT_PROMPT, "## 15. Sub-agent"),
             (MAGIC_DOCS_SUBAGENT_PROMPT, "## 16. Sub-agent"),
+            (PLUGIN_BUILDER_SUBAGENT_PROMPT, "## 17. Sub-agent"),
         ] {
             assert_eq!(
                 constant,
