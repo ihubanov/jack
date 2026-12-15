@@ -2365,15 +2365,16 @@ impl ReasoningWindow {
     /// [`ReasoningSettings::stops`]); the window's `settings` are already resolved here, and the
     /// two are read together so a run cannot record evidence it will never consult.
     pub fn with_stop_evidence(&mut self, path: impl Into<std::path::PathBuf>) {
-        *self.stops.lock_ok() =
-            Some(crate::reasoning_stops::StopEvidence::open(path));
+        *self.stops.lock_ok() = Some(crate::reasoning_stops::StopEvidence::open(path));
     }
 
     /// #318: the open evidence store, when it was armed.
     ///
     /// The loop takes this lock for the short decisions it makes on a failed call, and never holds
     /// it across the consult — the store is a cache of counts, so nothing else needs it meanwhile.
-    fn stop_evidence(&self) -> Option<std::sync::MutexGuard<'_, Option<crate::reasoning_stops::StopEvidence>>> {
+    fn stop_evidence(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, Option<crate::reasoning_stops::StopEvidence>>> {
         if self.stops.lock_ok().is_none() {
             return None;
         }

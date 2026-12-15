@@ -8476,7 +8476,10 @@ impl Agent {
                                                     (
                                                         *action,
                                                         stop_tries
-                                                            .get(&(sig.clone(), (*action).to_string()))
+                                                            .get(&(
+                                                                sig.clone(),
+                                                                (*action).to_string(),
+                                                            ))
                                                             .copied()
                                                             .unwrap_or(0)
                                                             + window.stop_tries_for(&sig, action),
@@ -8501,17 +8504,14 @@ impl Agent {
                                                 directive,
                                                 ..
                                             } => {
-                                                recovery_line = append_directive(
-                                                    recovery_line,
-                                                    &directive,
-                                                );
+                                                recovery_line =
+                                                    append_directive(recovery_line, &directive);
                                                 window.decision_counters().bump_stop_refused();
                                                 jack_provider::debug::log(&format!(
                                                     "reasoning-stops: refused stop sig={sig:?} \
                                                      fixable={fixable}"
                                                 ));
-                                                stop_pending =
-                                                    Some((sig, picked_action.clone()));
+                                                stop_pending = Some((sig, picked_action.clone()));
                                             }
                                             crate::reasoning_stops::StopVerdict::Swap {
                                                 from,
@@ -8520,18 +8520,15 @@ impl Agent {
                                                 ..
                                             } => {
                                                 if window.settings().stops_swap {
-                                                    recovery_line = append_directive(
-                                                        recovery_line,
-                                                        &directive,
-                                                    );
+                                                    recovery_line =
+                                                        append_directive(recovery_line, &directive);
                                                     window.decision_counters().bump_stop_swapped();
                                                     jack_provider::debug::log(&format!(
                                                         "reasoning-stops: swapped stop sig={sig:?} \
                                                          from={from:?} to={to:?}"
                                                     ));
                                                 }
-                                                stop_pending =
-                                                    Some((sig, picked_action.clone()));
+                                                stop_pending = Some((sig, picked_action.clone()));
                                             }
                                         }
                                     }

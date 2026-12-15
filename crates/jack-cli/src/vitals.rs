@@ -3737,7 +3737,10 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
     if !settings.stops {
-        return Check::skip(expectation, "JACK_REASONING_STOPS is off, so no evidence is written");
+        return Check::skip(
+            expectation,
+            "JACK_REASONING_STOPS is off, so no evidence is written",
+        );
     }
     let Some(home) = config_home else {
         return Check::skip(expectation, "no config home could be resolved");
@@ -3752,7 +3755,10 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
-        return Check::skip(expectation, "JACK_REASONING_STOPS is off, so no evidence is written");
+        return Check::skip(
+            expectation,
+            "JACK_REASONING_STOPS is off, so no evidence is written",
+        );
     }
     let path = dir.join(crate::turn::STOP_EVIDENCE_FILE);
     let records = match std::fs::read_to_string(&path) {
@@ -3786,7 +3792,6 @@ fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
         ),
     )
 }
-
 
 /// The pure core of [`check_forward_intent_consent`]: no process handle, so every arm is testable.
 ///
@@ -6337,12 +6342,20 @@ mod tests {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
         let check = stop_evidence_row_at(dir.path(), true);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
-        assert!(check.evidence.contains("stop-evidence.jsonl"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("stop-evidence.jsonl"),
+            "{}",
+            check.evidence
+        );
 
         std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
         let check = stop_evidence_row_at(dir.path(), true);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
-        assert!(!check.evidence.contains("does not exist"), "{}", check.evidence);
+        assert!(
+            !check.evidence.contains("does not exist"),
+            "{}",
+            check.evidence
+        );
 
         std::fs::write(
             dir.path().join("stop-evidence.jsonl"),
@@ -6351,7 +6364,11 @@ mod tests {
         .expect("write");
         let check = stop_evidence_row_at(dir.path(), true);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
-        assert!(check.evidence.contains("1 evidence record"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("1 evidence record"),
+            "{}",
+            check.evidence
+        );
     }
 
     /// Switch off ⇒ SKIP: an install not running the rule has not asked for the file.

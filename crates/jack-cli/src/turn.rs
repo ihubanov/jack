@@ -492,7 +492,9 @@ pub(crate) fn reasoning_window(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons.dir.clone())),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(
+            lessons.dir.clone(),
+        )),
         scope,
         settings,
     );
@@ -9793,6 +9795,9 @@ mod task_end_summary_tests {
             abandoned: 0,
             store_failed: 0,
             steers: 1,
+            // #318: the refusal is a subset of steers, and the swap stays 0 without its sub-arm.
+            stop_refused: 1,
+            stop_swapped: 0,
             // #721: asked is one MORE than the three reply buckets, because a fourth reply was a
             // call that never answered — the partition the summary must keep readable.
             directives: DirectiveCounts {
