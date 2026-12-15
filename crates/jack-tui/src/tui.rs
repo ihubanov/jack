@@ -2144,20 +2144,6 @@ impl<B: Backend> TuiUi<B> {
         *self.composer_cursor.lock().unwrap()
     }
 
-    /// The cells a composer row has for text at `frame_width` (#836): the frame less the prompt
-    /// lead, which only the FIRST row spends on `❯ ` and every later row spends on an indent of
-    /// the same width, so one width serves all of them.
-    ///
-    /// The draw, the wrapped-height measure and the caret park all ask here, so none of them can
-    /// wrap at a column another one does not — a mismatch would reserve the wrong row count or
-    /// park the cursor on a row the text never reached.
-    fn composer_inner_width(&self, frame_width: u16, theme: &Theme) -> u16 {
-        let nick = self.nick.lock().unwrap();
-        frame_width
-            .saturating_sub(composer_lead_width(theme, &nick))
-            .max(1)
-    }
-
     /// #354: the shell-form prompt lead for this session — `user〄host:~/cwd$ ` (or `@` under a
     /// 16-colour/mono rendition), with its measured display width. The draw, the click hit test
     /// and the transcript echo all ask here, so the painted glyphs and the cursor column agree.
