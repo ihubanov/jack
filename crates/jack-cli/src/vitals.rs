@@ -3738,6 +3738,12 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
 /// without an environment or a process handle.
+///
+/// Gated on the feature *or* `test`, and both halves are load-bearing: `check_stop_evidence` only
+/// exists with `live-transport`, so in a plain bin build without it nothing would call this and
+/// `-D warnings` declared it dead; a bare `#[cfg(test)]` would be just as wrong, because the gated
+/// caller needs it in the shipped binary too.
+#[cfg(any(feature = "live-transport", test))]
 fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
