@@ -1080,11 +1080,14 @@ impl Database {
     /// The ids the FTS index matches for `query_text`, ranked by FTS5's own BM25 — the whole text
     /// index in one query, instead of scoring every candidate in Rust.
     ///
-    /// This is the sparse half of an indexed recall: [`crate::vector::search_scoped`] calls it, with
-    /// [`Self::knn`] as the dense half, and fuses the two by the same RRF the flat store uses. Only
-    /// the candidate *sources* differ between the backends; the scoping, the namespace rule and the
-    /// fusion are shared, which is what makes the two rankings agree
-    /// (`the_index_ranks_like_the_flat_store`).
+    /// This is the **nomination** half of an indexed recall: [`crate::vector::search_scoped`] calls
+    /// it, with [`Self::knn`] as the dense half. FTS5's score is a different scorer from the
+    /// store's own BM25 — a built-in `k1` and an IDF clamped at `1e-6` — so the caller RE-SCORES
+    /// these rows and takes the order from its own scorer (#314); only the blocking is FTS's. Rows
+    /// come back FTS-ordered, so the caller's re-score is a reorder, not a re-selection: a hit FTS
+    /// never nominated cannot be recovered here, which is why the nomination window is wider than
+    /// `k`. The scoping, the namespace rule and the fusion are shared with the flat store, which is
+    /// what makes the two rankings agree (`the_index_ranks_like_the_flat_store`).
     ///
     /// # Errors
     /// Propagates a database failure. A blank query is `Ok(vec![])` — FTS5 refuses an empty MATCH.
