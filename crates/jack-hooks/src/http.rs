@@ -436,6 +436,7 @@ mod tests {
             prompt: None,
             timeout: Some(10),
             probe_paths: Vec::new(),
+            plugin: None,
         }
     }
 
@@ -699,6 +700,7 @@ mod tests {
                 prompt: None,
                 timeout: None,
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         assert!(run_http_hooks(&matchers, &json!({}), &transport, None).is_empty());

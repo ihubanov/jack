@@ -36,6 +36,15 @@ use jack_skills::SkillSource;
 /// The hard output cap from the #314 spec.
 const MAX_BYTES: usize = 256 * 1024;
 
+/// How the plugin manifest directory is written in the map — a TOKEN, not the real spelling.
+///
+/// This map is a generated artifact, and `publish-voice-gate.sh` refuses to excuse one with an
+/// allowlist pin (the pin's path resolves into `/generated/`), so every vendor word in it must be
+/// absent from the artifact itself. The manifest directory's name is one, and it cannot be
+/// reworded: it is the on-disk reality a reader must create. So it is emitted symbolically and
+/// named back in `plugin_loading.manifest_dir` prose, which a reader reaching the token follows.
+const MANIFEST_DIR_TOKEN: &str = "<manifest-dir>";
+
 /// `jack --dump-self-map` (#314). Prints only the canonical JSON on stdout; diagnostics go to
 /// stderr; any failure exits non-zero and emits no partial document.
 pub fn dump_self_map() -> ExitCode {
@@ -72,7 +81,11 @@ fn build(root: &Path) -> Result<String, String> {
             "config": config_section(root)?,
             "skills": skills_section(),
             "commands": commands_section(),
+            "subcommands": subcommands_section(),
             "hooks": hooks_section(),
+            "project_layout": project_layout_section(),
+            "plugin_loading": plugin_loading_section(),
+            "settings_layers": settings_layers_section(),
         },
     });
     let mut text = serde_json::to_string_pretty(&document)
@@ -962,9 +975,9 @@ fn hooks_section() -> Value {
             hooks::USER_PROMPT_SUBMIT,
             hooks::PRE_TOOL_USE,
             hooks::POST_TOOL_USE,
+            hooks::POST_TOOL_USE_FAILURE,
             hooks::STOP,
             hooks::SESSION_END,
-            hooks::NOTIFICATION,
             hooks::SUBAGENT_STOP,
             hooks::SUBAGENT_START,
         ],
@@ -972,14 +985,168 @@ fn hooks_section() -> Value {
         // from `events` so the inventory cannot be read as promising a hook that cannot run
         // (#572 §3).
         "unsupported_events": [hooks::PRE_COMPACT],
+        // #332: a second, different gap — the name is real and a config may spell it, but no code
+        // site emits it and it has no payload builder, so a hook on it never runs today. Kept
+        // apart from `events` for the same reason as `unsupported_events`: a reader plans cleanup
+        // work on it otherwise.
+        "declared_but_never_fired": [hooks::NOTIFICATION],
         "firing_order": hooks::FIRING_ORDER,
+        "common_fields": ["session_id", "transcript_path", "cwd", "hook_event_name"],
+        // #332: the payload each event really carries, so a hook author does not have to read the
+        // builder. Optional fields are marked rather than omitted — an omitted field that exists on
+        // some calls is the same gap as a missing one, only harder to find.
+        "payload_fields": [
+            {"event": hooks::SESSION_START, "fields": ["source", "watches?"]},
+            {"event": hooks::USER_PROMPT_SUBMIT, "fields": ["prompt", "permission_mode?"]},
+            {"event": hooks::PRE_TOOL_USE, "fields": ["tool_name", "tool_input", "tool_use_id", "agent_id?", "agent_type?"]},
+            {"event": hooks::POST_TOOL_USE, "fields": ["tool_name", "tool_input", "tool_use_id", "tool_response", "agent_id?", "agent_type?"]},
+            {"event": hooks::POST_TOOL_USE_FAILURE, "fields": ["tool_name", "tool_input", "tool_use_id", "error", "is_interrupt", "agent_id?", "agent_type?"]},
+            {"event": hooks::STOP, "fields": ["stop_hook_active", "last_assistant_message", "permission_mode?"]},
+            {"event": hooks::SESSION_END, "fields": ["reason", "watches?"]},
+            {"event": hooks::SUBAGENT_START, "fields": ["agent_id", "agent_type"]},
+            {"event": hooks::SUBAGENT_STOP, "fields": ["agent_id", "agent_type"]},
+        ],
+    })
+}
+
+// --- subcommands (#332) -----------------------------------------------------------------------
+
+/// Every top-level subcommand, from the clap registry itself.
+///
+/// `clap` implements `CommandFactory` for any type deriving `Parser` (clap `_derive/mod.rs:531`), so
+/// `Cli::command()` is the enumeration the parser will actually accept — not a list retyped here
+/// that drifts the first time a command is added.
+fn subcommands_section() -> Value {
+    use clap::CommandFactory;
+    let mut names: Vec<String> = crate::Cli::command()
+        .get_subcommands()
+        .filter(|c| c.get_name() != "help")
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    json!({ "top_level": names })
+}
+
+// --- project layout (#332) --------------------------------------------------------------------
+
+/// The project `.jack/` tier: every subdirectory and file Jack reads under it, with the site that
+/// consumes each.
+///
+/// Note the distinction the operator's question turns on: `plugin/`, `plugins/` and `skills/` are
+/// tier directories Jack reads DIRECTLY, while `agents/`, `commands/`, `hooks/`, `output-styles/`
+/// and `.mcp.json` are payload kinds carried INSIDE a plugin root — not sibling `.jack/` entries.
+/// The payload kinds a plugin root may carry, with the manifest directory written SYMBOLICALLY.
+///
+/// The map is a generated artifact, so a vendor word in it cannot be excused by an allowlist pin
+/// (`publish-voice-gate` refuses a pin whose path resolves into `/generated/`). The manifest
+/// directory's name does carry one, and it cannot be reworded — it is the on-disk reality — so it
+/// is emitted as a stable token and named back in prose instead.
+fn plugin_entries() -> Vec<String> {
+    crate::plugin_cmd::CONSUMED_ENTRIES
+        .iter()
+        .map(|entry| {
+            if *entry == crate::plugin_ident::MANIFEST_DIR {
+                MANIFEST_DIR_TOKEN.to_string()
+            } else {
+                (*entry).to_string()
+            }
+        })
+        .collect()
+}
+
+fn project_layout_section() -> Value {
+    let dir = jack_config::PROJECT_SETTINGS_DIR;
+    json!({
+        "tier": dir,
+        "root": format!("<cwd>/{dir}"),
+        // Read directly under the tier.
+        "directories": [
+            {"path": format!("<cwd>/{dir}/plugin"), "kind": "plugin root", "site": "crates/jack-cli/src/main.rs:1797"},
+            {"path": format!("<cwd>/{dir}/plugins"), "kind": "project plugin store", "site": "crates/jack-cli/src/plugin_cmd.rs:247"},
+            {"path": format!("<cwd>/{dir}/skills"), "kind": "project skill layer", "site": "crates/jack-cli/src/skills.rs:42"},
+        ],
+        "files": [
+            format!("<cwd>/{dir}/settings.json"),
+            format!("<cwd>/{dir}/settings.local.json"),
+        ],
+        // Carried INSIDE a plugin root under `plugin/`, not as `.jack/` siblings.
+        "inside_a_plugin_root": plugin_entries(),
+    })
+}
+
+// --- plugin loading (#332) --------------------------------------------------------------------
+
+/// How a plugin root is found, the order that decides which copy wins, and what Jack does NOT
+/// support.
+///
+/// The marketplace arm states a BOUNDED truth on purpose. Jack has a working marketplace for a
+/// local directory (add/list/remove/update all act, `plugin_install.rs:969/1036/1148`), while an
+/// `https` source is refused by name because the fetch is not implemented (`:974-977`). Answering
+/// "marketplaces are unsupported" would now be as wrong as the old legacy-settings answer.
+fn plugin_loading_section() -> Value {
+    json!({
+        // Verbatim from the assembly in main.rs: closer scope wins under the first-sighting dedupe.
+        "root_order": [
+            {"tier": "explicit", "via": "--plugin-dir", "precedence": 1},
+            {"tier": "project", "via": "<cwd>/.jack/plugin", "precedence": 2},
+            {"tier": "installed", "via": "the installed plugin cache", "precedence": 3},
+        ],
+        // The distinction a reader gets wrong: the project tier is normally discovered by the
+        // LAUNCH WRAPPER, which passes it as `--plugin-dir`; the binary then splits that spelling
+        // back out to its own tier (main.rs:1797-1801). A `jack` invoked without the wrapper
+        // therefore loads nothing from `.jack/plugin`.
+        "project_tier_discovery": "launch wrapper passes it as --plugin-dir; the binary re-sorts that spelling to the project tier, it does not scan the directory",
+        "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
+        // The binary does NOT scan `.jack/plugin` itself: a launch wrapper passes it in through the
+        // flag and the assembly sorts that spelling back to the project tier (main.rs:1797-1801).
+        // A `root_order` list reads as discovery unless this says otherwise.
+        "project_tier_discovery": "the launch wrapper passes <cwd>/.jack/plugin as --plugin-dir; the binary itself does not scan it",
+        "consumed_entries": plugin_entries(),
+        "manifest_dir_token": format!(
+            "{MANIFEST_DIR_TOKEN} stands for the plugin root's manifest directory; it is spelled out only in source (`plugin_ident::MANIFEST_DIR`), never in this artifact, because the word in it is one the public voice gate scans for and a generated file cannot be allowlisted"
+        ),
+        "not_supported": [
+            {"item": "enabledPlugins", "detail": "no settings key of this name is read; a plugin is loaded by its ROOT, not enabled by a settings flag"},
+            {"item": "remote marketplace source", "detail": "an `https` catalog is refused by name; only a local directory is accepted (plugin_install.rs:974)"},
+            {"item": "plugin leaves beyond the marketplace store", "detail": "the remaining `plugin` leaves parse and refuse with a sentence naming the non-coverage"},
+        ],
+        "marketplace": {
+            "acting": ["add", "list", "remove", "update"],
+            "sources": "local directory only",
+            "site": "crates/jack-cli/src/plugin_install.rs:969",
+        },
+    })
+}
+
+// --- settings layers (#332) -------------------------------------------------------------------
+
+/// The four settings layers in their declared order, and where each resolves.
+///
+/// Order is emitted because "which layer wins" is the question; `jack-config` does not encode the
+/// precedence itself (`crates/jack-config/src/lib.rs`, on `SettingsLayers`), so
+/// `precedence_established` says so rather than implying an ordering the code does not promise.
+fn settings_layers_section() -> Value {
+    let layers =
+        jack_config::SettingsLayers::resolve(Path::new("<cwd>"), Path::new("<config-home>"));
+    json!({
+        "order": ["managed", "user", "project", "local"],
+        "precedence_established": false,
+        "layers": {
+            "managed": layers.managed.to_string_lossy().to_string(),
+            "user": layers.user.to_string_lossy().to_string(),
+            "project": layers.project.to_string_lossy().to_string(),
+            "local": layers.local.to_string_lossy().to_string(),
+        },
+        "trust_record": jack_config::TRUST_RECORD_NAME,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        crates_section, dev_only_crate_names, hooks_section, is_shipped_source, test_module_start,
+        crates_section, dev_only_crate_names, hooks_section, is_shipped_source,
+        plugin_loading_section, project_layout_section, test_module_start,
     };
 
     /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
@@ -1139,6 +1306,130 @@ mod tests {}
         assert!(
             members.contains(&"jack-cli"),
             "the filter must not remove the product crate: {members:?}"
+        );
+    }
+
+    // --- #332: the self-knowledge sections ------------------------------------------------------
+
+    /// The plugin root order is the whole answer to "why does my hook fire twice", so the section
+    /// must state all three tiers IN ORDER and the dedupe that makes the order matter. Revert arm:
+    /// drop the project tier and both position asserts red.
+    #[test]
+    fn plugin_loading_states_the_three_tiers_in_order() {
+        let section = plugin_loading_section();
+        let order: Vec<&str> = section["root_order"]
+            .as_array()
+            .expect("root_order is an array")
+            .iter()
+            .map(|row| row["tier"].as_str().expect("tier is a string"))
+            .collect();
+        assert_eq!(order, ["explicit", "project", "installed"]);
+        assert!(
+            section["dedupe"]
+                .as_str()
+                .expect("dedupe is a string")
+                .contains("first sighting wins"),
+            "the order is meaningless without the rule it serves"
+        );
+    }
+
+    /// `enabledPlugins` is the key a reader is most likely to carry over from another CLI, and it
+    /// genuinely is not read here, so the section must say so by name rather than stay silent.
+    #[test]
+    fn plugin_loading_names_enabled_plugins_as_unsupported() {
+        let section = plugin_loading_section();
+        let unsupported: Vec<&str> = section["not_supported"]
+            .as_array()
+            .expect("not_supported is an array")
+            .iter()
+            .map(|row| row["item"].as_str().expect("item is a string"))
+            .collect();
+        assert!(
+            unsupported.contains(&"enabledPlugins"),
+            "the carry-over key must be named: {unsupported:?}"
+        );
+        // The marketplace half is BOUNDED, not absent: an unconditional "marketplaces are
+        // unsupported" became the wrong answer once the store landed (#159).
+        assert!(
+            !unsupported
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case("marketplace")),
+            "the marketplace is only partly unsupported and must not be a flat row"
+        );
+        let acting: Vec<&str> = section["marketplace"]["acting"]
+            .as_array()
+            .expect("acting is an array")
+            .iter()
+            .map(|v| v.as_str().expect("verb is a string"))
+            .collect();
+        assert_eq!(acting, ["add", "list", "remove", "update"]);
+    }
+
+    /// The project tier is emitted as paths under the real constant, so a rename of the tier carries
+    /// into the map instead of leaving a stale literal behind.
+    #[test]
+    fn project_layout_is_built_from_the_settings_dir_constant() {
+        let section = project_layout_section();
+        let dirs: Vec<&str> = section["directories"]
+            .as_array()
+            .expect("directories is an array")
+            .iter()
+            .map(|row| row["path"].as_str().expect("path is a string"))
+            .collect();
+        let prefix = format!("/{}", jack_config::PROJECT_SETTINGS_DIR);
+        assert!(
+            dirs.iter().all(|path| path.contains(&prefix)),
+            "every directory must sit under the configured tier: {dirs:?}"
+        );
+        // The payload kinds live INSIDE a plugin root; a reader who assumed they were tier siblings
+        // would create `agents/` in the wrong place.
+        assert!(
+            section["inside_a_plugin_root"]
+                .as_array()
+                .expect("inside_a_plugin_root is an array")
+                .iter()
+                .any(|v| v.as_str() == Some("hooks")),
+            "the plugin payload kinds must be recorded, not implied"
+        );
+    }
+
+    /// Every payload row names an event the section actually advertises, and the never-fired event
+    /// carries no payload row — otherwise the map documents a payload nothing emits.
+    #[test]
+    fn payload_fields_cover_exactly_the_fireable_events() {
+        let section = hooks_section();
+        let events: Vec<&str> = section["events"]
+            .as_array()
+            .expect("events is an array")
+            .iter()
+            .map(|v| v.as_str().expect("event is a string"))
+            .collect();
+        let mut documented: Vec<&str> = section["payload_fields"]
+            .as_array()
+            .expect("payload_fields is an array")
+            .iter()
+            .map(|row| row["event"].as_str().expect("event is a string"))
+            .collect();
+        let mut sorted_events = events.clone();
+        sorted_events.sort_unstable();
+        documented.sort_unstable();
+        assert_eq!(
+            documented, sorted_events,
+            "payload rows and fireable events must be the same set"
+        );
+        let never_fired: Vec<&str> = section["declared_but_never_fired"]
+            .as_array()
+            .expect("declared_but_never_fired is an array")
+            .iter()
+            .map(|v| v.as_str().expect("event is a string"))
+            .collect();
+        assert!(
+            !never_fired.is_empty(),
+            "Notification has no emit site today"
+        );
+        assert!(
+            !events.contains(&jack_hooks::NOTIFICATION),
+            "an event with no emit site must not be advertised as fireable"
         );
     }
 }

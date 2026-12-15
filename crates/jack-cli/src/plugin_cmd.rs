@@ -761,7 +761,7 @@ fn command_body(path: &std::path::Path) -> Option<String> {
 /// The top-level names a plugin root may carry that the loader CONSUMES: the five payload kinds
 /// (§2.7–§2.8), the MCP declaration (§4.4), plus the manifest directory (§2). Every other top-level
 /// entry is reported as unconsumed (#572).
-const CONSUMED_ENTRIES: [&str; 7] = [
+pub(crate) const CONSUMED_ENTRIES: [&str; 7] = [
     crate::plugin_ident::MANIFEST_DIR,
     "agents",
     "skills",
