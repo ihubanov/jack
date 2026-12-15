@@ -265,7 +265,6 @@ pub(crate) fn select_ports() -> Result<NodePorts, String> {
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded start retries, each with a FRESH port selection (#195).
 const START_ATTEMPTS: u32 = 3;
-const LOCK_STALE: Duration = Duration::from_secs(120);
 
 /// How long a terminating signal's teardown may wait for the start lock.
 ///
@@ -3751,12 +3750,15 @@ pub(crate) fn ensure() -> Result<String, String> {
     // The claim is the start lock's LAST act (#505). Everything below is post-attach reranker
     // work, and it talks HTTP to the node: `read_rerank_setup` alone holds a status read for
     // `RERANK_STATUS_TIMEOUT` (2 s) against an unresponsive listener, and a first-time
-    // install/download can take minutes. A SIGKILLed owner runs no `Drop`, so a lock still held
-    // here LEAKS, and the next attacher's `acquire_lock` then waits `LOCK_WAIT` (30 s) and gives
-    // up (`LOCK_STALE` is 120 s) — never recording its own claim. Releasing it here is what makes
-    // the claim independent of the reranker: a cold or absent engine may delay THIS process's
-    // reranker, never the next attacher's claim. Concurrent attachers cannot lose each other's
-    // claims either, because the check-then-attach region above is still fully serialised; the
+    // install/download can take minutes. Holding the lock across that would make every other
+    // attacher wait `LOCK_WAIT` (30 s) and give up — never recording its own claim — for work
+    // that does not need the lock at all. (A `SIGKILL`ed owner is no longer the hazard it was
+    // before #303: the kernel closes the description at death and releases the flock, where the
+    // old age rule left the file behind for its full stale window.) Releasing it here is what
+    // makes the claim independent of the reranker: a cold or absent engine may delay THIS
+    // process's reranker, never the next attacher's claim. Concurrent attachers cannot lose each
+    // other's claims either, because the check-then-attach region above is still fully
+    // serialised; the
     // reranker writers below re-read the sentinel before they insert only their own key.
     drop(_held);
     // #909: the companion must OWN the domain Jack writes to, on a fresh node (where the genesis
@@ -9927,22 +9929,21 @@ fn wait_ready(home: &Path) -> Result<(), String> {
     ))
 }
 
-/// A held start lock. Its `Drop` unlinks the lock file, so the file never lingers on disk to block
-/// the NEXT attacher: without this, a fresh lock from a start less than [`LOCK_STALE`] ago would
-/// make the next `acquire_lock` wait its whole budget and give up — turning a second Jack's attach
-/// (or the teardown itself) into a spurious 30-second stall.
+/// A held start lock, released when the kernel closes the description (#303).
+///
+/// The lock is an open file description with `LOCK_EX`, not the file's existence: a second Jack is
+/// refused by `flock` while this value lives, and the kernel drops it when the holder dies —
+/// `SIGKILL` included, so a crashed holder no longer wedges every reader for the start lock's old
+/// stale window. The sidecar file is left in place on release; only the flock means anything.
 struct HeldLock {
-    path: PathBuf,
+    /// The description the kernel holds `LOCK_EX` on. Dropped at release.
+    _held: jack_tools::advisory_lock::HeldFileLock,
 }
 
-impl Drop for HeldLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// A create-new lock file, with a stale-lock takeover so a crashed holder cannot wedge the node.
-/// The returned guard unlinks the file on drop (see [`HeldLock`]).
+/// Take the start lock with the default budget.
+///
+/// The critical section SPAWNS THE NODE, so the primitive's `O_CLOEXEC` matters here directly: the
+/// spawned node must not inherit the description and hold the start lock past its release (#857).
 fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
     acquire_lock_within(path, LOCK_WAIT)
 }
@@ -9952,26 +9953,9 @@ fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
 fn acquire_lock_within(path: &Path, wait: Duration) -> Result<HeldLock, String> {
     let deadline = Instant::now() + wait;
     loop {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-        {
-            Ok(_f) => {
-                return Ok(HeldLock {
-                    path: path.to_path_buf(),
-                })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > LOCK_STALE);
-                if stale {
-                    let _ = std::fs::remove_file(path);
-                    continue;
-                }
+        match jack_tools::advisory_lock::try_lock(path) {
+            Ok(Some(held)) => return Ok(HeldLock { _held: held }),
+            Ok(None) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(format!(
