@@ -3487,6 +3487,14 @@ fn check_lesson_store(config_home: Option<&Path>) -> Check {
 /// the unconditional registry above still compiles in the default build, which is the one `jack
 /// vitals` is meant to serve.
 #[cfg(not(feature = "live-transport"))]
+fn check_stop_evidence(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::StopEvidenceArmed,
+        "built without `live-transport`, so no turn ever reaches the rule to write evidence",
+    )
+}
+
+#[cfg(not(feature = "live-transport"))]
 fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     Check::skip(
         Expectation::LessonStoreLoads,
@@ -3733,6 +3741,7 @@ fn check_forward_intent_consent() -> Check {
 ///
 /// SKIP when the switch is off (#217): an install not running the rule has not asked, and "no file"
 /// is then correct rather than a miss.
+#[cfg(feature = "live-transport")]
 fn check_stop_evidence(config_home: Option<&Path>) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
@@ -3752,6 +3761,7 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
 /// without an environment or a process handle.
+#[cfg(feature = "live-transport")]
 fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
