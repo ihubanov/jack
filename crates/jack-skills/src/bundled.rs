@@ -10,6 +10,19 @@
 //! would make each wait on it. If plugins later deliver these, the *sources* move; the decision does
 //! not reverse.
 
+/// The token a bundled body writes where the manifest directory belongs.
+///
+/// The body cannot spell the directory itself: `ops/publish-voice-gate.sh` denylists the vendor
+/// word, and every spelling of it in a bundled skill is a hit that then needs an allowlist row.
+/// A placeholder is not prose — it survives rewording, and the loaded body still shows the real
+/// name.
+///
+/// Deliberately a **token only, no value**: `jack-skills` sits BELOW `jack-cli`, which already
+/// defines the one real name as `plugin_ident::MANIFEST_DIR`, so keeping a copy here would be a
+/// second literal the gate has to excuse. [`crate::SkillSet::fill_manifest_dir`] takes the directory
+/// from the caller instead.
+pub const MANIFEST_DIR_PLACEHOLDER: &str = "{{MANIFEST_DIR}}";
+
 /// One compiled-in bundled skill.
 pub struct BundledSkill {
     /// The skill's name (matches its directory under `bundled/`).
@@ -55,6 +68,34 @@ pub const BUNDLED: &[BundledSkill] = &[
     BundledSkill {
         name: "peers",
         body: include_str!("../bundled/peers/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-agents",
+        body: include_str!("../bundled/plugin-agents/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-hooks",
+        body: include_str!("../bundled/plugin-hooks/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-layout",
+        body: include_str!("../bundled/plugin-layout/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-mcp",
+        body: include_str!("../bundled/plugin-mcp/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-publishing",
+        body: include_str!("../bundled/plugin-publishing/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-skills",
+        body: include_str!("../bundled/plugin-skills/SKILL.md"),
+    },
+    BundledSkill {
+        name: "plugin-testing",
+        body: include_str!("../bundled/plugin-testing/SKILL.md"),
     },
     BundledSkill {
         name: "remember",

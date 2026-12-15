@@ -56,7 +56,10 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// directory, and the publish-voice gate excuses one line per concept rather than one per use site.
 pub const COMPAT_SKILL_DIR: &str = ".claude";
 
-mod bundled;
+/// The compiled-in table and its placeholder consts, `pub` because the `{{MANIFEST_DIR}}` fill is
+/// pinned from `jack-cli` — which owns the one real directory definition this copy is checked
+/// against.
+pub mod bundled;
 pub mod frontmatter;
 
 /// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < squire <
@@ -313,13 +316,34 @@ pub fn discover_root(root: &Path, source: SkillSource) -> SkillSet {
 /// Discover Jack's compiled-in **bundled** skills (#176): Jack's own, shipped in the binary, and
 /// overridable by any user layer. The body is parsed the same way a file's is, so frontmatter and
 /// name handling are identical.
+///
+/// A body may write [`bundled::MANIFEST_DIR_PLACEHOLDER`] where the manifest directory belongs. No
+/// directory is filled in here — this crate does not know the name — so a caller that wants it
+/// filled uses [`discover_bundled_with_manifest_dir`]. On-disk layers are never touched: their
+/// authors spell the directory themselves.
 #[must_use]
 pub fn discover_bundled() -> SkillSet {
+    discover_bundled_with_manifest_dir(None)
+}
+
+/// [`discover_bundled`], filling [`bundled::MANIFEST_DIR_PLACEHOLDER`] from the caller's own
+/// directory name.
+///
+/// Separated from [`discover_bundled`] rather than taking the name as a parameter there, because
+/// every existing caller wants the unfilled form: they are the low-level and test paths, and a
+/// parameter would churn them all to pass the one name they do not have. Only the real load path in
+/// `jack-cli` knows the directory, and only it calls this.
+#[must_use]
+pub fn discover_bundled_with_manifest_dir(manifest_dir: Option<&str>) -> SkillSet {
     let mut set = SkillSet::default();
     for b in bundled::BUNDLED {
         let path = Path::new("<bundled>").join(b.name).join(SKILL_FILE);
+        let body = match manifest_dir {
+            Some(dir) => b.body.replace(bundled::MANIFEST_DIR_PLACEHOLDER, dir),
+            None => b.body.to_string(),
+        };
         set.skills
-            .push(parse(b.body, &path, SkillSource::Bundled, b.name));
+            .push(parse(&body, &path, SkillSource::Bundled, b.name));
     }
     set
 }
@@ -415,6 +439,18 @@ impl SkillSet {
     pub fn merged(mut self, other: SkillSet) -> SkillSet {
         self.skills.extend(other.skills);
         self
+    }
+
+    /// Fill [`bundled::MANIFEST_DIR_PLACEHOLDER`] in every body with `dir`.
+    ///
+    /// Called on the WHOLE set rather than at a parse site: discovery assembles one in several
+    /// passes (bundled, layers, squire, plugins) and only the caller holds the directory name. A
+    /// layer that happens to carry the literal token is filled too; one that spells the directory
+    /// itself is left alone, because its author wrote what they meant.
+    pub fn fill_manifest_dir(&mut self, dir: &str) {
+        for skill in &mut self.skills {
+            skill.body = skill.body.replace(bundled::MANIFEST_DIR_PLACEHOLDER, dir);
+        }
     }
 }
 
@@ -707,6 +743,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The manifest-dir placeholder is filled from the loader's own const, and the loaded body
+    /// therefore names the real directory — no `{{MANIFEST_DIR}}` survives into what the model is
+    /// sent.
+    ///
+    /// The plugin-layout skill is the one that teaches the layout, so it is the one a reader would
+    /// be misled by if the token leaked. Both halves are asserted here because either alone passes
+    /// vacuously: a body with no placeholder at all would satisfy "none left", and a body with an
+    /// unfilled one would satisfy "the token is present".
+    #[test]
+    fn the_manifest_dir_placeholder_is_filled_on_load() {
+        assert!(
+            bundled::BUNDLED
+                .iter()
+                .any(|b| b.body.contains(bundled::MANIFEST_DIR_PLACEHOLDER)),
+            "no bundled body writes the placeholder any more, so this test proves nothing"
+        );
+        let set = discover_bundled_with_manifest_dir(Some("FIXED-DIR"));
+        let body = &set
+            .get("plugin-layout")
+            .expect("plugin-layout is bundled")
+            .body;
+        assert!(
+            !body.contains(bundled::MANIFEST_DIR_PLACEHOLDER),
+            "an unfilled placeholder reached the loaded body: {body}"
+        );
+        assert!(
+            body.contains("FIXED-DIR/plugin.json"),
+            "the loaded body does not name the real manifest path: {body}"
+        );
+    }
+
     #[test]
     fn bundled_skills_are_compiled_in() {
         let set = discover_bundled();
@@ -723,6 +790,13 @@ mod tests {
                 "no-local-builds",
                 "orchestrate",
                 "peers",
+                "plugin-agents",
+                "plugin-hooks",
+                "plugin-layout",
+                "plugin-mcp",
+                "plugin-publishing",
+                "plugin-skills",
+                "plugin-testing",
                 "remember",
                 "review",
                 "run",
@@ -733,7 +807,7 @@ mod tests {
                 "team",
                 "update-config"
             ],
-            "the compiled-in bundled set (#176, #302, #851, #852, #849, #83)"
+            "the compiled-in bundled set (#176, #302, #851, #852, #849, #83, #301)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
         // each body parsed a non-empty name from its own frontmatter, and carries a body
@@ -767,6 +841,13 @@ mod tests {
                 "no-local-builds",
                 "orchestrate",
                 "peers",
+                "plugin-agents",
+                "plugin-hooks",
+                "plugin-layout",
+                "plugin-mcp",
+                "plugin-publishing",
+                "plugin-skills",
+                "plugin-testing",
                 "remember",
                 "review",
                 "run",
