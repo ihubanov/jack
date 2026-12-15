@@ -50,15 +50,18 @@ mod tests {
     #[test]
     fn the_loaded_bundled_skills_name_the_real_manifest_dir() {
         use jack_skills::bundled::MANIFEST_DIR_PLACEHOLDER as TOKEN;
-        let tmp = std::env::temp_dir().join(format!(
-            "manifest-fill-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("manifest-fill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let set = crate::skills::discovered_at(&tmp, &tmp, &[], None);
-        let body = &set.get("plugin-layout").expect("plugin-layout is bundled").body;
-        assert!(!body.contains(TOKEN), "an unfilled token reached a skill: {body}");
+        let body = &set
+            .get("plugin-layout")
+            .expect("plugin-layout is bundled")
+            .body;
+        assert!(
+            !body.contains(TOKEN),
+            "an unfilled token reached a skill: {body}"
+        );
         assert!(
             body.contains(&format!("{MANIFEST_DIR}/plugin.json")),
             "the loaded body does not name the real manifest path: {body}"

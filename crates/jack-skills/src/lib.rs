@@ -449,9 +449,7 @@ impl SkillSet {
     /// itself is left alone, because its author wrote what they meant.
     pub fn fill_manifest_dir(&mut self, dir: &str) {
         for skill in &mut self.skills {
-            skill.body = skill
-                .body
-                .replace(bundled::MANIFEST_DIR_PLACEHOLDER, dir);
+            skill.body = skill.body.replace(bundled::MANIFEST_DIR_PLACEHOLDER, dir);
         }
     }
 }
@@ -762,7 +760,10 @@ mod tests {
             "no bundled body writes the placeholder any more, so this test proves nothing"
         );
         let set = discover_bundled_with_manifest_dir(Some("FIXED-DIR"));
-        let body = &set.get("plugin-layout").expect("plugin-layout is bundled").body;
+        let body = &set
+            .get("plugin-layout")
+            .expect("plugin-layout is bundled")
+            .body;
         assert!(
             !body.contains(bundled::MANIFEST_DIR_PLACEHOLDER),
             "an unfilled placeholder reached the loaded body: {body}"
