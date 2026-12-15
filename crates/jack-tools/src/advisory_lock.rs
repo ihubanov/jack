@@ -159,16 +159,36 @@ mod tests {
         }
     }
 
+    /// Wait until `path` is free, or fail the test.
+    ///
+    /// A released lock is NOT instantly free in a running suite. `Command::spawn` FORKS, and a fork
+    /// dups every open descriptor in the process into the child before `execve` can let `O_CLOEXEC`
+    /// close them — so a spawn racing another test's `drop` can hold that test's lock for the length
+    /// of its exec. Serial runs pass, and the killed-holder test paired with these fails 2/10. This
+    /// polls exactly that window and never a fixed sleep; the deadline is generous only so a real
+    /// leak still fails rather than hangs.
+    fn wait_until_free(path: &std::path::Path) -> HeldFileLock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(held) = try_lock(path).expect("free") {
+                return held;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock at {} never came free",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn the_first_holder_wins_and_the_second_is_told_busy() {
         let scratch = Scratch::new("busy");
         let held = try_lock(scratch.lock()).expect("free").expect("acquired");
         assert!(try_lock(scratch.lock()).expect("free").is_none());
         drop(held);
-        assert!(
-            try_lock(scratch.lock()).expect("free").is_some(),
-            "release must free the lock"
-        );
+        wait_until_free(&scratch.lock());
     }
 
     /// The reported defect, and the reason age is no longer consulted: a lock that is BACK-DATED
@@ -192,7 +212,7 @@ mod tests {
         );
         // And it is still the SAME description: release frees it for the next taker.
         drop(held);
-        assert!(try_lock(scratch.lock()).expect("free").is_some());
+        wait_until_free(&scratch.lock());
     }
 
     /// A `SIGKILL`ed holder is released at once, with no window to wait out. The holder here is a

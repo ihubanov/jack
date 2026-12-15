@@ -19,6 +19,18 @@ asserted by an in-crate test. *Unobserved*: the green suite — formatting was c
 `rustfmt` binary and compilation happens only in CI, so nothing here claims a passing gate before
 that run reports.
 
+**A released lock is not instantly free in a PARALLEL suite, and that is not a lock defect.** Measured
+on the CI runner first, then reproduced locally before any change: the suite's own killed-holder test
+`Command::spawn`s a child, and `fork` dups **every** open descriptor in the process into that child;
+only `execve` lets `O_CLOEXEC` close them. A spawn racing another test's `drop` therefore holds that
+test's lock across its exec, so a post-drop "it is free now" assertion lands inside the window.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-15 | **Serial passes, parallel fails: the fork/exec window, not a leak.** The same binary is 0/40 failures for the aged test run alone and 0/40 in a fixed pair, yet the killed-holder test paired with it fails 2/10, and skipping the killed-holder test is 0/6 green across the whole file. A `flock` on a released description is genuinely free; the child's inherited dup is what answers `EWOULDBLOCK`. | Counted on the Jetson with the built test binary at `--test-threads=1` (580 passed x3) versus the default count; `--skip a_killed_holders` 0/6, then the two-test pair 2/10 reproducing the CI line verbatim. | — | — |
+| 2026-12-15 | **The post-drop assertions poll out the window instead of assuming it is closed.** `wait_until_free` retries every 2 ms to a 5 s deadline and returns the taken lock, so a real leak still fails rather than hangs and no fixed sleep is involved. Both `the_first_holder_wins_…` and `an_old_lock_…` use it; the store's `Lock::take` already retried internally. | The previously failing pair went 0/15 after the change, and the full `jack-tools` lib suite is green at the default thread count. | — | — |
+| 2026-12-15 | **The killed-holder child `exec`s its sleeper.** `sh -c "... && sleep 60"` FORKS the sleeper, so SIGKILLing the shell released nothing — the forked grandchild still held the inherited fd. With `exec sleep` the killed pid is the only holder, and `wait` reaps before the single non-blocking try. | Isolated from the CI message first (child never reaped vs fd held), then by the pair counts above. | — | — |
+
 **Non-coverage.** `jack_core::team::TeamFileLock` is deliberately untouched. It already holds a
 `flock` description with `O_CLOEXEC` and is correct for a lock that must be held across a section;
 this work is about the two locks that had the judge-then-unlink shape.
