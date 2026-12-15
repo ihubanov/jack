@@ -1492,8 +1492,9 @@ pub struct TuiUi<B: Backend> {
     /// Session-supplied slash commands (#535): the `--plugin-dir` roots' `commands/*.md`, in
     /// dispatch order, set once by the runner ([`TuiUi::set_plugin_commands`]). Merged with the
     /// static registry by [`crate::slash_menu::matches_with`], so the menu offers exactly what the
-    /// session can dispatch and the two sets cannot drift.
-    slash_plugin_commands: Mutex<Vec<String>>,
+    /// session can dispatch and the two sets cannot drift. Each carries the frontmatter description
+    /// and argument-hint the menu shows (#350).
+    slash_plugin_commands: Mutex<Vec<crate::slash_menu::LoadedCommand>>,
     /// The session working directory (#213, T-54), against which an `@`/path-like completion token
     /// is resolved. Set once by the runner ([`TuiUi::set_cwd`]); the default is `.`.
     cwd: Mutex<PathBuf>,
@@ -1958,7 +1959,8 @@ impl<B: Backend> TuiUi<B> {
     fn refresh_slash_menu(&self) {
         let text = self.composer.lock().unwrap().clone();
         let extra = self.slash_plugin_commands.lock().unwrap().clone();
-        let cmds: Vec<String> = crate::slash_menu::matches_with(&text, &extra);
+        let extra_names: Vec<String> = extra.iter().map(|c| c.name.clone()).collect();
+        let cmds: Vec<String> = crate::slash_menu::matches_with(&text, &extra_names);
         // Commands win where both could apply (a lone `/word`); a real command match is never
         // shadowed by the path source. An absolute path (`/etc/h`) matches no command, so it falls
         // through to the file source.
@@ -1980,7 +1982,7 @@ impl<B: Backend> TuiUi<B> {
     /// Called once at session start by the interactive runner, from the SAME parse the dispatcher
     /// resolves against — so a plugin command the menu offers is always one the session can
     /// dispatch, and the offered and dispatchable sets are equal by construction (#512).
-    pub fn set_plugin_commands(&self, commands: Vec<String>) {
+    pub fn set_plugin_commands(&self, commands: Vec<crate::slash_menu::LoadedCommand>) {
         // Refreshes (#922): the runner registers these AFTER the first frame is painted (#839),
         // while the key reader is already live — so a `/` typed into that startup window was
         // matched against an EMPTY set and offered nothing until the next keystroke, which is what
@@ -8045,19 +8047,48 @@ impl<B: Backend> TuiUi<B> {
                 let band = chunks[2].height.saturating_sub(1).max(1) as usize;
                 let width = chunks[2].width as usize;
                 let desc_col = width.saturating_sub(4);
+                // #350: a loaded (`--plugin-dir`) command's own description and usage, from the
+                // frontmatter parse the runner did — so the menu annotates it instead of falling
+                // back to a generic placeholder.
+                let loaded: Vec<(String, String, Option<String>)> = self
+                    .slash_plugin_commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| (c.name.clone(), c.description.clone(), c.usage.clone()))
+                    .collect();
+                let loaded_row = |m: &str| -> Option<(String, Option<String>)> {
+                    loaded
+                        .iter()
+                        .find(|(name, _, _)| name == m)
+                        .map(|(_, desc, usage)| (desc.clone(), usage.clone()))
+                };
+                // One row's annotation and usage (#350): the built-in registry first, then a
+                // loaded command's own description/hint. `None` only for a name neither knows
+                // (e.g. a `@path` completion row).
+                let describe = |m: &str| -> Option<(String, Option<String>)> {
+                    if let Some(c) = crate::slash_menu::entry(m) {
+                        let about = if c.alias_of.is_some() {
+                            format!("\u{2192} {}", c.description)
+                        } else {
+                            c.description.to_string()
+                        };
+                        return Some((about, c.usage.map(str::to_string)));
+                    }
+                    loaded_row(m)
+                };
                 // Built first: the expansion's height is an input to the window, so the text must
                 // exist before the slice is chosen.
                 let detail = |m: &str| -> Vec<String> {
-                    let row = crate::slash_menu::entry(m);
                     let mut out = Vec::new();
-                    let (full, usage) = match row {
-                        Some(c) => (c.description, c.usage),
-                        None => ("a command this session loads", None),
+                    let (full, usage) = match describe(m) {
+                        Some((about, usage)) => (about, usage),
+                        None => (String::new(), None),
                     };
                     if let Some(usage) = usage {
                         out.push(format!("    {usage}"));
                     }
-                    for chunk in wrap_words(full, width.saturating_sub(4)) {
+                    for chunk in wrap_words(&full, width.saturating_sub(4)) {
                         out.push(format!("    {chunk}"));
                     }
                     out
@@ -8106,13 +8137,10 @@ impl<B: Backend> TuiUi<B> {
                         Style::default().fg(theme.resolve(Token::SpeakerUser))
                     };
                     // The name, then its description dimmed beside it — truncated to the column
-                    // so a long description cannot push the row off the edge (#253).
-                    let row = crate::slash_menu::entry(m);
-                    let about = match row {
-                        Some(c) if c.alias_of.is_some() => format!("\u{2192} {}", c.description),
-                        Some(c) => c.description.to_string(),
-                        None => "a command this session loads".to_string(),
-                    };
+                    // so a long description cannot push the row off the edge (#253). A loaded
+                    // (`--plugin-dir`) command shows its own description (#350), never a
+                    // placeholder; only a non-command completion row has nothing to say.
+                    let about = describe(m).map(|(about, _)| about).unwrap_or_default();
                     let name_w = m.chars().count() + 2;
                     let room = desc_col.saturating_sub(name_w);
                     let mut spans = vec![Span::styled(format!("  {m}"), style)];
@@ -18863,6 +18891,56 @@ mod tests {
             "a non-slash closes the dropdown"
         );
         assert_eq!(ui.slash_accept(), None);
+    }
+
+    /// #350: a session-loaded (`--plugin-dir`) command is annotated with its OWN description and
+    /// argument-hint in the dropdown — not the generic "a command this session loads" placeholder.
+    #[test]
+    fn a_loaded_plugin_command_shows_its_own_description_and_usage() {
+        let ui = TuiUi::new(TestBackend::new(80, 16));
+        ui.set_plugin_commands(vec![crate::slash_menu::LoadedCommand {
+            name: "/probeplug:probe-cmd".to_string(),
+            description: "PROBEDESCZZZ".to_string(),
+            usage: Some("/probeplug:probe-cmd [--fix]".to_string()),
+        }]);
+        ui.set_composer("/probeplug");
+        assert_eq!(
+            ui.slash_menu_matches(),
+            vec!["/probeplug:probe-cmd".to_string()],
+            "the loaded command is offered"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("PROBEDESCZZZ"),
+            "the command's own description must be drawn, not a placeholder:\n{text}"
+        );
+        assert!(
+            text.contains("[--fix]"),
+            "the expanded row shows the argument-hint usage:\n{text}"
+        );
+        assert!(
+            !text.contains("a command this session loads"),
+            "the placeholder must be gone:\n{text}"
+        );
+    }
+
+    /// #350: a loaded command with no frontmatter description still shows its first body line —
+    /// the fallback order is applied before the descriptor reaches the menu.
+    #[test]
+    fn a_loaded_plugin_command_without_a_description_shows_its_body_line() {
+        let ui = TuiUi::new(TestBackend::new(80, 16));
+        ui.set_plugin_commands(vec![crate::slash_menu::LoadedCommand {
+            name: "/probeplug:bare".to_string(),
+            description: "BODYLINEZZZ".to_string(),
+            usage: None,
+        }]);
+        ui.set_composer("/bare");
+        let text = frame(&ui);
+        assert!(text.contains("BODYLINEZZZ"), "body line drawn:\n{text}");
+        assert!(
+            !text.contains("a command this session loads"),
+            "placeholder gone:\n{text}"
+        );
     }
 
     /// #213 (T-54): the file-path source — an `@`/path-like trailing token opens the dropdown on
