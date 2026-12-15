@@ -3199,6 +3199,7 @@ pub async fn run_interactive(
         &config_home,
         &cwd,
         plugin_dirs,
+        crate::plugin_ident::MANIFEST_DIR,
         &plan.id,
         Some(hook_prompt),
         Some(hook_agent),
@@ -4050,7 +4051,17 @@ pub async fn run_interactive(
         .iter()
         .map(|def| format!("/{}", def.name))
         .collect();
-    ui.set_plugin_commands(plugin_command_names.clone());
+    // #350: the same defs, described for the completion menu — a loaded command carries its own
+    // description and argument-hint so the menu annotates it instead of showing a placeholder.
+    let loaded_commands: Vec<jack_tui::slash_menu::LoadedCommand> = plugin_commands
+        .iter()
+        .map(|def| jack_tui::slash_menu::LoadedCommand {
+            name: format!("/{}", def.name),
+            description: def.menu_description(),
+            usage: def.menu_usage(),
+        })
+        .collect();
+    ui.set_plugin_commands(loaded_commands);
     // #306 S1: how long the inbox must stay quiet before a burst is relayed as ONE autonomous
     // turn. Two children finishing "together" complete within a few milliseconds of each other;
     // restarting this window on every arrival coalesces them, while a report that lands later

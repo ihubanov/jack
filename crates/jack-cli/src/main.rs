@@ -186,6 +186,10 @@ mod mcp_cmd;
 // `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
 // spawns a process.
 mod plugin_cmd;
+// The per-project plugin disable/enable record (#356): `<cwd>/.jack/exclude-plugins`, the file
+// the launcher already reads for its personal-plugin toggle. Bare names are exclusions, `+<name>`
+// lines are positive project-enables. UNCONDITIONAL — std only.
+mod plugin_exclude;
 // The plugin-format captured literals (#159/#160): the manifest directory and file names, each
 // defined exactly once so the voice allowlist excuses one line per concept rather than one per
 // use site. Mirrors `takeover::ident` (#558, spec §8).
@@ -1817,11 +1821,55 @@ async fn run(mut cli: Cli) -> ExitCode {
         } else {
             roots.extend(project);
         }
-        roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
-            &config_home(),
-        )));
+        // #329: another project cannot enlist this session, and this project's installs are not
+        // inert. `<cwd>/.jack/plugins` is a second store beside the user one; an ENABLED pin in it
+        // is a root at the project tier, appended ahead of the user cache. The store is resolved
+        // from the cwd exactly as `plugin_cmd::scoped_store` writes it, so the writer and this
+        // reader cannot disagree about where "project" is.
+        //
+        // Behind the flag-derived roots on purpose: `--plugin-dir` is the session's own explicit
+        // input and stays first under `dedupe_by_name`'s first-sighting rule, which is the same
+        // precedence #122 already applies to the `.jack/plugin` pointer.
+        let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+        roots.extend(plugin_install::installed_roots(&project_store));
+        let config_home_dir = config_home();
+        let user_store = plugin_install::Store::at(&config_home_dir);
+        roots.extend(plugin_install::installed_roots(&user_store));
+        // #356: a pin the operator DISABLED user-wide is not in `installed_roots`, but a `+<name>`
+        // record in this project's `exclude-plugins` loads it here. The record never installs
+        // anything: only a pin the user store already holds is eligible, and only when its cache
+        // directory exists — the same rule `installed_roots` applies. The root is derived the way
+        // `plugin_install::installed_roots` derives it: `<config-home>/plugins/<install_path>`
+        // (plugin_install's `plugins_dir`, spec §2).
+        let positively_enabled = plugin_exclude::project_enabled(&cwd);
+        if !positively_enabled.is_empty() {
+            if let Ok(installed) = user_store.installed() {
+                for entry in installed.values() {
+                    if entry.enabled || !positively_enabled.contains(&entry.name) {
+                        continue;
+                    }
+                    let root = config_home_dir.join("plugins").join(&entry.install_path);
+                    if root.is_dir() {
+                        roots.push(root);
+                    }
+                }
+            }
+        }
         plugin_cmd::dedupe_roots(&mut roots);
         plugin_cmd::dedupe_by_name(&mut roots);
+        // #356: this project's `exclude-plugins` bare-name lines drop those plugins from the
+        // filtered set every consumer reads. Exclusion wins as the safe state: a name that is
+        // both excluded and project-enabled is dropped (the setters never write both, but a
+        // hand-edited file could). A root with no readable manifest has no name to match, so it
+        // always survives.
+        let excluded_here = plugin_exclude::excluded(&cwd);
+        if !excluded_here.is_empty() {
+            roots.retain(|root| {
+                plugin_cmd::plugin_name(root)
+                    .map(|name| !excluded_here.contains(&name))
+                    .unwrap_or(true)
+            });
+        }
         roots
     };
     // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The

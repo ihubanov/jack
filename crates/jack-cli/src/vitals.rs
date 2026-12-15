@@ -3980,7 +3980,7 @@ fn check_hooks(config_home: Option<&Path>) -> Check {
     let roots = crate::plugin_install::installed_roots(&crate::plugin_install::Store::at(home));
     hooks_resolve(
         expectation,
-        &jack_core::hooks::session_hooks(home, &cwd, &roots),
+        &jack_core::hooks::session_hooks(home, &cwd, &roots, crate::plugin_ident::MANIFEST_DIR),
     )
 }
 

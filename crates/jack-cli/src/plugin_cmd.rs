@@ -253,6 +253,114 @@ fn scoped_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
     }
 }
 
+/// `plugin enable|disable --scope <user|project> <name>[@<source-id>]` (#741, #282, #356).
+///
+/// User scope is the user-wide pin toggle, unchanged. Project scope first acts on the project
+/// store's own pin when one exists (#282). When the plugin is NOT pinned in the project store but
+/// resolves in the user store, the toggle routes to the project's `exclude-plugins` record
+/// ([`crate::plugin_exclude`]): disable excludes the plugin in this project, enable either
+/// positively enables a user-disabled plugin here (`+<name>`) or undoes a project exclusion. A
+/// name that resolves in neither store keeps the existing store refusal wording.
+fn toggle_plugin(scope: &str, rest: &[String], want: bool) -> Result<String, String> {
+    let store = scoped_store(scope)?;
+    let raw = one_argument(rest, "plugin")?;
+    if scope != "project" {
+        return if want {
+            crate::plugin_install::enable(&store, &raw)
+        } else {
+            crate::plugin_install::disable(&store, &raw)
+        };
+    }
+    let project_installed = store.installed()?;
+    if resolve_entry(&project_installed, &raw)?.is_some() {
+        // The plugin is pinned in this project: the existing #282 pin toggle owns it.
+        return if want {
+            crate::plugin_install::enable(&store, &raw)
+        } else {
+            crate::plugin_install::disable(&store, &raw)
+        };
+    }
+    let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
+    let user_store = crate::plugin_install::Store::at(&crate::config_home());
+    let user_installed = user_store.installed()?;
+    match resolve_entry(&user_installed, &raw)? {
+        Some(entry) => {
+            let name = entry.name.clone();
+            let enabled_user_wide = entry.enabled;
+            if want {
+                if enabled_user_wide {
+                    crate::plugin_exclude::set_excluded(&cwd, &name, false)?;
+                    Ok(format!("enabled in this project: {name}"))
+                } else {
+                    crate::plugin_exclude::set_project_enabled(&cwd, &name, true)?;
+                    Ok(format!(
+                        "enabled in this project: {name} — its user-wide pin is disabled; it \
+                         loads here only"
+                    ))
+                }
+            } else {
+                crate::plugin_exclude::set_excluded(&cwd, &name, true)?;
+                Ok(format!(
+                    "excluded in this project: {name} — no session here loads it"
+                ))
+            }
+        }
+        // In neither store: defer to the scoped store's own refusal so the wording is the one it
+        // already had (naming `plugin list`), and nothing is written because nothing resolves.
+        None => {
+            if want {
+                crate::plugin_install::enable(&store, &raw)
+            } else {
+                crate::plugin_install::disable(&store, &raw)
+            }
+        }
+    }
+}
+
+/// Split `<name>[@<source-id>]` into its two halves (mirrors `plugin_install::parse_request`).
+fn parse_reference(raw: &str) -> Result<(String, Option<String>), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("no plugin named".to_string());
+    }
+    match raw.split_once('@') {
+        Some((name, source)) if name.is_empty() || source.is_empty() => Err(format!(
+            "`{raw}` is not a plugin reference: expected `<name>` or `<name>@<source-id>`"
+        )),
+        Some((name, source)) => Ok((name.to_string(), Some(source.to_string()))),
+        None => Ok((raw.to_string(), None)),
+    }
+}
+
+/// Resolve `raw` to the one pin it names in `installed`, or `None` when no pin matches. An
+/// ambiguous bare name is the same refusal `plugin_install::resolve_key` gives.
+fn resolve_entry<'a>(
+    installed: &'a std::collections::BTreeMap<String, crate::plugin_install::InstalledPlugin>,
+    raw: &str,
+) -> Result<Option<&'a crate::plugin_install::InstalledPlugin>, String> {
+    let (name, source) = parse_reference(raw)?;
+    if let Some(source) = source {
+        return Ok(installed.get(&format!("{name}@{source}")));
+    }
+    let prefix = format!("{name}@");
+    let matches: Vec<&String> = installed
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .collect();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(installed.get(matches[0])),
+        _ => Err(format!(
+            "`{name}` is installed from more than one source; name one: {}",
+            matches
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let Some(cmd) = cmd else {
@@ -281,14 +389,11 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
         // #282: `--scope` picks WHICH store. User-wide is the default because that is where an
         // `install` with no flag writes and what the reported problem was about; `project` targets
         // the current tree's `.jack/plugin` pin set, which is closer under `dedupe_by_name`.
-        PluginCommand::Enable { scope, rest } => scoped_store(scope).and_then(|store| {
-            one_argument(rest, "plugin")
-                .and_then(|name| crate::plugin_install::enable(&store, &name))
-        }),
-        PluginCommand::Disable { scope, rest } => scoped_store(scope).and_then(|store| {
-            one_argument(rest, "plugin")
-                .and_then(|name| crate::plugin_install::disable(&store, &name))
-        }),
+        //
+        // #356: `--scope project` on a plugin that is NOT pinned in the project store routes the
+        // toggle to the project's `exclude-plugins` record instead.
+        PluginCommand::Enable { scope, rest } => toggle_plugin(scope, rest, true),
+        PluginCommand::Disable { scope, rest } => toggle_plugin(scope, rest, false),
         PluginCommand::Marketplace { cmd: None } => {
             Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
         }
@@ -693,6 +798,44 @@ pub struct PluginCommandDef {
     /// (#796). Empty when the file declares none; the listing then draws a bare name. `#535`
     /// modelled the body only, so this is read here rather than left unread.
     pub description: String,
+    /// The frontmatter `argument-hint:` (e.g. `"[--fix]"`) — the usage line the `/` menu expansion
+    /// shows under a loaded command (#350). Empty when the file declares none.
+    #[cfg(any(test, feature = "tui"))]
+    pub argument_hint: String,
+}
+
+// gated: the only non-test caller is the interactive (tui) slash menu; a default-feature build
+// has no caller and `-D warnings` refuses dead methods, the same split as `slash::help_text`.
+#[cfg(any(test, feature = "tui"))]
+impl PluginCommandDef {
+    /// The one-line annotation the completion menu shows beside this command (#350).
+    ///
+    /// Fallback order from the issue: the frontmatter `description:`, then the first non-empty
+    /// body line, then `command from <plugin>` — never a generic placeholder.
+    #[must_use]
+    pub fn menu_description(&self) -> String {
+        if let Some(line) = self
+            .description
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            return line.to_string();
+        }
+        if let Some(line) = self.body.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+        let plugin = self.name.split_once(':').map_or("plugin", |(p, _)| p);
+        format!("command from {plugin}")
+    }
+
+    /// The usage line for the menu expansion: `/name <argument-hint>`, or `None` when the file
+    /// declares no hint (#350).
+    #[must_use]
+    pub fn menu_usage(&self) -> Option<String> {
+        let hint = self.argument_hint.trim();
+        (!hint.is_empty()).then(|| format!("/{} {hint}", self.name))
+    }
 }
 
 /// Discover and parse each root's `commands/*.md` for dispatch (#535).
@@ -722,6 +865,8 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
                 name: format!("{plugin}:{stem}"),
                 body,
                 description: md_description(&path),
+                #[cfg(any(test, feature = "tui"))]
+                argument_hint: md_frontmatter(&path, "argument-hint").unwrap_or_default(),
             });
         }
     }
@@ -1345,6 +1490,154 @@ pub(crate) mod tests {
         assert!(refused.contains("--scope user"), "{refused}");
     }
 
+    /// #356: `disable --scope project` on a plugin pinned in the USER store (not in the project
+    /// store) writes an exclusion to `<cwd>/.jack/exclude-plugins` and leaves the user pin alone;
+    /// `enable --scope project` then undoes it.
+    #[test]
+    fn project_scope_disable_excludes_and_enable_undoes_in_the_record() {
+        let _cwd = cwd_lock();
+        let project = crate::plugin_install::tests::Scratch::new("356-proj");
+        let home = crate::plugin_install::tests::Scratch::new("356-home");
+        let source = crate::plugin_install::tests::local_plugin(project.path(), "widget");
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
+        // Install and enable user-wide (the default scope).
+        let installed = run(Some(&PluginCommand::Install {
+            scope: "user".into(),
+            rest: vec![source.to_string_lossy().into_owned()],
+        }));
+        let enabled = run(Some(&PluginCommand::Enable {
+            scope: "user".into(),
+            rest: vec!["widget".into()],
+        }));
+        let disabled_here = run(Some(&PluginCommand::Disable {
+            scope: "project".into(),
+            rest: vec!["widget".into()],
+        }));
+        let excluded_after_disable = crate::plugin_exclude::excluded(project.path());
+        let pin_still_enabled = crate::plugin_install::Store::at(&crate::config_home())
+            .installed()
+            .expect("user lockfile")
+            .get("widget@local")
+            .map(|entry| entry.enabled);
+        let enabled_here = run(Some(&PluginCommand::Enable {
+            scope: "project".into(),
+            rest: vec!["widget".into()],
+        }));
+        let excluded_after_enable = crate::plugin_exclude::excluded(project.path());
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert_eq!(installed, ExitCode::SUCCESS);
+        assert_eq!(enabled, ExitCode::SUCCESS);
+        assert_eq!(disabled_here, ExitCode::SUCCESS);
+        assert_eq!(
+            excluded_after_disable,
+            vec!["widget".to_string()],
+            "a project-scope disable must exclude the plugin in this project"
+        );
+        assert_eq!(
+            pin_still_enabled,
+            Some(true),
+            "the user-wide pin must be untouched"
+        );
+        assert_eq!(enabled_here, ExitCode::SUCCESS);
+        assert!(
+            excluded_after_enable.is_empty(),
+            "enable --scope project must undo the exclusion for a user-enabled plugin"
+        );
+    }
+
+    /// #356: `enable --scope project` on a user-DISABLED plugin writes a positive `+<name>`
+    /// record, so the project loads what the user pin holds disabled.
+    #[test]
+    fn project_scope_enable_records_a_positive_project_enable() {
+        let _cwd = cwd_lock();
+        let project = crate::plugin_install::tests::Scratch::new("356pe-proj");
+        let home = crate::plugin_install::tests::Scratch::new("356pe-home");
+        let source = crate::plugin_install::tests::local_plugin(project.path(), "widget");
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
+        // Install user-wide (inert: `enabled = false` by spec §7).
+        let installed = run(Some(&PluginCommand::Install {
+            scope: "user".into(),
+            rest: vec![source.to_string_lossy().into_owned()],
+        }));
+        let enabled_here = run(Some(&PluginCommand::Enable {
+            scope: "project".into(),
+            rest: vec!["widget".into()],
+        }));
+        let positively = crate::plugin_exclude::project_enabled(project.path());
+        let excluded = crate::plugin_exclude::excluded(project.path());
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert_eq!(installed, ExitCode::SUCCESS);
+        assert_eq!(enabled_here, ExitCode::SUCCESS);
+        assert_eq!(
+            positively,
+            vec!["widget".to_string()],
+            "a user-disabled plugin enabled in this project is a `+name` record"
+        );
+        assert!(excluded.is_empty(), "the file must not also exclude it");
+    }
+
+    /// #356: a name in neither store keeps today's refusal wording — it is not silently written
+    /// into the exclude file.
+    #[test]
+    fn project_scope_unknown_name_keeps_the_store_refusal() {
+        let _cwd = cwd_lock();
+        let project = crate::plugin_install::tests::Scratch::new("356u-proj");
+        let home = crate::plugin_install::tests::Scratch::new("356u-home");
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("JACK_CONFIG_DIR", home.path().join("cfg"));
+        std::env::set_current_dir(project.path()).expect("enter project");
+
+        let refused = toggle_plugin("project", &["ghost".into()], false).expect_err("must refuse");
+        let refused_enable =
+            toggle_plugin("project", &["ghost".into()], true).expect_err("must refuse");
+        let record_exists = project
+            .path()
+            .join(jack_config::PROJECT_SETTINGS_DIR)
+            .join("exclude-plugins")
+            .exists();
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert!(refused.contains("not installed"), "{refused}");
+        assert!(refused.contains("plugin list"), "{refused}");
+        assert!(refused_enable.contains("not installed"), "{refused_enable}");
+        assert!(
+            !record_exists,
+            "an unknown name must not create the exclude record"
+        );
+    }
+
     #[test]
     fn every_leaf_names_its_own_operation() {
         assert_names(
@@ -1934,5 +2227,68 @@ pub(crate) mod tests {
                 command.name
             );
         }
+    }
+
+    /// #350: `argument-hint:` is read off the frontmatter and rendered as `/name <hint>`; a file
+    /// without one has no usage line.
+    #[test]
+    fn an_argument_hint_becomes_the_menu_usage_line() {
+        let root = ScratchRoot::new("hint");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"review"}"#);
+        root.write(
+            "commands/ship.md",
+            "---\ndescription: Ship it.\nargument-hint: \"[--fix]\"\n---\nBody.\n",
+        );
+        root.write(
+            "commands/bare.md",
+            "---\ndescription: No hint.\n---\nBody.\n",
+        );
+
+        let commands = plugin_commands(std::slice::from_ref(&root.0));
+        assert_eq!(commands.len(), 2);
+        let ship = commands
+            .iter()
+            .find(|c| c.name == "review:ship")
+            .expect("ship");
+        assert_eq!(ship.argument_hint, "[--fix]");
+        assert_eq!(ship.menu_usage().as_deref(), Some("/review:ship [--fix]"));
+        let bare = commands
+            .iter()
+            .find(|c| c.name == "review:bare")
+            .expect("bare");
+        assert_eq!(bare.argument_hint, "");
+        assert_eq!(bare.menu_usage(), None);
+    }
+
+    /// #350 fallback order: a description when present, else the first non-empty body line, else
+    /// `command from <plugin>` — never the generic placeholder.
+    #[test]
+    fn a_loaded_commands_menu_description_falls_back_to_body_then_plugin() {
+        let with_desc = PluginCommandDef {
+            name: "review:ship".into(),
+            body: "Body line.".into(),
+            description: "Ship the build.".into(),
+            argument_hint: String::new(),
+        };
+        assert_eq!(with_desc.menu_description(), "Ship the build.");
+
+        let body_only = PluginCommandDef {
+            description: String::new(),
+            body: "\n  First real line.  \nSecond.\n".into(),
+            ..with_desc.clone()
+        };
+        assert_eq!(body_only.menu_description(), "First real line.");
+
+        let neither = PluginCommandDef {
+            description: String::new(),
+            body: "   \n".into(),
+            ..with_desc
+        };
+        assert_eq!(neither.menu_description(), "command from review");
     }
 }
