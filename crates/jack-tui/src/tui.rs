@@ -4635,7 +4635,12 @@ impl<B: Backend> TuiUi<B> {
                 .iter()
                 .filter(|row| row.kind == crate::KIND_SHELL)
                 .count(),
-            self.monitor_rows.lock().unwrap().len(),
+            // #330: the LIVE monitor count, not `monitor_rows.len()`. The row list deliberately keeps
+            // finished watches so the panel can still name them until they are cleared, so counting
+            // it drew watches that had long ended — an operator read "28 mon" on a session holding
+            // none. `monitors` is the sink's own live figure, published on the same event, so the
+            // bar and the panel cannot disagree about what is running.
+            *self.monitors.lock().unwrap(),
             *self.schedules.lock().unwrap(),
         );
         // #913: the key that opens the panel is named on this cell while work runs. The row that

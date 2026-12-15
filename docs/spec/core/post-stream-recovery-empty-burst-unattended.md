@@ -168,9 +168,13 @@ the run with a named stop rather than looping overnight:
 
 - the in-turn ladder is a fixed number of rounds (§5 pins it), not a deadline-governed one;
 - the number of **consecutive empty-terminal turns** an unattended run may re-fire through is
-  bounded (§5), and one non-empty turn resets it;
-- when the bound is spent, the turn ends with a named outcome, not `EndTurn`. The vocabulary
-  already exists for it: `TurnOutcome::BudgetExhausted { budget, unproven }`
+  bounded at `EMPTY_REFIRE_MAX = 2`;
+- once that streak is spent the turn does **not** end: it spends a small, bounded number of
+  **recovery reseeds** (`EMPTY_RECOVER_ROUNDS = 2`, §3.6) first, because the operator's rule is
+  that a budget never stops the job;
+- one non-empty turn resets the streak and restores the recovery allowance;
+- when the streak is spent *and* the recoveries are spent, the turn ends with a named outcome, not
+  `EndTurn`. The vocabulary already exists for it: `TurnOutcome::BudgetExhausted { budget, unproven }`
   (`crates/jack-core/src/stop.rs:43`) carries the allowance and what was left unproven, and the
   verified-claim family already stops this way (`.454`, `docs/…/stop.rs:38-43`). A run that is
   throwing the empty burst is emphatically not a clean finish, and every consumer that reads
@@ -178,6 +182,29 @@ the run with a named stop rather than looping overnight:
   otherwise.
 - an **attended** run is unchanged: it ends on the in-budget exhaustion with the visible error, as
   it does today.
+
+### 3.6 — past the bound, RESEED the context instead of ending
+
+**[design]** Reaching `EMPTY_REFIRE_MAX` was originally the ending. It is instead one more rung,
+because of the same lesson as §3.2 rung 2: re-firing an identical request into an identical
+transcript is not a new attempt. The observed shape was a model strangled by its own folded
+deliberation — the turn's history had grown several times over before it fell silent — so the
+recovery must **change the input**, not the timing.
+
+The reseed therefore replaces the transcript with the bare task:
+
+- the messages are cleared to one standing user turn carrying the ORIGINAL ask, plus a notice
+  naming the recovery and the rounds spent;
+- only the ask survives; the deliberation that silenced the model does not;
+- it is bounded by `EMPTY_RECOVER_ROUNDS`, **per turn** (session-wide, a single burst past the bound
+  would burn the allowance and every later burst would end on its own first ladder again);
+- it is unattended-only, like the ladder it extends — an attended session has a reader to answer.
+
+The streak is deliberately **not** reset by a reseed. A reset would drop the next empty under the
+bound and end the turn, so the recovery would be spent once and never repeat; leaving it spent is
+what lets each reseed happen and `EMPTY_RECOVER_ROUNDS` be the thing that finally stops the loop.
+The recovery count is what the row reports, and the streak is clamped to the bound for display so a
+late burst reads "2 of 2" rather than "4 of 2".
 
 ## 4. The contract, stated so a test can assert it
 
@@ -192,10 +219,14 @@ the run with a named stop rather than looping overnight:
   loop's queue with no input and observing call 2.
 - **E4 — surface:** an exhausted-burst ending writes the model, attempt count and cause to the
   transcript; with a channel configured, one out-of-band send is observed.
-- **E5 — bound:** N consecutive empty-terminal turns produce exactly one ending, of a non-`EndTurn`
-  kind, and no further model calls. Assertable by call count and `outcome`.
-- **E6 — reset:** a non-empty turn between two bursts resets the consecutive count, so a long run
-  with sparse blips re-fires forever and a run with no answer at all does not.
+- **E5 — bound:** the streak is bounded: at `EMPTY_REFIRE_MAX` the turn stops ending and instead
+  spends exactly `EMPTY_RECOVER_ROUNDS` reseeds inside that same turn, and only the burst after the
+  last reseed ends the turn — as a non-`EndTurn` outcome, with no further model calls. The stop
+  sentence appears on that final burst alone, so an ending and a recovery cannot be confused.
+  Assertable by call count, by the position of the first "recovering" row, and by `outcome`.
+- **E6 — reset:** a non-empty turn between two bursts resets the consecutive count *and* restores
+  the recovery allowance, so a long run with sparse blips re-fires and recovers forever while a run
+  with no answer at all still stops.
 
 ## 5. What this page does not settle
 

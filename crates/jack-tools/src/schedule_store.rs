@@ -1833,14 +1833,26 @@ mod tests {
                 break;
             }
             served += fired.due.len();
-            assert!(
-                load(&home)
-                    .expect("load")
-                    .schedules
-                    .iter()
-                    .all(|s| s.id != added.id)
-                    || true
-            );
+            // The contract: the row is dropped by the LAST firing and by no earlier one.
+            // `fire_owned` decides that from `last` (the cap or `once`), never from the fire
+            // itself, so an earlier iteration must leave the row armed for the next tick. Main
+            // wrote `.all(..) || true`, which clippy reads as a constant and so proves nothing.
+            let last = fired
+                .due
+                .iter()
+                .find(|due| due.id == added.id)
+                .expect("the loop fired")
+                .last;
+            let armed_after = load(&home)
+                .expect("load")
+                .schedules
+                .iter()
+                .any(|s| s.id == added.id);
+            if last {
+                assert!(!armed_after, "the last firing drops the row");
+            } else {
+                assert!(armed_after, "an earlier firing leaves the loop armed");
+            }
             if load(&home).expect("load").schedules.is_empty() {
                 break;
             }

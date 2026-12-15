@@ -507,6 +507,10 @@ impl MonitorRelay {
         };
         live.remove(at);
         drop(live);
+        // #330: a stopped watch is no longer a wait this session holds. The kill is what ends it,
+        // but no exit event need ever arrive for it — the group is signalled, not reported — so the
+        // row and the panel entry are cleared here rather than waiting on an event that may not come.
+        jack_tools::active_waits::settled(id);
         jack_tools::stop_shell_group(group);
         self.notify_change();
         true
@@ -528,7 +532,12 @@ impl MonitorSink for MonitorRelay {
         // #91 shape 6: the job is now a wait this session is holding. Recorded where it becomes
         // live, so `vitals` names it and its age even in a headless run whose idle loop never
         // publishes a snapshot.
-        jack_tools::active_waits::armed("monitor", &job.id, job.description.clone());
+        jack_tools::active_waits::armed(
+            "monitor",
+            &job.id,
+            job.description.clone(),
+            job.process_group,
+        );
         if let Ok(mut live) = self.live.lock() {
             live.push(LiveEntry {
                 id: job.id,
@@ -543,10 +552,20 @@ impl MonitorSink for MonitorRelay {
     }
 
     /// Every live watch — for the panel, and for the #91 waits row.
+    ///
+    /// #330: the set is reaped on read. Every arm is settled by its own exit event, but that event
+    /// rides the job's monitor thread — if the thread's group is gone and no terminal event ever
+    /// lands, the entry would sit here and be counted for the session's life. A job with no process
+    /// group is kept: it cannot be probed, so only its event may remove it.
     fn live(&self) -> Vec<LiveWatch> {
         self.live
             .lock()
-            .map(|live| {
+            .map(|mut live| {
+                live.retain(|entry| {
+                    entry
+                        .process_group
+                        .is_none_or(jack_tools::active_waits::group_alive)
+                });
                 live.iter()
                     .map(|entry| LiveWatch {
                         id: entry.id.clone(),
@@ -575,6 +594,10 @@ impl MonitorSink for MonitorRelay {
         };
         live.remove(at);
         drop(live);
+        // #330: a stopped watch is no longer a wait this session holds. The kill is what ends it,
+        // but no exit event need ever arrive for it — the group is signalled, not reported — so the
+        // row and the panel entry are cleared here rather than waiting on an event that may not come.
+        jack_tools::active_waits::settled(id);
         jack_tools::stop_shell_group(group);
         self.notify_change();
         true
@@ -1391,6 +1414,54 @@ mod tests {
             timeout_secs: 60,
             process_group,
         }
+    }
+
+    /// #330: a monitor whose command has exited leaves the footer figure, not just the panel list.
+    ///
+    /// The leak the operator caught: the status row counted `monitor_rows`, which deliberately keeps
+    /// ended watches so the panel can still name them, so a long-dead watch was drawn as live for
+    /// the session's life — "28 mon" on a session with no monitor child at all. The bar now reads
+    /// the sink's live count. This test pins both halves: the live figure falls on the exit, and the
+    /// wait row (`vitals`' source) is settled with it.
+    ///
+    /// The store is process-global and this binary runs tests in parallel, so the figure is read as
+    /// a DELTA around this relay's own wait — an absolute `1` would assert on whatever a sibling
+    /// monitor test happened to be holding. The id is this test's OWN (`monitor-330`), not the
+    /// shared `event` helper's pinned `monitor-1`: `armed` no-ops on an id already present, so a
+    /// sibling holding `monitor-1` would swallow this test's wait and the count would never rise.
+    #[test]
+    fn a_monitor_exit_clears_the_count_the_footer_draws() {
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            NotificationChannel::new(),
+            None,
+        );
+        relay.started(job("monitor-330", "until ready; do sleep 1; done", None));
+        assert_eq!(relay.live().len(), 1, "the watch is live");
+        // This id is unique repo-wide, so the assertion is on THIS wait's presence rather than on
+        // the global `live_count`: a sibling test arming its own monitor moves that count, which is
+        // what made `before + 1` flake.
+        let is_held = || {
+            jack_tools::active_waits::snapshot().is_some_and(|shown| {
+                shown
+                    .iter()
+                    .any(|(what, _)| what.contains("watch monitor-330"))
+            })
+        };
+        assert!(is_held(), "the footer's source counts the wait");
+
+        relay.event(MonitorEvent {
+            id: "monitor-330".to_string(),
+            exit: Some(jack_tools::MonitorExit::Exited(Some(0))),
+            ..event("watch monitor-330", "", None)
+        });
+        assert_eq!(
+            relay.live().len(),
+            0,
+            "the exit clears the live set the footer counts"
+        );
+        assert!(!is_held(), "and the wait row falls with it");
     }
 
     /// #471 point 1: the sink — not the renderer — is the session's live set. A started watch is

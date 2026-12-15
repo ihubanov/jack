@@ -9019,7 +9019,6 @@ fn scope_binary(
 /// produce are understood (K/M/G/T, binary, as systemd reads them), plus a bare byte count. An
 /// unparsable cap yields no derived property at all rather than a guessed one — a wrong
 /// `memory.high` ABOVE `memory.max` is rejected by systemd and would cost the whole scope.
-#[cfg(unix)]
 fn size_bytes(value: &str) -> Option<u64> {
     let trimmed = value.trim();
     let last = trimmed.chars().last()?;
