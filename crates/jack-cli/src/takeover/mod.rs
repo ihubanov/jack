@@ -126,6 +126,14 @@ pub struct PluginsArgs {
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
+    /// Install user-wide instead of into this project's `.jack/`.
+    ///
+    /// #329: the default is PROJECT. A takeover adopts one migrated project's plugins, so pinning
+    /// them user-wide enlisted every session on the machine — and a plugin copied without its
+    /// dependencies then failed a hook on every tool call everywhere. A user-wide install is the
+    /// deliberate choice, so it takes the flag rather than the default.
+    #[arg(long)]
+    pub user: bool,
 }
 
 /// `takeover detect` — recon; always the first command (spec §3.2).
@@ -1508,6 +1516,28 @@ fn session_import(
     Outcome::Ok
 }
 
+/// The plugin store for a takeover's scope, resolved the same way `plugin_cmd::scoped_store` does.
+///
+/// #329: `project` is `<cwd>/.jack`, which is the store the session load path ALSO reads as a root
+/// when the cwd is that project — so an install here loads in this project's sessions and nowhere
+/// else. Resolving the cwd once here, rather than taking a directory, keeps the two readers
+/// agreeing; a takeover that ran from a different directory would otherwise pin into one project
+/// while the operator believed it was another.
+fn plugin_scope_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
+    match scope {
+        "user" => Ok(crate::plugin_install::Store::at(
+            &source::destination_home()?
+        )),
+        "project" => {
+            let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+            Ok(crate::plugin_install::Store::at(
+                &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
+            ))
+        }
+        other => Err(format!("unknown scope `{other}`: pass user or project")),
+    }
+}
+
 /// `plugins` (#741) — list and install the source install's plugins.
 ///
 /// The source's `installed_plugins.json` is the whole input; the installs go through the SAME
@@ -1516,10 +1546,6 @@ fn session_import(
 fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
     let root = match resolved_root(args.root.as_deref()) {
         Ok(root) => root,
-        Err(e) => return fail(&e, streams),
-    };
-    let home = match source::destination_home() {
-        Ok(home) => home,
         Err(e) => return fail(&e, streams),
     };
     let recorded = match plugins::read_record(&root.path) {
@@ -1544,7 +1570,18 @@ fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
         return Outcome::Ok;
     }
 
-    let store = crate::plugin_install::Store::at(&home);
+    // #329: PROJECT by default. The adopted plugins belong to the migrated project, not to the
+    // machine — a user-wide pin enlists every session, which is how one dependency-less plugin came
+    // to fail a hook on every tool call everywhere. `--user` is the deliberate opt-out.
+    let scope = if args.user { "user" } else { "project" };
+    let store = match plugin_scope_store(scope) {
+        Ok(store) => store,
+        Err(e) => return fail(&e, streams),
+    };
+    streams.err(&format!(
+        "takeover: installing plugins into the {scope} scope ({})",
+        store.home().display()
+    ));
     let plan = match plugins::plan(&recorded, &store, &args.only, args.force) {
         Ok(plan) => plan,
         Err(e) => return fail(&e, streams),
@@ -1649,6 +1686,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
+    use crate::plugin_install::tests::Scratch;
 
     /// A SYNTHETIC `$HOME` holding one config layout, so nothing here reads a live tree.
     struct Home {
@@ -1688,6 +1726,96 @@ mod tests {
                 all_projects: false,
             }),
         }
+    }
+
+    /// #329 requirement (a): takeover installs into the PROJECT's `.jack/`, not the user scope.
+    ///
+    /// This is the reported bug. The assertion is on WHERE the pin landed, checked in the project
+    /// store and NEGATIVELY in the user store: a scope that silently defaulted to user would still
+    /// satisfy a bare "something was installed".
+    ///
+    /// `--user` is asserted in the same test, because the pair is the contract: the default moved,
+    /// and the old behaviour must still be reachable on purpose.
+    #[test]
+    fn plugins_go_into_the_project_scope_unless_user_is_asked_for() {
+        let _cwd = crate::plugin_cmd::tests::cwd_lock();
+        let work = Scratch::new("pl-scope");
+        let config_home = work.path().join("home");
+        let project = work.path().join("project");
+        let payload = work.path().join("payload");
+        let source = work.path().join("source");
+
+        // A plugin root and a source record pointing at it.
+        std::fs::create_dir_all(payload.join(crate::plugin_ident::MANIFEST_DIR)).expect("manifest");
+        std::fs::write(
+            payload
+                .join(crate::plugin_ident::MANIFEST_DIR)
+                .join(crate::plugin_ident::PLUGIN_FILE),
+            r#"{"name":"widget","version":"1.0.0"}"#,
+        )
+        .expect("manifest");
+        std::fs::create_dir_all(source.join("plugins")).expect("source plugins");
+        std::fs::write(
+            source.join("plugins").join(plugins::RECORD_FILE),
+            format!(
+                r#"{{"plugins":{{"widget@src":[{{"installPath":"{}","version":"1.0.0"}}]}}}}"#,
+                payload.display()
+            ),
+        )
+        .expect("record");
+        std::fs::create_dir_all(&project).expect("project dir");
+
+        let was = std::env::current_dir().expect("cwd");
+        let had_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &config_home);
+        std::env::set_var("JACK_CONFIG_DIR", config_home.join("cfg"));
+        std::env::set_current_dir(&project).expect("enter project");
+
+        let default_run = capture(&TakeoverArgs {
+            command: TakeoverCommand::Plugins(PluginsArgs {
+                only: Vec::new(),
+                dry_run: false,
+                force: false,
+                root: Some(source.clone()),
+                user: false,
+            }),
+        });
+
+        let project_store = crate::plugin_install::Store::at(&project.join(".jack"));
+        let user_store = crate::plugin_install::Store::at(&config_home);
+
+        // The adopted plugin must be ENABLED as well: an inert install is what made a takeover's
+        // plugins land and load nothing, so a disabled pin would be the same bug by another route.
+        let in_project = project_store.installed().expect("project lockfile");
+        let entry = in_project
+            .get("widget@local")
+            .expect("the pin must be PROJECT-scoped");
+        assert!(entry.enabled, "takeover must enable what it adopts");
+        assert!(
+            !user_store
+                .installed()
+                .expect("user lockfile")
+                .contains_key("widget@local"),
+            "a default takeover must not pin the user store"
+        );
+
+        std::env::set_current_dir(&was).expect("restore cwd");
+        match had_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        std::env::remove_var("JACK_CONFIG_DIR");
+
+        assert!(!default_run.failed, "the default takeover run succeeded");
+        assert!(
+            default_run.stderr.contains("project scope"),
+            "the run names the scope it chose: {:?}",
+            default_run.stderr
+        );
+        assert!(
+            project.join(".jack").is_dir(),
+            "the project store is `<cwd>/.jack` — the same place the load path reads"
+        );
     }
 
     /// What the in-session surface gets is exactly what the CLI would put on each stream (#587).

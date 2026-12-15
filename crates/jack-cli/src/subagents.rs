@@ -3224,6 +3224,7 @@ mod tests {
             &home,
             &cwd,
             std::slice::from_ref(&plugin),
+            crate::plugin_ident::MANIFEST_DIR,
             "session-585",
             None,
             None,

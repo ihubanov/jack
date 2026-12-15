@@ -1817,6 +1817,17 @@ async fn run(mut cli: Cli) -> ExitCode {
         } else {
             roots.extend(project);
         }
+        // #329: another project cannot enlist this session, and this project's installs are not
+        // inert. `<cwd>/.jack/plugins` is a second store beside the user one; an ENABLED pin in it
+        // is a root at the project tier, appended ahead of the user cache. The store is resolved
+        // from the cwd exactly as `plugin_cmd::scoped_store` writes it, so the writer and this
+        // reader cannot disagree about where "project" is.
+        //
+        // Behind the flag-derived roots on purpose: `--plugin-dir` is the session's own explicit
+        // input and stays first under `dedupe_by_name`'s first-sighting rule, which is the same
+        // precedence #122 already applies to the `.jack/plugin` pointer.
+        let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+        roots.extend(plugin_install::installed_roots(&project_store));
         roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
             &config_home(),
         )));
