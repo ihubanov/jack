@@ -456,6 +456,34 @@ const PLUGIN_MANIFEST_DIR: &str = ".\u{63}laude-plugin";
 /// expanding, so a hook whose script is absent can be named **before** the first tool call
 /// ([`jack_hooks::unrunnable_hooks`]) instead of exiting `127` into what used to be an ordinary
 /// fail-open outcome.
+/// The plugin's `name` from its manifest, falling back to the directory name (#329).
+///
+/// The manifest is the right source — it is the name the operator sees in `jack plugin list` and
+/// types to `disable` — and the directory is the honest fallback when it will not parse, because a
+/// failure line naming a path is still worth more than one naming nothing. Never a `String` from a
+/// second source: the operator has to be able to copy the word into `jack plugin disable`.
+/// The plugin manifest's directory and file, locally defined because this crate does not depend on
+/// the CLI's `plugin_ident` (the reverse dependency direction) and the pair is fixed by the plugin
+/// format, not by Jack's naming — the same reason [`PLUGIN_ROOT_ENVS`] is spelled out here.
+const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
+const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
+
+fn plugin_name_of(root: &Path) -> String {
+    let manifest = root.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE);
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(name) = value.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
 fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
         return;
@@ -463,9 +491,10 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let root_text = root.to_string_lossy();
     let quoted = shell_single_quote(&root_text);
     let [primary, alternate] = PLUGIN_ROOT_ENVS;
-    // Resolved ONCE per root, not per hook: it is a property of the plugin, and the manifest is the
-    // same file for every entry in it. `None` only if the name cannot be established, which leaves
-    // the reason's bare form rather than an invented label.
+    // #340: resolved ONCE per root, not per hook: it is a property of the plugin, and the manifest
+    // is the same file for every entry in it. `None` only if the name cannot be established, which
+    // leaves the reason's bare form rather than an invented label. This is #329's naming path taken
+    // over by #340's — one spelling, kept, rather than two that agree by accident.
     let plugin = plugin_name_for_root(root);
     for matchers in layer.0.values_mut() {
         for matcher in matchers.iter_mut() {

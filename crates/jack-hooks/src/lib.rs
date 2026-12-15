@@ -861,7 +861,7 @@ pub fn run_command_hooks(
             if hook.kind != "command" && RUNNABLE_HOOK_KINDS.contains(&hook.kind.as_str()) {
                 continue;
             }
-            out.push(run_one(hook, payload, cwd));
+            out.push(hook.qualified(run_one(hook, payload, cwd)));
         }
     }
     out
