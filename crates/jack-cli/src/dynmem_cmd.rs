@@ -38,13 +38,129 @@ pub(crate) enum DynmemCommand {
     /// Rebuild the sqlite transcript index from chunks.jsonl
     #[command(hide = true)]
     Reindex(DynmemReindexArgs),
+    /// Report whether the store is ready to switch to sqlite, without changing anything
+    #[command(hide = true)]
+    Migrate(DynmemMigrateArgs),
 }
 
-/// Entry point for `jack dynmem reindex`.
+/// The arguments of `dynmem migrate` (#314).
+#[derive(Debug, clap::Args)]
+pub(crate) struct DynmemMigrateArgs {
+    /// Only measure and report — never write. Currently the only mode; the flag is accepted so a
+    /// bare `dynmem migrate` keeps meaning "go" once an act-on-it half exists.
+    #[arg(long = "status")]
+    pub status: bool,
+}
+
+/// Entry point for `jack dynmem <verb>`.
 pub(crate) fn run(command: &DynmemCommand) -> ExitCode {
     match command {
         DynmemCommand::Reindex(args) => reindex_cmd(args),
+        DynmemCommand::Migrate(args) => migrate_cmd(args),
     }
+}
+
+/// `dynmem migrate --status` (#314): the one command that answers "may this store be switched to
+/// SQLite", for an operator deciding on a live store.
+///
+/// READ-ONLY by construction — the index is opened without `prepare`, so no schema is applied, no
+/// directory is created, and nothing is repaired. A check that changed what it measures could not be
+/// run to find out what state the store is in.
+///
+/// Exit `0` ready, `1` not ready (the reasons are printed), `2` nothing could be measured at all.
+fn migrate_cmd(_args: &DynmemMigrateArgs) -> ExitCode {
+    let dir = crate::config_home().join("dynmem");
+    if !dir.is_dir() {
+        println!(
+            "dynmem migrate: no transcript store at {} — nothing has been written yet",
+            dir.display()
+        );
+        return ExitCode::from(2);
+    }
+    // The marker first, and its absence is a fact rather than a gap: null means the migration was
+    // never attempted, which is exactly what a pre-rollout store looks like.
+    match jack_dynmem::migration::read(&dir) {
+        Some(state) => println!(
+            "marker: state={} verified={} imported={} of {} count={} by {} at {}",
+            state.state,
+            state.verified,
+            state.imported,
+            state.total,
+            state.count,
+            state.migrated_by,
+            state.started_at
+        ),
+        None => println!("marker: null (the migration has never been attempted)"),
+    }
+    let status = jack_dynmem::vector::index_status(&dir);
+    if let Some(err) = &status.error {
+        println!("index: none — {err}");
+    }
+    match (status.index_rows, status.store_rows) {
+        (Some(index), Some(store)) => {
+            println!("count: index={index} store={store} (must be equal)");
+        }
+        (index, store) => {
+            println!(
+                "count: index={} store={}",
+                index.map_or_else(|| "?".to_string(), |v| v.to_string()),
+                store.map_or_else(|| "?".to_string(), |v| v.to_string())
+            );
+        }
+    }
+    println!(
+        "ids: {} missing from the index, {} extra in it",
+        status.missing_from_index.len(),
+        status.extra_in_index.len()
+    );
+    for id in status.missing_from_index.iter().take(5) {
+        println!("  missing: {id}");
+    }
+    for id in status.extra_in_index.iter().take(5) {
+        println!("  extra: {id}");
+    }
+    match (status.vectors_stored, status.vectors_expected) {
+        (Some(stored), Some(expected)) => println!("vectors: {stored} stored, {expected} expected"),
+        _ => println!("vectors: unmeasured"),
+    }
+    // The probes are the point of the command: the same real query must rank the same from both
+    // stores. Printed in full rather than counted, so a disagreement is diagnosable from here.
+    if status.probes.is_empty() {
+        println!("probes: none (nothing readable on both sides)");
+    }
+    for (at, probe) in status.probes.iter().enumerate() {
+        println!(
+            "probe {}: {}",
+            at + 1,
+            if probe.agrees() { "agrees" } else { "DIFFERS" }
+        );
+        println!("  query:  {:?}", preview(&probe.query));
+        if !probe.agrees() {
+            println!("  index:  {:?}", probe.index);
+            println!("  store:  {:?}", probe.store);
+        }
+    }
+    let passed = status.probes.iter().filter(|p| p.agrees()).count();
+    println!(
+        "probes passed: {passed} of {} (each must agree)",
+        status.probes.len()
+    );
+    if status.is_healthy() {
+        println!("verdict: READY");
+        ExitCode::SUCCESS
+    } else {
+        println!("verdict: NOT READY");
+        ExitCode::from(1)
+    }
+}
+
+/// A query, trimmed for one output line — the full text of a chunk is unreadable inline.
+fn preview(text: &str) -> String {
+    const MAX: usize = 60;
+    if text.chars().count() <= MAX {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(MAX).collect::<String>())
 }
 
 fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
