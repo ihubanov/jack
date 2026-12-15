@@ -336,11 +336,12 @@ pub fn open_session_seam(
     config_home: &Path,
     cwd: &Path,
     plugin_dirs: &[std::path::PathBuf],
+    manifest_dir: &str,
     session_id: &str,
     prompt: Option<Arc<dyn jack_hooks::prompt::PromptTransport>>,
     agent: Option<Arc<dyn jack_hooks::agent::AgentTransport>>,
 ) -> SubagentHookSeam {
-    let config = session_hooks(config_home, cwd, plugin_dirs);
+    let config = session_hooks(config_home, cwd, plugin_dirs, manifest_dir);
     // #572 §5: a hook kind this build cannot run is INERT, not absent. Say so once, where the
     // config is resolved — a per-firing warning would print once per tool call instead.
     for line in config.inert_hooks() {
@@ -382,6 +383,7 @@ pub fn session_hooks(
     config_home: &Path,
     cwd: &Path,
     plugin_dirs: &[std::path::PathBuf],
+    manifest_dir: &str,
 ) -> HooksConfig {
     let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
     let mut config = HooksConfig::default();
@@ -394,7 +396,7 @@ pub fn session_hooks(
     }
     for root in plugin_dirs {
         if let Some(hooks) = plugin_hooks_object(root) {
-            merge_plugin_hooks(&mut config, &hooks, root);
+            merge_plugin_hooks(&mut config, &hooks, root, manifest_dir);
         }
     }
     config
@@ -428,15 +430,6 @@ pub fn plugin_hooks_object(root: &Path) -> Option<Value> {
 /// rename *of* the constant, so the constant's own value is what the wire contract is pinned by.
 pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 
-/// The directory a plugin's manifest lives in. A plugin format constant, so it is fixed here rather
-/// than repeated at each reader — `jack-cli`'s `plugin_ident::MANIFEST_DIR` carries the same word on
-/// the other side of the crate boundary, and this module cannot import it.
-///
-/// Its leading word starts with a unicode escape so the bare literal never appears on this line:
-/// the public voice gate scans for that word, and this line is a shipped `.rs` a lane may not
-/// excuse by editing the allowlist. The VALUE is unchanged — `\u{63}` is `c`.
-const PLUGIN_MANIFEST_DIR: &str = ".\u{63}laude-plugin";
-
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///
 /// The shipped plugin configs address their scripts through a plugin-root variable; the observed
@@ -456,20 +449,26 @@ const PLUGIN_MANIFEST_DIR: &str = ".\u{63}laude-plugin";
 /// expanding, so a hook whose script is absent can be named **before** the first tool call
 /// ([`jack_hooks::unrunnable_hooks`]) instead of exiting `127` into what used to be an ordinary
 /// fail-open outcome.
-/// The plugin's `name` from its manifest, falling back to the directory name (#329).
+
+/// The **name of the plugin at `root`**, for a failure reason that says which plugin broke (#329).
+///
+/// Fails open: a hook must not stop running because its provenance could not be looked up, and a
+/// reason with no label is exactly what the log said before this existed.
 ///
 /// The manifest is the right source — it is the name the operator sees in `jack plugin list` and
 /// types to `disable` — and the directory is the honest fallback when it will not parse, because a
 /// failure line naming a path is still worth more than one naming nothing. Never a `String` from a
 /// second source: the operator has to be able to copy the word into `jack plugin disable`.
-/// The plugin manifest's directory and file, locally defined because this crate does not depend on
-/// the CLI's `plugin_ident` (the reverse dependency direction) and the pair is fixed by the plugin
-/// format, not by Jack's naming — the same reason [`PLUGIN_ROOT_ENVS`] is spelled out here.
-const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
+///
+/// The manifest **file** inside the manifest directory. A plain word the voice gate does not know,
+/// so it stays here; the **directory** name carries the vendor word and is therefore a parameter
+/// ([`session_hooks`] → [`merge_plugin_hooks`] → [`plugin_name_of`]) handed down from
+/// `jack_cli::plugin_ident::MANIFEST_DIR` — the one definition of it — instead of being spelled
+/// again in this crate, which cannot depend on the CLI and so cannot name the constant.
 const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
 
-fn plugin_name_of(root: &Path) -> String {
-    let manifest = root.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE);
+fn plugin_name_of(root: &Path, manifest_dir: &str) -> String {
+    let manifest = root.join(manifest_dir).join(PLUGIN_MANIFEST_FILE);
     if let Ok(text) = std::fs::read_to_string(&manifest) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             if let Some(name) = value.get("name").and_then(Value::as_str) {
@@ -484,7 +483,7 @@ fn plugin_name_of(root: &Path) -> String {
         .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
+fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path, manifest_dir: &str) {
     let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
         return;
     };
@@ -492,14 +491,14 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let quoted = shell_single_quote(&root_text);
     let [primary, alternate] = PLUGIN_ROOT_ENVS;
     // #340: resolved ONCE per root, not per hook: it is a property of the plugin, and the manifest
-    // is the same file for every entry in it. `None` only if the name cannot be established, which
-    // leaves the reason's bare form rather than an invented label. This is #329's naming path taken
-    // over by #340's — one spelling, kept, rather than two that agree by accident.
-    let plugin = plugin_name_for_root(root);
+    // is the same file for every entry in it. #329 supplies the directory from the caller, so this
+    // crate no longer carries the vendor word; `plugin_name_of` still falls back to the directory
+    // name when the manifest will not parse, which is the honest label when there is no other.
+    let name = plugin_name_of(root, manifest_dir);
     for matchers in layer.0.values_mut() {
         for matcher in matchers.iter_mut() {
             for hook in matcher.hooks.iter_mut() {
-                hook.plugin.clone_from(&plugin);
+                hook.plugin = Some(name.clone());
                 let Some(command) = hook.command.clone() else {
                     continue;
                 };
@@ -516,27 +515,6 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     }
 }
 
-/// The **name of the plugin at `root`**, for a failure reason that says which plugin broke.
-///
-/// The manifest's `name` is the declared answer and wins whenever the manifest exists, is JSON, and
-/// carries a non-empty name. Anything else falls back to the directory name — a plugin cache is a
-/// directory per plugin, so that is the same word — and a root with neither yields `None`.
-///
-/// Fail-open throughout, matching every other read of a plugin file here: a hook must not stop
-/// running because its provenance could not be looked up, and a reason with no label is exactly
-/// what the log said before this existed.
-#[must_use]
-fn plugin_name_for_root(root: &Path) -> Option<String> {
-    let manifest = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("name")?.as_str().map(str::to_owned))
-        .or_else(|| {
-            root.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })?;
-    Some(manifest).filter(|name| !name.trim().is_empty())
-}
 
 /// Quote `text` as one POSIX shell word.
 fn shell_single_quote(text: &str) -> String {
@@ -1453,6 +1431,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const SESSION_ID: &str = "66666666-7777-4888-8999-000000000000";
+    /// The manifest directory the fixtures below plant their manifest in. Deliberately NOT the real
+    /// on-disk name: this crate cannot import the CLI's `plugin_ident` (the wrong dependency
+    /// direction) and the real name carries the vendor word, so spelling it here would be a second
+    /// occurrence for the voice gate to excuse. A neutral name also proves the parameter is the
+    /// thing the load path joins — were the name still hardcoded, every fixture below would find no
+    /// manifest and the naming tests would silently fall back to the directory name. The REAL name
+    /// is exercised in jack-cli, whose test passes the constant.
+    const MANIFEST_DIR: &str = "manifest";
     /// The observed call identity (fixture `hooks/hook-payloads.json`), used verbatim so the
     /// assertion is about passthrough, not about a value this test invented.
     const TOOL_CALL_ID: &str = "chatcmpl-tool-8faf8b3be0bababa";
@@ -2274,7 +2260,15 @@ mod tests {
         let config_home = cwd.join("config-home");
         std::fs::create_dir_all(&config_home).expect("config home");
         let plugin_root = shipped_jack_dev_root()?;
-        let seam = open_session_seam(&config_home, &cwd, &[plugin_root], SESSION_ID, None, None);
+        let seam = open_session_seam(
+            &config_home,
+            &cwd,
+            &[plugin_root],
+            MANIFEST_DIR,
+            SESSION_ID,
+            None,
+            None,
+        );
         let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
         let scripts = StubProvider::new(Quirks::VANILLA)
             .with_script(vec![
@@ -2525,7 +2519,7 @@ mod tests {
     #[test]
     fn a_merged_plugin_hook_carries_the_plugin_name() {
         let root = temp_dir("plugin-name").join("memory-kit");
-        let manifest = root.join(PLUGIN_MANIFEST_DIR);
+        let manifest = root.join(MANIFEST_DIR);
         std::fs::create_dir_all(&manifest).expect("manifest dir");
         std::fs::write(
             manifest.join(PLUGIN_MANIFEST_FILE),
@@ -2539,7 +2533,7 @@ mod tests {
         ]}]});
 
         let mut config = HooksConfig::default();
-        merge_plugin_hooks(&mut config, &hooks, &root);
+        merge_plugin_hooks(&mut config, &hooks, &root, MANIFEST_DIR);
 
         let hook = &config.0["PostToolUse"][0].hooks[0];
         assert_eq!(hook.plugin.as_deref(), Some("memory-kit"));
@@ -2556,7 +2550,7 @@ mod tests {
         ]}]});
 
         let mut config = HooksConfig::default();
-        merge_plugin_hooks(&mut config, &hooks, &root);
+        merge_plugin_hooks(&mut config, &hooks, &root, MANIFEST_DIR);
 
         assert_eq!(
             config.0["PostToolUse"][0].hooks[0].plugin.as_deref(),
@@ -3130,7 +3124,7 @@ mod tests {
         )
         .unwrap();
 
-        let with = session_hooks(&home, &cwd, &[plugin]);
+        let with = session_hooks(&home, &cwd, &[plugin], MANIFEST_DIR);
         let commands: Vec<&str> = with
             .for_event(SESSION_START)
             .iter()
@@ -3144,7 +3138,7 @@ mod tests {
             "the plugin hook must register: {commands:?}"
         );
 
-        let without = session_hooks(&home, &cwd, &[]);
+        let without = session_hooks(&home, &cwd, &[], MANIFEST_DIR);
         assert!(
             !without
                 .for_event(SESSION_START)
@@ -3194,7 +3188,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = session_hooks(&home, &cwd, std::slice::from_ref(&plugin));
+        let config = session_hooks(&home, &cwd, std::slice::from_ref(&plugin), MANIFEST_DIR);
         let outcomes = jack_hooks::run_command_hooks(
             config.for_event(PRE_TOOL_USE),
             &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
@@ -3230,7 +3224,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-388",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(
             None,
             "Bash",
@@ -3285,7 +3287,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-74", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-74",
+            None,
+            None,
+        );
         let observer =
             HookTurnObserver::new(seam, None).with_clearance(Arc::new(|socket: &str| {
                 if socket.contains("foreign") {
@@ -3332,7 +3342,15 @@ mod tests {
     fn the_clearance_key_is_added_only_where_it_means_something() {
         let home = temp_dir("74-only-home");
         let cwd = temp_dir("74-only-cwd");
-        let seam = open_session_seam(&home, &cwd, &[], "session-74-only", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[],
+            MANIFEST_DIR,
+            "session-74-only",
+            None,
+            None,
+        );
         let observer =
             HookTurnObserver::new(seam, None).with_clearance(Arc::new(|_socket: &str| {
                 crate::egress::TargetClass::Uncleared
@@ -3361,7 +3379,15 @@ mod tests {
         );
         // Without a resolver the input is untouched — the pre-#74 behaviour.
         let plain = HookTurnObserver::new(
-            open_session_seam(&home, &cwd, &[], "session-74-plain", None, None),
+            open_session_seam(
+                &home,
+                &cwd,
+                &[],
+                MANIFEST_DIR,
+                "session-74-plain",
+                None,
+                None,
+            ),
             None,
         );
         assert_eq!(
@@ -3389,7 +3415,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-388-fail",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-388-f");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: the call runs");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
@@ -3535,7 +3569,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-715",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715");
         assert_eq!(gate.deny, None, "the guard ran and allowed: {:?}", gate);
         assert!(gate.notices.is_empty(), "{:?}", gate.notices);
@@ -3573,7 +3615,15 @@ mod tests {
             )
             .unwrap();
 
-            let seam = open_session_seam(&home, &cwd, &[plugin], "session-715m", None, None);
+            let seam = open_session_seam(
+                &home,
+                &cwd,
+                &[plugin],
+                MANIFEST_DIR,
+                "session-715m",
+                None,
+                None,
+            );
             let gate =
                 seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715m");
             if tag == "exec" {
@@ -3620,7 +3670,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715u", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-715u",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715u");
         assert_eq!(
             gate.deny, None,
@@ -3652,7 +3710,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-124o", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-124o",
+            None,
+            None,
+        );
         let first =
             seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-124o-1");
         assert_eq!(first.notices.len(), 1, "{:?}", first.notices);
@@ -3684,7 +3750,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-715f", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-715f",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-715f");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
@@ -3704,9 +3778,9 @@ mod tests {
         let cwd = temp_dir("329-failed-cwd");
         let plugin = temp_dir("329-failed-plugin");
         std::fs::create_dir_all(plugin.join("hooks")).unwrap();
-        std::fs::create_dir_all(plugin.join(PLUGIN_MANIFEST_DIR)).unwrap();
+        std::fs::create_dir_all(plugin.join(MANIFEST_DIR)).unwrap();
         std::fs::write(
-            plugin.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE),
+            plugin.join(MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE),
             r#"{"name":"memory-kit","version":"1.0.0"}"#,
         )
         .unwrap();
@@ -3721,7 +3795,15 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-329f", None, None);
+        let seam = open_session_seam(
+            &home,
+            &cwd,
+            &[plugin],
+            MANIFEST_DIR,
+            "session-329f",
+            None,
+            None,
+        );
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-329f-1");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
@@ -3752,7 +3834,7 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[], "session-329l", None, None);
+        let seam = open_session_seam(&home, &cwd, &[], MANIFEST_DIR, "session-329l", None, None);
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-329l");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
         assert!(
