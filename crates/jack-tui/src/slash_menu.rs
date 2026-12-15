@@ -262,6 +262,22 @@ pub fn canonical(name: &str) -> Option<&'static str> {
         .map(|command| command.alias_of.unwrap_or(command.name))
 }
 
+/// A session-loaded slash command — a `--plugin-dir` root's `commands/*.md`, as the completion
+/// menu names and describes it (#535, #350).
+///
+/// The runner parses the frontmatter once at session start and hands the menu these descriptors,
+/// so a plugin command is shown with its own description and usage instead of a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCommand {
+    /// The invocation spelling including the leading `/` (e.g. `/jack-dev:claim`).
+    pub name: String,
+    /// The one-line menu annotation (#350): the frontmatter description, then the first non-empty
+    /// body line, then `command from <plugin>`.
+    pub description: String,
+    /// The expansion's usage line (`/name <argument-hint>`), or `None` when no hint is declared.
+    pub usage: Option<String>,
+}
+
 /// The registry row for `name`, whether typed with or without its leading `/` (#253).
 ///
 /// The one lookup behind `/help <command>` and the menu's detail line, so both speak the same
