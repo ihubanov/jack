@@ -30,8 +30,8 @@ do not hang behaviour off it.
 - A call made **inside a subagent** also carries `agent_id` and `agent_type`; the lead's own call
   carries neither. Use the pair to tell a child from the lead — a lead's call has no `agent_id` at
   all, not a `main` value (#310).
-- Reference the root as `$JACK_PLUGIN_ROOT` (or `$CLAUDE_PLUGIN_ROOT`). Both spellings and both
-  `${…}`/`$…` forms expand (`PLUGIN_ROOT_ENVS`, `crates/jack-core/src/hooks.rs`).
+- Reference the root as `$JACK_PLUGIN_ROOT`, in `${…}` or `$…` form. The variable is set in the
+  hook's own environment (`PLUGIN_ROOT_ENVS`, `crates/jack-core/src/hooks.rs`).
 - Answer inside **10 seconds** (`HOOK_BUDGET`, `crates/jack-cli/src/plugin_validate.rs`). A slower
   hook is killed and reported.
 

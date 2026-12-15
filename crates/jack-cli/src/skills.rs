@@ -73,6 +73,10 @@ pub(crate) fn discovered_at(
 ) -> SkillSet {
     let (managed, user, project) = layer_paths(config_home, cwd);
     let mut set = jack_skills::discover_layers(&managed, &user, &project);
+    // The bundled bodies write `{{MANIFEST_DIR}}`; the one real name lives here, beside the loader
+    // that opens it, so it is filled from `plugin_ident` rather than spelled a second time below
+    // the crate that cannot reach it.
+    set.fill_manifest_dir(crate::plugin_ident::MANIFEST_DIR);
     // #797: the installed Squire's OWN skills. Squire is launched from `$HOME`, not from the config
     // home, so the installation is looked for there. Its names carry the `squire:` prefix, which is
     // what actually keeps it from colliding with a bare layer name; the merge lands after the

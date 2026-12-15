@@ -35,3 +35,34 @@ pub const PLUGIN_FILE: &str = "plugin.json";
 /// plugin root's servers live in, or `--dump-mcp` cannot report them — so the gate would now be the
 /// dead-code arm it existed to prevent.
 pub const MCP_FILE: &str = ".mcp.json";
+
+#[cfg(test)]
+mod tests {
+    use super::MANIFEST_DIR;
+
+    /// The real load path fills `{{MANIFEST_DIR}}` with THIS crate's constant, and no unfilled
+    /// token survives into a loaded bundled skill.
+    ///
+    /// `jack-skills` ships the placeholder but cannot name the directory — it sits below this crate
+    /// — so the name is supplied by `crate::skills::discovered_at` from [`MANIFEST_DIR`]. That
+    /// join is the whole fact this test pins: a rename here without the fill moving reddens, and a
+    /// skill body writing a literal the gate would have to excuse shows up as a leftover token.
+    #[test]
+    fn the_loaded_bundled_skills_name_the_real_manifest_dir() {
+        use jack_skills::bundled::MANIFEST_DIR_PLACEHOLDER as TOKEN;
+        let tmp = std::env::temp_dir().join(format!(
+            "manifest-fill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let set = crate::skills::discovered_at(&tmp, &tmp, &[], None);
+        let body = &set.get("plugin-layout").expect("plugin-layout is bundled").body;
+        assert!(!body.contains(TOKEN), "an unfilled token reached a skill: {body}");
+        assert!(
+            body.contains(&format!("{MANIFEST_DIR}/plugin.json")),
+            "the loaded body does not name the real manifest path: {body}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

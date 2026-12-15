@@ -14,7 +14,7 @@ other one as unconsumed.
 
 | Entry | What it carries |
 |---|---|
-| `.claude-plugin/plugin.json` | the manifest — `name`, optional `scope` |
+| `{{MANIFEST_DIR}}/plugin.json` | the manifest — `name`, optional `scope` |
 | `agents/` | `<agent>.md` subagent payloads |
 | `skills/<name>/SKILL.md` | skills, one directory per skill |
 | `commands/` | slash-command payloads |
@@ -27,14 +27,14 @@ makes the unconsumed warning lie.
 
 ## Two dot-paths, and that is all
 
-The manifest directory is `.claude-plugin/` and the MCP file is `.mcp.json` — both consts in
+The manifest directory is `{{MANIFEST_DIR}}/` and the MCP file is `.mcp.json` — both consts in
 `crates/jack-cli/src/plugin_ident.rs` (`MANIFEST_DIR`, `MCP_FILE`). Everything else you add is a
 plain name. A `bin/`, a `docs/`, an `lsp/` is fine and normal: it is **ignored**, with a warning,
 not refused.
 
 ## Manifest
 
-`.claude-plugin/plugin.json` must be JSON and must name the plugin:
+`{{MANIFEST_DIR}}/plugin.json` must be JSON and must name the plugin:
 
 ```json
 { "name": "my-plugin", "scope": "project" }

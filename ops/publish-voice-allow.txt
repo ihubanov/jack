@@ -228,7 +228,3 @@ crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly 
 crates/jack-core/src/hooks.rs	    /// diverge from the reference.	hook context pin: names the reference the doc may diverge from
 install.sh	DEFAULT_RELEASE_REPO="ihubanov/jack"   # github.com/ihubanov/jack	the public release repo the installer downloads from — the slug operators actually fetch releases from is the owner/host word, and here it is the subject, not incidental prose (#138)
 docs/install.md	named by `JACK_RELEASE_REPO` (default `github.com/ihubanov/jack`) and needs no	the public release repo the installer downloads from — the slug IS the subject here, so the owner/host word cannot be avoided by rewording (#138)
-crates/jack-skills/bundled/plugin-layout/SKILL.md	| `.claude-plugin/plugin.json` | the manifest — `name`, optional `scope` |	the manifest directory is a fixed wire path a plugin author must spell
-crates/jack-skills/bundled/plugin-layout/SKILL.md	The manifest directory is `.claude-plugin/` and the MCP file is `.mcp.json` — both consts in	the manifest directory is a fixed wire path; named against its const
-crates/jack-skills/bundled/plugin-layout/SKILL.md	`.claude-plugin/plugin.json` must be JSON and must name the plugin:	the manifest directory is a fixed wire path, shown in the required shape
-crates/jack-skills/bundled/plugin-hooks/SKILL.md	- Reference the root as `$JACK_PLUGIN_ROOT` (or `$CLAUDE_PLUGIN_ROOT`). Both spellings and both	the plugin-root environment variable keeps its wire name beside the neutral spelling
