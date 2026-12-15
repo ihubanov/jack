@@ -1194,6 +1194,58 @@ mod tests {
         assert_eq!(ran.load(Ordering::Relaxed), 0, "an empty plan runs nothing");
     }
 
+    /// #328 acceptance, at the level the bug actually happened: two `run_ready` calls over one
+    /// journal, where the first row has already succeeded.
+    ///
+    /// A settled row keeps its lease until the pass ends, so a leaked lease expires and the sweep on
+    /// the NEXT call reclaims it. The sweep then recorded `Open` unconditionally, which put a
+    /// finished row back on the frontier behind the `Done` filter this module applies — the
+    /// re-dispatch of a subtask that had already succeeded.
+    #[test]
+    fn a_done_row_is_not_run_again_by_a_later_call() {
+        let dir = scratch("done-later-call");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, ts) in [("a", 2_u64), ("b", 3_u64)] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts,
+                    fields: json!({}),
+                })
+                .expect("seed");
+        }
+        let calls: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
+        let execute = |id: &str| {
+            *calls
+                .lock()
+                .expect("lock")
+                .entry(id.to_string())
+                .or_insert(0) += 1;
+            Ok(Spent::default())
+        };
+
+        let first = run_ready(&journal, dir.join("claims"), execute).expect("no store fault");
+        assert_eq!(first.done, 1, "the first call runs one row");
+
+        // Force the leak: claim again at t=0 with a 1 ms lease, so both leases are dead by the time
+        // the next call sweeps. The settled row is the one whose reinstatement is the bug.
+        let claims = Claims::new(dir.join("claims"));
+        for id in ["a", "b"] {
+            claims.claim(id, 0, 1).expect("re-claim");
+        }
+
+        let second = run_ready(&journal, dir.join("claims"), execute).expect("no store fault");
+        let calls = calls.into_inner().expect("lock");
+        for (id, ran) in &calls {
+            assert_eq!(*ran, 1, "{id} must have run exactly once, got {ran}");
+        }
+        assert_eq!(
+            second.done, 1,
+            "the second call runs only the genuinely unfinished row"
+        );
+    }
+
     #[test]
     fn one_worker_executes_every_ready_row_exactly_once_across_rounds() {
         // #723 (d): "every ready row in ONE pass" is the behaviour that was removed. Two rows that
