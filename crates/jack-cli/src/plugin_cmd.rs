@@ -695,9 +695,13 @@ pub struct PluginCommandDef {
     pub description: String,
     /// The frontmatter `argument-hint:` (e.g. `"[--fix]"`) — the usage line the `/` menu expansion
     /// shows under a loaded command (#350). Empty when the file declares none.
+    #[cfg(any(test, feature = "tui"))]
     pub argument_hint: String,
 }
 
+// gated: the only non-test caller is the interactive (tui) slash menu; a default-feature build
+// has no caller and `-D warnings` refuses dead methods, the same split as `slash::help_text`.
+#[cfg(any(test, feature = "tui"))]
 impl PluginCommandDef {
     /// The one-line annotation the completion menu shows beside this command (#350).
     ///
@@ -756,6 +760,7 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
                 name: format!("{plugin}:{stem}"),
                 body,
                 description: md_description(&path),
+                #[cfg(any(test, feature = "tui"))]
                 argument_hint: md_frontmatter(&path, "argument-hint").unwrap_or_default(),
             });
         }
@@ -2027,6 +2032,7 @@ pub(crate) mod tests {
         assert_eq!(body_only.menu_description(), "First real line.");
 
         let neither = PluginCommandDef {
+            description: String::new(),
             body: "   \n".into(),
             ..with_desc
         };
