@@ -511,12 +511,20 @@ async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
     restore("JACK_STALL_NOTIFY_CMD", previous_notify);
 }
 
-/// #169 §3.5 **E5**: consecutive empty-terminal turns are BOUNDED, and the last one says so.
+/// #169 §3.5 **E5**: consecutive empty-terminal bursts are BOUNDED, and the burst that spends the
+/// bound RECOVERS from a fresh small request instead of ending.
 ///
-/// The reported failure was an overnight idle loop: every turn escalated, every turn ended, and the
-/// loop simply re-armed for the next one — so the run never stopped and never told anyone. Two
-/// bursts in a row must not read the same: the second must end on the stop sentence, not on
-/// "re-firing", or the bound is a number nothing acts on.
+/// The reported failure was an overnight idle loop: every burst escalated, every burst ended, and
+/// the loop simply re-armed for the next one — so the run never stopped and never told anyone. The
+/// operator's rule since is that a budget never stops the job, so a burst that finds the streak
+/// already spent stops ending and instead spends a bounded number of RESEEDS
+/// ([`EMPTY_RECOVER_ROUNDS`]), each clearing the transcript to the bare task.
+///
+/// The shape has two phases, and the first is why this is a LOOP: while the streak is under the
+/// bound a burst still takes the ordinary ladder, falls through, and ENDS the turn (§3.3 re-queues
+/// the continuation). So the first turn re-fires and ends; the turn after it arrives with the
+/// streak already spent, and that one recovers in place — repeatedly, because a recovery continues
+/// the turn — until the allowance is gone and the LAST burst ends with the stop sentence.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
@@ -525,16 +533,28 @@ async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
     std::env::remove_var("JACK_STALL_NOTIFY_CMD");
 
-    let per_burst = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
+    // One burst is the first call plus every retry. The escape rounds are backoff sleeps between
+    // them, not extra calls, so this is TRIES + 1 and not one more.
+    let per_burst = 1 + TRIES as u32;
+    let bursts = jack_core::EMPTY_REFIRE_MAX + jack_core::EMPTY_RECOVER_ROUNDS;
     let (agent, calls) = agent_over_config(
-        (0..(per_burst * jack_core::EMPTY_REFIRE_MAX)).map(|_| EMPTY_REPLY.to_string()),
+        (0..(per_burst * bursts)).map(|_| EMPTY_REPLY.to_string()),
         AgentConfig {
             unattended: true,
             ..Default::default()
         },
     );
 
-    for burst in 1..=jack_core::EMPTY_REFIRE_MAX {
+    // Run turns until one actually ends on the stop sentence. The bound is spent across turns, so
+    // the turn that ends is not the first: it is the one that arrives with the streak already spent.
+    let mut strikes: Vec<String> = Vec::new();
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        assert!(
+            turns <= bursts,
+            "the run must end within one burst per turn, got {strikes:?}"
+        );
         let observer = Notices::default();
         let result = agent
             .run_with(vec![user("say something")], Some(&observer))
@@ -543,30 +563,67 @@ async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
         // E5's other half: never a clean finish, never a silent one.
         assert!(
             matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
-            "burst {burst} is a bound stop, got {:?}",
+            "turn {turns} is a bound stop, got {:?}",
             result.outcome
         );
-        let strike = observer
+        let rows: Vec<String> = observer
             .all()
             .into_iter()
-            .find(|text| text.contains("empty strike"))
-            .unwrap_or_else(|| panic!("burst {burst} must count the streak: {:?}", observer.all()));
+            .filter(|text| text.contains("empty strike"))
+            .collect();
         assert!(
-            strike.contains(&format!("{burst} of {}", jack_core::EMPTY_REFIRE_MAX)),
-            "the row must carry the streak: {strike}"
+            !rows.is_empty(),
+            "turn {turns} must count the streak: {:?}",
+            observer.all()
         );
-        let last = burst == jack_core::EMPTY_REFIRE_MAX;
-        assert_eq!(
-            strike.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE),
-            last,
-            "only the burst that spends the bound says the run stops: {strike}"
-        );
+        strikes.extend(rows);
+        // The stop sentence is the terminator: it belongs to the last burst of the last turn.
+        if strikes
+            .last()
+            .is_some_and(|row| row.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE))
+        {
+            break;
+        }
     }
-    // The bound is what stops the spending, so no call follows the last burst's own ladder.
+
+    // Every burst to the end was spent, so nothing ended the run early.
+    assert_eq!(
+        strikes.len(),
+        bursts as usize,
+        "the run spends the whole allowance before ending: {strikes:?}"
+    );
+    // The recoveries are real: exactly EMPTY_RECOVER_ROUNDS reseeds, and the first of them is on
+    // the burst that spends the bound (zero-indexed, so at EMPTY_REFIRE_MAX - 1).
+    let recovered: Vec<usize> = strikes
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("recovering from a fresh, small request"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        recovered.len(),
+        jack_core::EMPTY_RECOVER_ROUNDS as usize,
+        "the run reseeds a bounded number of times instead of ending: {strikes:?}"
+    );
+    assert_eq!(
+        recovered.first().map(|at| *at as u32),
+        Some(jack_core::EMPTY_REFIRE_MAX - 1),
+        "recovery begins on the burst that spends the bound and not before: {strikes:?}"
+    );
+    // The stop sentence is on the final burst ALONE, so a recovery cannot read as the ending.
+    assert_eq!(
+        strikes
+            .iter()
+            .filter(|row| row.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE))
+            .count(),
+        1,
+        "only the final burst says the run stops: {strikes:?}"
+    );
+    // Each burst walked its own full ladder, so the reseeds were real calls and none were skipped.
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        (per_burst * jack_core::EMPTY_REFIRE_MAX) as usize,
-        "the ladder is walked twice and then the run stops"
+        (per_burst * bursts) as usize,
+        "every burst walks the ladder and each reseed costs model calls"
     );
 
     restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
@@ -585,9 +642,16 @@ async fn an_answered_turn_resets_the_refire_bound() {
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
     std::env::remove_var("JACK_STALL_NOTIFY_CMD");
 
-    let per_burst = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
-    let mut bodies: Vec<String> = (0..(per_burst * 2)).map(|_| EMPTY_REPLY.to_string()).collect();
-    // The answer sits between the two bursts and must clear the streak both of them built.
+    let per_burst = 1 + TRIES as u32;
+    // A turn's script must cover what that turn really spends. A turn arriving UNDER the bound spends
+    // one burst and ends. A turn arriving with the streak spent does not end: it spends every reseed
+    // (EMPTY_RECOVER_ROUNDS) and then one more burst to end. So the two empty turns before the answer
+    // cost 1 + (EMPTY_RECOVER_ROUNDS + 1) bursts, and the fresh burst after it costs one again.
+    let before_answer = per_burst * (1 + jack_core::EMPTY_RECOVER_ROUNDS + 1);
+    let mut bodies: Vec<String> = (0..before_answer)
+        .map(|_| EMPTY_REPLY.to_string())
+        .collect();
+    // The answer sits after the two bursts and must clear the streak they built.
     bodies.push(TEXT_TURN.to_string());
     bodies.extend((0..per_burst).map(|_| EMPTY_REPLY.to_string()));
     let (agent, _calls) = agent_over_config(
@@ -609,7 +673,11 @@ async fn an_answered_turn_resets_the_refire_bound() {
         .run_with(vec![user("say something")], Some(&Notices::default()))
         .await
         .expect("turn runs");
-    assert_eq!(answered.outcome, TurnOutcome::EndTurn, "the answer concludes");
+    assert_eq!(
+        answered.outcome,
+        TurnOutcome::EndTurn,
+        "the answer concludes"
+    );
 
     // A fresh burst therefore starts at one again, not at the bound.
     let observer = Notices::default();

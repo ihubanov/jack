@@ -2209,7 +2209,26 @@ pub const EMPTY_REFIRE_MAX: u32 = 2;
 
 /// The sentence appended to the outcome note once the streak in [`EMPTY_REFIRE_MAX`] is spent, so
 /// the ending says the bound was reached and not only that one turn failed.
-pub const EMPTY_REFIRE_CONSEQUENCE: &str = "consecutive terminal bursts, so the run stops re-firing";
+pub const EMPTY_REFIRE_CONSEQUENCE: &str =
+    "consecutive terminal bursts, so the run stops re-firing";
+
+/// #169 §3.5: how many times a spent cross-turn bound RECOVERS from a fresh, small request before
+/// the run is allowed to end.
+///
+/// The operator's rule is that a budget never stops the job: [`EMPTY_REFIRE_MAX`] bounds the
+/// identical re-fire, but reaching it must not end an unattended run that has a model at all. So the
+/// bound spends once more here, and each rung throws the transcript away and re-asks the bare task —
+/// a small request with no deliberation to re-read, which is the shape that actually recovers a model
+/// drowning in its own folded context. Only when these are spent too is the model treated as
+/// unreachable and the honest [`EMPTY_EXHAUSTED_BUDGET`] ending allowed to stand.
+pub const EMPTY_RECOVER_ROUNDS: u32 = 2;
+
+/// The continuation pushed with the reseed above. It names the task as still standing and forbids a
+/// re-plan, so a fresh context resumes the work instead of restarting it.
+const EMPTY_RECOVER_RESEED: &str = "[empty-reply/recovered] The model returned nothing on every \
+     retry and the silent streak hit its bound, so the transcript was cleared to a small request \
+     and the run continues. The task above still stands, the work done so far is summarised below. \
+     Do not re-plan from scratch — carry on from the last completed step and answer.";
 
 /// The escape rung's wait, with `JACK_EMPTY_ESCAPE_BASE_MS` able to shorten it.
 ///
@@ -2282,6 +2301,91 @@ fn escalated_empty_ending(
         nudge_error: None,
         usage,
     }
+}
+
+/// #169 §3.5: build the fresh, small transcript a RECOVERY rung resumes from.
+///
+/// The bare ask, then one note. Nothing of the deliberation survives, so the next request is small
+/// — which is the point: the escape ladder re-sends the SAME large request, and a model strangled by
+/// its own folded context answers that with another empty. Shared by BOTH ending arms (the unarmed
+/// strand and the spent gate) so they cannot drift into two different recoveries.
+///
+/// The ask first and the note second, because the reseeded turn must still end on the user's own
+/// words for the adapters: two pushes rather than one merged block keeps the ask verbatim.
+fn empty_recover_reseed(original_ask: &str, turns: u32) -> Vec<Message> {
+    vec![
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: original_ask.to_string(),
+            }],
+            is_meta: false,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{EMPTY_RECOVER_RESEED} Rounds spent so far: {turns}."),
+            }],
+            // Harness feedback, not the user's words: never a cue or a pin (#228).
+            is_meta: true,
+        },
+    ]
+}
+
+/// #169 §3.5: advance the cross-turn silent streak for a TERMINAL empty burst, say the strike, and
+/// decide whether the run recovers from a fresh small request instead of ending.
+///
+/// One method for BOTH ending arms (the unarmed strand and the spent gate) so they cannot drift: a
+/// gate ending that stopped while the strand recovered would be the same defect one arm over.
+///
+/// Returns `(next, recovering)`:
+/// * `next` is the strike count, for the ending to name;
+/// * `recovering` says the caller must reseed with [`empty_recover_reseed`], back off and `continue`
+///   rather than end.
+///
+/// Recovery is only reached once the streak has spent [`EMPTY_REFIRE_MAX`] — the operator's rule is
+/// that the budget bounds the identical re-fire, never the job — and is itself bounded by
+/// [`EMPTY_RECOVER_ROUNDS`], which is what finally lets a genuinely unreachable model end.
+fn empty_strike(
+    streak: &AtomicU32,
+    recoveries: &mut u32,
+    observer: Option<&dyn TurnObserver>,
+    original_ask: &str,
+) -> (u32, bool) {
+    let next = streak.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let bound_spent = next >= EMPTY_REFIRE_MAX;
+    // §3.5 / the operator's rule: a spent bound is a reseed, not an ending. The transcript is
+    // cleared to the bare task, so the model stops re-reading the deliberation that silenced it.
+    //
+    // `recoveries` is PER TURN, which matters: session-wide it would be burned by the first turn
+    // past the bound and every later burst would end on its first ladder again. Per turn, each
+    // burst past the bound keeps getting the smaller re-ask, which is what "a budget never stops
+    // the job" asks for.
+    let recovering = bound_spent && *recoveries < EMPTY_RECOVER_ROUNDS && !original_ask.is_empty();
+    let action = if recovering {
+        *recoveries += 1;
+        // The streak is deliberately NOT reset here. It stays spent, so the next empty recovers
+        // again instead of falling under the bound and ending the turn; `recoveries` is what finally
+        // stops the loop and lets the honest ending stand.
+        format!(
+            "recovering from a fresh, small request (recovery {} of {EMPTY_RECOVER_ROUNDS})",
+            *recoveries
+        )
+    } else if bound_spent {
+        EMPTY_REFIRE_CONSEQUENCE.to_string()
+    } else {
+        "the task is re-fired".to_string()
+    };
+    if let Some(obs) = observer {
+        // The count is clamped for DISPLAY: the streak is session-wide and recovery keeps it spent,
+        // so a late burst's raw count would read "4 of 2". Clamped, every burst past the bound still
+        // reads "the bound, again" — which is the truth — and the recovery count carries the rest.
+        obs.notice(&format!(
+            "empty strike {} of {EMPTY_REFIRE_MAX} consecutive terminal turns — {action}",
+            next.min(EMPTY_REFIRE_MAX)
+        ));
+    }
+    (next, recovering)
 }
 
 /// The configured channel, or `None` when there is none. Read at use.
@@ -6213,6 +6317,16 @@ impl Agent {
         // run ever spends one, so an interactive turn is byte-identical — a reader is present there
         // to answer, the same construction #815's cap escape uses.
         let mut empty_escapes = 0u32;
+        // #169 §3.5: how many RECOVERY rungs this turn has spent. The escape ladder above re-fires
+        // the SAME request, which does not help a model drowning in its own folded context; this
+        // bounds a second, smaller rung that clears the transcript and re-asks the bare task, so a
+        // spent [`EMPTY_REFIRE_MAX`] streak keeps the job running instead of ending it (the
+        // operator's rule: a budget never stops the job). Only when these are spent too is the model
+        // treated as unreachable and the honest ending allowed.
+        //
+        // PER TURN on purpose: session-wide it would be burned by the first turn past the bound and
+        // every later burst would end on its own first ladder again.
+        let mut empty_recovers = 0u32;
         // #892: how many of those empty replies answered a STOP-GATE REFUSAL. The retry latch above
         // is bounded per RUN and is spent by the first three empties; after that the gate refuses,
         // the model answers nothing, and `continue` comes straight back — 80 rounds for 16 minutes
@@ -7571,27 +7685,28 @@ impl Agent {
                     // #169 §3.5 / E5-E6: this arm ends the turn, so it is where the cross-turn
                     // bound is advanced and the outcome named. `last` is the streak reaching
                     // [`EMPTY_REFIRE_MAX`] — past it the run stops being re-fired and says so.
+                    //
+                    // §3.5 / operator's rule: reaching the bound RECOVERS from a fresh small
+                    // request rather than ending, so a budget never stops the job. Only a model
+                    // still silent after the recoveries is treated as unreachable and ends.
                     let terminal_escape = self.config.unattended || self.config.dispatch.headless;
-                    let next = if terminal_escape {
-                        self.empty_terminal_turns
-                            .fetch_add(1, Ordering::Relaxed)
-                            .saturating_add(1)
+                    let (next, recovering) = if terminal_escape {
+                        empty_strike(
+                            &self.empty_terminal_turns,
+                            &mut empty_recovers,
+                            observer,
+                            &original_ask,
+                        )
                     } else {
-                        0
+                        (0, false)
                     };
-                    let last = terminal_escape && next >= EMPTY_REFIRE_MAX;
-                    if terminal_escape {
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "empty strikes {next} of {EMPTY_REFIRE_MAX} consecutive terminal \
-                                 turns — {}",
-                                if last {
-                                    EMPTY_REFIRE_CONSEQUENCE.to_string()
-                                } else {
-                                    "the task is re-fired".to_string()
-                                }
-                            ));
-                        }
+                    // `last` is what the ENDING says: a recovering burst has not reached the end
+                    // yet, so the sentence stays on "re-firing" and the ending is not taken here.
+                    let last = terminal_escape && next >= EMPTY_REFIRE_MAX && !recovering;
+                    if recovering {
+                        messages = empty_recover_reseed(&original_ask, turns);
+                        self.backoff_sleep(empty_escape_base_ms()).await;
+                        continue;
                     }
                     let spent = {
                         let ledger = self.verify_ledger.lock_ok();
@@ -7646,7 +7761,11 @@ impl Agent {
                             format!(
                                 "the model answered the verify steer with an empty reply; {}{}",
                                 if last { "" } else { "re-firing the task, " },
-                                if last { EMPTY_REFIRE_CONSEQUENCE.to_string() } else { "next attempt".to_string() }
+                                if last {
+                                    EMPTY_REFIRE_CONSEQUENCE.to_string()
+                                } else {
+                                    "next attempt".to_string()
+                                }
                             )
                         } else {
                             "the model answered the verify steer with an empty reply".to_string()
@@ -7817,21 +7936,25 @@ impl Agent {
                     // — a permanently-empty model must not loop overnight (§3.5). An attended run
                     // keeps the shipped fall-through byte-for-byte (§3.5, last bullet).
                     if self.config.unattended || self.config.dispatch.headless {
-                        let next = self
-                            .empty_terminal_turns
-                            .fetch_add(1, Ordering::Relaxed)
-                            .saturating_add(1);
-                        let last = next >= EMPTY_REFIRE_MAX;
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "empty strike {next} of {EMPTY_REFIRE_MAX} consecutive terminal \
-                                 turns — {}",
-                                if last {
-                                    EMPTY_REFIRE_CONSEQUENCE.to_string()
-                                } else {
-                                    "the task is re-fired".to_string()
-                                }
-                            ));
+                        // §3.5 / operator's rule: reaching the bound is not the end of the job.
+                        // `empty_strike` decides the recovery — clear the transcript and re-ask the
+                        // bare task, so a model strangled by its own folded context gets a small
+                        // request rather than the same large one again. Only when the recoveries are
+                        // spent too does it let `last` actually end, which is the unreachable-model
+                        // case the honest ending and the loud `-p` failure exist for.
+                        let (next, recovering) = empty_strike(
+                            &self.empty_terminal_turns,
+                            &mut empty_recovers,
+                            observer,
+                            &original_ask,
+                        );
+                        // `last` is what the ENDING says, so it excludes a recovering burst: that
+                        // one has not reached the end and its sentence must not read as the stop.
+                        let last = next >= EMPTY_REFIRE_MAX && !recovering;
+                        if recovering {
+                            messages = empty_recover_reseed(&original_ask, turns);
+                            self.backoff_sleep(empty_escape_base_ms()).await;
+                            continue;
                         }
                         return Ok(escalated_empty_ending(
                             messages,
