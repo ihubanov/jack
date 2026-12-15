@@ -3347,7 +3347,8 @@ fn task_end_summary(
         // `Arc` the loop wrote into, so `consulted=1` here and `kind=consulted` on the decision line
         // are ONE reading of one counter, which is the whole claim the seeded arm makes.
         "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
-         consulted={} declined={} abandoned={} store_failed={} steers={} {} \
+         consulted={} declined={} abandoned={} store_failed={} steers={} stop_refused={} \
+         stop_swapped={} {} \
          lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
          scope={} role={}",
         kind.as_str(),
@@ -3362,6 +3363,10 @@ fn task_end_summary(
         tally.abandoned,
         tally.store_failed,
         tally.steers,
+        // #318: the stop rule's two halves. Always present, so an OFF run's zero is the A/B arm
+        // rather than a field the reader has to know is missing.
+        tally.stop_refused,
+        tally.stop_swapped,
         // #721: the four directive counts, rendered by their own type so the field set and the
         // counters cannot drift apart.
         tally.directives.to_fields(),
