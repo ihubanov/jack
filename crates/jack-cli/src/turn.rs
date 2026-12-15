@@ -1009,6 +1009,16 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the session start is byte-identical to the pre-#680 path.
     jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
+    // #299 part C: the same once-a-day update check the interactive host runs. This driver has no
+    // footer, so the answer goes to stderr at exit instead. Spawned HERE, not at the end, so the
+    // network time overlaps the turn; the receiver is read once on the way out and never awaited,
+    // so a check still in flight simply says nothing rather than holding the exit.
+    let update_rx = {
+        let layers = jack_config::SettingsLayers::resolve(&prep.cwd, &prep.config_home);
+        crate::update::check_enabled_from(&layers)
+            .then(crate::update::spawn_background_check_channel)
+            .flatten()
+    };
     messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -1887,6 +1897,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // no content and no stop reason leaves a number behind instead of only a trace line.
             // Silent when the rung never fired, and written at most once per process.
             jack_core::empty_stream::emit_session_exit(prep.agent.empty_stream_stats());
+            // #299 part C: the update reminder, when the check has an answer to give. A short
+            // bounded wait rather than a bare `try_recv`: a fast turn can outrun the request, and a
+            // deadline this small is unnoticeable at an exit where the process is ending anyway.
+            // The notice goes BEFORE the total line, which is meant to be the driver's last.
+            if let Some(rx) = &update_rx {
+                if let Ok(Some(line)) = rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    eprintln!("{line}");
+                }
+            }
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
             // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the

@@ -897,8 +897,15 @@ fn run_migration(dir: PathBuf) {
             crate::migration::write(&dir, &done).ok();
         }
         Err(reason) => {
-            crate::migration::write(&dir, &State::ended("failed", Some(reason), imported, total))
-                .ok();
+            // `count` is recorded even though this marker is unverified: `ended` leaves it at 0, so
+            // a failed gate used to read `count=0` beside `imported=1534` and the two figures could
+            // not be told apart from "the import landed nothing". `count` is what the index really
+            // holds, `imported` what this run inserted; equal figures with a mismatch mean the two
+            // stores contain the same number of rows and the defect is elsewhere (a stale probe
+            // copy, an id swapped for another), not a short import.
+            let mut ended = State::ended("failed", Some(reason), imported, total);
+            ended.count = db.len().unwrap_or(0);
+            crate::migration::write(&dir, &ended).ok();
         }
     }
 }
@@ -906,8 +913,17 @@ fn run_migration(dir: PathBuf) {
 /// How many query samples the parity probe replays, and the `k` it compares at.
 const PARITY_SAMPLES: usize = 3;
 const PARITY_K: usize = 5;
+/// How many hits each side ranks before `PARITY_K` is compared — see the window note in
+/// [`verify_parity_once`].
+const PARITY_WINDOW: usize = PARITY_K * 4;
 /// How many times a `parity mismatch` is re-probed before it is believed (see [`verify_parity`]).
 const PARITY_ATTEMPTS: usize = 3;
+
+/// Read-side failures are immediate; only the two races are worth another shot. Module-level so the
+/// classification itself has a unit test — the historical bug was a classification one.
+fn parity_retryable(reason: &str) -> bool {
+    reason.starts_with("parity mismatch") || reason.starts_with("parity misrank")
+}
 
 /// Prove the index mirrors the flat store before reads may be switched to it.
 ///
@@ -918,10 +934,17 @@ const PARITY_ATTEMPTS: usize = 3;
 ///   query at the same `k` returns the same hit ids in the same order from both. This slice keeps
 ///   ranking identical by design, so any difference is a real defect in the import and worth refusing.
 ///
-/// A `parity mismatch` is retried a few times before it is believed. The block being verified is
+/// A parity mismatch is retried a few times before it is believed. The block being verified is
 /// still live: another session's dual-write lands a row in the index and the JSONL at two instants,
 /// so a single-shot compare can catch the two stores either side of one write and read a genuine
 /// agreement as a defect. A persistent mismatch is still refused — the retry only absorbs the race.
+///
+/// **Every parity failure retries, not just the id-set one.** Both halves race against the
+/// dual-write, and a row landing mid-probe shifts the recall ranking as readily as the id set: it
+/// can enter this probe's frozen copy, or the index, and push a sampled hit out of the top `k` on
+/// one side only. Historically the classification was `reason.starts_with("parity mismatch")` while
+/// the recall half prefixed its error `recall parity mismatch`, so the recall race was never retried
+/// and a live store could fail the gate on the first shot alone.
 ///
 /// Returns the index's row count on success.
 fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Result<usize, String> {
@@ -930,7 +953,7 @@ fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Resu
         match verify_parity_once(dir, db, jsonl) {
             Ok(count) => return Ok(count),
             Err(err) => {
-                if !err.starts_with("parity mismatch") {
+                if !parity_retryable(&err) {
                     return Err(err);
                 }
                 last = err;
@@ -1028,20 +1051,40 @@ fn verify_parity_once(
         .collect();
     let mut outcome = Ok(index_ids.len());
     for query in queries {
-        let got: Vec<String> = search(&indexed, None, &query, PARITY_K)
+        // Rank a window wide enough that a chunk which entered the block mid-probe — and so is
+        // eligible for the top `k` on one side but not yet the other — does not on its own read as
+        // a ranking defect. Ranking is then judged on the WINDOW, the short-list the two stores
+        // agree on, and the two failures are named apart:
+        //
+        // * a sampled hit the index cannot produce at all is `missing` — the import lost a row,
+        //   which is a different bug from a ranking one and must not be reported as it;
+        // * a hit both stores hold but place differently is `misrank` — and only when it crossed
+        //   the top-`k` line, since a swap at position 7 is not a parity break for `k = 5`.
+        let ranked: Vec<String> = search(&indexed, None, &query, PARITY_WINDOW)
             .iter()
             .map(|h| h.id().to_string())
             .collect();
-        let want: Vec<String> = search(&flat, None, &query, PARITY_K)
+        let got: Vec<String> = ranked.iter().take(PARITY_K).cloned().collect();
+        let want: Vec<String> = search(&flat, None, &query, PARITY_WINDOW)
             .iter()
+            .take(PARITY_K)
             .map(|h| h.id().to_string())
             .collect();
-        if got != want {
+        // Store order is the expectation: every store hit must be ranked by the index.
+        let Some(missing) = want.iter().find(|id| !ranked.contains(id)) else {
+            if got == want {
+                continue;
+            }
             outcome = Err(format!(
-                "recall parity mismatch for {query:?}: index {got:?}, store {want:?}"
+                "parity misrank for {query:?}: index {got:?}, store {want:?}"
             ));
             break;
-        }
+        };
+        outcome = Err(format!(
+            "parity mismatch: recall missing {missing:?} from the index for {query:?}: \
+             index {got:?}, store {want:?}"
+        ));
+        break;
     }
     let _ = std::fs::remove_file(&copy);
     outcome
@@ -3592,6 +3635,105 @@ mod tests {
         assert!(status.error.is_none(), "{:?}", status.error);
         assert_eq!(status.store_rows, Some(2), "the .bak is the store now");
         assert!(status.is_healthy());
+    }
+
+    /// The classification the gate turns on. Both mismatch shapes race a concurrent dual-write and
+    /// must retry; a read-side failure must not, since retrying a broken index only costs three
+    /// attempts before the same refusal.
+    ///
+    /// The recall half used to prefix `recall parity mismatch`, which the old
+    /// `starts_with("parity mismatch")` test did not match: a live store that lost the recall race
+    /// on its first shot failed the migration outright.
+    #[test]
+    fn both_parity_mismatch_shapes_retry_and_read_failures_do_not() {
+        for racing in [
+            "parity mismatch: the index holds 1 id(s), the store 2 — 1 missing, 0 extra",
+            "parity mismatch: recall missing \"chunk\" from the index for \"chunk\": index [], store [\"a\"]",
+            "parity misrank for \"chunk\": index [\"a\", \"b\"], store [\"b\", \"a\"]",
+        ] {
+            assert!(parity_retryable(racing), "must retry: {racing}");
+        }
+        for immediate in [
+            "the index could not be read for verification: disk I/O error",
+            "chunks.jsonl is unreadable: no such file",
+            "the probe copy failed: No space left on device",
+        ] {
+            assert!(!parity_retryable(immediate), "must not retry: {immediate}");
+        }
+    }
+
+    /// #314's live shape: rows are appended and dual-written WHILE the migration is inside the gate,
+    /// and the gate must still verify. The store's newest rows belong to a session writing through
+    /// the migration, so the probe's frozen copy and its index can disagree about a row that is
+    /// legitimately in both. The retry absorbs it, and the marker must say so rather than fail.
+    #[test]
+    fn a_row_appended_mid_gate_does_not_fail_the_migration() {
+        let d = tmpdir("parity-mid-gate");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = String::new();
+        for (id, vec) in [("a", [1.0, 0.0]), ("b", [0.0, 1.0])] {
+            text.push_str(&row_json(id, "chunk", &vec));
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, &text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        assert_eq!(verify_parity(&d, &db, &jsonl).unwrap(), 2);
+
+        // A session appends a newer row and dual-writes it — the store first, the index second, as
+        // the live path does. Seen at this instant the id sets differ by exactly one.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jsonl)
+            .unwrap();
+        f.write_all(format!("{}\n", row_json("c", "chunk newest", &[1.0, 0.0])).as_bytes())
+            .unwrap();
+        let _ = verify_parity(&d, &db, &jsonl).unwrap_err();
+        db.insert_chunk("c", "chunk newest", &[1.0, 0.0], None, None, None)
+            .unwrap();
+        // Both stores hold all three: the row was in flight, not lost.
+        assert_eq!(
+            verify_parity(&d, &db, &jsonl).unwrap(),
+            3,
+            "a row written throughout belongs in both stores and verifies"
+        );
+    }
+
+    /// The gate's outcome branch must record the size of the index it refused. `ended` leaves
+    /// `count` at 0, so a failed run used to read `count=0` next to `imported=1534` and looked like
+    /// an import that landed nothing — while the actual disagreement was elsewhere.
+    #[test]
+    fn a_failed_marker_reports_the_index_size_beside_the_import() {
+        let d = tmpdir("parity-failed-count");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = String::new();
+        for id in ["a", "b"] {
+            text.push_str(&row_json(id, "chunk", &[1.0, 0.0]));
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        // Force the gate to refuse: the index gains a row the store does not have.
+        db.insert_chunk("ghost", "x", &[], None, None, None)
+            .unwrap();
+        let mut ended = crate::migration::State::ended(
+            "failed",
+            Some(verify_parity(&d, &db, &jsonl).unwrap_err()),
+            2,
+            2,
+        );
+        ended.count = db.len().unwrap();
+        assert_eq!(ended.count, 3, "the marker must name the index's real size");
+        assert!(!ended.is_verified());
     }
 
     /// The whole run end to end over a store that has rewritten a chunk — the live shape (#271:
