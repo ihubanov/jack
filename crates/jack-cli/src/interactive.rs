@@ -3199,6 +3199,7 @@ pub async fn run_interactive(
         &config_home,
         &cwd,
         plugin_dirs,
+        crate::plugin_ident::MANIFEST_DIR,
         &plan.id,
         Some(hook_prompt),
         Some(hook_agent),

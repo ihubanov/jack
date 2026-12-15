@@ -339,10 +339,18 @@ fn install_one(store: &Store, plugin: &SourcePlugin) -> Applied {
     // a merge would mix two payloads into one tree and the recorded digest would describe neither.
     let _ = plugin_install::uninstall(store, &plugin.name);
     let raw = plugin.install_path.to_string_lossy().into_owned();
-    match plugin_install::install_with_report(store, &raw) {
-        Ok(message) => Applied::Installed(message),
-        Err(message) => Applied::Failed(message),
-    }
+    let message = match plugin_install::install_with_report(store, &raw) {
+        Ok(message) => message,
+        Err(message) => return Applied::Failed(message),
+    };
+    // #329: ENABLE what was just adopted. An install is inert, so leaving it disabled is what made
+    // a takeover's plugins land and load nothing. The install itself succeeded either way, so a
+    // refused enable appends its reason instead of failing the row — and that refusal is the (c)
+    // message, which is exactly what the operator must read here.
+    Applied::Installed(match plugin_install::enable(store, &plugin.name) {
+        Ok(enabled) => format!("{message}\n{enabled}"),
+        Err(refused) => format!("{message}\ntakeover: {refused}"),
+    })
 }
 
 /// The skill names a source plugin's payload carries (`skills/<name>/SKILL.md`), sorted (#882).
